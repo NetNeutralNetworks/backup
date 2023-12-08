@@ -1,0 +1,4 @@
+PyYaml
+requests
+types-PyYaml
+types-requests
