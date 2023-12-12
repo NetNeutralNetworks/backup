@@ -1,5 +1,6 @@
 import concurrent.futures
 import datetime
+import ipaddress
 import multiprocessing
 import pathlib
 import platform
@@ -9,6 +10,7 @@ from typing import Any
 
 import requests
 import yaml
+from croniter import croniter
 
 hostname = platform.node()
 date: datetime.datetime = datetime.datetime.utcnow()
@@ -29,6 +31,13 @@ def exec_backup(
     """
     Starts a command in a subprocess
     """
+    host: str = data["host_fqdn"]
+    try:
+        ipaddress.IPv6Address(host)
+        host = f"[{host}]"
+    except ipaddress.AddressValueError:
+        pass
+
     command = f"""
 docker run --rm \
     -v /run:/run -v /var/tmp:/var/tmp \
@@ -37,16 +46,19 @@ docker run --rm \
     --network host \
     --hostname {hostname} \
     docker-virtnbdbackup \
-virtnbdbackup --uri qemu+ssh://root@{data['host_ip']}/system \
-    --compress -l {data['backup_type']} \
+virtnbdbackup --uri qemu+ssh://root@{host}/system \
+    --compress \
     --nocolor \
-    --nbd-ip {data['host_ip']} \
-    --nbd-port {data['nbd_port']} \
-    --domain {data['name']} \
-    --output {backup_dir}/{data['host_name']}/{data['name']}/{year}-{month}
+    --level {data['vm_backup_type']} \
+    --nbd-ip {data['host_fqdn']} \
+    --nbd-port {data['host_nbd_port']} \
+    --domain {data['vm_name']} \
+    --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{year}-{month}
 """
 
-    print(f"Starting backup of host '{data['host_name']}' vm/domain '{data['name']}'")
+    print(
+        f"Starting backup of host '{data['host_name']}' vm/domain '{data['vm_name']}'"
+    )
     run = subprocess.run(
         command,
         stdout=subprocess.PIPE,
@@ -55,7 +67,7 @@ virtnbdbackup --uri qemu+ssh://root@{data['host_ip']}/system \
         check=False,
     )
 
-    return data["host_name"], data["name"], run.returncode, run.stdout.decode()
+    return data["host_name"], data["vm_name"], run.returncode, run.stdout.decode()
 
 
 def send_opsgenie_heartbeat(config: dict[str, Any]):
@@ -66,6 +78,7 @@ def send_opsgenie_heartbeat(config: dict[str, Any]):
         f"https://api.eu.opsgenie.com/v2/heartbeats/{config['heartbeat_name']}/ping",
         headers={"Authorization": f"GenieKey {config['heartbeat_key']}"},
         verify=True,
+        timeout=10,
     )
     if not req.ok:
         print("HEARTBEAT FAILED")
@@ -89,15 +102,23 @@ def main():
     for i in config["hosts"]:
         for j in i.get("vms", {}):
             # If a VM cannot be incrementally backed up, back it up twice a month with a copy.
-            if j.get("type") == "copy" and not date.day in [1, 15]:
+            if not j.get("schedule"):
+                print(
+                    f"Host {i.get('name')} vm/domain {j.get('name')} skipped: there is no schedule."
+                )
+                continue
+            if (schedule := j.get("schedule")) and not croniter.match(schedule, date):
+                print(
+                    f"Host {i.get('name')} vm/domain {j.get('name')} skipped: the schedule doesn't match current time."
+                )
                 continue
             port = port + 1
             vm_data = {
                 "host_name": i.get("name"),
-                "host_ip": i.get("ip_address"),
-                "name": j.get("name"),
-                "backup_type": j.get("type"),
-                "nbd_port": port,
+                "host_fqdn": i.get("fqdn"),
+                "host_nbd_port": port,
+                "vm_name": j.get("name"),
+                "vm_backup_type": j.get("type"),
             }
 
             vm_list.append(vm_data)
