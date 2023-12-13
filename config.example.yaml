@@ -1,0 +1,11 @@
+heartbeat_name:   # Heartbeat name in Jira
+heartbeat_key:    # Heartbeat API key
+backup_dir:       # Base directory to back up to
+ssh_dir:          # Base directory containg the SSH configuration and keys
+hosts:            # List of KVM/QEMU hypervisors
+- name:             # Hypervisor name
+  fqdn:             # Hypervisor FQDN
+  vms:              # List of VMs
+  - name:             # VM name as known by the hypervisor
+    type:             # Backup type: copy (for QCOW2 VMs), auto (for auto full and incremental backups)
+    schedule:         # CRON backup schedule: '* * 2,15 * *' # on day 2 and 15 of the month
