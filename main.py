@@ -19,6 +19,7 @@ hostname = platform.node()
 date: datetime.datetime = datetime.datetime.utcnow()
 year: int = date.year
 month: int = date.month
+day: int = date.day
 
 
 def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -66,6 +67,11 @@ def _exec_backup(
     except ipaddress.AddressValueError:
         pass
 
+    if data["vm_backup_type"] == "auto":
+        dir_date = f"{year}-{month}"
+    else:
+        dir_date = f"{year}-{month}-{day}"
+
     command = f"""
 docker run --rm \
     -v /run:/run -v /var/tmp:/var/tmp \
@@ -81,7 +87,7 @@ virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nbd-ip {data['host_fqdn']} \
     --nbd-port {data['host_nbd_port']} \
     --domain {data['vm_name']} \
-    --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{year}-{month}
+    --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{dir_date}
 """
 
     print(
