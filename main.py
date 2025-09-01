@@ -126,7 +126,7 @@ def start_backups(
             host, vm, rc, log = future.result()
             print(host, vm, rc)
             if rc == 0:
-                clean_backup(backup_dir, host, vm)
+                print(host, vm, 0)
             else:
                 print(log)
 
