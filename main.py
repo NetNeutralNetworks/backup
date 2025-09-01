@@ -125,9 +125,7 @@ def start_backups(
         for future in concurrent.futures.as_completed(futures):
             host, vm, rc, log = future.result()
             print(host, vm, rc)
-            if rc == 0:
-                print(host, vm, 0)
-            else:
+            if rc != 0:
                 print(log)
 
 
