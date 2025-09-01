@@ -83,6 +83,7 @@ docker run --rm \
     ghcr.io/abbbi/virtnbdbackup \
 virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nocolor \
+    --start-domain \
     --level {data['vm_backup_type']} \
     --nbd-ip {data['host_fqdn']} \
     --nbd-port {data['host_nbd_port']} \
