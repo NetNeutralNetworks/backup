@@ -17,7 +17,7 @@ import yaml
 from croniter import croniter
 
 hostname = platform.node()
-date: datetime.datetime = datetime.datetime.utcnow()
+date: datetime.datetime = datetime.datetime.now(datetime.UTC)
 year: int = date.year
 month: int = date.month
 day: int = date.day
@@ -80,9 +80,8 @@ docker run --rm \
     -v {ssh_dir}:/root/.ssh \
     --network host \
     --hostname {hostname} \
-    docker-virtnbdbackup \
+    ghcr.io/abbbi/virtnbdbackup \
 virtnbdbackup --uri qemu+ssh://root@{host}/system \
-    --compress \
     --nocolor \
     --level {data['vm_backup_type']} \
     --nbd-ip {data['host_fqdn']} \
@@ -148,11 +147,27 @@ def send_opsgenie_heartbeat(config: dict[str, Any]):
     print("HEARTBEAT SUCCEEDED")
 
 
-def clean_backup(base_dir: pathlib.Path, host: str, vm: str):
-    backup_dir = pathlib.Path(base_dir)
-    vm_dir = backup_dir.joinpath(host, vm)
-    subdirs = [x for x in vm_dir.iterdir() if x.is_dir()]
-    pass
+def clean_backup(args: argparse.Namespace):
+    backup_dir = args.backup_dir
+    hosts = [x['name'] for x in args.config["hosts"]]
+
+    for host in hosts:
+        command = rf"""
+# Delete virtnbd backup files
+MONTHS_AGO=$(date -d "$(date +%Y-%m-01) -{args.config["retention"]} months" +%Y-%m-%d)
+
+find {backup_dir}/{host}/ \
+    ! -newermt $MONTHS_AGO -print -delete
+"""
+        run = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            shell=True,
+            check=False,
+        )
+
+        print(run.stdout.decode())
 
 
 def backup(args: argparse.Namespace):
@@ -226,6 +241,9 @@ def main():
     # Register host ssh keys commands
     parser_register = subparsers.add_parser(name="register", help="Runs registers.")
     parser_register.set_defaults(func=register)
+    # Clean backups
+    parser_cleanup = subparsers.add_parser(name="cleanup", help="Runs cleanups.")
+    parser_cleanup.set_defaults(func=clean_backup)
 
     args = parser.parse_args()
     args.backup_dir = pathlib.Path(config.pop("backup_dir"))
