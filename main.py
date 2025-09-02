@@ -88,7 +88,8 @@ virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nbd-ip {data['host_fqdn']} \
     --nbd-port {data['host_nbd_port']} \
     --domain {data['vm_name']} \
-    --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{dir_date}
+    --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{dir_date} \
+    --checkpointdir {backup_dir}/checkpoints/{data['vm_name']}/
 """
 
     print(
