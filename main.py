@@ -219,7 +219,7 @@ def backup(args: argparse.Namespace):
     failed_backups = start_backups(args.backup_dir, args.ssh_dir, vm_list)
 
     if failed_backups:
-        pass
+        send_opsgenie_failed_backups(args.config, failed_backups)
 
     send_opsgenie_heartbeat(args.config)
 
