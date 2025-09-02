@@ -42,7 +42,7 @@ def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 )
                 continue
             nbd_port = nbd_port + 1
-            vm_data = {
+            vm_data: dict[str, Any] = {
                 "host_name": i.get("name"),
                 "host_fqdn": i.get("fqdn"),
                 "host_nbd_port": nbd_port,
@@ -73,6 +73,10 @@ def _exec_backup(
     else:
         dir_date = f"{year}-{month}-{day}"
 
+    nbd_ip = data.get("nbd_backup_ip")
+    if not nbd_ip:
+        nbd_ip = data['host_fqdn']
+
     command = f"""
 docker run --rm \
     -v /run:/run -v /var/tmp:/var/tmp \
@@ -85,7 +89,7 @@ virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nocolor \
     --start-domain \
     --level {data['vm_backup_type']} \
-    --nbd-ip {data['host_fqdn']} \
+    --nbd-ip {nbd_ip} \
     --nbd-port {data['host_nbd_port']} \
     --domain {data['vm_name']} \
     --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{dir_date} \
@@ -116,7 +120,7 @@ def start_backups(
     Executes the backups concurrently.
     """
 
-    failed_backups = []
+    failed_backups: list[tuple[str, str, int]] = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures: list[concurrent.futures.Future[Any]] = []
@@ -177,6 +181,9 @@ def send_opsgenie_heartbeat(config: dict[str, Any]):
 
 
 def clean_backup(args: argparse.Namespace):
+    """
+    Removes backups older than the configured retention time.
+    """
     backup_dir = args.backup_dir
     hosts = [x['name'] for x in args.config["hosts"]]
 
