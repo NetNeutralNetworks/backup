@@ -1,5 +1,6 @@
 heartbeat_name:   # Heartbeat name in Jira
 heartbeat_key:    # Heartbeat API key
+alert_key:        # Alert API key
 backup_dir:       # Base directory to back up to
 ssh_dir:          # Base directory containg the SSH configuration and keys
 retention:        # Months of retention

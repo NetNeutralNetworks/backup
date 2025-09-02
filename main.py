@@ -111,10 +111,13 @@ def start_backups(
     ssh_dir: pathlib.Path,
     vm_list: list[dict[str, Any]],
     max_workers: int = multiprocessing.cpu_count(),
-):
+) -> list[tuple[str, str, int]]:
     """
     Executes the backups concurrently.
     """
+
+    failed_backups = []
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures: list[concurrent.futures.Future[Any]] = []
         for vm_data in vm_list:
@@ -127,7 +130,33 @@ def start_backups(
             host, vm, rc, log = future.result()
             print(host, vm, rc)
             if rc != 0:
+                failed_backups.append((host, vm, rc))
                 print(log)
+
+    return failed_backups
+
+
+def send_opsgenie_failed_backups(config: dict[str, Any], failed_backups: list[tuple[str,str,int]]):
+    """
+    Sends alerts to OpsGenie on failed backups
+    """
+    failed_backups_str = '\n'.join([f'{x[0]} {x[1]}' for x in failed_backups])
+
+    url = "https://api.opsgenie.com/v2/alerts"
+    headers = {"Authorization": f"GenieKey {config['alert_key']}"}
+    data = {
+        "message": "C0000: Backups failed for specific VM(s)",
+        "description": f"Backups failed for the following VM(s):\n{failed_backups_str}",
+        "priority": "P3"
+    }
+
+    req = requests.post(url= url, headers=headers,json=data, verify=True, timeout=10)
+
+    if not req.ok:
+        print("ALERT FAILED")
+        return
+
+    print("ALERT SUCCEEDED")
 
 
 def send_opsgenie_heartbeat(config: dict[str, Any]):
@@ -180,7 +209,10 @@ def backup(args: argparse.Namespace):
     random.shuffle(vm_list)
 
     # Run as many parallel backups as there are CPU cores availbale
-    start_backups(args.backup_dir, args.ssh_dir, vm_list)
+    failed_backups = start_backups(args.backup_dir, args.ssh_dir, vm_list)
+
+    if failed_backups:
+        pass
 
     send_opsgenie_heartbeat(args.config)
 
