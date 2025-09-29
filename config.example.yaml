@@ -7,8 +7,9 @@ retention:        # Months of retention
 hosts:            # List of KVM/QEMU hypervisors
 - name:             # Hypervisor name
   fqdn:             # Hypervisor FQDN
-  nbd_backup_ip:    # IP to pull the backups from
+  nbd_ip:           # IP to pull the backups from
   vms:              # List of VMs
   - name:             # VM name as known by the hypervisor
     type:             # Backup type: copy (for QCOW2 VMs), auto (for auto full and incremental backups)
     schedule:         # CRON backup schedule: '* * 2,15 * *' # on day 2 and 15 of the month
+    rotation:

@@ -45,6 +45,7 @@ def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
             vm_data: dict[str, Any] = {
                 "host_name": i.get("name"),
                 "host_fqdn": i.get("fqdn"),
+                "host_nbd_ip": i.get("nbd_ip", i.get("fqdn")),
                 "host_nbd_port": nbd_port,
                 "vm_name": j.get("name"),
                 "vm_backup_type": j.get("type"),
@@ -73,10 +74,6 @@ def _exec_backup(
     else:
         dir_date = f"{year}-{month}-{day}"
 
-    nbd_ip = data.get("nbd_backup_ip")
-    if not nbd_ip:
-        nbd_ip = data['host_fqdn']
-
     command = f"""
 docker run --rm \
     -v /run:/run -v /var/tmp:/var/tmp \
@@ -89,7 +86,7 @@ virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nocolor \
     --start-domain \
     --level {data['vm_backup_type']} \
-    --nbd-ip {nbd_ip} \
+    --nbd-ip {data['host_nbd_ip']} \
     --nbd-port {data['host_nbd_port']} \
     --domain {data['vm_name']} \
     --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{dir_date} \
