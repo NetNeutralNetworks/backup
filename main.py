@@ -42,10 +42,13 @@ def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 )
                 continue
             nbd_port = nbd_port + 1
+            nbd_ip = i.get("nbd_ip")
+            if not nbd_ip:
+                nbd_ip = i.get("fqdn")
             vm_data: dict[str, Any] = {
                 "host_name": i.get("name"),
                 "host_fqdn": i.get("fqdn"),
-                "host_nbd_ip": i.get("nbd_ip", i.get("fqdn")),
+                "host_nbd_ip": nbd_ip,
                 "host_nbd_port": nbd_port,
                 "vm_name": j.get("name"),
                 "vm_backup_type": j.get("type"),
