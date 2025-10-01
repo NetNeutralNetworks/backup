@@ -192,7 +192,7 @@ def clean_backup(args: argparse.Namespace):
 # Delete virtnbd backup files
 MONTHS_AGO=$(date -d "$(date +%Y-%m-01) -{args.config["retention"]} months" +%Y-%m-%d)
 
-find {backup_dir}/{host}/ \
+find {backup_dir}/{host}/*/ \
     ! -newermt $MONTHS_AGO -print -delete
 """
         run = subprocess.run(
