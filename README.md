@@ -7,16 +7,16 @@ For now back ups are run every day at 00:15 from the root account. The most rece
 Manual backups of the whole environment can be run by executing the command:
 
 ```bash
-/home/nc-admin/backup/.venv/bin/python main.py backup
+./main.py backup
 ```
 
 ## Backup prerequisites
 
 1. Make sure the hypervisor is known in DNS by its FQDN
-1. Run sudo `/home/nc-admin/backup/.venv/bin/python main.py register` to register the hypervisor in the known hosts file
-   > The default .ssh/known_hosts file isn't used. Check the configuration file in `/opt/ncubed/nc-backup/config/config.yaml` for its location.
+1. Run sudo `./main.py register` to register the hypervisor in the known hosts file
+   > The default .ssh/known_hosts file isn't used. Check the configuration file in `${INSTALLDIR}/config/config.yaml` for its location.
 1. Make sure that SSH key can log in as the root user on the hypervisor
-   > The default .ssh folder isn't used. Check the configuration file in `/opt/ncubed/nc-backup/config/config.yaml` for the keys location.
+   > The default .ssh folder isn't used. Check the configuration file `${INSTALLDIR}/config/config.yaml` for the keys' location.
 1. Pull the latest version of the container from <https://github.com/abbbi/virtnbdbackup/pkgs/container/virtnbdbackup>:
 
    ```bash
@@ -82,6 +82,7 @@ virtnbdrestore -i /mnt/NFS/Backup/${HV_NAME}/${VM_NAME}/${YEAR}-${MONTH} -o veri
 
 ```bash
 # Mounts the specified backup file or list of files (comma seperated) as a disk on /dev/nbd0.
+sudo modprobe nbd
 sudo docker run --rm \
 -v /run:/run -v /var/tmp:/var/tmp \
 -v /mnt/NFS/Backup:/mnt/NFS/Backup \
