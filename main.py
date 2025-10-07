@@ -28,7 +28,7 @@ month: int = date.month
 day: int = date.day
 
 
-def get_backup_rotation(cron_expression: str) -> str:
+def get_vm_backup_rotation(cron_expression: str) -> str:
     """
     Return the first date of the current rotation. This is used to create the folder.
     The format equates to 20011231_220403
@@ -45,7 +45,7 @@ def get_backup_rotation(cron_expression: str) -> str:
     return safe_prev_run
 
 
-def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def get_vm_backup_list(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     Find all VMs that should be backed up and return their relevant information.
     """
@@ -90,7 +90,7 @@ def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return vm_list
 
 
-def _exec_backup(
+def execute_vm_backup(
     backup_dir: pathlib.Path, ssh_dir: pathlib.Path, data: dict[str, Any]
 ) -> tuple[str, str, int, str]:
     """
@@ -104,26 +104,26 @@ def _exec_backup(
         pass
 
     if data["vm_backup_type"] == "auto":
-        rotation_date: str = get_backup_rotation(data["rotation"])
+        rotation_date: str = get_vm_backup_rotation(data["rotation"])
     else:
-        rotation_date = f"{year}-{month}-{day}"
+        rotation_date = f"{year}{month}{day}"
 
     command: str = ""
     local_install = shutil.which("virtnbdbackup")
 
     # not installed locally, switching to docker
     if local_install is None:
-        command = f"""
+        command = f"""\
 docker run --rm \
     -v /run:/run -v /var/tmp:/var/tmp \
     -v {backup_dir}:{backup_dir} \
     -v {ssh_dir}:/root/.ssh \
     --network host \
     --hostname {hostname} \
-    ghcr.io/abbbi/virtnbdbackup 
+    ghcr.io/abbbi/virtnbdbackup \
 """
 
-    command += f"""
+    command += f"""\
 virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nocolor \
     --level {data["vm_backup_type"]} \
@@ -131,7 +131,7 @@ virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nbd-port {data["host_nbd_port"]} \
     --domain {data["vm_name"]} \
     --output {backup_dir}/{data["host_name"]}/{data["vm_name"]}/{rotation_date} \
-    --checkpointdir {backup_dir}/checkpoints/{data["vm_name"]}/
+    --checkpointdir {backup_dir}/checkpoints/{data["vm_name"]}/ \
 """
 
     if data["compression"]:
@@ -153,15 +153,17 @@ virtnbdbackup --uri qemu+ssh://root@{host}/system \
     return data["host_name"], data["vm_name"], run.returncode, run.stdout.decode()
 
 
-def start_backups(
+def dispatch_vm_backups(
     backup_dir: pathlib.Path,
     ssh_dir: pathlib.Path,
     vm_list: list[dict[str, Any]],
     max_workers: int = multiprocessing.cpu_count(),
 ) -> list[tuple[str, str, int]]:
     """
-    Executes the backups concurrently.
+    Dispatch the VM backups to execute concurrently.
     """
+
+    print(f"Running backup on {max_workers} cores")
 
     failed_backups: list[tuple[str, str, int]] = []
 
@@ -170,7 +172,7 @@ def start_backups(
         for vm_data in vm_list:
             futures.append(
                 executor.submit(
-                    _exec_backup, backup_dir=backup_dir, ssh_dir=ssh_dir, data=vm_data
+                    execute_vm_backup, backup_dir=backup_dir, ssh_dir=ssh_dir, data=vm_data
                 )
             )
         for future in concurrent.futures.as_completed(futures):
@@ -212,7 +214,7 @@ def send_opsgenie_failed_backups(
     print("ALERT SUCCEEDED")
 
 
-def send_opsgenie_heartbeat(config: dict[str, Any]):
+def send_opsgenie_heartbeat(config: dict[str, Any]) -> None:
     """
     Performs a heartbeat API call to OpsGenie
     """
@@ -232,38 +234,37 @@ def send_opsgenie_heartbeat(config: dict[str, Any]):
     print("HEARTBEAT SUCCEEDED")
 
 
-def clean_backup(args: argparse.Namespace):
+def cleanup(args: argparse.Namespace) -> None:
     """
     Removes backups older than the configured retention time.
     """
-    backup_dir = args.config["backup_dir"]
+    backup_dir: pathlib.Path = args.config["backup_dir"]
     hosts = [x["name"] for x in args.config["hosts"]]
 
+    if not args.config.get("retention"):
+        print("No retention set, aborting cleanup.")
+        return
+
+    cleanup_date: datetime.datetime  = date - datetime.timedelta(days=args.config["retention"]*31)
+
     for host in hosts:
-        command = rf"""
-# Delete virtnbd backup files
-MONTHS_AGO=$(date -d "$(date +%Y-%m-01) -{args.config["retention"]} months" +%Y-%m-%d)
-
-find {backup_dir}/{host}/*/ \
-    ! -newermt $MONTHS_AGO -print -delete
-"""
-        run = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            shell=True,
-            check=False,
-        )
-
-        print(run.stdout.decode())
+        host_backup_dir = backup_dir.joinpath(host)
+        vm_backup_dirs = [i for i in host_backup_dir.glob('*/*') if i.is_dir()]
+        for vm_backup_dir in vm_backup_dirs:
+            modified_time = vm_backup_dir.stat().st_mtime
+            modified_date = datetime.datetime.fromtimestamp(modified_time)
+            modified_date = modified_date.replace(tzinfo=datetime.timezone.utc)
+            if modified_date < cleanup_date:
+                print(f"Removing: {vm_backup_dir}, {modified_date}")
+                shutil.rmtree(vm_backup_dir)
 
 
-def backup(args: argparse.Namespace):
+def backup(args: argparse.Namespace) -> None:
     """
     Starts the backup process.
     """
 
-    vm_list = get_vms_to_backup(args.config["hosts"])
+    vm_list = get_vm_backup_list(args.config["hosts"])
 
     random.shuffle(vm_list)
 
@@ -273,10 +274,10 @@ def backup(args: argparse.Namespace):
         "ssh_dir": args.config["ssh_dir"],
         "vm_list": vm_list,
     }
-    if args.config["max_workers"]:
+    if args.config.get("max_workers"):
         backup_params["max_workers"] = args.config["max_workers"]
 
-    failed_backups = start_backups(**backup_params)
+    failed_backups = dispatch_vm_backups(**backup_params)
 
     if failed_backups:
         send_opsgenie_failed_backups(args.config, failed_backups)
@@ -331,7 +332,7 @@ done
         print(run.stdout.decode())
 
 
-def main():
+def main() -> None:
     """
     Start the backup process
     """
@@ -351,7 +352,10 @@ def main():
     parser_register.set_defaults(func=register)
     # Clean backups
     parser_cleanup = subparsers.add_parser(name="cleanup", help="Runs cleanups.")
-    parser_cleanup.set_defaults(func=clean_backup)
+    parser_cleanup.set_defaults(func=cleanup)
+
+    if config.get("backup_dir"):
+        config["backup_dir"] = pathlib.Path(config.get("backup_dir"))
 
     if not config.get("ssh_dir"):
         config["ssh_dir"] = pathlib.Path("/root/.ssh/")
