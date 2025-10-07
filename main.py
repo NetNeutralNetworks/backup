@@ -255,8 +255,11 @@ def cleanup(args: argparse.Namespace) -> None:
             modified_date = datetime.datetime.fromtimestamp(modified_time)
             modified_date = modified_date.replace(tzinfo=datetime.timezone.utc)
             if modified_date < cleanup_date:
-                print(f"Removing: {vm_backup_dir}, {modified_date}")
-                shutil.rmtree(vm_backup_dir)
+                if args.delete:
+                    print(f"Removing: {vm_backup_dir}, {modified_date}")
+                    shutil.rmtree(vm_backup_dir)
+                else:
+                    print(f"List: {vm_backup_dir}, {modified_date}")
 
 
 def backup(args: argparse.Namespace) -> None:
@@ -352,6 +355,11 @@ def main() -> None:
     parser_register.set_defaults(func=register)
     # Clean backups
     parser_cleanup = subparsers.add_parser(name="cleanup", help="Runs cleanups.")
+    parser_cleanup.add_argument(
+        "--delete",
+        action="store_true",
+        help="Delete old files instead of just listing them."
+    )
     parser_cleanup.set_defaults(func=cleanup)
 
     if config.get("backup_dir"):
