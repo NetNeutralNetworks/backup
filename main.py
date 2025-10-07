@@ -8,6 +8,7 @@ import os
 import pathlib
 import platform
 import random
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -17,10 +18,31 @@ import yaml
 from croniter import croniter
 
 hostname = platform.node()
-date: datetime.datetime = datetime.datetime.now(datetime.UTC)
+try:
+    date: datetime.datetime = datetime.datetime.now(datetime.UTC)
+except Exception:
+    # This is deprecated.
+    date = datetime.datetime.utcnow()
 year: int = date.year
 month: int = date.month
 day: int = date.day
+
+
+def get_backup_rotation(cron_expression: str) -> str:
+    """
+    Return the first date of the current rotation. This is used to create the folder.
+    The format equates to 20011231_220403
+    """
+    # inclusive=True allows returning the current datetime if it matches the cron.
+    # Sadly this isn't available in Ubuntu 24.04's version of python3-croniter
+    iter: croniter[datetime.datetime] = croniter(
+        cron_expression, date, ret_type=datetime.datetime
+    )
+    prev_run: datetime.datetime = iter.get_prev()
+
+    safe_prev_run: str = prev_run.strftime("%Y%m%d_%H%M%S")
+
+    return safe_prev_run
 
 
 def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -28,30 +50,39 @@ def get_vms_to_backup(hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     Find all VMs that should be backed up and return their relevant information.
     """
     vm_list: list[dict[str, Any]] = []
-    nbd_port = 20000
-    for i in hosts:
-        for j in i.get("vms", {}):
-            if not j.get("schedule"):
+    for host in hosts:
+        # For each host, start at nbd port 20000
+        nbd_port = 20000
+        for vm in host.get("vms", []):
+            if not vm.get("schedule"):
                 print(
-                    f"Host {i.get('name')} vm/domain {j.get('name')} skipped: there is no schedule."
+                    f"Host {host.get('name')} vm/domain {vm.get('name')} skipped: there is no schedule."
                 )
                 continue
-            if (schedule := j.get("schedule")) and not croniter.match(schedule, date):
+            if (schedule := vm.get("schedule")) and not croniter.match(schedule, date):
                 print(
-                    f"Host {i.get('name')} vm/domain {j.get('name')} skipped: the schedule doesn't match current time."
+                    f"Host {host.get('name')} vm/domain {vm.get('name')} skipped: the schedule doesn't match current time."
                 )
                 continue
+
             nbd_port = nbd_port + 1
-            nbd_ip = i.get("nbd_ip")
+            nbd_ip = host.get("nbd_ip")
             if not nbd_ip:
-                nbd_ip = i.get("fqdn")
+                nbd_ip = host.get("fqdn")
+
+            rotation = vm.get("rotation")
+            if not rotation:
+                rotation = "0 0 1 * *"
+
             vm_data: dict[str, Any] = {
-                "host_name": i.get("name"),
-                "host_fqdn": i.get("fqdn"),
+                "host_name": host.get("name"),
+                "host_fqdn": host.get("fqdn"),
                 "host_nbd_ip": nbd_ip,
                 "host_nbd_port": nbd_port,
-                "vm_name": j.get("name"),
-                "vm_backup_type": j.get("type"),
+                "vm_name": vm.get("name"),
+                "vm_backup_type": vm.get("type"),
+                "compression": vm.get("compression", False),
+                "rotation": rotation,
             }
 
             vm_list.append(vm_data)
@@ -73,28 +104,40 @@ def _exec_backup(
         pass
 
     if data["vm_backup_type"] == "auto":
-        dir_date = f"{year}-{month}"
+        rotation_date: str = get_backup_rotation(data["rotation"])
     else:
-        dir_date = f"{year}-{month}-{day}"
+        rotation_date = f"{year}-{month}-{day}"
 
-    command = f"""
+    command: str = ""
+    local_install = shutil.which("virtnbdbackup")
+
+    # not installed locally, switching to docker
+    if local_install is None:
+        command = f"""
 docker run --rm \
     -v /run:/run -v /var/tmp:/var/tmp \
     -v {backup_dir}:{backup_dir} \
     -v {ssh_dir}:/root/.ssh \
     --network host \
     --hostname {hostname} \
-    ghcr.io/abbbi/virtnbdbackup \
+    ghcr.io/abbbi/virtnbdbackup 
+"""
+
+    command += f"""
 virtnbdbackup --uri qemu+ssh://root@{host}/system \
     --nocolor \
-    --start-domain \
-    --level {data['vm_backup_type']} \
-    --nbd-ip {data['host_nbd_ip']} \
-    --nbd-port {data['host_nbd_port']} \
-    --domain {data['vm_name']} \
-    --output {backup_dir}/{data['host_name']}/{data['vm_name']}/{dir_date} \
-    --checkpointdir {backup_dir}/checkpoints/{data['vm_name']}/
+    --level {data["vm_backup_type"]} \
+    --nbd-ip {data["host_nbd_ip"]} \
+    --nbd-port {data["host_nbd_port"]} \
+    --domain {data["vm_name"]} \
+    --output {backup_dir}/{data["host_name"]}/{data["vm_name"]}/{rotation_date} \
+    --checkpointdir {backup_dir}/checkpoints/{data["vm_name"]}/
 """
+
+    if data["compression"]:
+        command += "    --compress=4"
+    if not local_install:
+        command += "    --start-domain"
 
     print(
         f"Starting backup of host '{data['host_name']}' vm/domain '{data['vm_name']}'"
@@ -140,21 +183,27 @@ def start_backups(
     return failed_backups
 
 
-def send_opsgenie_failed_backups(config: dict[str, Any], failed_backups: list[tuple[str,str,int]]):
+def send_opsgenie_failed_backups(
+    config: dict[str, Any], failed_backups: list[tuple[str, str, int]]
+):
     """
     Sends alerts to OpsGenie on failed backups
     """
-    failed_backups_str = '\n'.join([f'{x[0]} {x[1]}' for x in failed_backups])
+    if not config.get("alert_key"):
+        print("ALERT NOT CONFIGURED")
+        return
+
+    failed_backups_str = "\n".join([f"{x[0]} {x[1]}" for x in failed_backups])
 
     url = "https://api.opsgenie.com/v2/alerts"
     headers = {"Authorization": f"GenieKey {config['alert_key']}"}
     data = {
         "message": "C0000: Backups failed for specific VM(s)",
         "description": f"Backups failed for the following VM(s):\n{failed_backups_str}",
-        "priority": "P3"
+        "priority": "P3",
     }
 
-    req = requests.post(url= url, headers=headers,json=data, verify=True, timeout=10)
+    req = requests.post(url=url, headers=headers, json=data, verify=True, timeout=10)
 
     if not req.ok:
         print("ALERT FAILED")
@@ -167,6 +216,9 @@ def send_opsgenie_heartbeat(config: dict[str, Any]):
     """
     Performs a heartbeat API call to OpsGenie
     """
+    if not config.get("heartbeat_name") or not config.get("heartbeat_key"):
+        print("HEARTBEAT NOT CONFIGURED")
+        return
     req = requests.get(
         f"https://api.eu.opsgenie.com/v2/heartbeats/{config['heartbeat_name']}/ping",
         headers={"Authorization": f"GenieKey {config['heartbeat_key']}"},
@@ -184,8 +236,8 @@ def clean_backup(args: argparse.Namespace):
     """
     Removes backups older than the configured retention time.
     """
-    backup_dir = args.backup_dir
-    hosts = [x['name'] for x in args.config["hosts"]]
+    backup_dir = args.config["backup_dir"]
+    hosts = [x["name"] for x in args.config["hosts"]]
 
     for host in hosts:
         command = rf"""
@@ -216,7 +268,15 @@ def backup(args: argparse.Namespace):
     random.shuffle(vm_list)
 
     # Run as many parallel backups as there are CPU cores availbale
-    failed_backups = start_backups(args.backup_dir, args.ssh_dir, vm_list)
+    backup_params: dict[str, Any] = {
+        "backup_dir": args.config["backup_dir"],
+        "ssh_dir": args.config["ssh_dir"],
+        "vm_list": vm_list,
+    }
+    if args.config["max_workers"]:
+        backup_params["max_workers"] = args.config["max_workers"]
+
+    failed_backups = start_backups(**backup_params)
 
     if failed_backups:
         send_opsgenie_failed_backups(args.config, failed_backups)
@@ -224,18 +284,27 @@ def backup(args: argparse.Namespace):
     send_opsgenie_heartbeat(args.config)
 
 
-def register(args: argparse.Namespace):
+def register(args: argparse.Namespace) -> None:
     """ "
     Adds the host keys of hypervisors to the known hosts file.
     """
 
-    known_hosts: pathlib.Path = args.ssh_dir.joinpath("known_hosts")
+    known_hosts: pathlib.Path = pathlib.Path("/root/.ssh/known_hosts")
+    known_hosts.touch(600, exist_ok=True)
+
+    local_install = shutil.which("virtnbdbackup")
+
+    ssh_dir: pathlib.Path = args.config["ssh_dir"]
+    # not installed locally, switching to config path
+    if not local_install:
+        known_hosts = ssh_dir.joinpath("known_hosts")
+
     if not os.access(known_hosts, os.W_OK):
         print("Cannot write to file containing hosts, sudo required?")
         sys.exit(1)
 
-    for i in args.config["hosts"]:
-        fqdn = i.get("fqdn", "")
+    for host in args.config["hosts"]:
+        fqdn = host.get("fqdn", "")
         command = rf"""
 # Collect the host keys from the server
 HOST_KEYS=$(ssh-keyscan {fqdn} 2>/dev/null)
@@ -284,9 +353,12 @@ def main():
     parser_cleanup = subparsers.add_parser(name="cleanup", help="Runs cleanups.")
     parser_cleanup.set_defaults(func=clean_backup)
 
+    if not config.get("ssh_dir"):
+        config["ssh_dir"] = pathlib.Path("/root/.ssh/")
+    else:
+        config["ssh_dir"] = pathlib.Path(config.get("ssh_dir"))
+
     args = parser.parse_args()
-    args.backup_dir = pathlib.Path(config.pop("backup_dir"))
-    args.ssh_dir = pathlib.Path(config.pop("ssh_dir"))
     args.config = config
     args.func(args)
 
