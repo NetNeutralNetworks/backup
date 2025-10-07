@@ -14,7 +14,7 @@ Manual backups of the whole environment can be run by executing the command:
 
 1. Make sure the hypervisor is known in DNS by its FQDN
 1. Run sudo `./main.py register` to register the hypervisor in the known hosts file
-   > The default .ssh/known_hosts file isn't used. Check the configuration file in `${INSTALLDIR}/config/config.yaml` for its location.
+   > The default .ssh/known_hosts doesn't need to be used if using containers. Check the configuration file in `${INSTALLDIR}/config/config.yaml` for its location. If not specified, it defaults to `/root/.ssh/`
 1. Make sure that SSH key can log in as the root user on the hypervisor
    > The default .ssh folder isn't used. Check the configuration file `${INSTALLDIR}/config/config.yaml` for the keys' location.
 1. Pull the latest version of the container from <https://github.com/abbbi/virtnbdbackup/pkgs/container/virtnbdbackup>:
@@ -34,6 +34,7 @@ In the `config.yaml` file add the vm (and if needed the hypervisor) to the list.
   - name:             # VM name as known by the hypervisor
     type:             # Backup type: copy (for QCOW2 VMs), auto (for auto full and incremental backups)
     schedule:         # CRON backup schedule: '* * 2,15 * *' # on day 2 and 15 of the month
+    rotation:         # CRON backup rotation schedule. '0 0 1 * *'' means every month on the first of the month, auto jobs only
 ```
 
 ## Restore a VM

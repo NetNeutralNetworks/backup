@@ -14,4 +14,4 @@ hosts:            # List of KVM/QEMU hypervisors
     type:             # Backup type: copy (for QCOW2 VMs), auto (for auto full and incremental backups)
     compress:         # Whether to compress the backups or not. Defaults to false.
     schedule:         # CRON backup schedule: '* * 2,15 * *' # on day 2 and 15 of the month
-    rotation:         # Rotation schema for the backup. 0 0 1 * * means every month on the first of the month, only auto jobs
+    rotation:         # CRON backup rotation schedule. '0 0 1 * *'' means every month on the first of the month, only auto jobs
