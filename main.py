@@ -172,7 +172,10 @@ def dispatch_vm_backups(
         for vm_data in vm_list:
             futures.append(
                 executor.submit(
-                    execute_vm_backup, backup_dir=backup_dir, ssh_dir=ssh_dir, data=vm_data
+                    execute_vm_backup,
+                    backup_dir=backup_dir,
+                    ssh_dir=ssh_dir,
+                    data=vm_data,
                 )
             )
         for future in concurrent.futures.as_completed(futures):
@@ -245,11 +248,13 @@ def cleanup(args: argparse.Namespace) -> None:
         print("No retention set, aborting cleanup.")
         return
 
-    cleanup_date: datetime.datetime  = date - datetime.timedelta(days=args.config["retention"]*31)
+    cleanup_date: datetime.datetime = date - datetime.timedelta(
+        days=args.config["retention"] * 31
+    )
 
     for host in hosts:
         host_backup_dir = backup_dir.joinpath(host)
-        vm_backup_dirs = [i for i in host_backup_dir.glob('*/*') if i.is_dir()]
+        vm_backup_dirs = [i for i in host_backup_dir.glob("*/*") if i.is_dir()]
         for vm_backup_dir in vm_backup_dirs:
             modified_time = vm_backup_dir.stat().st_mtime
             modified_date = datetime.datetime.fromtimestamp(modified_time)
@@ -289,19 +294,14 @@ def backup(args: argparse.Namespace) -> None:
 
 
 def register(args: argparse.Namespace) -> None:
-    """ "
+    """
     Adds the host keys of hypervisors to the known hosts file.
     """
 
-    known_hosts: pathlib.Path = pathlib.Path("/root/.ssh/known_hosts")
-    known_hosts.touch(600, exist_ok=True)
-
-    local_install = shutil.which("virtnbdbackup")
-
     ssh_dir: pathlib.Path = args.config["ssh_dir"]
-    # not installed locally, switching to config path
-    if not local_install:
-        known_hosts = ssh_dir.joinpath("known_hosts")
+
+    known_hosts: pathlib.Path = ssh_dir / "known_hosts"
+    known_hosts.touch(600, exist_ok=True)
 
     if not os.access(known_hosts, os.W_OK):
         print("Cannot write to file containing hosts, sudo required?")
@@ -309,6 +309,8 @@ def register(args: argparse.Namespace) -> None:
 
     for host in args.config["hosts"]:
         fqdn = host.get("fqdn", "")
+        if not fqdn:
+            continue
         command = rf"""
 # Collect the host keys from the server
 HOST_KEYS=$(ssh-keyscan {fqdn} 2>/dev/null)
@@ -339,8 +341,15 @@ def main() -> None:
     """
     Start the backup process
     """
-    with open("/opt/ncubed/nc-backup/config/config.yaml", "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f)
+    # Define a parent parser with shared arguments
+    shared_parser = argparse.ArgumentParser(add_help=False)
+    shared_parser.add_argument(
+        "--config-file",
+        action="store",
+        type=pathlib.Path,
+        default=pathlib.Path("/etc/ncubed/backup/config.yaml"),
+        help="Configuration file path",
+    )
 
     parser = argparse.ArgumentParser(
         prog="nc-backup", description="Manages and schedules virtnbdbackups."
@@ -348,29 +357,54 @@ def main() -> None:
     subparsers = parser.add_subparsers()
 
     # Backup commands
-    parser_backup = subparsers.add_parser(name="backup", help="Runs backups.")
+    parser_backup = subparsers.add_parser(
+        name="backup", help="Runs backups.", parents=[shared_parser]
+    )
     parser_backup.set_defaults(func=backup)
+
     # Register host ssh keys commands
-    parser_register = subparsers.add_parser(name="register", help="Runs registers.")
+    parser_register = subparsers.add_parser(
+        name="register", help="Runs registers.", parents=[shared_parser]
+    )
     parser_register.set_defaults(func=register)
+
     # Clean backups
-    parser_cleanup = subparsers.add_parser(name="cleanup", help="Runs cleanups.")
+    parser_cleanup = subparsers.add_parser(
+        name="cleanup",
+        help="Shows old backups passed retention period.",
+        parents=[shared_parser],
+    )
     parser_cleanup.add_argument(
         "--delete",
         action="store_true",
-        help="Delete old files instead of just listing them."
+        help="Delete old files instead of just listing them.",
     )
     parser_cleanup.set_defaults(func=cleanup)
 
-    if config.get("backup_dir"):
-        config["backup_dir"] = pathlib.Path(config.get("backup_dir"))
+    args: argparse.Namespace = parser.parse_args()
+
+    config_file: pathlib.Path = args.config_file
+    if not config_file.exists():
+        print(f"Configuration file not found at '{config_file}'. Exiting.")
+        sys.exit(1)
+
+    with open(config_file, "r", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+
+    if not config.get("backup_dir"):
+        print("Back-up directory is not configured. Exiting.")
+        sys.exit(1)
+
+    backup_dir = config["backup_dir"] = pathlib.Path(config["backup_dir"])
+    if not backup_dir.exists():
+        print(f"Back-up directory '{backup_dir}' doesn't exist. Exiting.")
+        sys.exit(1)
 
     if not config.get("ssh_dir"):
         config["ssh_dir"] = pathlib.Path("/root/.ssh/")
     else:
         config["ssh_dir"] = pathlib.Path(config.get("ssh_dir"))
 
-    args = parser.parse_args()
     args.config = config
     args.func(args)
 
