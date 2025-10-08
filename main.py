@@ -135,7 +135,7 @@ virtnbdbackup --uri qemu+ssh://root@{host}/system \
 """
 
     if data["compression"]:
-        command += "    --compress=4"
+        command += "    --compress=8"
     if not local_install:
         command += "    --start-domain"
 
