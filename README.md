@@ -2,16 +2,28 @@
 
 ## Backup runs
 
-For now back ups are run every day at 00:15 from the root account. The most recent backup log is stored in /opt/ncubed/nc-backup/log/output.log
+This is a backup script and doesn't automatically execute by itself. To schedule it, create a file in /etc/cron.d/ and add the schedule.
 
-Manual backups of the whole environment can be run by executing the command:
+For an example of the content of the file:
+
+```
+15 0 * * * root /opt/ncubed/scripts/backup/app/main.py cleanup --config-file /etc/ncubed/backup/config.yaml 2>&1 | tee /opt/ncubed/scripts/backup/log/cleanup.log
+25 0 * * * root /opt/ncubed/scripts/backup/app/main.py backup  --config-file /etc/ncubed/backup/config.yaml 2>&1 | tee /opt/ncubed/scripts/backup/log/backup.log
+```
+
+A similar example is used in production where the most recent backup log is stored in `${INSTALLDIR}/log/backup.log`.
+
+Manual backups of the whole environment (if the cron expression matches) can be run by executing the command:
 
 ```bash
 ./main.py backup
 ```
 
+> NOTE: If the config file isn't placed or symlinked to `/etc/ncubed/backup/config.yaml`, specify the configuration file with the `--config-file` parameter.
+
 ## Backup prerequisites
 
+1. Install the prerequisites: `python3-croniter`, `python3-yaml`, `python3-requests`
 1. Make sure the hypervisor is known in DNS by its FQDN
 1. Run sudo `./main.py register` to register the hypervisor in the known hosts file
    > The default .ssh/known_hosts doesn't need to be used if using containers. Check the configuration file in `${INSTALLDIR}/config/config.yaml` for its location. If not specified, it defaults to `/root/.ssh/`
@@ -21,6 +33,14 @@ Manual backups of the whole environment can be run by executing the command:
 
    ```bash
    docker pull ghcr.io/abbbi/virtnbdbackup
+   ```
+
+   OR:
+
+   install virtnbdbackup
+
+   ```bash
+   apt install virtnbdbackup
    ```
 
 ### Add VM to backup
