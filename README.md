@@ -65,7 +65,7 @@ In the `config.yaml` file add the vm (and if needed the hypervisor) to the list.
 sudo docker run --rm \
 -v /run:/run -v /var/tmp:/var/tmp \
 -v /mnt/NFS/Backup:/mnt/NFS/Backup \
--v /opt/ncubed/nc-backup/config/ssh:/root/.ssh \
+-v /opt/ncubed/scripts/backup/config/ssh:/root/.ssh \
 --hostname nc-backup \
 --network host \
 ghcr.io/abbbi/virtnbdbackup \
@@ -78,7 +78,7 @@ virtnbdrestore -U qemu+ssh://root@${HV_FQDN}/system -cD -i /mnt/NFS/Backup/${HV_
 sudo docker run --rm \
 -v /run:/run -v /var/tmp:/var/tmp \
 -v /mnt/NFS/Backup:/mnt/NFS/Backup \
--v /opt/ncubed/nc-backup/config/ssh:/root/.ssh \
+-v /opt/ncubed/scripts/backup/config/ssh:/root/.ssh \
 --hostname nc-backup \
 --network host \
 ghcr.io/abbbi/virtnbdbackup \
@@ -92,7 +92,7 @@ virtnbdrestore -i /mnt/NFS/Backup/${HV_NAME}/${VM_NAME}/${YEAR}-${MONTH} -o dump
 sudo docker run --rm \
 -v /run:/run -v /var/tmp:/var/tmp \
 -v /mnt/NFS/Backup:/mnt/NFS/Backup \
--v /opt/ncubed/nc-backup/config/ssh:/root/.ssh \
+-v /opt/ncubed/scripts/backup/config/ssh:/root/.ssh \
 --hostname nc-backup \
 --network host \
 ghcr.io/abbbi/virtnbdbackup \
@@ -107,7 +107,7 @@ sudo modprobe nbd
 sudo docker run --rm \
 -v /run:/run -v /var/tmp:/var/tmp \
 -v /mnt/NFS/Backup:/mnt/NFS/Backup \
--v /opt/ncubed/nc-backup/config/ssh:/root/.ssh \
+-v /opt/ncubed/scripts/backup/config/ssh:/root/.ssh \
 -v /dev:/dev
 --hostname nc-backup \
 --network host \
