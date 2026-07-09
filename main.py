@@ -22,7 +22,7 @@ try:
     date: datetime.datetime = datetime.datetime.now(datetime.UTC)
 except Exception:
     # This is deprecated.
-    date = datetime.datetime.utcnow()
+    date = datetime.datetime.now(datetime.timezone.utc)
 year: int = date.year
 month: int = date.month
 day: int = date.day
