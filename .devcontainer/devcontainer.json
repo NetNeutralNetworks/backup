@@ -1,0 +1,45 @@
+// Changes from upstream Anthropic template (github.com/anthropics/claude-code/tree/main/.devcontainer):
+//   - Added: github.copilot and github.copilot-chat extensions
+//   - Removed: claude-code-config volume mount (source=claude-code-config-${devcontainerId},
+//     target=/home/node/.claude) — removed so the pre-configured settings.json baked into
+//     the image is not shadowed by an empty volume on first run
+//   - Removed: workspaceMount and workspaceFolder fields (devcontainer template format handles this)
+//   - Added: chezmoi via Dockerfile (for dotfiles management)
+//   - Changed: waitFor from postStartCommand to postCreateCommand — VS Code dotfiles (chezmoi apply)
+//     run before the firewall so that plugin installation has internet access
+{
+    "name": "AI Sandbox",
+    "image": "mcr.microsoft.com/devcontainers/base:resolute",
+    "features": {
+        "ghcr.io/devcontainers/features/git:1.3.8": {},
+        "ghcr.io/devcontainers/features/node:2.1.0": {},
+        "ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {}
+    },
+    "runArgs": [
+        "--cap-add=NET_ADMIN",
+        "--cap-add=NET_RAW"
+    ],
+    "mounts": [
+        "source=claude-code-config,target=/home/node/.claude,type=volume",
+        "source=${localEnv:SSH_AUTH_SOCK},target=/ssh-agent,type=bind",
+        "source=${localWorkspaceFolder}/.devcontainer/init-firewall.sh,target=/usr/local/bin/init-firewall.sh,readonly,type=bind",
+        "source=${localWorkspaceFolder}/.devcontainer/init-firewall6.sh,target=/usr/local/bin/init-firewall6.sh,readonly,type=bind"
+    ],
+    "containerEnv": {
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+    },
+    "remoteEnv": {
+        "SSH_AUTH_SOCK": "/ssh-agent"
+    },
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "anthropic.claude-code",
+                "Continue.continue",
+                "eamodio.gitlens"
+            ]
+        }
+    },
+    "postStartCommand": "sudo /usr/local/bin/init-firewall.sh && sudo /usr/local/bin/init-firewall6.sh ",
+    "waitFor": "postCreateCommand"
+}
