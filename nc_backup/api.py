@@ -16,16 +16,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
-from . import __version__, catalog, discovery, storage
+from . import __version__, ca, catalog, discovery, storage
 from .config import AppConfig, Cluster, Hypervisor, Vm, redacted_dict, save_config
 from .discovery import DomainAmbiguous, DomainNotFound
 from .engine import BackupLevel
 from .jobs import JobConflict, JobManager
 from .scheduler import BackupScheduler
+from .security import require_admin_local, require_client
 
 # Top-level config sections (system, backup, runner, notifications, api,
 # scheduler, clusters) — each viewable/replaceable on its own.
@@ -64,6 +65,13 @@ class RestoreMode(str, enum.Enum):
     DEFINE = "define"
 
 
+class ClientCertRequest(BaseModel):
+    cn: str  # common name / primary identity of the client
+    sans: list[str] = []  # optional extra DNS/IP identities
+    days: int = 365  # validity period
+    authorize: bool = False  # also add `cn` to api.allowed_clients (and persist)
+
+
 class RestoreRequest(BaseModel):
     output_path: str  # where to reconstruct disks (never the live VM's storage)
     rotation: str | None = None  # chain to restore from; default = latest
@@ -92,7 +100,14 @@ def create_app(
             if app.state.scheduler is not None:
                 app.state.scheduler.shutdown()
 
-    app = FastAPI(title="nc-backup", version=__version__, lifespan=lifespan)
+    # `require_client` runs for every route: a no-op for local Unix-socket
+    # callers (no peer cert), an allowlist check for HTTPS/mTLS callers.
+    app = FastAPI(
+        title="nc-backup",
+        version=__version__,
+        lifespan=lifespan,
+        dependencies=[Depends(require_client)],
+    )
     app.state.config = config if config is not None else AppConfig()
     app.state.config_path = pathlib.Path(config_path) if config_path else None
     app.state.config_loaded = config_loaded
@@ -123,8 +138,12 @@ def create_app(
                 "enabled": app.state.jobs.notifier.enabled,
                 "last_heartbeat": app.state.jobs.notifier.last_heartbeat,
             },
-            # Stub until the security hardening step.
-            "mtls": False,
+            "listeners": {
+                "https": {"host": config.api.host, "port": config.api.port},
+                "mtls": True,
+                "admin_cn": config.api.admin_cn,
+                "allowed_clients": config.api.allowed_clients,
+            },
         }
 
     def _persist(new_config: AppConfig) -> None:
@@ -144,6 +163,58 @@ def create_app(
         app.state.config_loaded = True
         if app.state.scheduler is not None:  # pick up schedule changes
             app.state.scheduler.reload()
+
+    @app.post(
+        "/api/v1/clients", status_code=201, dependencies=[Depends(require_admin_local)]
+    )
+    def create_client_cert(body: ClientCertRequest) -> dict[str, Any]:
+        """Generate + sign a client certificate.
+
+        Admin-only and localhost-only (see `require_admin_local`): only the admin
+        certificate, connecting from a loopback address, may call this. Returns
+        the certificate, its **private key**, and the CA cert (all PEM), so the
+        bundle can authenticate to the HTTPS listener directly. With
+        `authorize: true`, the CN is also added to `api.allowed_clients` and
+        persisted (so removing it later revokes access) — note an empty allowlist
+        means "any CA-signed cert", so authorizing the first CN restricts access
+        to only that identity.
+        """
+        config: AppConfig = app.state.config
+        if body.cn == config.api.admin_cn:
+            raise HTTPException(
+                status_code=400,
+                detail=f"cannot issue another admin certificate (cn '{body.cn}')",
+            )
+        tls = config.api.tls
+        if not tls.can_issue:
+            raise HTTPException(
+                status_code=400,
+                detail="certificate issuance requires api.tls.ca and api.tls.ca_key",
+            )
+        try:
+            ca_cert_pem = pathlib.Path(tls.ca).read_bytes()
+            ca_key_pem = pathlib.Path(tls.ca_key).read_bytes()
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"cannot read CA material: {exc}")
+        try:
+            cert_pem, key_pem = ca.issue_client_cert(
+                ca_cert_pem, ca_key_pem, body.cn, body.sans, body.days
+            )
+        except ca.CertIssueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if body.authorize and body.cn not in config.api.allowed_clients:
+            updated = config.model_copy(deep=True)
+            updated.api.allowed_clients.append(body.cn)
+            _persist(updated)
+
+        return {
+            "cn": body.cn,
+            "cert": cert_pem,
+            "key": key_pem,
+            "ca": ca_cert_pem.decode(),
+            "authorized": body.authorize,
+        }
 
     @app.get("/api/v1/config")
     def get_config() -> dict[str, Any]:

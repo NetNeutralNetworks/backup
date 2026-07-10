@@ -1,4 +1,5 @@
 import argparse
+import ssl
 
 import httpx2 as httpx
 
@@ -7,15 +8,63 @@ from nc_backup import client
 
 def _args(**overrides):
     ns = argparse.Namespace(
-        url="http://127.0.0.1:8080",
+        url=None,
         verbose=False,
         raw=False,
         cert=None,
         key=None,
         cacert=None,
+        server_cert=None,
+        insecure=False,
     )
     ns.__dict__.update(overrides)
     return ns
+
+
+def test_transport_defaults_to_https_localhost():
+    base, kwargs = client._transport(_args())
+    assert base == "https://localhost:8443"
+    assert isinstance(kwargs["verify"], ssl.SSLContext)
+
+
+def test_transport_insecure_disables_verification():
+    _, kwargs = client._transport(_args(insecure=True))
+    ctx = kwargs["verify"]
+    assert ctx.verify_mode == ssl.CERT_NONE and ctx.check_hostname is False
+
+
+def test_where_uses_url_or_default():
+    assert client._where(_args()) == "https://localhost:8443"
+    assert client._where(_args(url="https://h:9/")) == "https://h:9"
+
+
+def test_render_table_aligns_and_counts_lists():
+    rows = [
+        {"name": "c1", "vms": [1, 2, 3]},
+        {"name": "cluster-two", "vms": []},
+    ]
+    out = client._render_table(rows, ["name", "vms"])
+    lines = out.splitlines()
+    assert lines[0].split() == ["name", "vms"]
+    assert set(lines[1]) <= {"-", " "}  # separator row
+    # list value rendered as a count; columns aligned to the widest cell
+    assert "cluster-two" in lines[3] and lines[3].rstrip().endswith("0")
+    assert lines[2].rstrip().endswith("3")
+
+
+def test_emit_table_uses_curated_columns(capsys):
+    resp = httpx.Response(200, json=[{"id": "j1", "status": "ok", "extra": "hide"}])
+    rc = client._emit(_args(table=True, table_columns=["id", "status"]), resp)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "id" in out and "status" in out and "extra" not in out
+
+
+def test_emit_table_falls_back_for_scalars(capsys):
+    # a list of non-dicts isn't tabular → falls back to JSON
+    resp = httpx.Response(200, json=["a", "b"])
+    client._emit(_args(table=True), resp)
+    assert '"a"' in capsys.readouterr().out
 
 
 def test_emit_pretty_prints_sorted_json(capsys):
@@ -63,7 +112,9 @@ def test_parser_wires_crud_groups():
     assert a.path_template == "/api/v1/clusters"
 
     a = parser.parse_args(["clusters", "add", "--json", "{}"])
-    assert a.method == "POST" and a.path_template == "/api/v1/clusters" and a.json == "{}"
+    assert (
+        a.method == "POST" and a.path_template == "/api/v1/clusters" and a.json == "{}"
+    )
 
     a = parser.parse_args(["clusters", "rm", "c1"])
     assert a.method == "DELETE" and a.path_template == "/api/v1/clusters/{name}"
@@ -108,8 +159,12 @@ def test_parser_wires_backups_restore_storage():
     a = parser.parse_args(["backups", "rm", "u-1", "r", "c", "--force"])
     assert a.func is client._cmd_backups_rm and a.force is True
 
-    a = parser.parse_args(["restore", "u-1", "--output", "/out", "--mode", "files_only"])
-    assert a.func is client._cmd_restore and a.output == "/out" and a.mode == "files_only"
+    a = parser.parse_args(
+        ["restore", "u-1", "--output", "/out", "--mode", "files_only"]
+    )
+    assert (
+        a.func is client._cmd_restore and a.output == "/out" and a.mode == "files_only"
+    )
 
     assert parser.parse_args(["storage"]).uuid is None
     assert parser.parse_args(["storage", "u-1"]).uuid == "u-1"

@@ -22,7 +22,10 @@ def test_status_defaults():
     assert data["config_loaded"] is False
     assert data["backup_dir"] is None
     assert data["scheduler"] == {"enabled": True, "running": False, "next_runs": {}}
-    assert data["mtls"] is False
+    # Single transport: HTTPS with mandatory mTLS.
+    assert data["listeners"]["mtls"] is True
+    assert data["listeners"]["https"] == {"host": "localhost", "port": 8443}
+    assert data["listeners"]["admin_cn"] == "nc-backup-admin"
 
 
 def test_status_shows_scheduler_running(tmp_path):
@@ -60,7 +63,10 @@ def test_get_config_redacts_secrets():
             backup={"dir": "/b"},
             notifications={
                 "enabled": True,
-                "provider": {"type": "jira_service_management", "api_key": "super-secret"},
+                "provider": {
+                    "type": "jira_service_management",
+                    "api_key": "super-secret",
+                },
             },
         )
     )
@@ -136,7 +142,10 @@ def test_put_config_section_full_write_preserves_others(tmp_path):
     client = TestClient(app)
 
     # Replace only the `backup` section.
-    resp = client.put("/api/v1/config/backup", json={"dir": "/data", "retention": {"count": 3, "unit": "weeks"}})
+    resp = client.put(
+        "/api/v1/config/backup",
+        json={"dir": "/data", "retention": {"count": 3, "unit": "weeks"}},
+    )
     assert resp.status_code == 200
     assert resp.json()["dir"] == "/data"
 
@@ -241,9 +250,13 @@ def test_vm_uuid_globally_unique(tmp_path):
     client.post("/api/v1/clusters", json={"name": "c1"})
     client.post("/api/v1/clusters", json={"name": "c2"})
 
-    assert client.post("/api/v1/clusters/c1/vms", json={"uuid": "u-1"}).status_code == 201
+    assert (
+        client.post("/api/v1/clusters/c1/vms", json={"uuid": "u-1"}).status_code == 201
+    )
     # same uuid in a different cluster is rejected
-    assert client.post("/api/v1/clusters/c2/vms", json={"uuid": "u-1"}).status_code == 409
+    assert (
+        client.post("/api/v1/clusters/c2/vms", json={"uuid": "u-1"}).status_code == 409
+    )
 
 
 def test_vm_update_and_delete(tmp_path):
@@ -251,8 +264,13 @@ def test_vm_update_and_delete(tmp_path):
     client.post("/api/v1/clusters", json={"name": "c1"})
     client.post("/api/v1/clusters/c1/vms", json={"uuid": "u-1", "type": "auto"})
 
-    assert client.put("/api/v1/clusters/c1/vms/other", json={"uuid": "other"}).status_code == 404
-    assert client.put("/api/v1/clusters/c1/vms/u-1", json={"uuid": "x"}).status_code == 400
+    assert (
+        client.put("/api/v1/clusters/c1/vms/other", json={"uuid": "other"}).status_code
+        == 404
+    )
+    assert (
+        client.put("/api/v1/clusters/c1/vms/u-1", json={"uuid": "x"}).status_code == 400
+    )
     ok = client.put("/api/v1/clusters/c1/vms/u-1", json={"uuid": "u-1", "type": "copy"})
     assert ok.status_code == 200 and ok.json()["type"] == "copy"
     assert client.delete("/api/v1/clusters/c1/vms/u-1").status_code == 204
@@ -303,7 +321,9 @@ def _wait(client, job_id, tries=100) -> str:
 
 
 def test_backup_runs_and_streams(tmp_path, monkeypatch):
-    with _backup_client(tmp_path, _stub(tmp_path, "echo hello\necho world\nexit 0\n"), monkeypatch) as c:
+    with _backup_client(
+        tmp_path, _stub(tmp_path, "echo hello\necho world\nexit 0\n"), monkeypatch
+    ) as c:
         resp = c.post("/api/v1/vms/u-1/backup")
         assert resp.status_code == 202
         job_id = resp.json()["id"]
@@ -326,7 +346,11 @@ def test_backup_requires_backup_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     cfg = AppConfig(
         clusters=[
-            {"name": "c1", "hypervisors": [{"name": "h", "fqdn": "h"}], "vms": [{"uuid": "u-1"}]}
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1"}],
+            }
         ]
     )
     with TestClient(create_app(config=cfg, config_path=tmp_path / "c.yaml")) as c:
@@ -480,8 +504,12 @@ def test_restore_runs(tmp_path):
     with TestClient(create_app(config=cfg, config_path=tmp_path / "config.yaml")) as c:
         resp = c.post(
             "/api/v1/vms/u-1/restore",
-            json={"output_path": str(tmp_path / "out"), "rotation": "r", "chain": "c",
-                  "target_hypervisor": "hv1"},
+            json={
+                "output_path": str(tmp_path / "out"),
+                "rotation": "r",
+                "chain": "c",
+                "target_hypervisor": "hv1",
+            },
         )
         assert resp.status_code == 202 and resp.json()["kind"] == "restore"
         assert _wait(c, resp.json()["id"]) == "succeeded"
@@ -489,7 +517,10 @@ def test_restore_runs(tmp_path):
 
 def test_restore_unknown_vm_and_missing_output(tmp_path):
     c = TestClient(_catalog_app(tmp_path))
-    assert c.post("/api/v1/vms/nope/restore", json={"output_path": "/x"}).status_code == 404
+    assert (
+        c.post("/api/v1/vms/nope/restore", json={"output_path": "/x"}).status_code
+        == 404
+    )
     assert c.post("/api/v1/vms/u-1/restore", json={}).status_code == 422
 
 

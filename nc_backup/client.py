@@ -9,14 +9,21 @@ expose the wire:
   --raw           print the raw response body verbatim to stdout (composable
                   with -v).
 
-Talks to the local API over plain HTTP for now. `--url`/`--cert`/`--key`/
-`--cacert` are reserved for remote mTLS but not implemented yet.
+Single transport — **HTTPS with mTLS**:
+  * `--url` (default https://localhost:8443).
+  * Client identity: `--cert`/`--key`. If omitted, the admin bundle under the
+    default TLS dir is auto-loaded (local admin convenience).
+  * Server trust: `--cacert` (default: the admin bundle's ca.crt);
+    `--server-cert PATH` pins a specific server cert; `--insecure` skips server
+    verification entirely (MITM risk — mTLS still authenticates the client).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import pathlib
+import ssl
 import sys
 import time
 from typing import Any
@@ -26,21 +33,65 @@ from typing import Any
 import httpx2 as httpx
 import yaml
 
-DEFAULT_URL = "http://127.0.0.1:8080"
+from .pki import DEFAULT_TLS_DIR
+
+DEFAULT_URL = "https://localhost:8443"
+_ADMIN_CERT = DEFAULT_TLS_DIR / "admin.crt"
+_ADMIN_KEY = DEFAULT_TLS_DIR / "admin.key"
+_ADMIN_CA = DEFAULT_TLS_DIR / "ca.crt"
+
+
+def _client_identity(args: argparse.Namespace) -> tuple[str, str] | None:
+    """(cert, key) for the client — explicit flags, else the local admin bundle."""
+    if args.cert:
+        return args.cert, (args.key or args.cert)
+    if _ADMIN_CERT.is_file() and _ADMIN_KEY.is_file():
+        return str(_ADMIN_CERT), str(_ADMIN_KEY)
+    return None
+
+
+def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
+    """Build the client SSL context (client cert + server-trust policy)."""
+    if args.insecure:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif args.server_cert:
+        # Pin: trust exactly this server cert, skip hostname matching.
+        ctx = ssl.create_default_context(cafile=args.server_cert)
+        ctx.check_hostname = False
+    else:
+        cafile = args.cacert or (str(_ADMIN_CA) if _ADMIN_CA.is_file() else None)
+        ctx = ssl.create_default_context(cafile=cafile)
+    identity = _client_identity(args)
+    if identity:
+        ctx.load_cert_chain(certfile=identity[0], keyfile=identity[1])
+    return ctx
+
+
+def _transport(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
+    """Resolve (base_url, httpx.Client kwargs) for the HTTPS/mTLS connection."""
+    base = (args.url or DEFAULT_URL).rstrip("/")
+    return base, {"verify": _ssl_context(args)}
+
+
+def _where(args: argparse.Namespace) -> str:
+    return (args.url or DEFAULT_URL).rstrip("/")
 
 
 def _api_request(
     args: argparse.Namespace, method: str, path: str, **kwargs: Any
 ) -> httpx.Response:
-    url = args.url.rstrip("/") + path
-    with httpx.Client(timeout=30.0) as client:
+    base, client_kwargs = _transport(args)
+    url = base + path
+    with httpx.Client(timeout=30.0, **client_kwargs) as client:
         request = client.build_request(method, url, **kwargs)
         started = time.monotonic()
         response = client.send(request)
         elapsed_ms = (time.monotonic() - started) * 1000
 
     if args.verbose:
-        print(f"→ {method} {url}", file=sys.stderr)
+        print(f"→ {method} {path}  [{_where(args)}]", file=sys.stderr)
         if request.content:
             print(f"  body: {request.content.decode(errors='replace')}", file=sys.stderr)
         print(
@@ -50,21 +101,76 @@ def _api_request(
     return response
 
 
+def _format_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return str(len(value))  # a count reads better than a dumped list
+    if isinstance(value, dict):
+        return json.dumps(value, separators=(",", ":"))
+    return str(value)
+
+
+def _render_table(rows: list[dict], columns: list[str] | None = None) -> str:
+    """Aligned plain-text table from a list of dicts (no external deps)."""
+    if not rows:
+        return "(no items)"
+    if columns is None:
+        # union of keys, preserving first-seen order
+        columns = list({k: None for row in rows for k in row})
+    matrix = [[_format_cell(row.get(c)) for c in columns] for row in rows]
+    widths = [
+        max(len(columns[i]), max((len(r[i]) for r in matrix), default=0))
+        for i in range(len(columns))
+    ]
+
+    def line(vals: list[str]) -> str:
+        return "  ".join(v.ljust(widths[i]) for i, v in enumerate(vals))
+
+    return "\n".join(
+        [line(columns), line(["-" * w for w in widths]), *(line(r) for r in matrix)]
+    )
+
+
+def _as_table(args: argparse.Namespace, payload: Any) -> str | None:
+    """Table for a list-of-dicts (curated columns if the command set them), or a
+    key/value table for a single dict. None → not tabular, caller falls back."""
+    columns = getattr(args, "table_columns", None)
+    if isinstance(payload, list):
+        if payload and not all(isinstance(x, dict) for x in payload):
+            return None
+        return _render_table(payload, columns)
+    if isinstance(payload, dict):
+        return _render_table(
+            [{"field": k, "value": v} for k, v in payload.items()], ["field", "value"]
+        )
+    return None
+
+
 def _emit(args: argparse.Namespace, response: httpx.Response) -> int:
     """Print the response body and return a process exit code."""
+    rc = 0 if response.is_success else 1
     if args.raw:
         sys.stdout.write(response.text)
         if not response.text.endswith("\n"):
             sys.stdout.write("\n")
-    else:
-        try:
-            payload = response.json()
-            if getattr(args, "no_commands", False) and isinstance(payload, dict):
-                payload.pop("commands", None)
-            print(json.dumps(payload, indent=2, sort_keys=True))
-        except ValueError:
-            print(response.text)
-    return 0 if response.is_success else 1
+        return rc
+    try:
+        payload = response.json()
+    except ValueError:
+        print(response.text)
+        return rc
+    if getattr(args, "no_commands", False) and isinstance(payload, dict):
+        payload.pop("commands", None)
+    if getattr(args, "table", False):
+        table = _as_table(args, payload)
+        if table is not None:
+            print(table)
+            return rc
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return rc
 
 
 def _cmd_health(args: argparse.Namespace) -> int:
@@ -75,6 +181,34 @@ def _cmd_health(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     response = _api_request(args, "GET", "/api/v1/status")
     return _emit(args, response)
+
+
+def _cmd_clients_create(args: argparse.Namespace) -> int:
+    """Ask the server to mint a client cert (local socket only)."""
+    body = {
+        "cn": args.cn,
+        "sans": args.san or [],
+        "days": args.days,
+        "authorize": args.authorize,
+    }
+    response = _api_request(args, "POST", "/api/v1/clients", json=body)
+    if not response.is_success or args.raw:
+        return _emit(args, response)
+    data = response.json()
+    if args.out_dir:
+        out = pathlib.Path(args.out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        crt, key, cacrt = out / f"{args.cn}.crt", out / f"{args.cn}.key", out / "ca.crt"
+        crt.write_text(data["cert"])
+        key.write_text(data["key"])
+        key.chmod(0o600)  # the private key must not be world-readable
+        cacrt.write_text(data["ca"])
+        authorized = " (added to allowed_clients)" if data.get("authorized") else ""
+        print(f"wrote {crt}, {key}, {cacrt}{authorized}")
+        return 0
+    # No out-dir: print the bundle (key included — mind your shell history).
+    print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
 
 
 def _load_body(args: argparse.Namespace) -> Any:
@@ -193,8 +327,9 @@ def _cmd_jobs_cancel(args: argparse.Namespace) -> int:
 
 
 def _stream_sse(args: argparse.Namespace, path: str) -> int:
-    url = args.url.rstrip("/") + path
-    with httpx.Client(timeout=None) as client:
+    base, client_kwargs = _transport(args)
+    url = base + path
+    with httpx.Client(timeout=None, **client_kwargs) as client:
         with client.stream("GET", url) as response:
             if response.status_code != 200:
                 body = response.read().decode(errors="replace")
@@ -227,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="nc-backup client", description="Talk to the nc-backup API."
     )
     parser.add_argument(
-        "--url", default=DEFAULT_URL, help=f"API base URL (default: {DEFAULT_URL})"
+        "--url", help=f"HTTPS base URL (default: {DEFAULT_URL})"
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="print the API call + response status"
@@ -236,14 +371,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--raw", action="store_true", help="print the raw response body verbatim"
     )
     parser.add_argument(
+        "-t", "--table", action="store_true",
+        help="render list results as an aligned table instead of JSON",
+    )
+    parser.add_argument(
         "--no-commands",
         action="store_true",
         help="hide the executed commands shown by default in job detail/stream",
     )
-    # Reserved for remote mTLS; not implemented yet.
-    parser.add_argument("--cert", help="client certificate (not implemented yet)")
-    parser.add_argument("--key", help="client key (not implemented yet)")
-    parser.add_argument("--cacert", help="CA bundle (not implemented yet)")
+    # Client-certificate identity (mTLS). Defaults to the local admin bundle.
+    parser.add_argument("--cert", help="client certificate (PEM); default: local admin cert")
+    parser.add_argument("--key", help="client private key (PEM), if separate from --cert")
+    # Server-trust policy.
+    parser.add_argument("--cacert", help="CA bundle that signed the server certificate")
+    parser.add_argument("--server-cert", help="pin this exact server certificate (PEM)")
+    parser.add_argument(
+        "--insecure", action="store_true", help="skip server-certificate verification"
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     health = subparsers.add_parser("health", help="check service liveness")
@@ -272,6 +416,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     config_set.set_defaults(func=_cmd_config_set)
 
+    clients = subparsers.add_parser("clients", help="issue client certificates (local only)")
+    clients_sub = clients.add_subparsers(dest="clients_command", required=True)
+    clients_create = clients_sub.add_parser(
+        "create", help="generate + sign a client cert (server must have api.tls.ca_key)"
+    )
+    clients_create.add_argument("--cn", required=True, help="common name / client identity")
+    clients_create.add_argument(
+        "--san", action="append", help="extra DNS/IP SAN (repeatable)"
+    )
+    clients_create.add_argument("--days", type=int, default=365, help="validity in days")
+    clients_create.add_argument(
+        "--authorize", action="store_true",
+        help="also add the CN to api.allowed_clients (persisted)",
+    )
+    clients_create.add_argument(
+        "--out-dir", help="write <cn>.crt, <cn>.key, ca.crt here (key chmod 0600)"
+    )
+    clients_create.set_defaults(func=_cmd_clients_create)
+
     _add_crud_group(
         subparsers,
         name="clusters",
@@ -279,6 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
         base="/api/v1/clusters",
         key="name",
         parents=[],
+        list_columns=["name", "hypervisors", "vms"],
     )
     _add_crud_group(
         subparsers,
@@ -287,6 +451,7 @@ def build_parser() -> argparse.ArgumentParser:
         base="/api/v1/clusters/{cluster}/hypervisors",
         key="name",
         parents=["cluster"],
+        list_columns=["name", "fqdn", "uri", "nbd_ip", "nbd_tls"],
     )
     _add_crud_group(
         subparsers,
@@ -295,6 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
         base="/api/v1/clusters/{cluster}/vms",
         key="uuid",
         parents=["cluster"],
+        list_columns=["uuid", "name", "type", "schedule", "rotation"],
     )
 
     backup = subparsers.add_parser("backup", help="trigger a manual backup of a VM")
@@ -319,7 +485,10 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_list.add_argument("--uuid", help="filter by VM uuid")
     jobs_list.add_argument("--type", help="backup | restore")
     jobs_list.add_argument("--limit", type=int)
-    jobs_list.set_defaults(func=_cmd_jobs_list)
+    jobs_list.set_defaults(
+        func=_cmd_jobs_list,
+        table_columns=["id", "kind", "level", "status", "uuid", "started_at", "ended_at"],
+    )
     for op, fn, helptext in (
         ("get", _cmd_jobs_get, "show one job"),
         ("log", _cmd_jobs_log, "print a job's stored log"),
@@ -337,7 +506,10 @@ def build_parser() -> argparse.ArgumentParser:
     b_sub = backups.add_subparsers(dest="op", required=True)
     p = b_sub.add_parser("list", help="list a VM's backup chains")
     p.add_argument("uuid")
-    p.set_defaults(func=_cmd_backups_list)
+    p.set_defaults(
+        func=_cmd_backups_list,
+        table_columns=["rotation", "chain", "points", "size_bytes", "modified"],
+    )
     p = b_sub.add_parser("show", help="detail of one chain")
     p.add_argument("uuid")
     p.add_argument("rotation")
@@ -381,6 +553,7 @@ def _add_crud_group(
     base: str,
     key: str,
     parents: list[str],
+    list_columns: list[str] | None = None,
 ) -> None:
     """Register a `list/get/add/update/rm` command group.
 
@@ -400,7 +573,7 @@ def _add_crud_group(
 
     p = ops.add_parser("list", help=f"list {name}")
     _positionals(p, include_key=False)
-    p.set_defaults(func=_crud, method="GET", path_template=base)
+    p.set_defaults(func=_crud, method="GET", path_template=base, table_columns=list_columns)
 
     p = ops.add_parser("get", help=f"get one from {name}")
     _positionals(p, include_key=True)
@@ -424,16 +597,16 @@ def _add_crud_group(
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.cert or args.key or args.cacert:
-        print(
-            "note: --cert/--key/--cacert are reserved but not implemented yet; ignoring.",
-            file=sys.stderr,
-        )
     try:
         return args.func(args)
+    except KeyboardInterrupt:
+        # Ctrl+C, most commonly while following an SSE stream. Exit quietly with
+        # the conventional 128+SIGINT code instead of dumping a traceback.
+        print(file=sys.stderr)  # tidy newline after the shell's "^C"
+        return 130
     except httpx.ConnectError:
         print(
-            f"Error: could not connect to the nc-backup API at {args.url}.",
+            f"Error: could not connect to the nc-backup API at {_where(args)}.",
             file=sys.stderr,
         )
         print(
@@ -442,10 +615,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     except httpx.TimeoutException:
-        print(f"Error: request to {args.url} timed out.", file=sys.stderr)
+        print(f"Error: request to {_where(args)} timed out.", file=sys.stderr)
         return 2
     except httpx.RequestError as exc:
-        print(f"Error: failed to reach {args.url}: {exc}", file=sys.stderr)
+        print(f"Error: failed to reach {_where(args)}: {exc}", file=sys.stderr)
         return 2
 
 

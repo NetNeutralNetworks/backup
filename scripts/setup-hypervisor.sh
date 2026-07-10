@@ -7,6 +7,8 @@
 #   sudo ./scripts/setup-hypervisor.sh                     # install + define + boot guests
 #   sudo ./scripts/setup-hypervisor.sh --key "ssh-ed25519 AAAA... backup"   # + authorize a remote key
 #   sudo ./scripts/setup-hypervisor.sh --key-file /path/to/id.pub
+#   sudo ./scripts/setup-hypervisor.sh --no-sudoers        # skip the passwordless-sudo drop-in
+#   sudo ./scripts/setup-hypervisor.sh --recreate          # delete + rebuild the guests from scratch
 #   sudo ./scripts/setup-hypervisor.sh teardown            # destroy+undefine guests, remove disks
 #
 # Guests defined:
@@ -21,7 +23,13 @@
 #   * boots the running guests from a tiny CirrOS image (full/incremental backups
 #     need a *running* domain with qcow2 dirty bitmaps); the disk contents don't
 #     matter — the guests exist only to be backed up
+#   * is idempotent: existing guests are left as-is unless --recreate is given,
+#     which deletes and rebuilds them from scratch (keeping everything else)
 #   * optionally authorizes an SSH public key for root (remote qemu+ssh access)
+#   * grants the invoking (non-root) user passwordless sudo for virsh/virtnbdbackup/
+#     virtnbdrestore so the generated `sudo …` runner config works unattended
+#   * adds an AppArmor exception (if AppArmor is active) so the guest qemu may
+#     create virtnbdbackup's NBD sockets under /var/tmp (else the backup fails)
 #   * writes an example nc-backup config naming this hypervisor + all three guests
 set -euo pipefail
 
@@ -37,15 +45,20 @@ GUEST_MEM_MIB="${GUEST_MEM_MIB:-256}"          # CirrOS wants >=128; 256 is comf
 EXTRA_DISK_SIZE="${EXTRA_DISK_SIZE:-64M}"      # size of the secondary data disks
 CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
-CONFIG_OUT="${CONFIG_OUT:-/tmp/nc-hypervisor-config.yaml}"
+CONFIG_OUT="${CONFIG_OUT:-/etc/ncubed/backup/config.yaml}"   # nc-backup's default config path
 URI="qemu:///system"
 IMAGES_DIR="/var/lib/libvirt/images"
+SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
+APPARMOR_LOCAL="${APPARMOR_LOCAL:-/etc/apparmor.d/local/abstractions/libvirt-qemu}"
+APPARMOR_MARK="# nc-backup: allow virtnbdbackup NBD sockets/scratch"
 PKGS=(virtnbdbackup libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit openssh-server curl)
 
 ALL_NAMES=("$OFF_NAME" "$TWO_NAME" "$RAW_NAME")
 AUTHORIZED_KEY=""
 AUTHORIZED_KEY_FILE=""
 ACTION="setup"
+SETUP_SUDOERS=1
+RECREATE=0
 
 log()  { echo "==> $*"; }
 warn() { echo "WARN: $*" >&2; }
@@ -55,9 +68,11 @@ die()  { echo "ERROR: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
   case "$1" in
     teardown)          ACTION="teardown"; shift ;;
+    --recreate)        RECREATE=1; shift ;;
     --key)             AUTHORIZED_KEY="${2:-}"; shift 2 ;;
     --key-file)        AUTHORIZED_KEY_FILE="${2:-}"; shift 2 ;;
-    -h|--help)         sed -n '2,33p' "$0"; exit 0 ;;
+    --no-sudoers)      SETUP_SUDOERS=0; shift ;;
+    -h|--help)         sed -n '2,38p' "$0"; exit 0 ;;
     *)                 die "unknown argument: $1" ;;
   esac
 done
@@ -68,13 +83,33 @@ if [ "$(id -u)" -ne 0 ]; then
   exec sudo -E "$0" "$@"
 fi
 
-teardown() {
+# Destroy + undefine the guest domains and delete their disk images. Leaves
+# packages, network, sudoers, AppArmor and the base CirrOS image untouched, so
+# a subsequent define recreates the guests quickly. Idempotent.
+teardown_guests() {
   for name in "${ALL_NAMES[@]}"; do
     log "Destroying + undefining ${name}…"
     virsh -c "$URI" destroy "$name" 2>/dev/null || true
     virsh -c "$URI" undefine "$name" 2>/dev/null || true
     rm -f "${IMAGES_DIR}/${name}".qcow2 "${IMAGES_DIR}/${name}"-*.qcow2 "${IMAGES_DIR}/${name}"-*.raw
   done
+}
+
+teardown() {
+  teardown_guests
+  if [ -f "$SUDOERS_FILE" ]; then
+    log "Removing passwordless-sudo drop-in ${SUDOERS_FILE}…"
+    rm -f "$SUDOERS_FILE"
+  fi
+  if [ -f "$APPARMOR_LOCAL" ] && grep -qF "$APPARMOR_MARK" "$APPARMOR_LOCAL"; then
+    log "Removing AppArmor qemu exception from ${APPARMOR_LOCAL}…"
+    # Drop our marker line and the rule that follows it; keep any other content.
+    sed -i "\#^${APPARMOR_MARK}\$#,+1d" "$APPARMOR_LOCAL"
+    [ -s "$APPARMOR_LOCAL" ] || rm -f "$APPARMOR_LOCAL"
+    if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+      systemctl reload apparmor 2>/dev/null || true
+    fi
+  fi
   log "Done. (libvirtd/sshd left running.)"
 }
 
@@ -82,6 +117,95 @@ if [ "$ACTION" = "teardown" ]; then
   teardown
   exit 0
 fi
+
+# Grant the invoking (non-root) user passwordless sudo for exactly the commands
+# the generated config runs as root (`sudo virsh/virtnbdbackup/virtnbdrestore`),
+# so nc-backup can drive backups/discovery/recovery unattended. Installed as a
+# validated /etc/sudoers.d drop-in; removed by teardown.
+setup_passwordless_sudo() {
+  local user="${SUDO_USER:-}"
+  if [ -z "$user" ] || [ "$user" = "root" ]; then
+    warn "no unprivileged invoking user (SUDO_USER unset) — skipping passwordless-sudo setup."
+    warn "  invoke as: sudo ./scripts/setup-hypervisor.sh   (so SUDO_USER names the nc-backup user)"
+    return
+  fi
+
+  local cmds=() c p
+  for c in virsh virtnbdbackup virtnbdrestore; do
+    p="$(command -v "$c" 2>/dev/null || true)"
+    if [ -n "$p" ]; then
+      cmds+=("$p")
+    else
+      warn "  ${c} not found on PATH — omitted from the sudoers rule"
+    fi
+  done
+  if [ "${#cmds[@]}" -eq 0 ]; then
+    warn "none of virsh/virtnbdbackup/virtnbdrestore found — skipping passwordless-sudo setup."
+    return
+  fi
+
+  local joined; joined="$(IFS=,; echo "${cmds[*]}")"
+  log "Granting ${user} passwordless sudo for: ${cmds[*]}"
+
+  local tmp; tmp="$(mktemp)"
+  {
+    echo "# Managed by nc-backup setup-hypervisor.sh — passwordless runner access."
+    echo "# Remove with: sudo ./scripts/setup-hypervisor.sh teardown"
+    echo "${user} ALL=(root) NOPASSWD: ${joined}"
+  } >"$tmp"
+  chmod 0440 "$tmp"
+
+  # Validate before installing so a bad rule can never lock sudo out.
+  if visudo -cf "$tmp" >/dev/null 2>&1; then
+    install -m 0440 -o root -g root "$tmp" "$SUDOERS_FILE"
+    log "  wrote ${SUDOERS_FILE}"
+  else
+    warn "generated sudoers file failed 'visudo -c' validation — NOT installing. Contents were:"
+    sed 's/^/  /' "$tmp" >&2
+  fi
+  rm -f "$tmp"
+}
+
+# On AppArmor systems the guest's qemu is confined and cannot create the NBD
+# socket/scratch files virtnbdbackup places under /var/tmp — the backup fails
+# with "nbd-server-start: Failed to bind socket … Permission denied". Add a
+# local override to the libvirt-qemu abstraction and reload. No-op when
+# AppArmor isn't in use. Idempotent; removed by teardown.
+setup_apparmor() {
+  # Only relevant if AppArmor is actually enabled on this host.
+  if ! command -v apparmor_parser >/dev/null 2>&1; then
+    return
+  fi
+  if command -v aa-enabled >/dev/null 2>&1 && ! aa-enabled --quiet 2>/dev/null; then
+    log "AppArmor not enabled — no qemu socket exception needed."
+    return
+  fi
+  # Nothing to do if the qemu abstraction the override targets isn't present.
+  [ -e /etc/apparmor.d/abstractions/libvirt-qemu ] || return
+
+  if [ -f "$APPARMOR_LOCAL" ] && grep -qF "$APPARMOR_MARK" "$APPARMOR_LOCAL"; then
+    log "AppArmor qemu exception already present (${APPARMOR_LOCAL})."
+  else
+    log "Adding AppArmor exception for virtnbdbackup sockets to ${APPARMOR_LOCAL}…"
+    install -d -m 0755 "$(dirname "$APPARMOR_LOCAL")"
+    {
+      echo "$APPARMOR_MARK"
+      echo "/var/tmp/virtnbdbackup.* rw,"
+    } >>"$APPARMOR_LOCAL"
+  fi
+
+  # Reparse profiles (picks up the local override) and re-apply to the already
+  # running guests' qemu so the change takes effect without a VM restart.
+  if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    systemctl reload apparmor 2>/dev/null || true
+  fi
+  for prof in /etc/apparmor.d/libvirt/libvirt-*; do
+    [ -f "$prof" ] || continue
+    case "$prof" in *.files) continue ;; esac   # skip the .files include lists
+    apparmor_parser -r "$prof" 2>/dev/null || true
+  done
+  log "  AppArmor reloaded."
+}
 
 # ---- packages ----------------------------------------------------------------
 command -v apt-get >/dev/null || die "this script targets apt-based distros (Ubuntu/Debian)"
@@ -194,6 +318,13 @@ XML
   fi
 }
 
+# --recreate: wipe any existing guest definitions + disks so the define step
+# below rebuilds them from scratch (the base CirrOS image is kept, so it's fast).
+if [ "$RECREATE" = "1" ]; then
+  log "Recreating guests from scratch (--recreate)…"
+  teardown_guests
+fi
+
 log "Defining guests…"
 
 # 1) shut off, single disk.
@@ -224,14 +355,27 @@ if [ -n "$AUTHORIZED_KEY" ]; then
   fi
 fi
 
+# ---- passwordless sudo + AppArmor exception for the nc-backup runner ---------
+if [ "$SETUP_SUDOERS" = "1" ]; then
+  setup_passwordless_sudo
+else
+  log "Skipping passwordless-sudo setup (--no-sudoers)."
+fi
+setup_apparmor
+
 # Best-effort primary IP for the qemu+ssh URI hint.
 HOST_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')"
 HOST_IP="${HOST_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
 HOST_IP="${HOST_IP:-<this-host-ip>}"
 
 # ---- example nc-backup config ------------------------------------------------
-log "Writing example nc-backup config to ${CONFIG_OUT}"
-cat >"$CONFIG_OUT" <<YAML
+CONFIG_DIR="$(dirname "$CONFIG_OUT")"
+install -d -m 755 "$CONFIG_DIR"   # create the config directory if missing
+if [ -e "$CONFIG_OUT" ]; then
+  log "Config ${CONFIG_OUT} already exists — leaving it untouched (delete it to regenerate)."
+else
+  log "Writing example nc-backup config to ${CONFIG_OUT}"
+  cat >"$CONFIG_OUT" <<YAML
 # nc-backup config for the hypervisor set up by setup-hypervisor.sh.
 backup:
   dir: /var/lib/nc-backup            # adjust to your backup volume
@@ -264,6 +408,7 @@ clusters:
         raw: true                    # include the raw disk (always full-copied)
         schedule: "*/15 * * * *"
 YAML
+fi
 
 cat <<EOF
 
@@ -273,6 +418,7 @@ cat <<EOF
     ${RAW_NAME}  (${RAW_UUID})  $(virsh -c "$URI" domstate "$RAW_NAME" 2>/dev/null)   vda qcow2 + vdb raw
     accel:       ${DOMTYPE}
     config:      ${CONFIG_OUT}
+    sudoers:     $( [ "$SETUP_SUDOERS" = "1" ] && { [ -f "$SUDOERS_FILE" ] && echo "${SUDOERS_FILE} (${SUDO_USER:-?} → NOPASSWD virsh/virtnbdbackup/virtnbdrestore)" || echo "not written (see warnings above)"; } || echo "skipped (--no-sudoers)" )
     remote URI:  qemu+ssh://root@${HOST_IP}/system  $( [ -n "$AUTHORIZED_KEY" ] && echo "(key authorized)" || echo "(pass --key to enable)" )
 
 Back them up with nc-backup (from wherever nc-backup runs):

@@ -27,10 +27,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_CONFIG_PATH = pathlib.Path("/etc/ncubed/backup/config.yaml")
 
-# Loopback + plain HTTP defaults for local iteration. mTLS and the :8443 bind
-# arrive with the security hardening step.
+# The API is served over a single transport: HTTPS with **mandatory** mTLS.
+# The PKI (CA, server cert, admin client cert) is generated on first boot if
+# absent (see pki.py). There is no plain-HTTP and no Unix-socket transport.
 DEFAULT_API_HOST = "localhost"
-DEFAULT_API_PORT = 8080
+DEFAULT_API_PORT = 8443
 
 # Placeholder shown instead of secret values in API responses.
 REDACTED = "***"
@@ -92,10 +93,14 @@ class Vm(_Model):
     type: BackupType = BackupType.AUTO
     compress: bool = False
     raw: bool = False  # also back up raw (non-qcow2) disks (virtnbdbackup --raw)
-    disks: list[str] = Field(default_factory=list)  # target dev names to back up; empty = all
+    disks: list[str] = Field(
+        default_factory=list
+    )  # target dev names to back up; empty = all
     schedule: str | None = None  # cron; no schedule → not auto-backed-up
     rotation: str = "0 0 1 * *"
-    retention: RetentionPolicy | None = None  # overrides top-level retention for this VM
+    retention: RetentionPolicy | None = (
+        None  # overrides top-level retention for this VM
+    )
 
     @model_validator(mode="after")
     def _validate_crons(self) -> Vm:
@@ -130,16 +135,49 @@ class Cluster(_Model):
 
 
 class TlsConfig(_Model):
-    cert: pathlib.Path | None = None
-    key: pathlib.Path | None = None
-    ca: pathlib.Path | None = None  # CA that signs client certs
+    # Explicit paths override the auto-generated PKI; leave unset to let first
+    # boot bootstrap them under `dir` (see pki.py).
+    dir: pathlib.Path | None = (
+        None  # where to bootstrap the PKI (default pki.DEFAULT_TLS_DIR)
+    )
+    server_names: list[str] = Field(
+        default_factory=list
+    )  # extra SANs for the server cert
+    cert: pathlib.Path | None = None  # server cert
+    key: pathlib.Path | None = None  # server key
+    ca: pathlib.Path | None = None  # CA that signs server + client certs
+    ca_key: pathlib.Path | None = (
+        None  # CA private key; enables server-side cert issuance
+    )
+
+    @property
+    def complete(self) -> bool:
+        """True when cert+key+ca are all set (server can serve HTTPS with these)."""
+        return self.cert is not None and self.key is not None and self.ca is not None
+
+    @property
+    def can_issue(self) -> bool:
+        """True when the CA cert *and* key are present — required to sign client certs."""
+        return self.ca is not None and self.ca_key is not None
+
+    @model_validator(mode="after")
+    def _all_or_nothing(self) -> TlsConfig:
+        present = [f for f in ("cert", "key", "ca") if getattr(self, f) is not None]
+        if present and len(present) != 3:
+            missing = [f for f in ("cert", "key", "ca") if getattr(self, f) is None]
+            raise ValueError(
+                "api.tls needs cert, key and ca together (mandatory mTLS); "
+                f"missing: {', '.join(missing)}"
+            )
+        return self
 
 
 class ApiConfig(_Model):
     enabled: bool = True
-    host: str = DEFAULT_API_HOST
+    host: str = DEFAULT_API_HOST  # HTTPS bind address
     port: int = DEFAULT_API_PORT
     tls: TlsConfig = Field(default_factory=TlsConfig)
+    admin_cn: str = "nc-backup-admin"  # CN of the cert allowed to issue client certs
     allowed_clients: list[str] = Field(default_factory=list)
     expose_commands: bool = True  # include executed commands in job detail/stream
 
@@ -200,7 +238,9 @@ class RunnerConfig(_Model):
 
     backup_command: str = "virtnbdbackup"
     restore_command: str = "virtnbdrestore"
-    virsh_command: str = "virsh"  # used for discovery + recovery (same privilege as runner)
+    virsh_command: str = (
+        "virsh"  # used for discovery + recovery (same privilege as runner)
+    )
     start_domain: bool = False
     scratch_dir: pathlib.Path = pathlib.Path("/var/tmp")
 
@@ -252,7 +292,9 @@ def save_config(config: AppConfig, path: pathlib.Path | str) -> None:
 
 def _atomic_write(path: pathlib.Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)

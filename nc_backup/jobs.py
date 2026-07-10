@@ -59,6 +59,10 @@ class JobConflict(Exception):
         self.job_id = job_id
 
 
+class JobError(Exception):
+    """A job could not be prepared or run; the message is the failure reason."""
+
+
 @dataclass
 class Job:
     id: str
@@ -504,16 +508,26 @@ class JobManager:
         recover_preflight: bool = False,
     ) -> None:
         log_file = None
-        log_path = self._log_path(job.uuid, job.id)
-        if log_path is not None:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_file = log_path.open("w", encoding="utf-8")
-        # Only a dir we create this run is safe to delete on failure/cancel;
-        # continuing an existing chain must never remove its earlier backups.
-        output_target = mkdirs[0] if mkdirs else None
-        if output_target is not None and not output_target.exists():
-            job.cleanup_output = output_target
         try:
+            # Prepare the job workspace *inside* the try: creating the per-VM log
+            # dir/file can fail (e.g. the backup dir isn't writable by the service
+            # user). Keeping it here means such a failure marks the job `failed`
+            # with a reason, instead of killing the task and freezing it at
+            # `queued` with a swallowed exception.
+            log_path = self._log_path(job.uuid, job.id)
+            if log_path is not None:
+                try:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_file = log_path.open("w", encoding="utf-8")
+                except OSError as exc:
+                    raise JobError(
+                        f"cannot write job log under {log_path.parent}: {exc}"
+                    ) from exc
+            # Only a dir we create this run is safe to delete on failure/cancel;
+            # continuing an existing chain must never remove its earlier backups.
+            output_target = mkdirs[0] if mkdirs else None
+            if output_target is not None and not output_target.exists():
+                job.cleanup_output = output_target
             async with self._sem:
                 job.status = "running"
                 job.started_at = _now()
@@ -521,8 +535,11 @@ class JobManager:
                 self._add_command(job, phase, argv)
                 self._record(job)
                 self._emit_event("job.started", job)
-                for directory in mkdirs:
-                    directory.mkdir(parents=True, exist_ok=True)
+                try:
+                    for directory in mkdirs:
+                        directory.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise JobError(f"cannot create backup output dir: {exc}") from exc
                 if phase == "backup" and recover_preflight:
                     logger.info(
                         "job %s: last run for %s was broken; recovering pre-flight",
@@ -538,7 +555,7 @@ class JobManager:
                         start_new_session=True,  # own process group → addressable for cancel
                     )
                 except OSError as exc:
-                    job.error = f"failed to launch: {exc}"
+                    job.error = f"failed to launch {argv[0]}: {exc}"
                     job.status = "failed"
                     return
                 job.proc = proc
@@ -557,35 +574,51 @@ class JobManager:
                 else:
                     job.status = "failed"
                     job.error = f"exit code {rc}"
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.exception("job %s crashed", job.id)
+        except Exception as exc:
+            # Any unexpected error → a `failed` job carrying the reason, never a
+            # task that dies silently and leaves the job stuck at `queued`.
+            logger.exception("job %s failed", job.id)
             job.status = "failed"
-            job.error = str(exc)
+            if not job.error:
+                job.error = str(exc) or exc.__class__.__name__
         finally:
             if log_file is not None:
-                log_file.close()
+                try:
+                    log_file.close()
+                except OSError:  # pragma: no cover - best effort
+                    pass
             if job.status not in TERMINAL:
                 job.status = "failed"
+                job.error = job.error or "job ended in an unknown state"
             job.ended_at = job.ended_at or _now()
-            # Post-run cleanup / recovery, before releasing the per-VM lock so
-            # the next run starts clean. A SIGTERM cancel that exited cleanly
+            # Post-run cleanup / recovery. Guarded so a cleanup failure can never
+            # leak the per-VM lock or the nbd port (which would wedge the VM at
+            # "already running" forever). A SIGTERM cancel that exited cleanly
             # (virtnbdbackup tore itself down) needs only the partial output
             # removed; a hard failure additionally recovers the hypervisor and
             # alerts. (SIGKILL-escalated cancels recover in `_kill_after_grace`.)
-            if job.status == "cancelled":
-                self._remove_partial(job)
-            elif job.status == "failed" and job.kind == "backup":
-                await self._run_recovery(job, output_dir=job.cleanup_output)
-                await self._notify_failure(job)
-            elif job.status == "failed":
-                self._remove_partial(job)
-            self._active.pop(job.uuid, None)
-            if job.nbd_port is not None:
-                self._used_ports.discard(job.nbd_port)
-            self._publish(job, "status", job.status)
-            self._record(job)
-            self._emit_event("job.finished", job)
-            job.done.set()
+            try:
+                if job.status == "cancelled":
+                    self._remove_partial(job)
+                elif job.status == "failed" and job.kind == "backup":
+                    await self._run_recovery(job, output_dir=job.cleanup_output)
+                    await self._notify_failure(job)
+                elif job.status == "failed":
+                    self._remove_partial(job)
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("job %s: post-run cleanup failed", job.id)
+            finally:
+                # These must happen no matter what, or the VM stays locked.
+                self._active.pop(job.uuid, None)
+                if job.nbd_port is not None:
+                    self._used_ports.discard(job.nbd_port)
+                self._publish(job, "status", job.status)
+                try:
+                    self._record(job)
+                except Exception:  # pragma: no cover - defensive
+                    logger.exception("job %s: could not persist final state", job.id)
+                self._emit_event("job.finished", job)
+                job.done.set()
 
     # ---- cancellation ------------------------------------------------------
 

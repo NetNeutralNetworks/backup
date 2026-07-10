@@ -36,21 +36,31 @@ notifications:
   #   region: us                      # us | eu
   #   heartbeat_name: nc-backup        # optional; enables heartbeat pings
 
-# Control-plane API.
+# Control-plane API — served over HTTPS with MANDATORY mTLS (single transport).
+# On first boot the server generates its own CA, server cert, and an admin client
+# cert under tls.dir if none are configured (see below). There is no plain-HTTP
+# and no Unix-socket transport.
 api:
   enabled: true
-  host: "::"          # omit → "localhost" (127.0.0.1 + ::1 only); "::" = all interfaces, dual-stack
-  port: 8080          # becomes 8443 with mTLS
+  host: "::"          # HTTPS bind: "localhost" = 127.0.0.1 + ::1; "::" = all interfaces
+  port: 8443
+  admin_cn: nc-backup-admin   # the ONLY cert allowed to issue client certs (and only from localhost)
   tls:
+    dir:              # where to bootstrap the PKI (default /etc/ncubed/backup/tls)
+    server_names: []  # extra SANs for the auto-generated server cert (add your FQDN for remote access)
+    # Leave cert/key/ca/ca_key unset to auto-generate them on first boot.
+    # Set all of cert+key+ca to supply your own PKI instead; add ca_key to allow issuance.
     cert:
     key:
-    ca:               # CA that signs client certs
-  allowed_clients: []  # CN/SAN allowlist; empty = any cert signed by the CA
+    ca:
+    ca_key:
+  allowed_clients: []  # CN/SAN allowlist for connecting clients; empty = any cert signed by the CA
+                       # (the admin cert is always allowed regardless)
 
 # Internal scheduler.
 scheduler:
   enabled: true
-  poll_interval: 60
+  misfire_grace_time: 3600   # seconds a missed run may still fire late (coalesced)
 
 # KVM/QEMU clusters. A VM is defined on the cluster (not pinned to a host) and
 # identified by its libvirt domain UUID, so backups survive it moving between

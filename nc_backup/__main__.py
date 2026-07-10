@@ -14,7 +14,7 @@ from . import config as config_mod
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
-    """Run the control-plane API service (walking skeleton: plain HTTP)."""
+    """Run the control-plane API service (HTTPS + mandatory mTLS)."""
     # Imported lazily so `serve` (and uvicorn) isn't loaded for other commands.
     from .serve import serve
 
@@ -52,8 +52,8 @@ def main(argv: list[str] | None = None) -> int:
         default=config_mod.DEFAULT_CONFIG_PATH,
         help="Configuration file path",
     )
-    parser_serve.add_argument("--host", help="Override the API bind address.")
-    parser_serve.add_argument("--port", type=int, help="Override the API port.")
+    parser_serve.add_argument("--host", help="Override the HTTPS bind address.")
+    parser_serve.add_argument("--port", type=int, help="Override the HTTPS port.")
     parser_serve.add_argument(
         "--log-level",
         default="info",

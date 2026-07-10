@@ -1,0 +1,60 @@
+"""First-boot PKI bootstrap tests (nc_backup.pki)."""
+
+from __future__ import annotations
+
+import stat
+
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+
+from nc_backup.pki import bootstrap
+
+
+def test_bootstrap_creates_pki_with_locked_down_keys(tmp_path):
+    r = bootstrap(
+        tmp_path / "tls",
+        admin_cn="nc-backup-admin",
+        server_names=["nc.example"],
+        hostname="thehost",
+    )
+
+    for f in (
+        r.ca_cert,
+        r.ca_key,
+        r.server_cert,
+        r.server_key,
+        r.admin_cert,
+        r.admin_key,
+    ):
+        assert f.is_file()
+    # private keys are 0600, dir is 0700
+    for key in (r.ca_key, r.server_key, r.admin_key):
+        assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    assert stat.S_IMODE(r.tls_dir.stat().st_mode) == 0o700
+
+    # admin cert has the requested CN and is signed by the CA
+    admin = x509.load_pem_x509_certificate(r.admin_cert.read_bytes())
+    ca = x509.load_pem_x509_certificate(r.ca_cert.read_bytes())
+    assert (
+        admin.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+        == "nc-backup-admin"
+    )
+    assert admin.issuer == ca.subject
+
+    # server cert carries the hostname + extra SAN
+    server = x509.load_pem_x509_certificate(r.server_cert.read_bytes())
+    sans = server.extensions.get_extension_for_class(
+        x509.SubjectAlternativeName
+    ).value.get_values_for_type(x509.DNSName)
+    assert "thehost" in sans and "nc.example" in sans
+
+
+def test_bootstrap_is_idempotent(tmp_path):
+    r1 = bootstrap(tmp_path / "tls", admin_cn="admin")
+    ca_before = r1.ca_cert.read_bytes()
+    admin_before = r1.admin_cert.read_bytes()
+
+    r2 = bootstrap(tmp_path / "tls", admin_cn="admin")
+    # existing material is not regenerated
+    assert r2.ca_cert.read_bytes() == ca_before
+    assert r2.admin_cert.read_bytes() == admin_before

@@ -1,5 +1,8 @@
 import asyncio
 import datetime
+import os
+
+import pytest
 
 from nc_backup import discovery
 from nc_backup.config import AppConfig, Vm
@@ -106,3 +109,53 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
 
     seen = asyncio.run(scenario())
     assert seen == ["job.queued", "job.started", "job.finished"]
+
+
+def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
+    """A workspace it cannot create → a `failed` job carrying the reason, not a
+    task that dies silently leaving the job frozen at `queued` (and the VM
+    locked forever)."""
+    if os.geteuid() == 0:
+        pytest.skip("filesystem permission bits don't apply to root")
+
+    def fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None):
+        return discovery.DomainLocation(hypervisors[0], name=uuid, state="shut off")
+
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+
+    backup_dir = tmp_path / "b"
+    backup_dir.mkdir()  # writable, so the job store initialises fine
+    # …but the VM's own subtree can't be created (r-x, no write), so preparing
+    # the per-job log dir raises PermissionError.
+    vm_dir = backup_dir / "u-1"
+    vm_dir.mkdir()
+    vm_dir.chmod(0o500)
+
+    cfg = AppConfig(
+        backup={"dir": str(backup_dir)},
+        runner={"backup_command": "true"},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "type": "copy"}],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job, jm
+
+    try:
+        job, jm = asyncio.run(scenario())
+        assert job.status == "failed"
+        assert job.started_at is None  # it never actually started
+        assert job.error and "Permission denied" in job.error  # says why
+        assert "u-1" in job.error  # and where
+        assert not jm.is_active("u-1")  # per-VM lock was released
+    finally:
+        vm_dir.chmod(0o700)  # let pytest clean up the tmp tree

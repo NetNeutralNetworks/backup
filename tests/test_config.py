@@ -8,7 +8,9 @@ def test_missing_file_returns_defaults(tmp_path):
     config = load_config(tmp_path / "does-not-exist.yaml")
     assert config == AppConfig()
     assert config.api.host == "localhost"
-    assert config.api.port == 8080
+    assert config.api.port == 8443
+    assert config.api.admin_cn == "nc-backup-admin"
+    assert config.api.tls.complete is False
     assert config.clusters == []
 
 
@@ -58,7 +60,10 @@ def test_per_vm_retention_override():
             {
                 "name": "c1",
                 "vms": [
-                    {"uuid": "keeps-longer", "retention": {"count": 12, "unit": "rotations"}},
+                    {
+                        "uuid": "keeps-longer",
+                        "retention": {"count": 12, "unit": "rotations"},
+                    },
                     {"uuid": "uses-global"},
                 ],
             }
@@ -105,17 +110,25 @@ def test_vm_disk_defaults():
 
 
 def test_schedule_valid_dom_only_ok():
-    AppConfig(clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "* * 2,15 * *"}]}])
+    AppConfig(
+        clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "* * 2,15 * *"}]}]
+    )
 
 
 def test_schedule_rejects_both_dom_and_dow():
-    with pytest.raises(ValidationError):  # ambiguous across scheduler (AND) vs rotation (OR)
-        AppConfig(clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "0 0 1 * 1"}]}])
+    with pytest.raises(
+        ValidationError
+    ):  # ambiguous across scheduler (AND) vs rotation (OR)
+        AppConfig(
+            clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "0 0 1 * 1"}]}]
+        )
 
 
 def test_invalid_cron_rejected():
     with pytest.raises(ValidationError):
-        AppConfig(clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "not a cron"}]}])
+        AppConfig(
+            clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "not a cron"}]}]
+        )
 
 
 def test_scheduler_config_defaults():
