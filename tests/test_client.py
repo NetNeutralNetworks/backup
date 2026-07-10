@@ -1,0 +1,139 @@
+import argparse
+
+import httpx2 as httpx
+
+from nc_backup import client
+
+
+def _args(**overrides):
+    ns = argparse.Namespace(
+        url="http://127.0.0.1:8080",
+        verbose=False,
+        raw=False,
+        cert=None,
+        key=None,
+        cacert=None,
+    )
+    ns.__dict__.update(overrides)
+    return ns
+
+
+def test_emit_pretty_prints_sorted_json(capsys):
+    response = httpx.Response(200, json={"b": 1, "a": 2})
+    rc = client._emit(_args(), response)
+    out = capsys.readouterr().out
+    assert rc == 0
+    # sort_keys=True → "a" appears before "b"
+    assert out.index('"a"') < out.index('"b"')
+
+
+def test_emit_raw_prints_verbatim(capsys):
+    response = httpx.Response(200, text='{"x":1}')
+    rc = client._emit(_args(raw=True), response)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.strip() == '{"x":1}'
+
+
+def test_emit_returns_nonzero_on_error_status():
+    response = httpx.Response(500, json={"detail": "boom"})
+    assert client._emit(_args(), response) == 1
+
+
+def test_parser_wires_subcommands():
+    parser = client.build_parser()
+    assert parser.parse_args(["health"]).func is client._cmd_health
+    assert parser.parse_args(["status"]).func is client._cmd_status
+    get_whole = parser.parse_args(["config", "get"])
+    assert get_whole.func is client._cmd_config_get and get_whole.section is None
+    assert parser.parse_args(["config", "get", "backup"]).section == "backup"
+
+    set_section = parser.parse_args(["config", "set", "backup", "--json", "{}"])
+    assert set_section.func is client._cmd_config_set
+    assert (set_section.section, set_section.json) == ("backup", "{}")
+    set_whole = parser.parse_args(["config", "set", "--file", "c.yaml"])
+    assert set_whole.section is None and set_whole.file == "c.yaml"
+
+
+def test_parser_wires_crud_groups():
+    parser = client.build_parser()
+
+    a = parser.parse_args(["clusters", "list"])
+    assert a.func is client._crud and a.method == "GET"
+    assert a.path_template == "/api/v1/clusters"
+
+    a = parser.parse_args(["clusters", "add", "--json", "{}"])
+    assert a.method == "POST" and a.path_template == "/api/v1/clusters" and a.json == "{}"
+
+    a = parser.parse_args(["clusters", "rm", "c1"])
+    assert a.method == "DELETE" and a.path_template == "/api/v1/clusters/{name}"
+    assert a.name == "c1"
+
+    a = parser.parse_args(["hypervisors", "get", "c1", "hv1"])
+    assert a.path_template == "/api/v1/clusters/{cluster}/hypervisors/{name}"
+    assert (a.cluster, a.name) == ("c1", "hv1")
+
+    a = parser.parse_args(["vms", "add", "c1", "--json", "{}"])
+    assert a.method == "POST" and a.path_template == "/api/v1/clusters/{cluster}/vms"
+    assert a.cluster == "c1"
+
+    a = parser.parse_args(["vms", "update", "c1", "u-1", "--file", "vm.yaml"])
+    assert a.path_template == "/api/v1/clusters/{cluster}/vms/{uuid}"
+    assert (a.cluster, a.uuid, a.file) == ("c1", "u-1", "vm.yaml")
+
+
+def test_parser_wires_backup_locate_jobs():
+    parser = client.build_parser()
+
+    b = parser.parse_args(["backup", "u-1", "--level", "full"])
+    assert b.func is client._cmd_backup and b.uuid == "u-1" and b.level == "full"
+
+    loc = parser.parse_args(["locate", "u-1"])
+    assert loc.func is client._cmd_locate and loc.uuid == "u-1"
+
+    assert parser.parse_args(["jobs", "list"]).func is client._cmd_jobs_list
+    g = parser.parse_args(["jobs", "get", "j1"])
+    assert g.func is client._cmd_jobs_get and g.id == "j1"
+    assert parser.parse_args(["jobs", "cancel", "j1"]).func is client._cmd_jobs_cancel
+    assert parser.parse_args(["jobs", "stream", "j1"]).func is client._cmd_jobs_stream
+
+
+def test_parser_wires_backups_restore_storage():
+    parser = client.build_parser()
+
+    a = parser.parse_args(["backups", "list", "u-1"])
+    assert a.func is client._cmd_backups_list and a.uuid == "u-1"
+    a = parser.parse_args(["backups", "show", "u-1", "r", "c"])
+    assert a.func is client._cmd_backups_show and (a.rotation, a.chain) == ("r", "c")
+    a = parser.parse_args(["backups", "rm", "u-1", "r", "c", "--force"])
+    assert a.func is client._cmd_backups_rm and a.force is True
+
+    a = parser.parse_args(["restore", "u-1", "--output", "/out", "--mode", "files_only"])
+    assert a.func is client._cmd_restore and a.output == "/out" and a.mode == "files_only"
+
+    assert parser.parse_args(["storage"]).uuid is None
+    assert parser.parse_args(["storage", "u-1"]).uuid == "u-1"
+
+
+def test_crud_path_templating_and_method(monkeypatch):
+    # _crud formats the path from parsed args and picks up the body for writes.
+    captured = {}
+
+    def fake_request(args, method, path, **kwargs):
+        captured.update(method=method, path=path, kwargs=kwargs)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(client, "_api_request", fake_request)
+    parser = client.build_parser()
+
+    args = parser.parse_args(["vms", "get", "c1", "u-1"])
+    client._crud(args)
+    assert captured["method"] == "GET"
+    assert captured["path"] == "/api/v1/clusters/c1/vms/u-1"
+    assert "json" not in captured["kwargs"]
+
+    args = parser.parse_args(["vms", "add", "c1", "--json", '{"uuid":"u-2"}'])
+    client._crud(args)
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/api/v1/clusters/c1/vms"
+    assert captured["kwargs"]["json"] == {"uuid": "u-2"}

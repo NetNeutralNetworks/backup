@@ -1,0 +1,133 @@
+import datetime
+from pathlib import Path
+
+from nc_backup.config import Vm
+from nc_backup.engine import (
+    BackupSpec,
+    RestoreSpec,
+    build_backup_argv,
+    build_restore_argv,
+    chain_dir_name,
+    redact_argv,
+    rotation_dir_name,
+)
+
+
+def test_redact_argv_masks_password():
+    assert redact_argv(["virtnbdbackup", "--password", "s", "-d", "vm"]) == [
+        "virtnbdbackup", "--password", "***", "-d", "vm",
+    ]
+    assert redact_argv(["x", "--password=s"]) == ["x", "--password=***"]
+    assert redact_argv(["x", "--uri", "qemu:///system"]) == ["x", "--uri", "qemu:///system"]
+
+
+def _spec(**over):
+    base = dict(
+        command_template="virtnbdbackup",
+        uri="qemu+ssh://root@hv/system",
+        domain="FW02",
+        level="full",
+        nbd_ip="10.0.0.1",
+        nbd_port=20001,
+        nbd_tls=False,
+        output_dir=Path("/b/u-1/2024"),
+        checkpoint_dir=Path("/b/u-1/checkpoints"),
+        compress=False,
+        start_domain=False,
+        scratch_dir=Path("/var/tmp"),
+        backup_dir=Path("/b"),
+        ssh_dir=Path("/ssh"),
+        hostname="host",
+        uuid="u-1",
+    )
+    base.update(over)
+    return BackupSpec(**base)
+
+
+def test_argv_standard_args():
+    argv = build_backup_argv(_spec())
+    assert argv[0] == "virtnbdbackup"
+    assert argv[argv.index("--uri") + 1] == "qemu+ssh://root@hv/system"
+    assert argv[argv.index("--level") + 1] == "full"
+    assert argv[argv.index("--domain") + 1] == "FW02"
+    assert argv[argv.index("--output") + 1] == "/b/u-1/2024"
+    assert argv[argv.index("--checkpointdir") + 1] == "/b/u-1/checkpoints"
+    assert argv[argv.index("--nbd-port") + 1] == "20001"
+    assert not {"--compress=8", "--tls", "--start-domain"} & set(argv)
+
+
+def test_argv_optional_flags():
+    argv = build_backup_argv(_spec(compress=True, nbd_tls=True, start_domain=True))
+    assert "--compress=8" in argv and "--tls" in argv and "--start-domain" in argv
+
+
+def test_argv_raw_and_disk_selection():
+    argv = build_backup_argv(_spec(raw=True, exclude_disks=["vdb", "vdc"]))
+    assert "--raw" in argv
+    assert argv[argv.index("--exclude") + 1] == "vdb,vdc"
+
+
+def test_argv_no_disk_filter_by_default():
+    argv = build_backup_argv(_spec())
+    assert "--raw" not in argv and "--exclude" not in argv
+
+
+def test_argv_docker_template_placeholders():
+    tmpl = (
+        "docker run --rm -v {backup_dir}:{backup_dir} "
+        "--name nc-backup-{uuid} img virtnbdbackup"
+    )
+    argv = build_backup_argv(
+        _spec(command_template=tmpl, backup_dir=Path("/data"), uuid="abc")
+    )
+    assert argv[:3] == ["docker", "run", "--rm"]
+    assert "/data:/data" in argv
+    assert "nc-backup-abc" in argv
+    assert argv[argv.index("img") + 1] == "virtnbdbackup"
+
+
+def _rspec(**over):
+    base = dict(
+        command_template="virtnbdrestore",
+        uri="qemu:///system",
+        input_dir=Path("/b/u/r/c"),
+        output_dir=Path("/out"),
+        nbd_ip="127.0.0.1",
+        nbd_port=10809,
+        nbd_tls=False,
+    )
+    base.update(over)
+    return RestoreSpec(**base)
+
+
+def test_restore_argv_files_only():
+    argv = build_restore_argv(_rspec())
+    assert argv[0] == "virtnbdrestore"
+    assert argv[argv.index("-i") + 1] == "/b/u/r/c"
+    assert argv[argv.index("-o") + 1] == "/out"
+    assert argv[argv.index("--uri") + 1] == "qemu:///system"
+    assert not {"-c", "-D", "-N", "-r", "-u", "--tls"} & set(argv)
+
+
+def test_restore_argv_define_with_name_until_raw_tls():
+    argv = build_restore_argv(
+        _rspec(define=True, name="vm-restored", until="virtnbdbackup.2", raw=True, nbd_tls=True)
+    )
+    assert "-c" in argv and "-D" in argv
+    assert argv[argv.index("-N") + 1] == "vm-restored"
+    assert argv[argv.index("-u") + 1] == "virtnbdbackup.2"
+    assert "-r" in argv and "--tls" in argv
+
+
+def test_rotation_dir_name_is_cron_period():
+    now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
+    # Monthly rotation → the period start, for both auto and copy VMs.
+    assert rotation_dir_name(Vm(uuid="u", type="auto", rotation="0 0 1 * *"), now) == "20240701_000000"
+    assert rotation_dir_name(Vm(uuid="u", type="copy", rotation="0 0 1 * *"), now) == "20240701_000000"
+
+
+def test_chain_dir_name_is_parseable_timestamp():
+    now = datetime.datetime(2024, 7, 5, 9, 8, 7, tzinfo=datetime.UTC)
+    name = chain_dir_name(now)
+    assert name == "20240705_090807"
+    datetime.datetime.strptime(name, "%Y%m%d_%H%M%S")  # round-trips

@@ -1,0 +1,168 @@
+"""Backup command construction.
+
+Pure, testable: turn a resolved backup request into the `virtnbdbackup` argv.
+The runner prefix comes from the configurable `runner.backup_command` template
+(placeholders substituted); the standard args are appended. Paths are keyed by
+VM UUID. Running the argv lives in `jobs.py`.
+"""
+
+from __future__ import annotations
+
+import datetime
+import enum
+import shlex
+from dataclasses import dataclass
+from pathlib import Path
+
+from croniter import croniter
+
+from .config import BackupType, Vm
+
+
+_SECRET_FLAGS = ("--password",)
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """Copy of argv with secret flag values masked (e.g. --password X / --password=X)."""
+    out: list[str] = []
+    mask_next = False
+    for token in argv:
+        if mask_next:
+            out.append("***")
+            mask_next = False
+            continue
+        flag = token.split("=", 1)[0]
+        if flag in _SECRET_FLAGS:
+            out.append(f"{flag}=***" if "=" in token else token)
+            mask_next = "=" not in token
+        else:
+            out.append(token)
+    return out
+
+
+class BackupLevel(enum.StrEnum):
+    AUTO = "auto"
+    FULL = "full"
+    INC = "inc"
+    DIFF = "diff"
+    COPY = "copy"
+
+
+@dataclass
+class BackupSpec:
+    command_template: str  # runner.backup_command (may contain placeholders)
+    uri: str  # resolved libvirt URI of the target hypervisor
+    domain: str  # libvirt domain name on that hypervisor
+    level: str  # auto | full | inc | diff | copy
+    nbd_ip: str
+    nbd_port: int
+    nbd_tls: bool
+    output_dir: Path  # {backup_dir}/{uuid}/{rotation}
+    checkpoint_dir: Path  # {backup_dir}/{uuid}/checkpoints
+    compress: bool
+    start_domain: bool
+    scratch_dir: Path
+    # For {placeholder} substitution in the command template:
+    backup_dir: Path
+    ssh_dir: Path
+    hostname: str
+    uuid: str
+    # Disk selection (optional):
+    raw: bool = False  # --raw (include raw disks)
+    exclude_disks: list[str] | None = None  # --exclude (target dev names)
+
+
+@dataclass
+class RestoreSpec:
+    command_template: str  # runner.restore_command
+    uri: str  # target hypervisor
+    input_dir: Path  # the chain folder to restore from
+    output_dir: Path  # where to reconstruct disks (per request)
+    nbd_ip: str
+    nbd_port: int
+    nbd_tls: bool
+    until: str | None = None  # -u: restore up to this checkpoint
+    define: bool = False  # -c -D: register the domain (not started)
+    name: str | None = None  # -N: define under this (non-conflicting) name
+    raw: bool = False  # -r: copy raw disks as-is
+    backup_dir: Path = Path("/")
+    ssh_dir: Path = Path("/")
+    hostname: str = ""
+    uuid: str = ""
+
+
+def build_restore_argv(spec: RestoreSpec) -> list[str]:
+    """virtnbdrestore argv: substituted command template + standard restore args."""
+    prefix = spec.command_template.format(
+        backup_dir=spec.backup_dir,
+        ssh_dir=spec.ssh_dir,
+        hostname=spec.hostname,
+        uuid=spec.uuid,
+    )
+    argv = shlex.split(prefix)
+    argv += [
+        "--uri", spec.uri,
+        "--nocolor",
+        "-i", str(spec.input_dir),
+        "-o", str(spec.output_dir),
+        "--nbd-ip", spec.nbd_ip,
+        "--nbd-port", str(spec.nbd_port),
+    ]
+    if spec.until:
+        argv += ["-u", spec.until]
+    if spec.define:
+        argv += ["-c", "-D"]  # adjust-config + define (not started)
+    if spec.name:
+        argv += ["-N", spec.name]
+    if spec.raw:
+        argv.append("-r")
+    if spec.nbd_tls:
+        argv.append("--tls")
+    return argv
+
+
+def rotation_dir_name(vm: Vm, now: datetime.datetime) -> str:
+    """Rotation-*period* folder name: the current rotation-period start (from the
+    rotation cron). A period groups one or more chains."""
+    it: croniter = croniter(vm.rotation, now, ret_type=datetime.datetime)
+    return it.get_prev().strftime("%Y%m%d_%H%M%S")
+
+
+def chain_dir_name(now: datetime.datetime) -> str:
+    """Chain-folder name: the timestamp the chain's full started (sorts chronologically)."""
+    return now.strftime("%Y%m%d_%H%M%S")
+
+
+def build_backup_argv(spec: BackupSpec) -> list[str]:
+    """The full argv: substituted command template + standard virtnbdbackup args."""
+    prefix = spec.command_template.format(
+        backup_dir=spec.backup_dir,
+        ssh_dir=spec.ssh_dir,
+        hostname=spec.hostname,
+        uuid=spec.uuid,
+    )
+    argv = shlex.split(prefix)
+    argv += [
+        "--uri", spec.uri,
+        "--nocolor",
+        "--level", spec.level,
+        "--nbd-ip", spec.nbd_ip,
+        "--nbd-port", str(spec.nbd_port),
+        "--domain", spec.domain,
+        "--output", str(spec.output_dir),
+        "--checkpointdir", str(spec.checkpoint_dir),
+        "--scratchdir", str(spec.scratch_dir),
+    ]
+    if spec.compress:
+        argv.append("--compress=8")
+    if spec.nbd_tls:
+        argv.append("--tls")
+    if spec.start_domain:
+        argv.append("--start-domain")
+    if spec.raw:
+        argv.append("--raw")
+    if spec.exclude_disks:
+        # virtnbdbackup --include takes only one disk, so "back up only these"
+        # is expressed as excluding the complement (a list --exclude accepts).
+        argv += ["--exclude", ",".join(spec.exclude_disks)]
+    return argv

@@ -1,0 +1,24 @@
+[project]
+name = "nc-backup"
+version = "0.1.0"
+description = "Scheduling service and control-plane API for virtnbdbackup."
+requires-python = ">=3.12"
+dependencies = [
+    "croniter>=6.2.3",
+    "PyYAML>=6.0.3",
+    "fastapi>=0.139.0",
+    "uvicorn>=0.51.0",
+    "httpx2>=2.5.0",
+    "APScheduler>=3.11,<4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.1.1",
+    "types-PyYAML>=6.0.12",
+]
+
+[tool.pytest.ini_options]
+# Make the repo root importable so `nc_backup` resolves when running pytest.
+pythonpath = ["."]
+testpaths = ["tests"]

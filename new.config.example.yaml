@@ -1,0 +1,75 @@
+# nc-backup configuration (YAML is the source of truth).
+
+# How the backup server runs and connects to hypervisors.
+system:
+  ssh_dir: /opt/ncubed/nc-backup/config/ssh   # SSH keys / known_hosts (default /root/.ssh)
+  max_workers: 4                               # max simultaneous backups (default: CPU count)
+
+# What/where to back up. Storage layout is keyed by VM UUID:
+#   {dir}/{uuid}/{rotation_date}/   backup data
+#   {dir}/{uuid}/checkpoints/       virtnbdbackup --checkpointdir
+backup:
+  dir: /mnt/NFS/Backup
+  # Default retention (omit to keep forever). unit: rotations | days | weeks | months
+  #   rotations → keep the newest N rotation folders; time units → delete older than N.
+  retention:
+    count: 6
+    unit: months
+
+# How virtnbdbackup/virtnbdrestore are invoked (global). Default is the system
+# binary; a docker template may use placeholders {backup_dir} {ssh_dir} {hostname} {uuid}.
+# (Restore target host + output location are given per restore request.)
+runner:
+  backup_command: virtnbdbackup
+  restore_command: virtnbdrestore
+  virsh_command: virsh                          # used for discovery + recovery (same privilege)
+  start_domain: false                          # append --start-domain to backups
+  scratch_dir: /var/tmp                         # --scratchdir (fleecing data)
+
+# Notifications (optional): failure alerts + heartbeats. Set enabled and pick a
+# provider type. Secrets (api_key) are redacted in API responses.
+notifications:
+  enabled: false
+  # provider:
+  #   type: jira_service_management   # Jira Service Management (successor to OpsGenie)
+  #   api_key: "<jsm-integration-api-key>"
+  #   region: us                      # us | eu
+  #   heartbeat_name: nc-backup        # optional; enables heartbeat pings
+
+# Control-plane API.
+api:
+  enabled: true
+  host: "::"          # omit → "localhost" (127.0.0.1 + ::1 only); "::" = all interfaces, dual-stack
+  port: 8080          # becomes 8443 with mTLS
+  tls:
+    cert:
+    key:
+    ca:               # CA that signs client certs
+  allowed_clients: []  # CN/SAN allowlist; empty = any cert signed by the CA
+
+# Internal scheduler.
+scheduler:
+  enabled: true
+  poll_interval: 60
+
+# KVM/QEMU clusters. A VM is defined on the cluster (not pinned to a host) and
+# identified by its libvirt domain UUID, so backups survive it moving between
+# hypervisors in the cluster.
+clusters:
+  - name: cluster-a
+    hypervisors:
+      - name: hv101
+        fqdn: hv101.example.com
+        uri: "qemu+ssh://root@{fqdn}/system"   # {fqdn} substituted; qemu+tcp / qemu+tls also valid
+        nbd_ip: 10.0.0.101                       # optional; --nbd-ip, falls back to fqdn
+        nbd_tls: false                           # append --tls for encrypted NBD
+    vms:
+      - uuid: 550e8400-e29b-41d4-a716-446655440000
+        name: FW02                               # informational; refreshed from libvirt
+        type: auto                               # auto (full+incremental) | copy (qcow2)
+        compress: true
+        raw: false                               # include raw disks (--raw); always full-copied, never incremental
+        disks: []                                # target dev names to back up; empty = all (e.g. [vda])
+        schedule: "* * 2,15 * *"                 # cron; day 2 and 15 of the month
+        rotation: "0 0 1 * *"                    # cron; monthly rotation folder (auto only)
+        retention: { count: 12, unit: rotations }  # optional; overrides top-level retention
