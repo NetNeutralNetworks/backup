@@ -1,0 +1,62 @@
+"""Shared test fixtures/helpers.
+
+- `certs`: one session-scoped throwaway PKI for every TLS test, generated
+  in-process with nc_backup.ca itself (no openssl subprocess; RSA keygen is
+  the expensive part, so it happens once per session, not per module).
+- `fake_locate`: canonical discovery stub — the VM lives on the first
+  hypervisor and its domain name is its uuid. Import it from conftest instead
+  of redefining it per test file.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from nc_backup.ca import generate_ca, issue_client_cert, issue_server_cert
+from nc_backup.discovery import DomainLocation
+
+ADMIN_CN = "nc-backup-admin"  # matches ApiConfig.admin_cn default
+
+
+def fake_locate(
+    hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None
+):
+    """discovery.locate stand-in: first hypervisor wins, name == uuid."""
+    return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")
+
+
+@pytest.fixture(scope="session")
+def certs(tmp_path_factory) -> dict[str, str]:
+    """Throwaway PKI: CA + server cert (localhost) + client + admin bundles.
+
+    Same file-name keys the tests used with the old per-module openssl
+    fixture: ca.crt/ca.key, server.crt/server.key, client.crt/client.key,
+    admin.crt/admin.key.
+    """
+    d = tmp_path_factory.mktemp("certs")
+    ca_cert, ca_key = generate_ca("nc-backup-test-CA", days=2)
+    server_cert, server_key = issue_server_cert(
+        ca_cert.encode(), ca_key.encode(), "localhost", sans=["localhost", "127.0.0.1"]
+    )
+    client_cert, client_key = issue_client_cert(
+        ca_cert.encode(), ca_key.encode(), "dashboard.ncubed.internal", days=2
+    )
+    admin_cert, admin_key = issue_client_cert(
+        ca_cert.encode(), ca_key.encode(), ADMIN_CN, days=2
+    )
+    pems = {
+        "ca.crt": ca_cert,
+        "ca.key": ca_key,
+        "server.crt": server_cert,
+        "server.key": server_key,
+        "client.crt": client_cert,
+        "client.key": client_key,
+        "admin.crt": admin_cert,
+        "admin.key": admin_key,
+    }
+    paths: dict[str, str] = {}
+    for name, pem in pems.items():
+        path = d / name
+        path.write_text(pem)
+        paths[name] = str(path)
+    return paths

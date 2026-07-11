@@ -1,132 +1,27 @@
 """mTLS transport + admin-only cert issuance tests.
 
-Stands up the real ASGI app behind a real uvicorn HTTPS listener in a background
-thread, with throwaway openssl certs, and exercises the boundary: HTTPS rejects
-no-cert clients at the handshake, enforces the CN/SAN allowlist, and only the
-admin cert (from loopback) may mint new client certs.
+Stands up the real ASGI app behind a real uvicorn HTTPS listener in a
+background thread, with the session-scoped throwaway PKI from conftest
+(generated with nc_backup.ca itself), and exercises the boundary: HTTPS
+rejects no-cert clients at the handshake, enforces the CN/SAN allowlist, and
+only the admin cert (from loopback) may mint new client certs.
 """
 
 from __future__ import annotations
 
-import shutil
 import socket
 import ssl
-import subprocess
 import threading
 import time
 
 import httpx2 as httpx
 import pytest
 import uvicorn
+from conftest import ADMIN_CN
 
 from nc_backup.api import create_api_app
 from nc_backup.config import ApiConfig, AppConfig, SchedulerConfig, TlsConfig
 from nc_backup.serve import https_config
-
-ADMIN_CN = "nc-backup-admin"  # matches ApiConfig.admin_cn default
-
-pytestmark = pytest.mark.skipif(
-    shutil.which("openssl") is None, reason="openssl not available"
-)
-
-
-def _openssl(*args: str) -> None:
-    subprocess.run(["openssl", *args], check=True, capture_output=True)
-
-
-@pytest.fixture(scope="module")
-def certs(tmp_path_factory) -> dict[str, str]:
-    d = tmp_path_factory.mktemp("certs")
-    names = (
-        "ca.crt",
-        "ca.key",
-        "server.crt",
-        "server.key",
-        "client.crt",
-        "client.key",
-        "admin.crt",
-        "admin.key",
-    )
-    p = {k: str(d / k) for k in names}
-    _openssl(
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        p["ca.key"],
-        "-out",
-        p["ca.crt"],
-        "-days",
-        "2",
-        "-subj",
-        "/CN=nc-backup-test-CA",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-    )
-    server_ext = d / "server.ext"
-    server_ext.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
-    _openssl(
-        "req",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        p["server.key"],
-        "-out",
-        str(d / "server.csr"),
-        "-subj",
-        "/CN=localhost",
-    )
-    _openssl(
-        "x509",
-        "-req",
-        "-in",
-        str(d / "server.csr"),
-        "-CA",
-        p["ca.crt"],
-        "-CAkey",
-        p["ca.key"],
-        "-CAcreateserial",
-        "-out",
-        p["server.crt"],
-        "-days",
-        "2",
-        "-extfile",
-        str(server_ext),
-    )
-    for who, cn in (("client", "dashboard.ncubed.internal"), ("admin", ADMIN_CN)):
-        _openssl(
-            "req",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            p[f"{who}.key"],
-            "-out",
-            str(d / f"{who}.csr"),
-            "-subj",
-            f"/CN={cn}",
-        )
-        _openssl(
-            "x509",
-            "-req",
-            "-in",
-            str(d / f"{who}.csr"),
-            "-CA",
-            p["ca.crt"],
-            "-CAkey",
-            p["ca.key"],
-            "-CAcreateserial",
-            "-out",
-            p[f"{who}.crt"],
-            "-days",
-            "2",
-        )
-    return p
 
 
 class _ServerThread:

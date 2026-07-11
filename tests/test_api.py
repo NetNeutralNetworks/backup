@@ -357,10 +357,7 @@ def _stub(tmp_path, body: str) -> str:
     return str(script)
 
 
-def _fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None):
-    from nc_backup.discovery import DomainLocation
-
-    return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")
+from conftest import fake_locate as _fake_locate  # noqa: E402 - shared stub
 
 
 def _backup_client(tmp_path, command: str, monkeypatch) -> TestClient:

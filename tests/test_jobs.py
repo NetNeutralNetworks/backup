@@ -3,6 +3,7 @@ import datetime
 import os
 
 import pytest
+from conftest import fake_locate
 
 from nc_backup import discovery
 from nc_backup.config import AppConfig, Vm
@@ -70,9 +71,6 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
 
 
 def test_global_events_lifecycle(tmp_path, monkeypatch):
-    def fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None):
-        return discovery.DomainLocation(hypervisors[0], name=uuid, state="shut off")
-
     monkeypatch.setattr(discovery, "locate", fake_locate)
     stub = tmp_path / "vnb"
     stub.write_text("#!/bin/bash\necho hi\nexit 0\n")
@@ -100,7 +98,8 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
                     return
 
         task = asyncio.create_task(collect())
-        await asyncio.sleep(0.05)  # let the subscriber register
+        while not jm._events:  # wait for the subscriber to register
+            await asyncio.sleep(0)
         cluster = cfg.clusters[0]
         await jm.submit_backup(cluster, cluster.vms[0], "copy")
         await asyncio.wait_for(task, timeout=15)
@@ -116,9 +115,6 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
     locked forever)."""
     if os.geteuid() == 0:
         pytest.skip("filesystem permission bits don't apply to root")
-
-    def fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None):
-        return discovery.DomainLocation(hypervisors[0], name=uuid, state="shut off")
 
     monkeypatch.setattr(discovery, "locate", fake_locate)
 
@@ -165,9 +161,6 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     down via the normal SIGTERM path and marked failed — the worker slot,
     per-VM lock and NBD port come back."""
     from nc_backup import jobs as jobs_mod
-
-    def fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None):
-        return discovery.DomainLocation(hypervisors[0], name=uuid, state="shut off")
 
     monkeypatch.setattr(discovery, "locate", fake_locate)
     monkeypatch.setattr(jobs_mod, "_CANCEL_GRACE_SECONDS", 0.3)
