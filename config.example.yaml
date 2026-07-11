@@ -25,7 +25,11 @@ backup_server:
 
   # How the backup server runs and connects to hypervisors.
   system:
-    ssh_dir: /opt/ncubed/nc-backup/config/ssh   # SSH keys / known_hosts (default /root/.ssh)
+    # SSH identity + trust store for qemu+ssh:// connections (default
+    # /etc/ncubed/backup/ssh). Connections are pinned to {ssh_dir}/known_hosts — populate
+    # it via the hostkeys API/CLI: scan a hypervisor's keys, review the
+    # fingerprints, confirm. Unconfirmed hosts are refused.
+    ssh_dir: /opt/ncubed/nc-backup/ssh/
     max_workers: 4                               # max simultaneous backups (default: CPU count)
 
   # What/where to back up. Storage is keyed by VM UUID: {dir}/{uuid}/...
@@ -42,8 +46,13 @@ backup_server:
     backup_command: virtnbdbackup
     restore_command: virtnbdrestore
     virsh_command: virsh          # discovery + recovery (same privilege)
+    keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
     start_domain: false           # append --start-domain to backups
     scratch_dir: /var/tmp         # --scratchdir (fleecing data)
+    # SSH key virtnbdbackup/virtnbdrestore use for the qemu+ssh data path
+    # (--ssh-private-key; needs virtnbdbackup >= 2.47). Unset → auto-resolve the
+    # standard key from system.ssh_dir for ssh URIs. Set a path to force one.
+    ssh_private_key:
     discovery_timeout: 30         # seconds per virsh probe (unreachable-host bound)
     job_timeout:                  # optional wall-clock ceiling (s) per backup/restore run
 

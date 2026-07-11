@@ -24,13 +24,17 @@ truth for configuration.
 
    ```bash
    apt install libvirt-clients          # virsh — discovery + recovery
-   apt install virtnbdbackup            # >= 2.30, or use the docker runner (below)
+   # virtnbdbackup >= 2.47 (for --ssh-private-key, used on the qemu+ssh data
+   # path). The Ubuntu archive lags — install the project's pinned .deb:
+   V=2.47; curl -fsSLO "https://github.com/abbbi/virtnbdbackup/releases/download/v${V}/virtnbdbackup_${V}-1_all.deb"
+   apt install "./virtnbdbackup_${V}-1_all.deb"
    pip install .                        # nc-backup + API + client + web UI
    ```
 
 2. Make sure each hypervisor is reachable by FQDN and the backup server's SSH
    key can log in as root (the libvirt URI defaults to
-   `qemu+ssh://root@{fqdn}/system`).
+   `qemu+ssh://root@{fqdn}/system`). Host keys are managed by the service —
+   see **SSH host keys** below.
 
 3. Copy `config.example.yaml` to `/etc/ncubed/backup/config.yaml` and fill in
    at least `backup_server.backup.dir` and one cluster.
@@ -75,6 +79,42 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 
   `--authorize` also adds the CN to `api.allowed_clients` (removing it later
   revokes access).
+
+## SSH host keys
+
+Hypervisors are reached over `qemu+ssh://`, and every connection (discovery,
+backups, restores, recovery) verifies the host against
+`{system.ssh_dir}/known_hosts` — the service appends libvirt's
+`known_hosts=`/`keyfile=` ssh parameters to the URI, so the trust store is
+exactly the one you manage here (an explicit param or `no_verify` in your own
+`uri` template still wins). Trust is **review-then-confirm**, never automatic:
+
+```bash
+nc-backup client hostkeys scan [--cluster C [--hypervisor H]]  # collect keys (trusts nothing)
+nc-backup client hostkeys pending      # fingerprints awaiting review
+nc-backup client hostkeys confirm SHA256:...   # trust, after out-of-band verification
+nc-backup client hostkeys reject --host hv1.example.com       # or drop them
+nc-backup client hostkeys list         # what known_hosts currently trusts
+```
+
+- Adding a hypervisor (API/UI) scans it automatically; the response and the
+  web UI's clusters page show the pending fingerprints until an admin
+  confirms. Connections to that host fail until then.
+- `confirm`/`reject` require the **admin certificate** (from anywhere — not
+  localhost-only like cert issuance).
+
+**Client key for authentication.** The private key in `{system.ssh_dir}`
+(`id_ed25519`, else `id_ecdsa`/`id_rsa`) authenticates every ssh connection.
+libvirt/virsh pick it up from the URI's `keyfile=`, but `virtnbdbackup`'s own
+ssh session (the data copy) ignores that and must be told explicitly — so
+nc-backup passes it as `--ssh-private-key` on backups and restores (needs
+virtnbdbackup >= 2.47). Override the key with `runner.ssh_private_key`.
+- A key that *differs* from the trusted one is flagged `changed` (possible
+  MITM) and shows the old fingerprint; confirming it replaces the stale key.
+- Existing deployments: with the default `ssh_dir` (`/etc/ncubed/backup/ssh`) nothing
+  changes — already-trusted hosts stay trusted. If you point `ssh_dir`
+  elsewhere, seed it by copying your known_hosts or scan + confirm each host
+  once.
 
 ## Everyday use (CLI)
 
@@ -123,12 +163,12 @@ docker template as the runner (placeholders `{backup_dir}`, `{ssh_dir}`,
 runner:
   backup_command: >-
     docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/root/.ssh
+    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/ssh
     --hostname {hostname} --network host --name nc-backup-{uuid}
     ghcr.io/abbbi/virtnbdbackup virtnbdbackup
   restore_command: >-
     docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/root/.ssh
+    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/ssh
     --hostname {hostname} --network host --name nc-backup-{uuid}
     ghcr.io/abbbi/virtnbdbackup virtnbdrestore
 ```
