@@ -99,7 +99,7 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
   detail with live SSE log stream, executed commands, cancel.
 - **Config** — tabbed per-section editor (system/backup/runner/notifications/
   api/scheduler/clusters) generated from the **pydantic models themselves**:
-  `server.py` imports `nc_backup.config.AppConfig` and serves its JSON schema
+  `app.py` imports `nc_backup.config.AppConfig` and serves its JSON schema
   at `/ui/schema` (no schema endpoint on the backup API, nothing duplicated).
   Fields are typed from the schema — ints get number inputs, bools checkboxes,
   enums selects, nullable objects (retention, tls) get a configured/null
@@ -109,5 +109,5 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
 
 ## Not yet
 
-Authentication on the UI itself, cluster/hypervisor/VM create+delete forms,
-multi-server aggregation.
+Multi-server aggregation (the picker switches between servers; there is no
+cross-server rollup view).

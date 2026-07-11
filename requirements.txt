@@ -1,5 +1,17 @@
-croniter
-PyYaml
+# Runtime dependencies of the nc-backup service, API client CLI and
+# management UI — mirrors [project.dependencies] in pyproject.toml
+# (prefer `pip install .`, which reads pyproject directly).
+pydantic>=2
+PyYAML>=6.0.3
+croniter>=6.2.3
+httpx2>=2.5.0
+fastapi>=0.139.0
+uvicorn>=0.51.0
+APScheduler>=3.11,<4
+cryptography>=44
+starlette>=0.40
+authlib>=1.6
+itsdangerous>=2.2
+
+# Legacy cron CLI (main.py) only:
 requests
-types-PyYaml
-types-requests
