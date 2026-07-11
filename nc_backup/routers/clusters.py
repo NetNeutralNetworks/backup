@@ -1,0 +1,246 @@
+"""Clusters / hypervisors / VMs CRUD, plus cluster-wide domain discovery.
+
+Every mutation splices into the current config, re-validates the whole
+`AppConfig` (uniqueness invariants) and persists atomically, holding
+`state.config_lock` across the read-modify-write.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+
+from .. import discovery
+from ..config import Cluster, Hypervisor, Vm
+from .common import (
+    all_vm_uuids,
+    child_or_404,
+    cluster_or_404,
+    dump,
+    index_by,
+    orphan_vm_backups,
+    replace_cluster,
+    require_body_matches,
+    save_clusters,
+)
+
+router = APIRouter(prefix="/api/v1")
+
+
+@router.get("/clusters")
+def list_clusters(request: Request) -> list[Any]:
+    """List all clusters."""
+    return [dump(c) for c in request.app.state.config.clusters]
+
+
+@router.post("/clusters", status_code=201)
+def add_cluster(request: Request, cluster: Cluster) -> Any:
+    """Add a cluster; 409 if the name already exists."""
+    state = request.app.state
+    with state.config_lock:
+        if index_by(state.config.clusters, "name", cluster.name) >= 0:
+            raise HTTPException(409, f"cluster '{cluster.name}' already exists")
+        save_clusters(state, [*state.config.clusters, cluster])
+    return dump(cluster)
+
+
+@router.get("/clusters/{cluster}")
+def get_cluster(request: Request, cluster: str) -> Any:
+    """Get one cluster; 404 if unknown."""
+    return dump(cluster_or_404(request.app.state, cluster)[1])
+
+
+@router.put("/clusters/{cluster}")
+def put_cluster(request: Request, cluster: str, body: Cluster) -> Any:
+    """Replace a cluster (body name must match the URL)."""
+    require_body_matches(body.name, cluster, "cluster name")
+    state = request.app.state
+    with state.config_lock:
+        idx, _ = cluster_or_404(state, cluster)
+        replace_cluster(state, idx, body)
+    return dump(body)
+
+
+@router.delete("/clusters/{cluster}", status_code=204)
+def delete_cluster(request: Request, cluster: str) -> None:
+    """Delete a cluster; its VMs' backups are trimmed to the newest chain
+    and left on disk as orphans. 409 while any of its VMs has a job."""
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        busy = [v.uuid for v in c.vms if state.jobs.is_active(v.uuid)]
+        if busy:
+            raise HTTPException(409, f"jobs are running for VM(s): {', '.join(busy)}")
+        save_clusters(state, [cl for i, cl in enumerate(state.config.clusters) if i != idx])
+    # Disk phase outside the lock — trimming chains can be slow and must not
+    # block other config writes. Attempt every VM even if one fails; report
+    # the failures together.
+    errors = [e for vm in c.vms if (e := orphan_vm_backups(state, c.name, vm))]
+    if errors:
+        raise HTTPException(
+            500,
+            "cluster removed from config, but trimming backups failed for: "
+            + "; ".join(errors),
+        )
+
+
+@router.get("/clusters/{cluster}/hypervisors")
+def list_hypervisors(request: Request, cluster: str) -> list[Any]:
+    """List a cluster's hypervisors."""
+    return [dump(h) for h in cluster_or_404(request.app.state, cluster)[1].hypervisors]
+
+
+@router.post("/clusters/{cluster}/hypervisors", status_code=201)
+def add_hypervisor(request: Request, cluster: str, hypervisor: Hypervisor) -> Any:
+    """Add a hypervisor to a cluster; 409 if the name exists."""
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        if index_by(c.hypervisors, "name", hypervisor.name) >= 0:
+            raise HTTPException(
+                409, f"hypervisor '{hypervisor.name}' already exists in '{cluster}'"
+            )
+        replace_cluster(
+            state, idx, c.model_copy(update={"hypervisors": [*c.hypervisors, hypervisor]})
+        )
+    return dump(hypervisor)
+
+
+@router.get("/clusters/{cluster}/hypervisors/{name}")
+def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
+    """Get one hypervisor in a cluster; 404 if unknown."""
+    _, c = cluster_or_404(request.app.state, cluster)
+    return dump(child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)[1])
+
+
+@router.put("/clusters/{cluster}/hypervisors/{name}")
+def put_hypervisor(request: Request, cluster: str, name: str, body: Hypervisor) -> Any:
+    """Replace a hypervisor (body name must match the URL)."""
+    require_body_matches(body.name, name, "hypervisor name")
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        j, _ = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+        hvs = list(c.hypervisors)
+        hvs[j] = body
+        replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
+    return dump(body)
+
+
+@router.delete("/clusters/{cluster}/hypervisors/{name}", status_code=204)
+def delete_hypervisor(request: Request, cluster: str, name: str) -> None:
+    """Delete a hypervisor from a cluster; 404 if unknown."""
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        j, _ = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+        hvs = [h for k, h in enumerate(c.hypervisors) if k != j]
+        replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
+
+
+@router.get("/clusters/{cluster}/vms")
+def list_vms(request: Request, cluster: str) -> list[Any]:
+    """List a cluster's VMs."""
+    return [dump(v) for v in cluster_or_404(request.app.state, cluster)[1].vms]
+
+
+@router.post("/clusters/{cluster}/vms", status_code=201)
+def add_vm(request: Request, cluster: str, vm: Vm | list[Vm]) -> Any:
+    """Add one VM or a batch to a cluster (all-or-nothing).
+
+    409 if any uuid already exists in any cluster, or the batch repeats a
+    uuid; on conflict nothing is added. The response is always a list of the
+    added VMs, whichever body shape was sent.
+    """
+    batch = vm if isinstance(vm, list) else [vm]
+    if not batch:
+        raise HTTPException(422, "empty VM list")
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        existing = all_vm_uuids(state.config.clusters)
+        uuids = [v.uuid for v in batch]
+        dupes = sorted({u for u in uuids if u in existing or uuids.count(u) > 1})
+        if dupes:
+            raise HTTPException(
+                409, f"VM uuid(s) already exist or repeat: {', '.join(dupes)}"
+            )
+        replace_cluster(state, idx, c.model_copy(update={"vms": [*c.vms, *batch]}))
+    return [dump(v) for v in batch]
+
+
+@router.get("/clusters/{cluster}/domains")
+async def list_cluster_domains(request: Request, cluster: str) -> Any:
+    """Discover all libvirt domains on the cluster's hypervisors (virsh).
+
+    Each domain is flagged `configured` when its uuid is already a VM in any
+    cluster; an unreachable hypervisor lands in `errors` instead of failing
+    the listing.
+    """
+    state = request.app.state
+    _, c = cluster_or_404(state, cluster)
+    runner_cfg = state.config.runner
+    domains, errors = await asyncio.to_thread(
+        discovery.list_domains,
+        c.hypervisors,
+        runner_cfg.virsh_command,
+        timeout=runner_cfg.discovery_timeout,
+    )
+    configured = all_vm_uuids(state.config.clusters)
+    return {
+        "domains": [
+            {
+                "uuid": d.uuid,
+                "name": d.name,
+                "state": d.state,
+                "hypervisor": d.hypervisor,
+                "configured": d.uuid in configured,
+            }
+            for d in domains
+        ],
+        "errors": errors,
+    }
+
+
+@router.get("/clusters/{cluster}/vms/{uuid}")
+def get_vm(request: Request, cluster: str, uuid: str) -> Any:
+    """Get one VM in a cluster; 404 if unknown."""
+    _, c = cluster_or_404(request.app.state, cluster)
+    return dump(child_or_404(c.vms, "uuid", uuid, "VM", cluster)[1])
+
+
+@router.put("/clusters/{cluster}/vms/{uuid}")
+def put_vm(request: Request, cluster: str, uuid: str, body: Vm) -> Any:
+    """Replace a VM (body uuid must match the URL)."""
+    require_body_matches(body.uuid, uuid, "VM uuid")
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        j, _ = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
+        vms = list(c.vms)
+        vms[j] = body
+        replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
+    return dump(body)
+
+
+@router.delete("/clusters/{cluster}/vms/{uuid}", status_code=204)
+def delete_vm(request: Request, cluster: str, uuid: str) -> None:
+    """Delete a VM from config; its backups are trimmed to the newest chain
+    and left on disk as an orphan. 404 if unknown; 409 while a job is running
+    (same accepted check-then-act race as chain deletion)."""
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        j, vm = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
+        if state.jobs.is_active(uuid):
+            raise HTTPException(409, f"a job is running for VM '{uuid}'")
+        vms = [v for k, v in enumerate(c.vms) if k != j]
+        replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
+    # Disk phase outside the lock (can be slow; see delete_cluster).
+    error = orphan_vm_backups(state, c.name, vm)
+    if error:
+        raise HTTPException(
+            500, f"VM removed from config, but trimming backups failed: {error}"
+        )

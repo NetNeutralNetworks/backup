@@ -1,0 +1,257 @@
+"""Backup/restore triggers, VM location, job history and SSE streaming."""
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import json
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse, StreamingResponse
+from pydantic import BaseModel
+
+from .. import catalog, discovery
+from ..discovery import DomainAmbiguous, DomainNotFound
+from ..engine import BackupLevel
+from ..config import Vm
+from .common import backup_dir_or_400, find_vm
+
+router = APIRouter(prefix="/api/v1")
+
+
+class BackupRequest(BaseModel):
+    level: BackupLevel | None = None  # overrides the VM's default type
+
+
+class RestoreMode(str, enum.Enum):
+    FILES_ONLY = "files_only"
+    DEFINE = "define"
+
+
+class RestoreRequest(BaseModel):
+    output_path: str  # where to reconstruct disks (never the live VM's storage)
+    rotation: str | None = None  # chain to restore from; default = latest
+    chain: str | None = None
+    until: str | None = None  # point-in-time: restore up to this checkpoint
+    target_hypervisor: str | None = (
+        None  # default: current owner, else first in cluster
+    )
+    mode: RestoreMode = RestoreMode.DEFINE
+    redefine: bool = False  # define over the original domain name (default: isolated)
+
+
+@router.post("/vms/{uuid}/backup", status_code=202)
+async def trigger_backup(
+    request: Request, uuid: str, body: BackupRequest | None = None
+) -> Any:
+    """Start a backup of a VM (optional `level` overrides its type); 409 if busy."""
+    state = request.app.state
+    found = find_vm(state.config, uuid)
+    if found is None:
+        raise HTTPException(404, f"unknown VM '{uuid}'")
+    cluster, vm = found
+    level = body.level.value if body and body.level else None
+    try:
+        job = await state.jobs.submit_backup(cluster, vm, level)
+    except DomainNotFound as exc:
+        raise HTTPException(404, str(exc))
+    except DomainAmbiguous as exc:
+        raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return job.summary()
+
+
+@router.get("/vms/{uuid}/location")
+async def vm_location(request: Request, uuid: str) -> Any:
+    """Find which hypervisor currently defines the VM (via virsh discovery)."""
+    state = request.app.state
+    found = find_vm(state.config, uuid)
+    if found is None:
+        raise HTTPException(404, f"unknown VM '{uuid}'")
+    cluster, _ = found
+    runner_cfg = state.config.runner
+    try:
+        loc = await asyncio.to_thread(
+            discovery.locate,
+            cluster.hypervisors,
+            uuid,
+            runner_cfg.virsh_command,
+            timeout=runner_cfg.discovery_timeout,
+        )
+    except DomainNotFound as exc:
+        raise HTTPException(404, str(exc))
+    except DomainAmbiguous as exc:
+        raise HTTPException(409, str(exc))
+    return {
+        "cluster": cluster.name,
+        "hypervisor": loc.hypervisor.name,
+        "name": loc.name,
+        "state": loc.state,
+    }
+
+
+@router.post("/vms/{uuid}/restore", status_code=202)
+async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> Any:
+    """Restore a VM from a backup chain to `output_path` (isolated by default); 409 if busy.
+
+    Also restores *orphans* (backups on disk whose VM was deleted from
+    config) — those require an explicit `target_hypervisor`, since an orphan
+    has no cluster to resolve one from.
+    """
+    state = request.app.state
+    found = find_vm(state.config, uuid)
+    if found is not None:
+        cluster, vm = found
+    else:
+        backup_dir = backup_dir_or_400(state)
+        if not (backup_dir / uuid).is_dir():
+            raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
+        if not body.target_hypervisor:
+            raise HTTPException(
+                400, "restoring an orphaned VM requires 'target_hypervisor'"
+            )
+        matches = [
+            (c, h)
+            for c in state.config.clusters
+            for h in c.hypervisors
+            if h.name == body.target_hypervisor
+        ]
+        if not matches:
+            raise HTTPException(400, f"unknown hypervisor '{body.target_hypervisor}'")
+        if len(matches) > 1:
+            raise HTTPException(
+                409,
+                f"hypervisor name '{body.target_hypervisor}' exists in "
+                f"multiple clusters: {', '.join(c.name for c, _ in matches)}",
+            )
+        cluster = matches[0][0]
+        meta = catalog.read_meta(backup_dir, uuid) or {}
+        last_name = meta.get("name")
+        vm = Vm(
+            uuid=uuid,
+            name=last_name if isinstance(last_name, str) else None,
+            raw=bool(meta.get("raw", False)),
+        )
+    try:
+        job = await state.jobs.submit_restore(
+            cluster,
+            vm,
+            output_path=body.output_path,
+            rotation=body.rotation,
+            chain=body.chain,
+            until=body.until,
+            target_hypervisor=body.target_hypervisor,
+            mode=body.mode.value,
+            redefine=body.redefine,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return job.summary()
+
+
+@router.get("/jobs")
+def list_jobs(
+    request: Request,
+    status: str | None = None,
+    type: str | None = None,
+    uuid: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 50,
+    cursor: str | None = None,
+) -> list[Any]:
+    """Global job history, newest first; filter + keyset-paginate via query params."""
+    return request.app.state.jobs.history(
+        status=status,
+        kind=type,
+        uuid=uuid,
+        since=since,
+        until=until,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.get("/vms/{uuid}/jobs")
+def list_vm_jobs(
+    request: Request,
+    uuid: str,
+    status: str | None = None,
+    type: str | None = None,
+    limit: int = 50,
+    cursor: str | None = None,
+) -> list[Any]:
+    """Job history for one VM (same filters/pagination as /jobs)."""
+    return request.app.state.jobs.history(
+        uuid=uuid, status=status, kind=type, limit=limit, cursor=cursor
+    )
+
+
+@router.get("/jobs/{job_id}")
+def get_job(request: Request, job_id: str) -> Any:
+    """Get one job (live or from history), incl. executed commands; 404 if unknown."""
+    state = request.app.state
+    record = state.jobs.record(job_id)
+    if record is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+    if not state.config.api.expose_commands:
+        record.pop("commands", None)
+    return record
+
+
+@router.get("/jobs/{job_id}/log", response_class=PlainTextResponse)
+def get_job_log(request: Request, job_id: str, offset: int = 0) -> str:
+    """Stored log text for a job; `?offset=` returns from that char (poll fallback)."""
+    text = request.app.state.jobs.read_log(job_id)
+    if text is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+    return text[offset:]
+
+
+@router.get("/jobs/{job_id}/stream")
+def stream_job(request: Request, job_id: str) -> StreamingResponse:
+    """SSE of a job's output + status: live if running, else replay from disk."""
+    state = request.app.state
+    job = state.jobs.get(job_id)
+    if job is None and state.jobs.record(job_id) is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+
+    expose_commands = state.config.api.expose_commands
+
+    async def gen() -> Any:
+        source = (
+            state.jobs.event_stream(job)
+            if job is not None
+            else state.jobs.replay(job_id)
+        )
+        async for kind, data in source:
+            if kind == "command" and not expose_commands:
+                continue
+            yield f"data: {json.dumps({'type': kind, 'data': data})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@router.get("/events")
+def stream_events(request: Request) -> StreamingResponse:
+    """SSE of global job lifecycle events (queued/started/finished)."""
+    state = request.app.state
+
+    async def gen() -> Any:
+        async for event in state.jobs.events():
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@router.post("/jobs/{job_id}/cancel", status_code=202)
+async def cancel_job(request: Request, job_id: str) -> Any:
+    """Request cancellation of a running job; 404 unknown, 409 already finished."""
+    result = await request.app.state.jobs.cancel(job_id)
+    if result is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+    if result is False:
+        raise HTTPException(409, f"job '{job_id}' has already finished")
+    return {"status": "cancelling", "id": job_id}

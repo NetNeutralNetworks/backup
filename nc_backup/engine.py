@@ -16,7 +16,7 @@ from pathlib import Path
 
 from croniter import croniter
 
-from .config import BackupType, Vm
+from .config import Vm
 
 
 # Any flag whose name contains one of these is treated as carrying a secret.
