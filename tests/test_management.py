@@ -1,0 +1,137 @@
+"""Tests for the management gateway: multi-server routing + auth gate.
+
+Each per-server httpx client's `send` is monkeypatched, so no live backend is
+needed — the tests observe which client handled a request and the upstream path
+it was handed (proving the `/s/{id}` prefix is stripped).
+"""
+
+from __future__ import annotations
+
+import httpx2 as httpx
+import pytest
+from starlette.testclient import TestClient
+
+from nc_backup.config import ManagementConfig
+from nc_backup.management import app as mgmt
+
+
+def _cfg(mode="local"):
+    return ManagementConfig.model_validate(
+        {
+            "enabled": True,
+            "session_secret": "test-secret",
+            "auth": {"mode": mode, "local": {"username": "admin", "password": "pw"}},
+            "servers": [
+                {"id": "a", "label": "A", "url": "https://a.example:8443",
+                 "cert": "/c", "key": "/k", "cacert": "/ca"},
+                {"id": "b", "label": "B", "url": "https://b.example:8443",
+                 "cert": "/c", "key": "/k", "cacert": "/ca"},
+            ],
+        }
+    )
+
+
+@pytest.fixture
+def app(monkeypatch):
+    # Don't build real SSL contexts from fake cert paths.
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    return mgmt.create_app(_cfg())
+
+
+class _ByteStream(httpx.AsyncByteStream):
+    """A one-shot response body so the proxy's `aiter_raw()` can stream it
+    (a MockTransport response built with json=/content= is pre-consumed)."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def __aiter__(self):
+        yield self._data
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _stub_upstreams(app):
+    """Swap each backend client for a MockTransport-backed one that records the
+    (server_id, upstream_path) it was asked for. The routes close over the same
+    `clients` dict, so replacing entries in place is visible to the proxy."""
+    calls: list[tuple[str, str]] = []
+
+    def make(server_id, base_url):
+        def handler(request):
+            calls.append((server_id, request.url.path))
+            return httpx.Response(
+                200,
+                stream=_ByteStream(b'{"ok": "%s"}' % server_id.encode()),
+                headers={"content-type": "application/json"},
+            )
+        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+
+    for server_id, client in list(app.state.clients.items()):
+        app.state.clients[server_id] = make(server_id, client.base_url)
+    return calls
+
+
+def _login(client):
+    return client.post("/auth/login", json={"username": "admin", "password": "pw"})
+
+
+def test_auth_gate_blocks_before_login(app):
+    with TestClient(app) as client:
+        assert client.get("/auth/me").status_code == 401
+        assert client.get("/ui/servers").status_code == 401
+        assert client.get("/ui/schema").status_code == 401
+        assert client.get("/s/a/api/v1/status").status_code == 401
+
+
+def test_local_login_logout_flow(app):
+    with TestClient(app) as client:
+        assert client.post(
+            "/auth/login", json={"username": "admin", "password": "no"}
+        ).status_code == 401
+        assert _login(client).status_code == 200
+        body = client.get("/auth/me").json()
+        assert body["user"] == "admin" and body["mode"] == "local"
+        assert [s["id"] for s in body["servers"]] == ["a", "b"]
+        assert client.get("/ui/servers").json() == [
+            {"id": "a", "label": "A", "url": "https://a.example:8443"},
+            {"id": "b", "label": "B", "url": "https://b.example:8443"},
+        ]
+        assert client.post("/auth/logout").status_code == 200
+        assert client.get("/auth/me").status_code == 401
+
+
+def test_proxy_routes_to_selected_server_and_strips_prefix(app):
+    calls = _stub_upstreams(app)
+    with TestClient(app) as tc:
+        _login(tc)
+        assert tc.get("/s/b/api/v1/status").json()["ok"] == "b"
+        assert calls[-1] == ("b", "/api/v1/status")  # prefix stripped
+        tc.get("/s/a/health")
+        assert calls[-1] == ("a", "/health")
+
+
+def test_unknown_server_404(app):
+    with TestClient(app) as client:
+        _login(client)
+        assert client.get("/s/nope/api/v1/status").status_code == 404
+
+
+def test_mode_none_needs_no_login(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg(mode="none")
+    with TestClient(mgmt.create_app(cfg)) as client:
+        assert client.get("/ui/servers").status_code == 200
+
+
+def test_login_works_against_a_hashed_stored_password(monkeypatch):
+    from nc_backup.passwords import hash_password
+
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.auth.local.password = hash_password("pw")
+    with TestClient(mgmt.create_app(cfg)) as c:
+        assert c.post("/auth/login", json={"username": "admin", "password": "pw"}).status_code == 200
+        assert c.post("/auth/login", json={"username": "admin", "password": "no"}).status_code == 401
+        assert c.post("/auth/login", json={"username": "admin", "password": "no"}).status_code == 401

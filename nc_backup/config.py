@@ -16,8 +16,10 @@ plus top-level system / backup / runner / notifications / api / scheduler settin
 from __future__ import annotations
 
 import enum
+import logging
 import os
 import pathlib
+import secrets
 import tempfile
 from typing import Any, ClassVar, Literal
 
@@ -25,13 +27,24 @@ import yaml
 from croniter import croniter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .passwords import hash_password, is_hashed
+
+logger = logging.getLogger(__name__)
+
 DEFAULT_CONFIG_PATH = pathlib.Path("/etc/ncubed/backup/config.yaml")
+
+# Where the shared PKI (CA, server cert, admin client cert) is bootstrapped if
+# not operator-supplied. Lives here (not pki.py) so the CLI can reference it
+# without importing the cryptography-backed pki/ca modules.
+DEFAULT_TLS_DIR = pathlib.Path("/etc/ncubed/backup/tls")
 
 # The API is served over a single transport: HTTPS with **mandatory** mTLS.
 # The PKI (CA, server cert, admin client cert) is generated on first boot if
 # absent (see pki.py). There is no plain-HTTP and no Unix-socket transport.
 DEFAULT_API_HOST = "localhost"
 DEFAULT_API_PORT = 8443
+DEFAULT_UI_HOST = "localhost"
+DEFAULT_UI_PORT = 9443
 
 # Placeholder shown instead of secret values in API responses.
 REDACTED = "***"
@@ -166,17 +179,17 @@ class TlsConfig(_Model):
         if present and len(present) != 3:
             missing = [f for f in ("cert", "key", "ca") if getattr(self, f) is None]
             raise ValueError(
-                "api.tls needs cert, key and ca together (mandatory mTLS); "
+                "tls needs cert, key and ca together (mandatory mTLS); "
                 f"missing: {', '.join(missing)}"
             )
         return self
 
 
 class ApiConfig(_Model):
-    enabled: bool = True
+    # Server TLS is shared at the service level (ServiceConfig.tls), not here.
+    # Whether to run the API is `backup_server.enabled`, not a field here.
     host: str = DEFAULT_API_HOST  # HTTPS bind address
     port: int = DEFAULT_API_PORT
-    tls: TlsConfig = Field(default_factory=TlsConfig)
     admin_cn: str = "nc-backup-admin"  # CN of the cert allowed to issue client certs
     allowed_clients: list[str] = Field(default_factory=list)
     expose_commands: bool = True  # include executed commands in job detail/stream
@@ -194,8 +207,7 @@ class JiraServiceManagementConfig(_Model):
         NotificationType.JIRA_SERVICE_MANAGEMENT
     )
     api_key: str  # integration API key (secret)
-    region: JsmRegion = JsmRegion.US  # selects the alerts/heartbeat endpoint
-    heartbeat_name: str | None = None  # optional; enables heartbeat pings
+    region: JsmRegion = JsmRegion.US  # selects the alerts endpoint
 
     # Field names masked by redacted_dict.
     secret_fields: ClassVar[tuple[str, ...]] = ("api_key",)
@@ -230,7 +242,10 @@ class BackupConfig(_Model):
     """What/where to back up."""
 
     dir: pathlib.Path | None = None  # base directory backups are written to
-    retention: RetentionPolicy | None = None  # default; None = keep forever
+    # Default retention: 2 months. Set explicitly to null to keep forever.
+    retention: RetentionPolicy | None = Field(
+        default_factory=lambda: RetentionPolicy(count=2, unit=RetentionUnit.MONTHS)
+    )
 
 
 class RunnerConfig(_Model):
@@ -267,6 +282,212 @@ class AppConfig(_Model):
     def retention_for(self, vm: Vm) -> RetentionPolicy | None:
         """Effective retention for a VM: its override, else the backup default."""
         return vm.retention if vm.retention is not None else self.backup.retention
+
+
+# ---- service-level config (backup server + management UI in one file) --------
+
+
+class BackupServerConfig(AppConfig):
+    """The backup API config, plus a service-level enable flag.
+
+    Subclasses AppConfig so every consumer (api.py, scheduler.py, jobs.py) keeps
+    receiving an AppConfig-compatible object — only `serve-api` reads `enabled`.
+    """
+
+    enabled: bool = True
+
+
+class AuthMode(enum.StrEnum):
+    NONE = "none"  # no login (dev; bind to localhost)
+    LOCAL = "local"  # a single fixed user
+    OAUTH = "oauth"  # OpenID Connect
+
+
+class LocalAuthConfig(_Model):
+    username: str
+    password: str  # plaintext (dev) or a "pbkdf2_sha256$iters$salt$hash" string
+
+    secret_fields: ClassVar[tuple[str, ...]] = ("password",)
+
+
+class OAuthConfig(_Model):
+    issuer: str  # OIDC discovery base ({issuer}/.well-known/openid-configuration)
+    client_id: str
+    client_secret: str
+    redirect_base: str  # + /auth/callback (must be registered at the provider)
+    scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
+
+    secret_fields: ClassVar[tuple[str, ...]] = ("client_secret",)
+
+
+class AuthConfig(_Model):
+    mode: AuthMode = AuthMode.NONE
+    local: LocalAuthConfig | None = None
+    oauth: OAuthConfig | None = None
+
+    @model_validator(mode="after")
+    def _mode_requires_block(self) -> AuthConfig:
+        if self.mode == AuthMode.LOCAL and self.local is None:
+            raise ValueError("auth.mode=local requires auth.local")
+        if self.mode == AuthMode.OAUTH and self.oauth is None:
+            raise ValueError("auth.mode=oauth requires auth.oauth")
+        return self
+
+
+class ManagedServer(_Model):
+    """A backup server the management UI (and CLI) reach over mTLS."""
+
+    id: str  # used in /s/{id}/... URLs and `client --server <id>`
+    label: str  # shown in the UI picker
+    url: str  # backend base URL, e.g. https://host:8443
+    cert: pathlib.Path  # client certificate (mTLS)
+    key: pathlib.Path
+    cacert: pathlib.Path  # CA that signed the server cert
+    default: bool = False  # the CLI's default target when --server is omitted
+
+
+class ManagementConfig(_Model):
+    """The web UI / management gateway."""
+
+    enabled: bool = False
+    host: str = DEFAULT_UI_HOST
+    port: int = DEFAULT_UI_PORT
+    https: bool = True  # serve over the shared TLS cert (else plain HTTP)
+    session_secret: str | None = None  # signs the session cookie; random if unset
+    auth: AuthConfig = Field(default_factory=AuthConfig)
+    servers: list[ManagedServer] = Field(default_factory=list)
+
+    secret_fields: ClassVar[tuple[str, ...]] = ("session_secret",)
+
+    @model_validator(mode="after")
+    def _unique_and_single_default(self) -> ManagementConfig:
+        ids = [s.id for s in self.servers]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate management server id")
+        if sum(1 for s in self.servers if s.default) > 1:
+            raise ValueError("at most one management server may be default")
+        return self
+
+    def default_server(self) -> ManagedServer | None:
+        """The CLI's implicit target: the marked default, else the first."""
+        return next((s for s in self.servers if s.default), None) or (
+            self.servers[0] if self.servers else None
+        )
+
+
+class ServiceConfig(_Model):
+    """The whole service: shared TLS + the two (independently enabled) parts."""
+
+    tls: TlsConfig = Field(default_factory=TlsConfig)
+    backup_server: BackupServerConfig = Field(default_factory=BackupServerConfig)
+    management: ManagementConfig = Field(default_factory=ManagementConfig)
+
+
+# Top-level keys that mark a file as already using the new nested schema.
+_SERVICE_KEYS = {"tls", "backup_server", "management"}
+# Top-level keys of the legacy flat AppConfig layout.
+_LEGACY_KEYS = {"system", "backup", "runner", "notifications", "api", "scheduler", "clusters"}
+
+
+def _migrate_legacy(data: dict[str, Any]) -> dict[str, Any]:
+    """Wrap a legacy flat AppConfig dict as `backup_server`, lifting api.tls to
+    the shared top-level `tls`. A file already in the nested schema is returned
+    unchanged."""
+    if not data or _SERVICE_KEYS & data.keys() or not (_LEGACY_KEYS & data.keys()):
+        return data
+    backup = dict(data)
+    tls = (backup.get("api") or {}).pop("tls", None) if isinstance(backup.get("api"), dict) else None
+    migrated: dict[str, Any] = {"backup_server": backup}
+    if tls:
+        migrated["tls"] = tls
+    return migrated
+
+
+def save_service_config(config: ServiceConfig, path: pathlib.Path | str) -> None:
+    """Write the whole unified config to YAML atomically."""
+    path = pathlib.Path(path)
+    text = yaml.safe_dump(
+        config.model_dump(mode="json"), sort_keys=False, default_flow_style=False
+    )
+    _atomic_write(path, text)
+
+
+def _harden_management(service: ServiceConfig, path: pathlib.Path) -> None:
+    """Hash a plaintext local password and generate a missing session secret,
+    persisting both so the plaintext never lingers and sessions survive a
+    restart. Only runs when management is enabled; best-effort on write."""
+    mgmt = service.management
+    if not mgmt.enabled:
+        return
+    changed = False
+    local = mgmt.auth.local
+    if (
+        mgmt.auth.mode == AuthMode.LOCAL
+        and local is not None
+        and not is_hashed(local.password)
+    ):
+        local.password = hash_password(local.password)
+        changed = True
+        logger.info("hashed the plaintext management password")
+    if not mgmt.session_secret:
+        mgmt.session_secret = secrets.token_hex(32)
+        changed = True
+        logger.info("generated a management session_secret")
+    if changed:
+        try:
+            save_service_section(path, "management", mgmt.model_dump(mode="json"))
+        except OSError as exc:
+            logger.warning("could not persist management secrets to %s: %s", path, exc)
+
+
+def load_service_config(
+    path: pathlib.Path | str, *, initialize: bool = False
+) -> ServiceConfig:
+    """Parse the unified YAML config (or defaults if absent). Auto-migrates a
+    legacy flat AppConfig file.
+
+    With `initialize` (set by the serve commands), the config is prepared for a
+    running service: a default file is written when none exists, and management
+    secrets are hardened (plaintext password → hash, missing session secret →
+    generated) and persisted. Both are best-effort — a read-only dir logs a
+    warning and falls back to in-memory values. Read-only callers (the CLI,
+    tests) leave `initialize` False so a load never has side effects.
+    """
+    path = pathlib.Path(path)
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        service = ServiceConfig.model_validate(_migrate_legacy(data))
+    else:
+        service = ServiceConfig()
+        if initialize:
+            try:
+                save_service_config(service, path)
+                logger.info("wrote a default config to %s", path)
+            except OSError as exc:
+                logger.warning("could not write a default config to %s: %s", path, exc)
+    if initialize:
+        _harden_management(service, path)
+    return service
+
+
+def save_service_section(path: pathlib.Path | str, key: str, section: Any) -> None:
+    """Atomically replace ONE top-level section, preserving the others.
+
+    `section` is a JSON-serializable dict (a model dump). Used by the backup API
+    (key="backup_server") and TLS bootstrap (key="tls") so neither clobbers the
+    management section written only from the file.
+    """
+    if key not in _SERVICE_KEYS:
+        raise ValueError(f"unknown service section '{key}'")
+    path = pathlib.Path(path)
+    data: dict[str, Any] = {}
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            data = _migrate_legacy(yaml.safe_load(f) or {})
+    data[key] = section
+    text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
+    _atomic_write(path, text)
 
 
 def load_config(path: pathlib.Path | str) -> AppConfig:

@@ -25,8 +25,14 @@ import uvicorn
 from pydantic import ValidationError
 
 from . import pki
-from .api import create_app
-from .config import AppConfig, TlsConfig, load_config, save_config
+from .api import create_api_app
+from .config import (
+    DEFAULT_TLS_DIR,
+    ManagementConfig,
+    TlsConfig,
+    load_service_config,
+    save_service_section,
+)
 from .log import configure_logging
 from .security import ClientCertProtocol
 
@@ -110,27 +116,29 @@ def https_config(
     )
 
 
-def _ensure_tls(config: AppConfig, config_path: pathlib.Path, logger) -> bool:
-    """Ensure the config has usable TLS material, bootstrapping a PKI if needed.
+def _ensure_tls(
+    tls: TlsConfig, admin_cn: str, config_path: pathlib.Path, logger
+) -> bool:
+    """Ensure the shared TLS material exists, bootstrapping a PKI if needed.
 
-    Sets the resolved paths on `config` and persists them (creating the config
-    file if none exists). Returns True if a bootstrap happened, False if the
-    operator supplied their own TLS.
+    Sets the resolved paths on `tls` and persists them under the top-level
+    `tls` section (preserving backup_server/management). Returns True if a
+    bootstrap happened, False if the operator supplied their own TLS.
     """
-    if config.api.tls.complete:
+    if tls.complete:
         return False  # operator supplied their own cert/key/ca — respect it
 
-    tls_dir = config.api.tls.dir or pki.DEFAULT_TLS_DIR
+    tls_dir = tls.dir or DEFAULT_TLS_DIR
     resolved = pki.bootstrap(
         tls_dir,
-        admin_cn=config.api.admin_cn,
-        server_names=config.api.tls.server_names,
+        admin_cn=admin_cn,
+        server_names=tls.server_names,
         hostname=socket.gethostname(),
     )
-    config.api.tls.cert = resolved.server_cert
-    config.api.tls.key = resolved.server_key
-    config.api.tls.ca = resolved.ca_cert
-    config.api.tls.ca_key = resolved.ca_key
+    tls.cert = resolved.server_cert
+    tls.key = resolved.server_key
+    tls.ca = resolved.ca_cert
+    tls.ca_key = resolved.ca_key
     logger.info(
         "PKI ready in %s; admin bundle: %s , %s , %s",
         resolved.tls_dir,
@@ -138,11 +146,8 @@ def _ensure_tls(config: AppConfig, config_path: pathlib.Path, logger) -> bool:
         resolved.admin_key,
         resolved.ca_cert,
     )
-    # Persist the resolved paths — creating the config file if none exists.
-    # save_config dumps the full loaded config, so an existing file's contents
-    # (clusters/VMs) are preserved and augmented with the TLS paths.
     try:
-        save_config(config, config_path)
+        save_service_section(config_path, "tls", tls.model_dump(mode="json"))
     except OSError as exc:
         logger.warning(
             "could not persist bootstrapped TLS paths to %s: %s", config_path, exc
@@ -176,41 +181,35 @@ def _require_config_dir(config_path: pathlib.Path, logger) -> None:
         raise SystemExit(1)
 
 
-def serve(
+def serve_api(
     config_path: pathlib.Path | str,
     host: str | None = None,
     port: int | None = None,
     log_level: str = "info",
 ) -> None:
-    # uvicorn understands "trace"; Python's logging does not — map it to DEBUG.
-    py_level = "DEBUG" if log_level == "trace" else log_level.upper()
-    logger = configure_logging(py_level)
+    """Run the backup control-plane API (a separate process from the web UI)."""
+    logger = configure_logging(log_level.upper())
 
     path = pathlib.Path(config_path)
-    _require_config_dir(path, logger)
-    loaded = path.exists()
+    _require_config_dir(path, logger)  # API persists TLS/config here; must be writable
     try:
-        config = load_config(path)
+        service = load_service_config(path, initialize=True)
     except ValidationError as exc:
         logger.error("Invalid configuration in '%s':\n%s", path, exc)
         raise SystemExit(1)
 
-    if not config.api.enabled:
-        logger.warning("api.enabled is false; nothing to serve.")
+    config = service.backup_server
+    if not config.enabled:
+        logger.warning("backup_server.enabled is false; nothing to serve.")
         return
 
-    if loaded:
-        logger.info("Loaded configuration from '%s'.", path)
-    else:
-        logger.warning("No config at '%s'; using defaults + first-boot PKI.", path)
-
     try:
-        _ensure_tls(config, path, logger)
+        _ensure_tls(service.tls, config.api.admin_cn, path, logger)
     except OSError as exc:
         logger.error("could not bootstrap TLS material: %s", exc)
         raise SystemExit(1)
 
-    app = create_app(config=config, config_path=path, config_loaded=loaded)
+    app = create_api_app(config=config, config_path=path, tls=service.tls)
 
     bind_host = host or config.api.host
     bind_port = port or config.api.port
@@ -218,10 +217,10 @@ def serve(
         "listening on https://%s:%s (mTLS required, CA=%s)",
         bind_host,
         bind_port,
-        config.api.tls.ca,
+        service.tls.ca,
     )
     server = uvicorn.Server(
-        https_config(app, bind_host, bind_port, config.api.tls, log_level)
+        https_config(app, bind_host, bind_port, service.tls, log_level)
     )
     try:
         server.run(sockets=_listen_sockets(bind_host, bind_port))
@@ -231,3 +230,56 @@ def serve(
         # exit cleanly instead of dumping a traceback. (systemd stops send
         # SIGTERM, which uvicorn handles without raising.)
         logger.info("shutting down")
+
+
+def serve_management(
+    config_path: pathlib.Path | str,
+    host: str | None = None,
+    port: int | None = None,
+    log_level: str = "info",
+) -> None:
+    """Run the management web UI (a separate process from the backup API)."""
+    from .management.app import create_app as create_ui_app
+
+    logger = configure_logging(log_level.upper())
+
+    path = pathlib.Path(config_path)
+    _require_config_dir(path, logger)  # generates + hardens the config here
+    try:
+        service = load_service_config(path, initialize=True)
+    except ValidationError as exc:
+        logger.error("Invalid configuration in '%s':\n%s", path, exc)
+        raise SystemExit(1)
+
+    mgmt: ManagementConfig = service.management
+    if not mgmt.enabled:
+        logger.warning("management.enabled is false; nothing to serve.")
+        return
+
+    app = create_ui_app(mgmt)
+    bind_host = host or mgmt.host
+    bind_port = port or mgmt.port
+
+    ssl_kwargs: dict[str, object] = {}
+    scheme = "http"
+    if mgmt.https:
+        tls = service.tls
+        if not (tls.cert and tls.key):
+            logger.error(
+                "management.https is true but no server certificate is set. "
+                "Start the backup service to bootstrap TLS, supply tls.cert/key, "
+                "or set management.https: false."
+            )
+            raise SystemExit(1)
+        ssl_kwargs = {"ssl_certfile": str(tls.cert), "ssl_keyfile": str(tls.key)}
+        scheme = "https"
+
+    logger.info("management UI on %s://%s:%s", scheme, bind_host, bind_port)
+    uvicorn.run(
+        app,
+        host=bind_host,
+        port=bind_port,
+        log_level=log_level,
+        timeout_graceful_shutdown=2,
+        **ssl_kwargs,
+    )

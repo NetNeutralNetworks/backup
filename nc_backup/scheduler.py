@@ -15,16 +15,11 @@ from collections.abc import Callable
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 
 from .config import AppConfig
 from .jobs import JobConflict, JobManager
 
 logger = logging.getLogger(__name__)
-
-# How often to ping the notifications provider's heartbeat (dead-man's switch).
-_HEARTBEAT_INTERVAL_SECONDS = 300
-_HEARTBEAT_JOB_ID = "__heartbeat__"
 
 
 class BackupScheduler:
@@ -65,23 +60,6 @@ class BackupScheduler:
                     coalesce=True,
                     misfire_grace_time=grace,
                 )
-        # A dead-man's-switch heartbeat, only while notifications are enabled.
-        if self._jobs.notifier.enabled:
-            self._scheduler.add_job(
-                self._heartbeat,
-                IntervalTrigger(seconds=_HEARTBEAT_INTERVAL_SECONDS),
-                id=_HEARTBEAT_JOB_ID,
-                replace_existing=True,
-                coalesce=True,
-            )
-
-    async def _heartbeat(self) -> None:
-        now = datetime.datetime.now(datetime.UTC).isoformat()
-        try:
-            await self._jobs.notifier.heartbeat(now=now)
-        except Exception:  # pragma: no cover - defensive; notifier already guards
-            logger.exception("heartbeat ping failed")
-
     async def _fire(self, cluster_name: str, uuid: str) -> None:
         # Re-resolve from current config; the VM may have moved/changed since scheduling.
         cfg = self._config()
@@ -93,14 +71,19 @@ class BackupScheduler:
             await self._jobs.submit_backup(cluster, vm, None)
         except JobConflict:
             logger.info("scheduled backup for %s skipped: already running", uuid)
-        except Exception:
+        except Exception as exc:
+            # A scheduled run that can't even start (e.g. the VM isn't defined
+            # on any configured hypervisor) must not fail invisibly: record it
+            # as a failed job so it shows in history and triggers the alert.
             logger.exception("scheduled backup for %s failed to start", uuid)
+            try:
+                await self._jobs.record_failed_submission(cluster, vm, exc)
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("could not record failed submission for %s", uuid)
 
     def next_runs(self) -> dict[str, str | None]:
         runs: dict[str, str | None] = {}
         for job in self._scheduler.get_jobs():
-            if job.id == _HEARTBEAT_JOB_ID:
-                continue  # internal; not a VM schedule
             nr = getattr(job, "next_run_time", None)  # absent while pending (pre-start)
             runs[job.id] = nr.isoformat() if isinstance(nr, datetime.datetime) else None
         return runs

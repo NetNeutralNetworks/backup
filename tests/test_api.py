@@ -3,23 +3,28 @@ import time
 
 from fastapi.testclient import TestClient
 
-from nc_backup.api import create_app
-from nc_backup.config import AppConfig, load_config
+from nc_backup.api import create_api_app
+from nc_backup.config import AppConfig, load_service_config
+
+
+def load_config(path):
+    """The backup API now persists into the `backup_server` section of the
+    unified file; load that subtree for assertions."""
+    return load_service_config(path).backup_server
 
 
 def test_health():
-    client = TestClient(create_app())
+    client = TestClient(create_api_app())
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
 
 def test_status_defaults():
-    client = TestClient(create_app())
+    client = TestClient(create_api_app())
     data = client.get("/api/v1/status").json()
     assert data["service"] == "nc-backup"
     assert "version" in data
-    assert data["config_loaded"] is False
     assert data["backup_dir"] is None
     assert data["scheduler"] == {"enabled": True, "running": False, "next_runs": {}}
     # Single transport: HTTPS with mandatory mTLS.
@@ -39,26 +44,26 @@ def test_status_shows_scheduler_running(tmp_path):
             }
         ],
     )
-    with TestClient(create_app(config=cfg, config_path=tmp_path / "config.yaml")) as c:
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
         s = c.get("/api/v1/status").json()["scheduler"]
         assert s["enabled"] is True and s["running"] is True
         assert "u-1" in s["next_runs"]
 
 
 def test_status_reports_config():
-    app = create_app(
+    app = create_api_app(
         config=AppConfig(backup={"dir": "/mnt/backup"}),
         config_path=pathlib.Path("/etc/ncubed/backup/config.yaml"),
-        config_loaded=True,
     )
     data = TestClient(app).get("/api/v1/status").json()
-    assert data["config_loaded"] is True
     assert data["backup_dir"] == "/mnt/backup"  # flat status summary key
     assert data["config_file"] == "/etc/ncubed/backup/config.yaml"
 
 
 def test_get_config_redacts_secrets():
-    app = create_app(
+    app = create_api_app(
         config=AppConfig(
             backup={"dir": "/b"},
             notifications={
@@ -77,7 +82,7 @@ def test_get_config_redacts_secrets():
 
 def test_put_config_persists_and_reloads(tmp_path):
     cfg_path = tmp_path / "config.yaml"
-    app = create_app(config=AppConfig(), config_path=cfg_path)
+    app = create_api_app(config=AppConfig(), config_path=cfg_path)
     client = TestClient(app)
 
     new = {
@@ -105,32 +110,32 @@ def test_put_config_persists_and_reloads(tmp_path):
 
 
 def test_put_config_rejects_invalid(tmp_path):
-    app = create_app(config=AppConfig(), config_path=tmp_path / "config.yaml")
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "config.yaml")
     resp = TestClient(app).put("/api/v1/config", json={"unknown_field": 1})
     assert resp.status_code == 422
 
 
 def test_put_config_without_path_is_400():
-    app = create_app(config=AppConfig(), config_path=None)
+    app = create_api_app(config=AppConfig(), config_path=None)
     resp = TestClient(app).put("/api/v1/config", json={"backup": {"dir": "/x"}})
     assert resp.status_code == 400
 
 
 def test_get_config_section():
-    app = create_app(config=AppConfig(backup={"dir": "/b"}))
+    app = create_api_app(config=AppConfig(backup={"dir": "/b"}))
     resp = TestClient(app).get("/api/v1/config/backup")
     assert resp.status_code == 200
     assert resp.json()["dir"] == "/b"
 
 
 def test_get_config_section_unknown_is_404():
-    resp = TestClient(create_app()).get("/api/v1/config/bogus")
+    resp = TestClient(create_api_app()).get("/api/v1/config/bogus")
     assert resp.status_code == 404
 
 
 def test_put_config_section_full_write_preserves_others(tmp_path):
     cfg_path = tmp_path / "config.yaml"
-    app = create_app(
+    app = create_api_app(
         config=AppConfig(
             notifications={
                 "enabled": True,
@@ -157,7 +162,7 @@ def test_put_config_section_full_write_preserves_others(tmp_path):
 
 
 def test_put_config_section_clusters_list(tmp_path):
-    app = create_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
     resp = TestClient(app).put(
         "/api/v1/config/clusters",
         json=[{"name": "c1", "vms": [{"uuid": "u-1"}]}],
@@ -167,7 +172,7 @@ def test_put_config_section_clusters_list(tmp_path):
 
 
 def test_put_config_section_notifications_redacts(tmp_path):
-    app = create_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
     resp = TestClient(app).put(
         "/api/v1/config/notifications",
         json={
@@ -180,13 +185,13 @@ def test_put_config_section_notifications_redacts(tmp_path):
 
 
 def test_put_config_section_invalid_is_422(tmp_path):
-    app = create_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
     resp = TestClient(app).put("/api/v1/config/backup", json={"unknown": 1})
     assert resp.status_code == 422
 
 
 def test_put_config_section_unknown_is_404(tmp_path):
-    app = create_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
     resp = TestClient(app).put("/api/v1/config/bogus", json={})
     assert resp.status_code == 404
 
@@ -196,7 +201,7 @@ def test_put_config_section_unknown_is_404(tmp_path):
 
 def _crud_client(tmp_path):
     cfg = tmp_path / "config.yaml"
-    return TestClient(create_app(config=AppConfig(), config_path=cfg)), cfg
+    return TestClient(create_api_app(config=AppConfig(), config_path=cfg)), cfg
 
 
 def test_cluster_crud_and_persistence(tmp_path):
@@ -276,6 +281,72 @@ def test_vm_update_and_delete(tmp_path):
     assert client.delete("/api/v1/clusters/c1/vms/u-1").status_code == 204
 
 
+def test_bulk_vm_add_all_or_nothing(tmp_path):
+    client, _ = _crud_client(tmp_path)
+    client.post("/api/v1/clusters", json={"name": "c1"})
+    client.post("/api/v1/clusters/c1/vms", json={"uuid": "u-1"})
+
+    # batch containing an existing uuid → 409, nothing added
+    resp = client.post(
+        "/api/v1/clusters/c1/vms", json=[{"uuid": "u-1"}, {"uuid": "u-2"}]
+    )
+    assert resp.status_code == 409 and "u-1" in resp.json()["detail"]
+    assert [v["uuid"] for v in client.get("/api/v1/clusters/c1/vms").json()] == ["u-1"]
+
+    # batch repeating a uuid within itself → 409
+    resp = client.post(
+        "/api/v1/clusters/c1/vms", json=[{"uuid": "u-3"}, {"uuid": "u-3"}]
+    )
+    assert resp.status_code == 409
+
+    # clean batch → 201, all added, shared properties applied
+    resp = client.post(
+        "/api/v1/clusters/c1/vms",
+        json=[
+            {"uuid": "u-2", "name": "a", "schedule": "0 2 * * *"},
+            {"uuid": "u-3", "name": "b", "schedule": "0 2 * * *"},
+        ],
+    )
+    assert resp.status_code == 201
+    assert [v["uuid"] for v in resp.json()] == ["u-2", "u-3"]
+    vms = client.get("/api/v1/clusters/c1/vms").json()
+    assert [v["uuid"] for v in vms] == ["u-1", "u-2", "u-3"]
+    assert all(v["schedule"] == "0 2 * * *" for v in vms[1:])
+
+
+def test_cluster_domains_discovery(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+
+    client, _ = _crud_client(tmp_path)
+    client.post(
+        "/api/v1/clusters",
+        json={"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "x"}]},
+    )
+    client.post("/api/v1/clusters/c1/vms", json={"uuid": "u-1"})
+
+    def fake_list_domains(hypervisors, virsh_command="virsh", **_):
+        assert [h.name for h in hypervisors] == ["hv1"]
+        return (
+            [
+                discovery.DomainInfo(
+                    hypervisor="hv1", uuid="u-1", name="vm1", state="running"
+                ),
+                discovery.DomainInfo(
+                    hypervisor="hv1", uuid="u-2", name="vm2", state="shut off"
+                ),
+            ],
+            ["hv2: unreachable"],
+        )
+
+    monkeypatch.setattr(discovery, "list_domains", fake_list_domains)
+    data = client.get("/api/v1/clusters/c1/domains").json()
+    assert data["errors"] == ["hv2: unreachable"]
+    by_uuid = {d["uuid"]: d for d in data["domains"]}
+    assert by_uuid["u-1"]["configured"] is True  # already a configured VM
+    assert by_uuid["u-2"]["configured"] is False  # available to add
+    assert client.get("/api/v1/clusters/nope/domains").status_code == 404
+
+
 # ---- backups & jobs (step 4) ----------------------------------------------
 
 
@@ -308,7 +379,7 @@ def _backup_client(tmp_path, command: str, monkeypatch) -> TestClient:
             }
         ],
     )
-    return TestClient(create_app(config=cfg, config_path=tmp_path / "config.yaml"))
+    return TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
 
 
 def _wait(client, job_id, tries=100) -> str:
@@ -353,7 +424,7 @@ def test_backup_requires_backup_dir(tmp_path, monkeypatch):
             }
         ]
     )
-    with TestClient(create_app(config=cfg, config_path=tmp_path / "c.yaml")) as c:
+    with TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml")) as c:
         assert c.post("/api/v1/vms/u-1/backup").status_code == 400
 
 
@@ -411,7 +482,9 @@ def test_job_history_persists_across_restart(tmp_path, monkeypatch):
             }
         ],
     )
-    with TestClient(create_app(config=cfg, config_path=tmp_path / "config.yaml")) as c2:
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c2:
         jobs = c2.get("/api/v1/jobs").json()
         assert any(j["id"] == job_id and j["status"] == "succeeded" for j in jobs)
         vm_jobs = c2.get("/api/v1/vms/u-1/jobs").json()
@@ -451,7 +524,7 @@ def _catalog_app(tmp_path, restore_cmd="true"):
             }
         ],
     )
-    return create_app(config=cfg, config_path=tmp_path / "config.yaml")
+    return create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
 
 
 def test_backups_list_and_detail(tmp_path):
@@ -501,7 +574,9 @@ def test_restore_runs(tmp_path):
         ],
     )
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
-    with TestClient(create_app(config=cfg, config_path=tmp_path / "config.yaml")) as c:
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
         resp = c.post(
             "/api/v1/vms/u-1/restore",
             json={
@@ -517,11 +592,239 @@ def test_restore_runs(tmp_path):
 
 def test_restore_unknown_vm_and_missing_output(tmp_path):
     c = TestClient(_catalog_app(tmp_path))
+    # not in config AND nothing on disk → still 404
     assert (
         c.post("/api/v1/vms/nope/restore", json={"output_path": "/x"}).status_code
         == 404
     )
     assert c.post("/api/v1/vms/u-1/restore", json={}).status_code == 422
+
+
+# ---- retention cleanup ------------------------------------------------------
+
+
+def test_cleanup_dry_run_then_delete(tmp_path):
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        clusters=[
+            {
+                "name": "c1",
+                "vms": [
+                    {"uuid": "u-1", "retention": {"count": 1, "unit": "rotations"}}
+                ],
+            }
+        ],
+    )
+    _seed_chain(tmp_path / "b", "u-1", "r1", "20240101_000000")
+    _seed_chain(tmp_path / "b", "u-1", "r2", "20240201_000000")
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        dry = c.post("/api/v1/cleanup").json()  # dry run by default
+        assert dry["deleted"] is False
+        assert dry["vms"][0]["chains"][0]["chain"] == "20240101_000000"
+        assert dry["vms"][0]["policy"] == {"count": 1, "unit": "rotations"}
+        assert (tmp_path / "b" / "u-1" / "r1").exists()  # nothing deleted yet
+
+        real = c.post("/api/v1/cleanup?delete=true").json()
+        assert real["deleted"] is True
+        assert not (tmp_path / "b" / "u-1" / "r1").exists()
+        assert (tmp_path / "b" / "u-1" / "r2" / "20240201_000000").exists()
+
+
+def test_cleanup_keep_forever_and_busy_skip(tmp_path, monkeypatch):
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b"), "retention": None},  # keep forever
+        clusters=[
+            {
+                "name": "c1",
+                "vms": [
+                    {"uuid": "u-1"},  # inherits keep-forever
+                    {"uuid": "u-2", "retention": {"count": 1, "unit": "rotations"}},
+                ],
+            }
+        ],
+    )
+    for uuid in ("u-1", "u-2"):
+        _seed_chain(tmp_path / "b", uuid, "r1", "20240101_000000")
+        _seed_chain(tmp_path / "b", uuid, "r2", "20240201_000000")
+    app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    with TestClient(app) as c:
+        monkeypatch.setattr(app.state.jobs, "is_active", lambda u: u == "u-2")
+        result = c.post("/api/v1/cleanup?delete=true").json()
+        assert result["vms"] == []  # u-1 keeps forever, u-2 skipped
+        assert result["skipped_busy"] == ["u-2"]
+        assert (tmp_path / "b" / "u-1" / "r1").exists()
+        assert (tmp_path / "b" / "u-2" / "r1").exists()
+
+
+def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    # stub virtnbdbackup that writes a real data file → the new chain is functional
+    stub = _stub(
+        tmp_path,
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
+    )
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"backup_command": stub},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [
+                    {
+                        "uuid": "u-1",
+                        "type": "copy",
+                        "retention": {"count": 1, "unit": "rotations"},
+                    }
+                ],
+            }
+        ],
+    )
+    old = _seed_chain(tmp_path / "b", "u-1", "20200101_000000", "20200101_000000")
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        job_id = c.post("/api/v1/vms/u-1/backup").json()["id"]
+        assert _wait(c, job_id) == "succeeded"
+        chains = c.get("/api/v1/vms/u-1/backups").json()
+        # retention (keep 1 rotation) removed the old chain automatically
+        assert len(chains) == 1 and chains[0]["rotation"] != "20200101_000000"
+        assert not old.exists()
+
+
+# ---- orphaned VMs (deleted from config, backups kept on disk) ---------------
+
+
+def test_delete_vm_trims_to_newest_chain_and_writes_meta(tmp_path):
+    app = _catalog_app(tmp_path)
+    _seed_chain(tmp_path / "b", "u-1", "20240601_000000", "20240601_000000")
+    _seed_chain(tmp_path / "b", "u-1", "20240701_000000", "20240701_000000")
+    c = TestClient(app)
+
+    assert c.delete("/api/v1/clusters/c1/vms/u-1").status_code == 204
+    chains = c.get("/api/v1/vms/u-1/backups").json()
+    assert [ch["rotation"] for ch in chains] == ["20240701_000000"]  # trimmed
+    (orphan,) = c.get("/api/v1/orphans").json()
+    assert orphan["uuid"] == "u-1" and orphan["cluster"] == "c1"
+    assert orphan["chains"] == 1 and orphan["deleted_at"]
+
+
+def test_delete_vm_409_while_job_active(tmp_path, monkeypatch):
+    app = _catalog_app(tmp_path)
+    c = TestClient(app)
+    monkeypatch.setattr(app.state.jobs, "is_active", lambda u: True)
+    assert c.delete("/api/v1/clusters/c1/vms/u-1").status_code == 409
+
+
+def test_delete_vm_without_backups_creates_no_orphan(tmp_path):
+    c = TestClient(_catalog_app(tmp_path))
+    assert c.delete("/api/v1/clusters/c1/vms/u-1").status_code == 204
+    assert c.get("/api/v1/orphans").json() == []
+
+
+def test_delete_cluster_orphans_all_vms(tmp_path):
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "name": "one"}, {"uuid": "u-2", "name": "two"}],
+            }
+        ],
+    )
+    _seed_chain(tmp_path / "b", "u-1", "r1", "chain1")
+    _seed_chain(tmp_path / "b", "u-1", "r2", "chain2")
+    _seed_chain(tmp_path / "b", "u-2", "r", "c")
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        assert c.delete("/api/v1/clusters/c1").status_code == 204
+        orphans = {o["uuid"]: o for o in c.get("/api/v1/orphans").json()}
+        assert set(orphans) == {"u-1", "u-2"}
+        assert orphans["u-1"]["chains"] == 1  # trimmed from 2
+        assert orphans["u-1"]["name"] == "one" and orphans["u-1"]["cluster"] == "c1"
+
+
+def test_delete_cluster_409_when_vm_busy(tmp_path, monkeypatch):
+    app = _catalog_app(tmp_path)
+    c = TestClient(app)
+    monkeypatch.setattr(app.state.jobs, "is_active", lambda u: u == "u-1")
+    resp = c.delete("/api/v1/clusters/c1")
+    assert resp.status_code == 409 and "u-1" in resp.json()["detail"]
+    assert c.get("/api/v1/clusters/c1").status_code == 200  # nothing deleted
+
+
+def test_orphans_requires_backup_dir():
+    c = TestClient(create_api_app(config=AppConfig()))
+    assert c.get("/api/v1/orphans").status_code == 400
+
+
+def test_prune_orphan(tmp_path, monkeypatch):
+    app = _catalog_app(tmp_path)
+    _seed_chain(tmp_path / "b", "u-9", "r", "c")  # on disk, not in config
+    c = TestClient(app)
+
+    assert c.delete("/api/v1/vms/u-9/backups").status_code == 409  # no force
+    # configured VMs are refused — remove the VM first
+    assert c.delete("/api/v1/vms/u-1/backups?force=true").status_code == 409
+    monkeypatch.setattr(app.state.jobs, "is_active", lambda u: True)
+    assert c.delete("/api/v1/vms/u-9/backups?force=true").status_code == 409  # busy
+    monkeypatch.setattr(app.state.jobs, "is_active", lambda u: False)
+    assert c.delete("/api/v1/vms/u-9/backups?force=true").status_code == 204
+    assert not (tmp_path / "b" / "u-9").exists()
+    assert c.delete("/api/v1/vms/u-9/backups?force=true").status_code == 404
+
+
+def test_orphan_restore(tmp_path):
+    from nc_backup import catalog
+
+    stub = _stub(tmp_path, "echo restoring\nexit 0\n")
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"restore_command": stub},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [
+                    {"name": "hv1", "fqdn": "h"},
+                    {"name": "dup", "fqdn": "d1"},
+                ],
+            },
+            {"name": "c2", "hypervisors": [{"name": "dup", "fqdn": "d2"}]},
+        ],
+    )
+    _seed_chain(tmp_path / "b", "orph-1", "r", "c")
+    catalog.write_meta(
+        tmp_path / "b", "orph-1", name="oldie", cluster="gone", raw=False
+    )
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        body = {"output_path": str(tmp_path / "out")}
+        # orphan restore requires an explicit target hypervisor
+        resp = c.post("/api/v1/vms/orph-1/restore", json=body)
+        assert resp.status_code == 400 and "target_hypervisor" in resp.json()["detail"]
+        # unknown hypervisor → 400; name in several clusters → 409
+        resp = c.post(
+            "/api/v1/vms/orph-1/restore", json={**body, "target_hypervisor": "nope"}
+        )
+        assert resp.status_code == 400
+        resp = c.post(
+            "/api/v1/vms/orph-1/restore", json={**body, "target_hypervisor": "dup"}
+        )
+        assert resp.status_code == 409 and "multiple clusters" in resp.json()["detail"]
+        # explicit valid target → runs to completion
+        resp = c.post(
+            "/api/v1/vms/orph-1/restore", json={**body, "target_hypervisor": "hv1"}
+        )
+        assert resp.status_code == 202
+        assert _wait(c, resp.json()["id"]) == "succeeded"
 
 
 # ---- executed-command visibility ------------------------------------------
@@ -554,7 +857,9 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
             }
         ],
     )
-    with TestClient(create_app(config=cfg, config_path=tmp_path / "config.yaml")) as c:
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
         job_id = c.post("/api/v1/vms/u-1/backup").json()["id"]
         assert _wait(c, job_id) == "succeeded"
         assert "commands" not in c.get(f"/api/v1/jobs/{job_id}").json()

@@ -104,6 +104,59 @@ def locate(
     return matches[0]
 
 
+@dataclass
+class DomainInfo:
+    hypervisor: str  # hypervisor name it was found on
+    uuid: str
+    name: str
+    state: str  # e.g. "running", "shut off"
+
+
+def list_domains(
+    hypervisors: Sequence[Hypervisor],
+    virsh_command: str = "virsh",
+    *,
+    runner: Runner = _default_runner,
+    record: Recorder | None = None,
+) -> tuple[list[DomainInfo], list[str]]:
+    """All domains defined across the given hypervisors (config-time discovery).
+
+    Returns `(domains, errors)` — an unreachable hypervisor contributes an
+    error string instead of failing the whole listing. A domain defined on
+    several hypervisors is reported once (first hypervisor wins).
+    """
+    seen: dict[str, DomainInfo] = {}
+    errors: list[str] = []
+    for hv in hypervisors:
+        uri = resolve_uri(hv)
+        argv = shlex.split(virsh_command) + ["-c", uri, "list", "--all", "--uuid"]
+        if record is not None:
+            record(argv)
+        try:
+            result = runner(argv)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("discovery: virsh list on '%s' (%s) failed: %s", hv.name, uri, exc)
+            errors.append(f"{hv.name}: {exc}")
+            continue
+        if result.returncode != 0:
+            reason = result.stderr.strip() or f"virsh exited {result.returncode}"
+            logger.warning("discovery: virsh list on '%s' failed: %s", hv.name, reason)
+            errors.append(f"{hv.name}: {reason}")
+            continue
+        for uuid in result.stdout.split():
+            if uuid in seen:
+                continue
+            name = _virsh(virsh_command, uri, "domname", uuid, runner, record)
+            state = _virsh(virsh_command, uri, "domstate", uuid, runner, record)
+            seen[uuid] = DomainInfo(
+                hypervisor=hv.name,
+                uuid=uuid,
+                name=name.stdout.strip() if name.returncode == 0 else "unknown",
+                state=state.stdout.strip() if state.returncode == 0 else "unknown",
+            )
+    return list(seen.values()), errors
+
+
 def list_disks(
     hv: Hypervisor,
     uuid: str,

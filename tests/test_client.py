@@ -142,6 +142,24 @@ def test_parser_wires_backup_locate_jobs():
     loc = parser.parse_args(["locate", "u-1"])
     assert loc.func is client._cmd_locate and loc.uuid == "u-1"
 
+
+def test_parser_wires_cleanup():
+    parser = client.build_parser()
+    a = parser.parse_args(["cleanup"])
+    assert a.func is client._cmd_cleanup and a.delete is False
+    assert parser.parse_args(["cleanup", "--delete"]).delete is True
+
+
+def test_parser_wires_orphans():
+    parser = client.build_parser()
+
+    a = parser.parse_args(["orphans", "list"])
+    assert a.func is client._cmd_orphans_list
+
+    a = parser.parse_args(["orphans", "prune", "u-1", "--force"])
+    assert a.func is client._cmd_orphans_prune
+    assert a.uuid == "u-1" and a.force is True
+
     assert parser.parse_args(["jobs", "list"]).func is client._cmd_jobs_list
     g = parser.parse_args(["jobs", "get", "j1"])
     assert g.func is client._cmd_jobs_get and g.id == "j1"
@@ -192,3 +210,52 @@ def test_crud_path_templating_and_method(monkeypatch):
     assert captured["method"] == "POST"
     assert captured["path"] == "/api/v1/clusters/c1/vms"
     assert captured["kwargs"]["json"] == {"uuid": "u-2"}
+
+
+# ---- config-based server/cert resolution ------------------------------------
+
+
+def _write_service(tmp_path, servers, default_idx=None):
+    import yaml
+    srvs = []
+    for i, (sid, url) in enumerate(servers):
+        srvs.append({"id": sid, "label": sid, "url": url,
+                     "cert": f"/certs/{sid}.crt", "key": f"/certs/{sid}.key",
+                     "cacert": "/certs/ca.crt", "default": (i == default_idx)})
+    data = {"management": {"enabled": True, "servers": srvs}}
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump(data))
+    return p
+
+
+def test_server_default_resolution(tmp_path):
+    p = _write_service(tmp_path, [("a", "https://a:8443"), ("b", "https://b:8443")], default_idx=1)
+    args = _args(config=str(p), server=None)
+    assert client._base_url(args) == "https://b:8443"       # marked default
+    assert client._client_identity(args) == ("/certs/b.crt", "/certs/b.key")
+
+
+def test_server_explicit_and_first_fallback(tmp_path):
+    p = _write_service(tmp_path, [("a", "https://a:8443"), ("b", "https://b:8443")])
+    assert client._base_url(_args(config=str(p), server="a")) == "https://a:8443"
+    # no default marked → first
+    assert client._base_url(_args(config=str(p), server=None)) == "https://a:8443"
+
+
+def test_explicit_flags_override_config(tmp_path):
+    p = _write_service(tmp_path, [("a", "https://a:8443")])
+    args = _args(config=str(p), server=None, url="https://override:9", cert="/x.crt", key="/x.key")
+    assert client._base_url(args) == "https://override:9"
+    assert client._client_identity(args) == ("/x.crt", "/x.key")
+
+
+def test_unknown_server_errors(tmp_path):
+    p = _write_service(tmp_path, [("a", "https://a:8443")])
+    import pytest
+    with pytest.raises(SystemExit):
+        client._base_url(_args(config=str(p), server="nope"))
+
+
+def test_no_config_falls_back(tmp_path):
+    args = _args(config=str(tmp_path / "absent.yaml"), server=None)
+    assert client._base_url(args) == client.DEFAULT_URL

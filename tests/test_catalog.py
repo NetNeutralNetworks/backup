@@ -1,6 +1,10 @@
+import datetime
+import os
 import subprocess
 
 from nc_backup import catalog
+
+UTC = datetime.UTC
 
 
 def _seed(tmp_path, uuid, rotation, chain, files=("vda.full.data", "vmconfig.full.xml")):
@@ -56,3 +60,149 @@ def test_count_chains(tmp_path):
     _seed(tmp_path, "u1", "r", "c1")
     _seed(tmp_path, "u1", "r", "c2")
     assert catalog.count_chains(tmp_path, "u1") == 2
+
+
+# ---- retention --------------------------------------------------------------
+
+
+def test_apply_retention_rotations_keeps_newest_n(tmp_path):
+    for name in ("20240101_000000", "20240201_000000", "20240301_000000"):
+        _seed(tmp_path, "u1", "r", name)
+    victims = catalog.apply_retention(tmp_path, "u1", 2, "rotations")
+    assert [v["chain"] for v in victims] == ["20240101_000000"]
+    assert [c["chain"] for c in catalog.list_chains(tmp_path, "u1")] == [
+        "20240301_000000",
+        "20240201_000000",
+    ]
+
+
+def test_apply_retention_age_units_and_dry_run(tmp_path):
+    now = datetime.datetime(2024, 7, 15, tzinfo=UTC)
+    _seed(tmp_path, "u1", "r", "20240101_000000")  # ~6.5 months old
+    _seed(tmp_path, "u1", "r", "20240710_000000")  # 5 days old
+
+    # dry run: reports the victim, deletes nothing
+    victims = catalog.apply_retention(tmp_path, "u1", 2, "months", now=now, delete=False)
+    assert [v["chain"] for v in victims] == ["20240101_000000"]
+    assert len(catalog.list_chains(tmp_path, "u1")) == 2
+
+    # days unit: both chains are older than 3 days, but the newest functional
+    # chain always survives
+    victims = catalog.apply_retention(tmp_path, "u1", 3, "days", now=now)
+    assert [v["chain"] for v in victims] == ["20240101_000000"]
+    assert [c["chain"] for c in catalog.list_chains(tmp_path, "u1")] == [
+        "20240710_000000"
+    ]
+
+
+def test_apply_retention_never_deletes_newest_functional(tmp_path):
+    # ancient but functional chain; newer chain that never completed a backup
+    _seed(tmp_path, "u1", "r", "20200101_000000")
+    _seed(tmp_path, "u1", "r", "20240701_000000", files=("backup.full.log",))
+    now = datetime.datetime(2024, 7, 15, tzinfo=UTC)
+    victims = catalog.apply_retention(tmp_path, "u1", 1, "days", now=now)
+    # the broken newer chain goes; the only restorable backup stays, however old
+    assert [v["chain"] for v in victims] == ["20240701_000000"]
+    assert [c["chain"] for c in catalog.list_chains(tmp_path, "u1")] == [
+        "20200101_000000"
+    ]
+
+
+def test_apply_retention_mtime_fallback_for_odd_chain_names(tmp_path):
+    odd = _seed(tmp_path, "u1", "r", "not-a-timestamp", files=("backup.full.log",))
+    _seed(tmp_path, "u1", "r", "20240714_000000")
+    ancient = datetime.datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+    os.utime(odd, (ancient, ancient))
+    now = datetime.datetime(2024, 7, 15, tzinfo=UTC)
+    victims = catalog.apply_retention(tmp_path, "u1", 6, "months", now=now)
+    assert [v["chain"] for v in victims] == ["not-a-timestamp"]
+
+
+# ---- orphans ----------------------------------------------------------------
+
+
+def test_vm_dirs_skips_state_and_files(tmp_path):
+    _seed(tmp_path, "u1", "r", "c")
+    (tmp_path / "state").mkdir()  # job DB dir — reserved
+    (tmp_path / "stray.txt").write_text("x")
+    assert catalog.vm_dirs(tmp_path) == ["u1"]
+    assert catalog.vm_dirs(tmp_path / "missing") == []
+
+
+def test_trim_to_newest_chain(tmp_path):
+    _seed(tmp_path, "u1", "20240601_000000", "20240601_000000")
+    _seed(tmp_path, "u1", "20240701_000000", "20240701_000000")
+    _seed(tmp_path, "u1", "20240701_000000", "20240715_120000")
+    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 2
+    chains = catalog.list_chains(tmp_path, "u1")
+    assert [(c["rotation"], c["chain"]) for c in chains] == [
+        ("20240701_000000", "20240715_120000")
+    ]
+    # no-op when nothing (or only one chain) is left
+    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 0
+    assert catalog.trim_to_newest_chain(tmp_path, "absent") == 0
+
+
+def test_trim_keeps_newest_functional_chain_not_a_broken_newer_one(tmp_path):
+    # older, good chain (has a completed .data file)
+    _seed(tmp_path, "u1", "20240601_000000", "20240601_000000")
+    # newer chain dir from a run that never completed a backup — no .data
+    _seed(tmp_path, "u1", "20240701_000000", "20240701_000000",
+          files=("backup.full.log",))
+    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 1
+    chains = catalog.list_chains(tmp_path, "u1")
+    assert [(c["rotation"], c["chain"]) for c in chains] == [
+        ("20240601_000000", "20240601_000000")  # the functional one survived
+    ]
+    assert chains[0]["points"] > 0
+
+
+def test_trim_deletes_everything_when_no_chain_is_functional(tmp_path):
+    _seed(tmp_path, "u1", "r1", "c1", files=("backup.full.log",))
+    _seed(tmp_path, "u1", "r2", "c2", files=("junk.tmp",))
+    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 2
+    assert catalog.list_chains(tmp_path, "u1") == []
+
+
+def test_meta_roundtrip_and_corrupt(tmp_path):
+    assert catalog.read_meta(tmp_path, "u1") is None  # nothing on disk
+    catalog.write_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=True)
+    assert catalog.read_meta(tmp_path, "u1") is None  # no dir → no meta written
+
+    _seed(tmp_path, "u1", "r", "c")
+    catalog.write_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=True)
+    meta = catalog.read_meta(tmp_path, "u1")
+    assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is True
+    assert meta["deleted_at"]
+
+    (tmp_path / "u1" / "meta.json").write_text("{not json")
+    assert catalog.read_meta(tmp_path, "u1") is None  # corrupt → None
+
+    # meta.json (a file) must not confuse the chain listing
+    assert len(catalog.list_chains(tmp_path, "u1")) == 1
+
+
+def test_delete_vm_dir(tmp_path):
+    _seed(tmp_path, "u1", "r", "c")
+    (tmp_path / "state").mkdir()
+    assert catalog.delete_vm_dir(tmp_path, "state") is False  # reserved
+    assert catalog.delete_vm_dir(tmp_path, "u1") is True
+    assert not (tmp_path / "u1").exists()
+    assert catalog.delete_vm_dir(tmp_path, "u1") is False  # already gone
+
+
+def test_list_orphans_excludes_configured_and_uses_meta(tmp_path):
+    _seed(tmp_path, "configured", "r", "c")
+    _seed(tmp_path, "orphan-1", "r", "c1")
+    _seed(tmp_path, "orphan-1", "r", "c2")
+    catalog.write_meta(tmp_path, "orphan-1", name="oldvm", cluster="c1", raw=False)
+    _seed(tmp_path, "orphan-2", "r", "c")  # no meta — bare uuid
+    (tmp_path / "state").mkdir()
+
+    orphans = catalog.list_orphans(tmp_path, {"configured"})
+    assert {o["uuid"] for o in orphans} == {"orphan-1", "orphan-2"}
+    one = next(o for o in orphans if o["uuid"] == "orphan-1")
+    assert one["name"] == "oldvm" and one["cluster"] == "c1"
+    assert one["chains"] == 2 and one["size_bytes"] > 0 and one["newest"]
+    two = next(o for o in orphans if o["uuid"] == "orphan-2")
+    assert two["name"] is None and two["deleted_at"] is None

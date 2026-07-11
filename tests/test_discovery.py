@@ -89,3 +89,48 @@ def test_virsh_command_prefix_is_used():
         locate(_hvs(), "u-1", virsh_command="sudo virsh", runner=run)
     assert seen[0][:2] == ["sudo", "virsh"]
     assert seen[0][2:4] == ["-c", "qemu+ssh://root@a.example.com/system"]
+
+
+def test_list_domains_across_hypervisors_dedupes():
+    hvs = _hvs()
+    uri_a, uri_b = resolve_uri(hvs[0]), resolve_uri(hvs[1])
+    domains_by_uri = {uri_a: {"u-1": "vm1"}, uri_b: {"u-1": "vm1", "u-2": "vm2"}}
+
+    def run(argv):
+        uri = argv[argv.index("-c") + 1]
+        sub = argv[argv.index("-c") + 2]
+        doms = domains_by_uri[uri]
+        if sub == "list":
+            return _cp(0, "\n".join(doms) + "\n")
+        if sub == "domname":
+            return _cp(0, doms[argv[-1]] + "\n")
+        if sub == "domstate":
+            return _cp(0, "shut off\n")
+        return _cp(1)
+
+    domains, errors = discovery.list_domains(hvs, runner=run)
+    assert errors == []
+    assert {(d.uuid, d.name, d.hypervisor) for d in domains} == {
+        ("u-1", "vm1", "a"),  # seen on both; first hypervisor wins
+        ("u-2", "vm2", "b"),
+    }
+
+
+def test_list_domains_unreachable_hypervisor_reports_error():
+    hvs = _hvs()
+    reachable = resolve_uri(hvs[1])
+
+    def run(argv):
+        uri = argv[argv.index("-c") + 1]
+        sub = argv[argv.index("-c") + 2]
+        if uri != reachable:
+            return _cp(1)
+        if sub == "list":
+            return _cp(0, "u-9\n")
+        if sub == "domname":
+            return _cp(0, "vm9\n")
+        return _cp(0, "running\n")
+
+    domains, errors = discovery.list_domains(hvs, runner=run)
+    assert [(d.uuid, d.state) for d in domains] == [("u-9", "running")]
+    assert len(errors) == 1 and errors[0].startswith("a:")

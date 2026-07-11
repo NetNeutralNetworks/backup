@@ -19,7 +19,7 @@ import httpx2 as httpx
 import pytest
 import uvicorn
 
-from nc_backup.api import create_app
+from nc_backup.api import create_api_app
 from nc_backup.config import ApiConfig, AppConfig, SchedulerConfig, TlsConfig
 from nc_backup.serve import https_config
 
@@ -162,10 +162,10 @@ def _app(allowed=None, *, issuing_certs=None):
             ca_key=issuing_certs["ca.key"],
         )
     cfg = AppConfig(
-        api=ApiConfig(allowed_clients=allowed or [], tls=tls),
+        api=ApiConfig(allowed_clients=allowed or []),
         scheduler=SchedulerConfig(enabled=False),
     )
-    return create_app(config=cfg)
+    return create_api_app(config=cfg, tls=tls)
 
 
 def _tcp_socket() -> tuple[socket.socket, int]:

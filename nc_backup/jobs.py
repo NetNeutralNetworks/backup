@@ -110,8 +110,8 @@ class JobManager:
         self._active: dict[str, str] = {}  # uuid -> job_id
         self._used_ports: set[int] = set()
         self._events: set[asyncio.Queue[dict[str, Any]]] = set()  # global lifecycle stream
-        # Failure alerts + heartbeat, and conservative hypervisor cleanup. Both
-        # are injectable so tests can substitute mocks.
+        # Failure alerts and conservative hypervisor cleanup. Both are
+        # injectable so tests can substitute mocks.
         self.notifier = notifier if notifier is not None else Notifier(config_getter)
         self._recover = recover if recover is not None else recovery.recover
         workers = config_getter().system.max_workers or (os.cpu_count() or 4)
@@ -248,6 +248,37 @@ class JobManager:
                 recover_preflight=preflight,
             )
         )
+        return job
+
+    async def record_failed_submission(
+        self, cluster: Cluster, vm: Vm, error: Exception
+    ) -> Job:
+        """Record a backup that could not even start as a `failed` job.
+
+        Used for *scheduled* runs whose submission fails (e.g. the VM isn't
+        defined on any configured hypervisor): without a job record the
+        failure would be invisible outside the service log — no history entry
+        and no failure alert. Manual API submissions surface the same error as
+        an HTTP response instead and don't go through here.
+        """
+        job = Job(
+            id=uuidlib.uuid4().hex[:12],
+            uuid=vm.uuid,
+            cluster=cluster.name,
+            kind="backup",
+            level=str(vm.type),
+            status="failed",
+            ended_at=_now(),  # never started; created_at/ended_at bound it
+            error=f"failed to start: {error}",
+        )
+        self._jobs[job.id] = job
+        try:
+            self._record(job)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("job %s: could not persist failed submission", job.id)
+        self._emit_event("job.finished", job)
+        await self._notify_failure(job)
+        job.done.set()
         return job
 
     def is_active(self, uuid: str) -> bool:
@@ -496,6 +527,34 @@ class JobManager:
             except OSError:
                 logger.warning("job %s: could not remove %s", job.id, target)
 
+    def _apply_retention(self, job: Job) -> None:
+        """Apply the VM's effective retention after a successful backup.
+
+        No-op when retention resolves to None (keep forever) or the VM/backup
+        dir is gone from config. `catalog.apply_retention` never deletes the
+        newest functional chain, so the backup that just succeeded is safe.
+        """
+        cfg = self._config()
+        backup_dir = cfg.backup.dir
+        if backup_dir is None:
+            return
+        vm = next(
+            (v for c in cfg.clusters for v in c.vms if v.uuid == job.uuid), None
+        )
+        if vm is None:
+            return
+        policy = cfg.retention_for(vm)
+        if policy is None:
+            return
+        removed = catalog.apply_retention(
+            backup_dir, job.uuid, policy.count, str(policy.unit)
+        )
+        for chain in removed:
+            logger.info(
+                "job %s: retention (%s %s) removed chain %s/%s",
+                job.id, policy.count, policy.unit, chain["rotation"], chain["chain"],
+            )
+
     # ---- execution ---------------------------------------------------------
 
     async def _run(
@@ -605,6 +664,10 @@ class JobManager:
                     await self._notify_failure(job)
                 elif job.status == "failed":
                     self._remove_partial(job)
+                elif job.status == "succeeded" and job.kind == "backup":
+                    # Retention runs while the per-VM lock is still held, so
+                    # it can never race another job for this VM.
+                    await asyncio.to_thread(self._apply_retention, job)
             except Exception:  # pragma: no cover - defensive
                 logger.exception("job %s: post-run cleanup failed", job.id)
             finally:

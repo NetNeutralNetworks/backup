@@ -25,9 +25,6 @@ from . import ca
 
 logger = logging.getLogger(__name__)
 
-# Mirrors DEFAULT_CONFIG_PATH.parent / "tls".
-DEFAULT_TLS_DIR = pathlib.Path("/etc/ncubed/backup/tls")
-
 
 @dataclasses.dataclass(frozen=True)
 class ResolvedTls:

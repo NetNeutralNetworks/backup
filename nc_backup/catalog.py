@@ -4,15 +4,24 @@ Filesystem-derived (never the SQLite history), so it works even if `jobs.db` is
 gone. Layout under a VM: `{backup_dir}/{uuid}/{rotation}/{chain}/` plus reserved
 `checkpoints/` and `logs/` dirs (skipped). Each chain (a full + its increments)
 is a self-contained, independently deletable unit.
+
+A `{uuid}/` dir whose uuid is in no cluster is an **orphan** (its VM was
+deleted from config): still browsable, restorable and prunable. Deleting a VM
+writes `{uuid}/meta.json` (last-known name/cluster, `raw`, `deleted_at`) so
+orphans keep a display name; `{backup_dir}/state/` (the job DB) is reserved.
 """
 
 from __future__ import annotations
 
+import calendar
 import datetime
+import json
+import os
 import pathlib
 import shlex
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from typing import Any
 
@@ -20,6 +29,10 @@ Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
 # Non-backup dirs living alongside rotation periods under {uuid}/.
 _RESERVED = {"checkpoints", "logs"}
+# Non-VM dirs living alongside the per-uuid dirs under {backup_dir}/.
+_TOP_RESERVED = {"state"}
+# Last-known VM metadata, written when the VM is deleted from config.
+_META = "meta.json"
 
 
 def _default_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -108,3 +121,177 @@ def delete_chain(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str)
 
 def count_chains(backup_dir: pathlib.Path, uuid: str) -> int:
     return len(list_chains(backup_dir, uuid))
+
+
+# ---- retention --------------------------------------------------------------
+
+
+def _chain_start(chain: dict[str, Any]) -> datetime.datetime:
+    """When a chain began: parsed from its timestamp folder name, else mtime."""
+    try:
+        return datetime.datetime.strptime(chain["chain"], "%Y%m%d_%H%M%S").replace(
+            tzinfo=datetime.UTC
+        )
+    except ValueError:
+        return datetime.datetime.fromisoformat(chain["modified"])
+
+
+def _age_cutoff(now: datetime.datetime, count: int, unit: str) -> datetime.datetime:
+    if unit == "days":
+        return now - datetime.timedelta(days=count)
+    if unit == "weeks":
+        return now - datetime.timedelta(weeks=count)
+    if unit == "months":  # calendar months, day clamped (e.g. Mar 31 → Feb 28)
+        total = now.year * 12 + (now.month - 1) - count
+        year, month0 = divmod(total, 12)
+        month = month0 + 1
+        day = min(now.day, calendar.monthrange(year, month)[1])
+        return now.replace(year=year, month=month, day=day)
+    raise ValueError(f"unknown retention unit '{unit}'")
+
+
+def apply_retention(
+    backup_dir: pathlib.Path,
+    uuid: str,
+    count: int,
+    unit: str,
+    *,
+    now: datetime.datetime | None = None,
+    delete: bool = True,
+) -> list[dict[str, Any]]:
+    """Apply a retention policy to one VM's chains; returns what was deleted.
+
+    Whole chains only (each is self-contained, so nothing is orphaned):
+    - `unit=rotations` — keep the newest `count` chains, delete older ones.
+    - `unit=days|weeks|months` — delete chains that started before
+      `now − count·unit` (months are calendar months).
+
+    Safety invariant: the newest *functional* chain (at least one completed
+    `.data` file — see `trim_to_newest_chain`) is never deleted, however old,
+    so a VM always keeps one restorable backup. With `delete=False` nothing is
+    removed — the would-be victims are returned (dry run).
+    """
+    chains = list_chains(backup_dir, uuid)  # newest first
+    if unit == "rotations":
+        victims = chains[count:]
+    else:
+        cutoff = _age_cutoff(
+            now if now is not None else datetime.datetime.now(datetime.UTC),
+            count,
+            unit,
+        )
+        victims = [c for c in chains if _chain_start(c) < cutoff]
+    newest_functional = next((c for c in chains if c["points"] > 0), None)
+    victims = [c for c in victims if c is not newest_functional]
+    if delete:
+        for chain in victims:
+            delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
+    return victims
+
+
+# ---- orphaned VMs (on disk but not in config) -------------------------------
+
+
+def vm_dirs(backup_dir: pathlib.Path) -> list[str]:
+    """Names of the per-uuid dirs under `backup_dir` (reserved dirs excluded)."""
+    root = pathlib.Path(backup_dir)
+    if not root.is_dir():
+        return []
+    return sorted(
+        d.name for d in root.iterdir() if d.is_dir() and d.name not in _TOP_RESERVED
+    )
+
+
+def write_meta(
+    backup_dir: pathlib.Path, uuid: str, *, name: str | None, cluster: str, raw: bool
+) -> None:
+    """Record a deleted VM's last-known identity in `{uuid}/meta.json`.
+
+    No-op when the VM has no backup dir (nothing on disk → no orphan). Written
+    atomically (tmp + rename) so a crash can't leave a half-written file.
+    """
+    root = pathlib.Path(backup_dir) / uuid
+    if not root.is_dir():
+        return
+    payload = {
+        "name": name,
+        "cluster": cluster,
+        "raw": raw,
+        "deleted_at": datetime.datetime.now(datetime.UTC).isoformat(),
+    }
+    fd, tmp = tempfile.mkstemp(dir=root, prefix=".meta-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp, root / _META)
+    except BaseException:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def read_meta(backup_dir: pathlib.Path, uuid: str) -> dict[str, Any] | None:
+    """Last-known metadata for a uuid, or None if absent/corrupt."""
+    path = pathlib.Path(backup_dir) / uuid / _META
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def trim_to_newest_chain(backup_dir: pathlib.Path, uuid: str) -> int:
+    """Delete all of a VM's chains except the newest *functional* one.
+
+    Functional = holds at least one completed `.data` file, i.e. at least one
+    backup of the chain succeeded. A newer chain dir without any (left by a
+    crashed/interrupted run that never completed) is worthless for restore and
+    must not shadow the older good chain — it is deleted instead of kept. If
+    no chain is functional, all are deleted. Returns how many were deleted.
+    """
+    chains = list_chains(backup_dir, uuid)  # newest first
+    keep = next((c for c in chains if c["points"] > 0), None)
+    deleted = 0
+    for chain in chains:
+        if chain is keep:
+            continue
+        delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
+        deleted += 1
+    return deleted
+
+
+def delete_vm_dir(backup_dir: pathlib.Path, uuid: str) -> bool:
+    """Prune a VM entirely: remove `{backup_dir}/{uuid}` and everything in it."""
+    if uuid in _TOP_RESERVED:  # never let a crafted "uuid" nuke the job DB
+        return False
+    root = pathlib.Path(backup_dir) / uuid
+    if not root.is_dir():
+        return False
+    shutil.rmtree(root)
+    return True
+
+
+def list_orphans(
+    backup_dir: pathlib.Path, configured_uuids: set[str]
+) -> list[dict[str, Any]]:
+    """On-disk VM dirs whose uuid is in no cluster, enriched from meta.json."""
+    orphans: list[dict[str, Any]] = []
+    for uuid in vm_dirs(backup_dir):
+        if uuid in configured_uuids:
+            continue
+        chains = list_chains(backup_dir, uuid)
+        meta = read_meta(backup_dir, uuid) or {}
+        orphans.append(
+            {
+                "uuid": uuid,
+                "name": meta.get("name"),
+                "cluster": meta.get("cluster"),
+                "deleted_at": meta.get("deleted_at"),
+                "raw": bool(meta.get("raw", False)),
+                "chains": len(chains),
+                "points": sum(c["points"] for c in chains),
+                "size_bytes": sum(c["size_bytes"] for c in chains),
+                "newest": chains[0]["modified"] if chains else None,
+            }
+        )
+    orphans.sort(key=lambda o: o["newest"] or "", reverse=True)
+    return orphans

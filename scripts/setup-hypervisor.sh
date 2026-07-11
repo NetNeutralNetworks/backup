@@ -377,36 +377,66 @@ else
   log "Writing example nc-backup config to ${CONFIG_OUT}"
   cat >"$CONFIG_OUT" <<YAML
 # nc-backup config for the hypervisor set up by setup-hypervisor.sh.
-backup:
-  dir: /var/lib/nc-backup            # adjust to your backup volume
-runner:
-  backup_command: "sudo virtnbdbackup"
-  restore_command: "sudo virtnbdrestore"
-  virsh_command: "sudo virsh"
-clusters:
-  - name: lab
-    hypervisors:
-      # If nc-backup runs on THIS host, use the local socket:
-      - name: $(hostname -s)
-        fqdn: ${HOST_IP}
-        uri: "qemu:///system"
-        # If nc-backup runs on a SEPARATE host, use qemu+ssh instead
-        # (authorize its key via --key / --key-file) and set:
-        # uri: "qemu+ssh://root@{fqdn}/system"
-    vms:
-      - uuid: ${OFF_UUID}            # shut off -> offline copy
-        name: ${OFF_NAME}
-        type: copy
-      - uuid: ${TWO_UUID}            # running, two disks -> full/incremental
-        name: ${TWO_NAME}
-        type: auto
-        schedule: "*/15 * * * *"
-        # disks: [vda]               # uncomment to back up only vda
-      - uuid: ${RAW_UUID}            # running, has a raw disk
-        name: ${RAW_NAME}
-        type: auto
-        raw: true                    # include the raw disk (always full-copied)
-        schedule: "*/15 * * * *"
+# Unified schema: shared tls + backup_server + management.
+
+tls:
+  dir:                               # bootstrapped under /etc/ncubed/backup/tls on first 'serve-api'
+
+backup_server:
+  enabled: true
+  backup:
+    dir: /var/lib/nc-backup          # adjust to your backup volume
+    retention: { count: 2, unit: months }   # the default; null = keep forever
+  runner:
+    backup_command: "sudo virtnbdbackup"
+    restore_command: "sudo virtnbdrestore"
+    virsh_command: "sudo virsh"
+  api:
+    host: localhost                  # loopback only; set "::" to expose to the network
+    port: 8443
+  clusters:
+    - name: lab
+      hypervisors:
+        # If nc-backup runs on THIS host, use the local socket:
+        - name: $(hostname -s)
+          fqdn: ${HOST_IP}
+          uri: "qemu:///system"
+          # If nc-backup runs on a SEPARATE host, use qemu+ssh instead
+          # (authorize its key via --key / --key-file) and set:
+          # uri: "qemu+ssh://root@{fqdn}/system"
+      vms:
+        - uuid: ${OFF_UUID}          # shut off -> offline copy
+          name: ${OFF_NAME}
+          type: copy
+        - uuid: ${TWO_UUID}          # running, two disks -> full/incremental
+          name: ${TWO_NAME}
+          type: auto
+          schedule: "*/15 * * * *"
+          # disks: [vda]             # uncomment to back up only vda
+        - uuid: ${RAW_UUID}          # running, has a raw disk
+          name: ${RAW_NAME}
+          type: auto
+          raw: true                  # include the raw disk (always full-copied)
+          schedule: "*/15 * * * *"
+
+# Web UI (optional). Enable it and run 'nc-backup serve-ui'.
+management:
+  enabled: false
+  host: localhost                    # web UI on https://localhost:9443
+  port: 9443
+  https: true                        # serves over the shared tls cert
+  session_secret:                    # generated + written back on first 'serve-ui'
+  auth:
+    mode: local
+    local: { username: admin, password: "changeme" }   # hashed on first 'serve-ui'
+  servers:
+    - id: local
+      label: "$(hostname -s)"
+      url: "https://localhost:8443"
+      cert: /etc/ncubed/backup/tls/admin.crt
+      key: /etc/ncubed/backup/tls/admin.key
+      cacert: /etc/ncubed/backup/tls/ca.crt
+      default: true                  # the CLI's default target
 YAML
 fi
 
@@ -423,7 +453,9 @@ cat <<EOF
 
 Back them up with nc-backup (from wherever nc-backup runs):
 
-  python -m nc_backup serve --config-file ${CONFIG_OUT} --port 8080 &
+  python -m nc_backup serve-api --config-file ${CONFIG_OUT} &        # API on https://localhost:8443
+  # Optional web UI (set management.enabled: true first): https://localhost:9443
+  # python -m nc_backup serve-ui --config-file ${CONFIG_OUT} &
   python -m nc_backup client backup ${OFF_UUID} --level copy    # offline copy
   python -m nc_backup client backup ${TWO_UUID} --level full    # then --level inc
   python -m nc_backup client backup ${RAW_UUID} --level full    # raw disk full-copied

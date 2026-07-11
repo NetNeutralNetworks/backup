@@ -1,0 +1,2000 @@
+/* nc-backup web UI prototype — vanilla JS SPA, hash-routed.
+ * Talks to the backup API through the local proxy (server.py), which holds
+ * the mTLS client certificates and the auth session. The proxy fronts several
+ * backup servers; the SPA carries the selected server id and routes every
+ * data call through `/s/{server}/...`. */
+
+"use strict";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const main = $("#main");
+
+/* The backend the UI is currently pointed at, and the servers available to the
+ * signed-in user. `currentServer` is threaded into every data-plane URL. */
+let currentServer = localStorage.getItem("nc-server") || null;
+let availableServers = [];
+let authMode = "none";
+
+/* Data-plane origin for the selected server (api() paths are relative to this). */
+function serverBase() {
+  return `/s/${encodeURIComponent(currentServer)}`;
+}
+
+/* The {id, label, url} of the currently selected backup server. */
+function currentServerInfo() {
+  return availableServers.find((s) => s.id === currentServer) || null;
+}
+
+/* Substitute {fqdn} in a hypervisor URI — the actual connection string the
+ * backup server uses to reach that host. */
+function resolveUri(hv) {
+  return (hv.uri || "").replace("{fqdn}", hv.fqdn || "");
+}
+
+/* ---------------- helpers ---------------- */
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function fmtBytes(n) {
+  if (n == null) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  let v = Number(n);
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return esc(iso);
+  return d.toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+}
+
+function fmtDuration(startIso, endIso) {
+  if (!startIso) return "—";
+  const start = new Date(startIso).getTime();
+  const end = endIso ? new Date(endIso).getTime() : Date.now();
+  const s = Math.max(0, Math.round((end - start) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+function pill(status) {
+  const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted"];
+  const cls = known.includes(status) ? `pill-${status}` : "pill-neutral";
+  return `<span class="pill ${cls}">${esc(status)}</span>`;
+}
+
+function toast(message, kind = "info") {
+  const node = document.createElement("div");
+  node.className = `toast ${kind}`;
+  node.textContent = message;
+  $("#toasts").appendChild(node);
+  setTimeout(() => node.remove(), 5000);
+}
+
+async function api(path, options = {}) {
+  const opts = { ...options };
+  if (opts.body !== undefined && typeof opts.body !== "string") {
+    opts.body = JSON.stringify(opts.body);
+    opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  }
+  const response = await fetch(`${serverBase()}/api/v1${path}`, opts);
+  if (response.status === 401) {
+    // Session expired / not logged in — drop to the login screen.
+    renderLogin();
+    throw new Error("authentication required");
+  }
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      const data = await response.json();
+      const d = data.detail ?? data;
+      if (typeof d === "string") detail = d;
+      else if (Array.isArray(d)) {
+        // pydantic 422: [{loc, msg, ...}, ...] → one line per error
+        detail = d.map((e) => `${(e.loc || []).join(".")}: ${e.msg || JSON.stringify(e)}`).join("\n");
+      } else detail = d.message || JSON.stringify(d);
+    } catch { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  if (response.status === 204) return null;
+  const type = response.headers.get("content-type") || "";
+  return type.includes("json") ? response.json() : response.text();
+}
+
+/* ---------------- cron editor ----------------
+ * Client-side interpreter for the 5-field cron strings the service uses
+ * (schedule = when backups run, rotation = when a new period/chain starts).
+ * Classic cron day-of-week numbering (0/7 = Sunday); numeric weekdays get a
+ * warning because APScheduler counts 0 = Monday — names are unambiguous. */
+
+const CRON_MONTHS = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const CRON_DOWS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const CRON_MONTH_NAMES = Object.fromEntries(CRON_MONTHS.map((n, i) => [n.toLowerCase(), i]).slice(1));
+const CRON_DOW_NAMES = Object.fromEntries(CRON_DOWS.map((n, i) => [n.toLowerCase(), i]));
+
+function parseCron(expr) {
+  const fields = expr.trim().split(/\s+/);
+  if (fields.length !== 5) {
+    throw new Error("needs 5 fields: minute hour day-of-month month day-of-week");
+  }
+  const parseField = (field, min, max, names, label) => {
+    const out = new Set();
+    for (const part of field.split(",")) {
+      const [rangePart, stepPart, junk] = part.split("/");
+      if (junk !== undefined || part === "") throw new Error(`${label}: bad item '${part}'`);
+      const step = stepPart === undefined ? 1 : Number(stepPart);
+      if (!Number.isInteger(step) || step < 1) throw new Error(`${label}: bad step '${part}'`);
+      let lo = min, hi = max;
+      if (rangePart !== "*") {
+        const [a, b, extra] = rangePart.split("-");
+        if (extra !== undefined) throw new Error(`${label}: bad range '${rangePart}'`);
+        const norm = (s) => {
+          const named = names?.[String(s).toLowerCase()];
+          const v = named !== undefined ? named : Number(s);
+          if (s === "" || s === undefined || !Number.isInteger(v)) throw new Error(`${label}: bad value '${s}'`);
+          return v;
+        };
+        lo = norm(a);
+        hi = b === undefined ? lo : norm(b);
+      }
+      if (lo < min || hi > max || lo > hi) throw new Error(`${label}: '${part}' out of range ${min}-${max}`);
+      for (let v = lo; v <= hi; v += step) out.add(v);
+    }
+    return out;
+  };
+  const dow = parseField(fields[4], 0, 7, CRON_DOW_NAMES, "day-of-week");
+  if (dow.delete(7)) dow.add(0); // 7 = Sunday, as in classic cron
+  return {
+    minute: parseField(fields[0], 0, 59, null, "minute"),
+    hour: parseField(fields[1], 0, 23, null, "hour"),
+    dom: parseField(fields[2], 1, 31, null, "day-of-month"),
+    month: parseField(fields[3], 1, 12, CRON_MONTH_NAMES, "month"),
+    dow,
+    minuteStar: fields[0] === "*",
+    hourStar: fields[1] === "*",
+    domStar: fields[2] === "*",
+    monthStar: fields[3] === "*",
+    dowStar: fields[4] === "*",
+    dowNumeric: fields[4] !== "*" && /\d/.test(fields[4]),
+  };
+}
+
+function cronDayMatches(c, day) {
+  if (!c.month.has(day.getUTCMonth() + 1)) return false;
+  const domOk = c.dom.has(day.getUTCDate());
+  const dowOk = c.dow.has(day.getUTCDay());
+  // classic cron: both dom and dow restricted → OR (the validator rejects
+  // that case anyway); otherwise a * field is a wildcard → AND
+  return !c.domStar && !c.dowStar ? domOk || dowOk : domOk && dowOk;
+}
+
+/* Next `count` fire times strictly after `from` (scans up to two years). */
+function cronNextFires(c, count = 3, from = new Date()) {
+  const fires = [];
+  const hours = [...c.hour].sort((a, b) => a - b);
+  const minutes = [...c.minute].sort((a, b) => a - b);
+  const day0 = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate());
+  for (let d = 0; d <= 731 && fires.length < count; d++) {
+    const day = new Date(day0 + d * 86400000);
+    if (!cronDayMatches(c, day)) continue;
+    for (const h of hours) {
+      for (const m of minutes) {
+        const t = new Date(day.getTime() + (h * 60 + m) * 60000);
+        if (t > from) {
+          fires.push(t);
+          if (fires.length >= count) return fires;
+        }
+      }
+    }
+  }
+  return fires;
+}
+
+/* Most recent fire time at or before `from` (for "current period since …"). */
+function cronPrevFire(c, from = new Date()) {
+  const hours = [...c.hour].sort((a, b) => b - a);
+  const minutes = [...c.minute].sort((a, b) => b - a);
+  const day0 = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate());
+  for (let d = 0; d <= 731; d++) {
+    const day = new Date(day0 - d * 86400000);
+    if (!cronDayMatches(c, day)) continue;
+    for (const h of hours) {
+      for (const m of minutes) {
+        const t = new Date(day.getTime() + (h * 60 + m) * 60000);
+        if (t <= from) return t;
+      }
+    }
+  }
+  return null;
+}
+
+function describeCron(c) {
+  const sorted = (set) => [...set].sort((a, b) => a - b);
+  const pad = (n) => String(n).padStart(2, "0");
+  const hours = sorted(c.hour);
+  const minutes = sorted(c.minute);
+  let time;
+  if (c.minuteStar && c.hourStar) time = "every minute";
+  else if (c.minuteStar) time = `every minute during ${hours.map((h) => `${pad(h)}:xx`).join(", ")} UTC`;
+  else if (c.hourStar) time = `at minute ${minutes.join(", ")} of every hour`;
+  else if (hours.length * minutes.length <= 4) {
+    time = `at ${hours.flatMap((h) => minutes.map((m) => `${pad(h)}:${pad(m)}`)).join(", ")} UTC`;
+  } else time = `at minutes ${minutes.join(",")} past hours ${hours.join(",")} UTC`;
+  const days = [];
+  if (!c.domStar) days.push(`on day ${sorted(c.dom).join(", ")} of the month`);
+  if (!c.dowStar) days.push(`on ${sorted(c.dow).map((d) => CRON_DOWS[d]).join(", ")}`);
+  if (!c.monthStar) days.push(`in ${sorted(c.month).map((m) => CRON_MONTHS[m]).join(", ")}`);
+  return `${time}, ${days.length ? days.join(", ") : "every day"}`;
+}
+
+function fmtFire(t) {
+  const opts = { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
+  const utc = t.toLocaleString(undefined, { ...opts, timeZone: "UTC" });
+  const local = t.toLocaleString(undefined, opts);
+  return `${utc} UTC (${local} local)`;
+}
+
+function cronPreviewHtml(expr, mode) {
+  if (!expr) {
+    return mode === "rotation"
+      ? `<span class="cp-err">rotation is required</span>`
+      : `<span class="cp-desc">no schedule — manual backups only</span>`;
+  }
+  let c;
+  try { c = parseCron(expr); }
+  catch (err) { return `<span class="cp-err">${esc(err.message)}</span>`; }
+  const warnings = [];
+  if (!c.domStar && !c.dowStar) {
+    warnings.push("restricts both day-of-month and day-of-week — the server rejects this; restrict only one");
+  }
+  if (c.dowNumeric) {
+    warnings.push("numeric weekdays are ambiguous (cron: 0=Sun, APScheduler: 0=Mon) — use names sun…sat");
+  }
+  const lines = [];
+  if (mode === "rotation") {
+    lines.push(`<span class="cp-desc">New rotation period (fresh chain folder) starts ${esc(describeCron(c))}.</span>`);
+    const prev = cronPrevFire(c);
+    if (prev) lines.push(`Current period since ${esc(fmtFire(prev))}.`);
+    const next = cronNextFires(c, 2);
+    if (next.length) lines.push(`Next period${next.length > 1 ? "s" : ""}: ${next.map((t) => esc(fmtFire(t))).join(" · ")}`);
+  } else {
+    lines.push(`<span class="cp-desc">Backup runs ${esc(describeCron(c))}.</span>`);
+    const next = cronNextFires(c, 3);
+    if (next.length) lines.push(`Next: ${next.map((t) => esc(fmtFire(t))).join(" · ")}`);
+    else lines.push(`<span class="cp-warn">never fires in the next two years</span>`);
+  }
+  for (const w of warnings) lines.push(`<span class="cp-warn">⚠ ${esc(w)}</span>`);
+  return lines.join("<br>");
+}
+
+function cronFieldHtml(id, label, value, placeholder, helpHtml) {
+  return `
+    <label class="field"><span>${esc(label)}
+      <button type="button" class="help" data-help="${esc(id)}" aria-expanded="false" title="field help">?</button></span>
+      <input type="text" id="${esc(id)}" class="mono" value="${esc(value)}" placeholder="${esc(placeholder)}"
+             autocomplete="off" spellcheck="false"></label>
+    <div class="help-pop" id="${esc(id)}-help" hidden>${helpHtml}</div>
+    <div class="cron-preview" id="${esc(id)}-preview"></div>`;
+}
+
+function wireCronField(backdrop, id, mode) {
+  const input = $(`#${id}`, backdrop);
+  const preview = $(`#${id}-preview`, backdrop);
+  const update = () => { preview.innerHTML = cronPreviewHtml(input.value.trim(), mode); };
+  input.addEventListener("input", update);
+  update();
+  const toggle = $(`[data-help="${id}"]`, backdrop);
+  const pop = $(`#${id}-help`, backdrop);
+  toggle.addEventListener("click", () => {
+    pop.hidden = !pop.hidden;
+    toggle.setAttribute("aria-expanded", String(!pop.hidden));
+  });
+}
+
+const CRON_FIELDS_HELP = `
+  <code>minute hour day-of-month month day-of-week</code> — five cron fields, evaluated in <b>UTC</b>.<br>
+  <code>*</code> any · <code>a-b</code> range · <code>a,b</code> list · <code>*/n</code> every n ·
+  names ok for month (<code>jan</code>…) and weekday (<code>sun</code>…).`;
+
+const SCHEDULE_HELP = `${CRON_FIELDS_HELP}<br><br>
+  When the automatic backup fires. All fields must match (AND). Examples:
+  <code>0 2 * * *</code> daily 02:00 · <code>30 1 * * sun</code> Sundays 01:30 ·
+  <code>0 */6 * * *</code> every 6 h.<br><br>
+  Restrict day-of-month <i>or</i> day-of-week, never both (server rejects it). Prefer weekday
+  <i>names</i>: numeric weekdays mean different days in cron (0=Sun) and APScheduler (0=Mon).
+  Empty = manual backups only.`;
+
+const ROTATION_HELP = `${CRON_FIELDS_HELP}<br><br>
+  Not a job trigger: it defines <b>period boundaries</b> for organizing backups. The first backup
+  after a boundary starts a new rotation folder with a fresh full-backup chain; retention with
+  unit <code>rotations</code> keeps the newest N periods. Example: <code>0 0 1 * *</code> =
+  monthly periods.`;
+
+/* Simple modal; returns the backdrop node. `render` fills the .modal div. */
+function openModal(title, bodyHtml) {
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `<div class="modal"><h3>${esc(title)}</h3><div class="modal-body">${bodyHtml}</div></div>`;
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+  $("#modal-root").appendChild(backdrop);
+  return backdrop;
+}
+
+/* ---------------- global live events (SSE) ---------------- */
+
+const liveListeners = new Set(); // callbacks fed every /events message
+let recentEvents = [];           // last 50, for the dashboard feed
+let eventSource = null;          // the current server's global stream
+
+function connectEvents() {
+  disconnectEvents();
+  const source = new EventSource(`${serverBase()}/api/v1/events`);
+  eventSource = source;
+  source.onopen = () => setConn(true);
+  source.onerror = () => setConn(false); // EventSource auto-reconnects
+  source.onmessage = (msg) => {
+    let event;
+    try { event = JSON.parse(msg.data); } catch { return; }
+    recentEvents.unshift({ at: new Date(), ...event });
+    recentEvents.length = Math.min(recentEvents.length, 50);
+    for (const cb of liveListeners) cb(event);
+  };
+}
+
+/* Tear down the current stream + its buffer (on logout / server switch). */
+function disconnectEvents() {
+  if (eventSource) { eventSource.close(); eventSource = null; }
+  recentEvents = [];
+}
+
+function setConn(ok) {
+  $("#conn-dot").className = `dot ${ok ? "dot-ok" : "dot-err"}`;
+  $("#conn-text").textContent = ok ? "connected" : "disconnected";
+}
+
+/* ---------------- routing ---------------- */
+
+let viewCleanups = [];
+function onCleanup(fn) { viewCleanups.push(fn); }
+
+const routes = {
+  dashboard: renderDashboard,
+  servers: renderServers,
+  clusters: renderClusters,
+  vms: renderVms,
+  storage: renderStorage,
+  jobs: renderJobs,
+  config: renderConfig,
+};
+
+/* Fetch from a specific backup server (not necessarily the selected one) —
+ * used by the Servers overview to poll every backend. */
+async function apiServer(serverId, path) {
+  const resp = await fetch(`/s/${encodeURIComponent(serverId)}/api/v1${path}`);
+  if (resp.status === 401) { renderLogin(); throw new Error("authentication required"); }
+  if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
+  return resp.json();
+}
+
+async function route() {
+  for (const fn of viewCleanups.splice(0)) { try { fn(); } catch { /* ignore */ } }
+  const [view = "dashboard", arg] = location.hash.replace(/^#\//, "").split("/");
+  document.querySelectorAll(".nav-item").forEach((n) =>
+    n.classList.toggle("active", n.dataset.view === view));
+  main.innerHTML = `<p class="muted">Loading…</p>`;
+  try {
+    if (view === "vms" && arg) await renderVmDetail(decodeURIComponent(arg));
+    else if (view === "jobs" && arg) await renderJobDetail(decodeURIComponent(arg));
+    else await (routes[view] || renderDashboard)();
+  } catch (err) {
+    main.innerHTML = `<h1>Error</h1><div class="panel">${esc(err.message)}</div>`;
+  }
+}
+
+window.addEventListener("hashchange", route);
+
+/* ---------------- shared data ---------------- */
+
+async function fetchAllVms() {
+  const clusters = await api("/clusters");
+  const vms = [];
+  for (const cluster of clusters) {
+    for (const vm of cluster.vms || []) vms.push({ cluster: cluster.name, ...vm });
+  }
+  return { clusters, vms };
+}
+
+/* ---------------- dashboard ---------------- */
+
+async function renderDashboard() {
+  const [status, storage, jobs] = await Promise.all([
+    api("/status"),
+    api("/storage").catch(() => null),
+    api("/jobs?limit=8").catch(() => []),
+  ]);
+
+  const nextRuns = Object.entries(status.scheduler?.next_runs || {});
+  const usedPct = storage ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : null;
+  const barClass = usedPct > 90 ? "err" : usedPct > 75 ? "warn" : "";
+
+  main.innerHTML = `
+    <h1>Dashboard</h1>
+    <div class="cards">
+      <div class="card">
+        <div class="card-label">Service</div>
+        <div class="card-value">${esc(status.service)} <span class="muted small">v${esc(status.version)}</span></div>
+        <div class="card-sub mono">${esc(status.config_file || "no config file")}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Scheduler</div>
+        <div class="card-value">${status.scheduler?.running ? "running" : status.scheduler?.enabled ? "stopped" : "disabled"}</div>
+        <div class="card-sub">${nextRuns.length} scheduled VM${nextRuns.length === 1 ? "" : "s"}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Storage</div>
+        <div class="card-value">${storage ? `${usedPct}% used` : "—"}</div>
+        ${storage ? `<div class="bar" style="width:180px"><div class="bar-fill ${barClass}" style="width:${usedPct}%"></div></div>
+        <div class="card-sub">${fmtBytes(storage.free_bytes)} free of ${fmtBytes(storage.total_bytes)}</div>` : `<div class="card-sub">backup dir not configured</div>`}
+      </div>
+      <div class="card">
+        <div class="card-label">Notifications</div>
+        <div class="card-value">${status.notifications?.enabled ? "enabled" : "off"}</div>
+        <div class="card-sub">alerts on failed backups</div>
+      </div>
+    </div>
+
+    <h2>Recent jobs</h2>
+    <div class="panel">${jobsTable(jobs)}</div>
+
+    <div style="display:flex; gap:16px; flex-wrap:wrap;">
+      <div class="panel" style="flex:1; min-width:320px;">
+        <h2 style="margin-top:0">Next scheduled runs</h2>
+        ${nextRuns.length ? `<table><thead><tr><th>VM</th><th>Next run</th></tr></thead><tbody>${
+          nextRuns.map(([uuid, at]) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(uuid)}'">
+            <td class="mono">${esc(uuid)}</td><td>${fmtTime(at)}</td></tr>`).join("")
+        }</tbody></table>` : `<div class="empty">no scheduled VMs</div>`}
+      </div>
+      <div class="panel" style="flex:1; min-width:320px;">
+        <h2 style="margin-top:0">Live events</h2>
+        <div class="feed" id="event-feed">${recentEvents.map(feedItem).join("") || `<div class="empty">waiting for events…</div>`}</div>
+      </div>
+    </div>`;
+
+  const listener = () => {
+    const feed = $("#event-feed");
+    if (feed) feed.innerHTML = recentEvents.map(feedItem).join("");
+    refreshRecentJobs();
+  };
+  liveListeners.add(listener);
+  onCleanup(() => liveListeners.delete(listener));
+
+  async function refreshRecentJobs() {
+    const fresh = await api("/jobs?limit=8").catch(() => null);
+    const panel = main.querySelectorAll(".panel")[0];
+    if (fresh && panel) panel.innerHTML = jobsTable(fresh);
+  }
+}
+
+function feedItem(event) {
+  const job = event.job || {};
+  return `<div class="feed-item">
+    <span class="feed-time">${event.at ? event.at.toLocaleTimeString() : ""}</span>
+    <span>${esc(event.type)} — ${esc(job.kind || "")} <a href="#/jobs/${esc(job.id)}" class="mono">${esc((job.id || "").slice(0, 8))}</a>
+    ${pill(job.status || "?")} <span class="muted mono small">${esc(job.uuid || "")}</span></span>
+  </div>`;
+}
+
+/* ---------------- servers ---------------- */
+
+async function renderServers() {
+  main.innerHTML = `<h1>Backup servers</h1>
+    <p class="muted small">The backends this web UI manages (configured on the proxy host).
+    The active one is used across the rest of the UI.</p>
+    <div id="servers-list"><p class="muted">Loading…</p></div>`;
+
+  const statuses = await Promise.all(
+    availableServers.map((s) => apiServer(s.id, "/status").catch((err) => ({ _error: err.message })))
+  );
+
+  $("#servers-list").innerHTML = availableServers.map((s, i) => {
+    const st = statuses[i];
+    const reachable = st && !st._error;
+    const isCurrent = s.id === currentServer;
+    const nextRuns = reachable ? Object.keys(st.scheduler?.next_runs || {}).length : 0;
+    return `<div class="panel">
+      <div class="toolbar" style="margin-bottom:8px">
+        <h2 style="margin:0">${esc(s.label)}
+          ${isCurrent ? `<span class="pill pill-running">active</span>`
+            : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`}
+        </h2>
+        <span class="spacer"></span>
+        ${isCurrent ? "" : `<button class="slim" data-switch="${esc(s.id)}">Switch to this server</button>`}
+      </div>
+      <dl class="kv">
+        <dt>Server id</dt><dd class="mono">${esc(s.id)}</dd>
+        <dt>Connection</dt><dd class="mono">${esc(s.url)}</dd>
+        ${reachable ? `
+        <dt>Service</dt><dd>${esc(st.service)} <span class="muted small">v${esc(st.version)}</span></dd>
+        <dt>Config file</dt><dd class="mono small">${esc(st.config_file || "—")}</dd>
+        <dt>Backup dir</dt><dd class="mono small">${esc(st.backup_dir || "—")}</dd>
+        <dt>Scheduler</dt><dd>${st.scheduler?.running ? "running" : st.scheduler?.enabled ? "stopped" : "disabled"} · ${nextRuns} scheduled VM${nextRuns === 1 ? "" : "s"}</dd>
+        <dt>Notifications</dt><dd>${st.notifications?.enabled ? "enabled" : "off"}</dd>
+        <dt>mTLS listener</dt><dd class="mono small">${esc(st.listeners?.https?.host || "?")}:${esc(st.listeners?.https?.port || "?")}</dd>
+        <dt>Admin CN</dt><dd class="mono small">${esc(st.listeners?.admin_cn || "—")}</dd>
+        <dt>Allowed clients</dt><dd class="small">${(st.listeners?.allowed_clients || []).map(esc).join(", ") || "any CA-signed cert"}</dd>`
+        : `<dt>Status</dt><dd style="color:var(--err)">${esc(st?._error || "unreachable")}</dd>`}
+      </dl>
+    </div>`;
+  }).join("");
+
+  main.querySelectorAll("[data-switch]").forEach((btn) => {
+    btn.addEventListener("click", () => { switchServer(btn.dataset.switch); location.hash = "#/dashboard"; });
+  });
+}
+
+/* ---------------- clusters ---------------- */
+
+/* A one-line "which backend am I looking at" banner for cluster/VM views. */
+function serverContextLine() {
+  const info = currentServerInfo();
+  if (!info) return "";
+  return `<p class="muted small">Backup server: <b>${esc(info.label)}</b>
+    · <span class="mono">${esc(info.url)}</span></p>`;
+}
+
+async function renderClusters() {
+  const clusters = await api("/clusters");
+  main.innerHTML = `
+    <div class="toolbar"><h1 style="margin:0">Clusters</h1><span class="spacer"></span>
+      <button class="primary" id="add-cluster">Add cluster…</button></div>
+    ${serverContextLine()}`
+    + (clusters.length ? clusters.map((cluster) => `
+    <div class="panel">
+      <div class="toolbar" style="margin-bottom:4px">
+        <h2 style="margin:0">⬡ ${esc(cluster.name)}</h2>
+        <span class="spacer"></span>
+        <button class="slim" data-add-hv="${esc(cluster.name)}">Add hypervisor…</button>
+        <button class="slim" data-add-vm="${esc(cluster.name)}">Add VM…</button>
+        <button class="slim danger" data-rm-cluster="${esc(cluster.name)}">Delete cluster…</button>
+      </div>
+      <h2 class="muted small">Hypervisors</h2>
+      ${cluster.hypervisors?.length ? `<table>
+        <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
+        <tbody>${cluster.hypervisors.map((hv) => `<tr>
+          <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn)}</td>
+          <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
+          <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
+          <td class="actions">
+            <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
+            <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
+          </td>
+        </tr>`).join("")}</tbody></table>` : `<div class="empty">no hypervisors</div>`}
+      <h2 class="muted small">VMs</h2>
+      ${vmTable(cluster.vms || [], cluster.name)}
+    </div>`).join("") : `<div class="panel empty">no clusters configured</div>`);
+
+  wireBackupButtons();
+  const allVms = clusters.flatMap((c) => (c.vms || []).map((vm) => ({ cluster: c.name, ...vm })));
+  wireVmEditButtons(allVms);
+  main.querySelectorAll("[data-edit-hv]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [clusterName, hvName] = btn.dataset.editHv.split("|");
+      const cluster = clusters.find((c) => c.name === clusterName);
+      const hv = cluster?.hypervisors.find((h) => h.name === hvName);
+      if (hv) hypervisorEditDialog(clusterName, hv);
+    });
+  });
+  $("#add-cluster").addEventListener("click", clusterAddDialog);
+  main.querySelectorAll("[data-add-hv]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      hypervisorEditDialog(btn.dataset.addHv, { ...NEW_HYPERVISOR }, true));
+  });
+  main.querySelectorAll("[data-add-vm]").forEach((btn) => {
+    btn.addEventListener("click", () => vmAddDialog(btn.dataset.addVm));
+  });
+  main.querySelectorAll("[data-rm-hv]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [clusterName, hvName] = btn.dataset.rmHv.split("|");
+      hypervisorRemoveDialog(clusterName, hvName);
+    });
+  });
+  wireVmRemoveButtons(allVms);
+  main.querySelectorAll("[data-rm-cluster]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cluster = clusters.find((c) => c.name === btn.dataset.rmCluster);
+      if (cluster) clusterRemoveDialog(cluster);
+    });
+  });
+}
+
+/* ---------------- VMs ---------------- */
+
+function vmTable(vms, clusterName) {
+  if (!vms.length) return `<div class="empty">no VMs</div>`;
+  return `<table>
+    <thead><tr><th>Name</th><th>UUID</th><th>Type</th><th>Schedule</th><th>Rotation</th><th></th></tr></thead>
+    <tbody>${vms.map((vm) => `
+      <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
+        <td>${esc(vm.name || "—")}</td>
+        <td class="mono small">${esc(vm.uuid)}</td>
+        <td>${esc(vm.type)}</td>
+        <td class="mono small">${esc(vm.schedule || "manual")}</td>
+        <td class="mono small">${esc(vm.rotation)}</td>
+        <td class="actions" onclick="event.stopPropagation()">
+          <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
+          <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+          <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+        </td>
+      </tr>`).join("")}</tbody></table>`;
+}
+
+function wireBackupButtons(root = main) {
+  root.querySelectorAll("[data-backup]").forEach((btn) => {
+    btn.addEventListener("click", () => backupDialog(btn.dataset.backup));
+  });
+}
+
+function backupDialog(uuid) {
+  const backdrop = openModal("Start backup", `
+    <label class="field"><span>VM</span><span class="mono">${esc(uuid)}</span></label>
+    <label class="field"><span>Level</span>
+      <select id="backup-level">
+        <option value="">VM default</option>
+        <option value="auto">auto</option>
+        <option value="full">full</option>
+        <option value="inc">inc</option>
+        <option value="copy">copy</option>
+      </select>
+    </label>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Start backup</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const level = $("#backup-level", backdrop).value;
+    try {
+      const job = await api(`/vms/${encodeURIComponent(uuid)}/backup`, {
+        method: "POST", body: level ? { level } : {},
+      });
+      backdrop.remove();
+      toast(`backup queued (${job.id.slice(0, 8)})`, "success");
+      location.hash = `#/jobs/${job.id}`;
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+}
+
+/* ---- per-VM retention (override vs fall back to backup.retention) ---- */
+
+function fmtRetention(policy) {
+  return policy ? `keep ${policy.count} ${policy.unit}` : "keep forever";
+}
+
+/* Unit options come from the pydantic RetentionUnit enum via /ui/schema. */
+async function retentionUnits() {
+  try {
+    await configSchema();
+    return schemaDef("RetentionUnit").enum;
+  } catch {
+    return ["rotations", "days", "weeks", "months"];
+  }
+}
+
+function retentionFieldHtml(prefix, current, defaultPolicy, units) {
+  const override = current != null;
+  return `
+    <label class="field"><span>Retention</span>
+      <select id="${prefix}-ret-mode">
+        <option value="default" ${override ? "" : "selected"}>default — ${esc(fmtRetention(defaultPolicy))}</option>
+        <option value="custom" ${override ? "selected" : ""}>custom for this VM</option>
+      </select></label>
+    <div id="${prefix}-ret-fields" style="display:${override ? "flex" : "none"}; gap:10px">
+      <label class="field" style="flex:1"><span>Keep count</span>
+        <input type="number" id="${prefix}-ret-count" min="1" step="1" value="${esc(current?.count ?? 2)}"></label>
+      <label class="field" style="flex:1"><span>Unit</span>
+        <select id="${prefix}-ret-unit">
+          ${units.map((u) => `<option ${u === (current?.unit || "months") ? "selected" : ""}>${esc(u)}</option>`).join("")}
+        </select></label>
+    </div>`;
+}
+
+function wireRetentionField(backdrop, prefix) {
+  const mode = $(`#${prefix}-ret-mode`, backdrop);
+  mode.addEventListener("change", () => {
+    $(`#${prefix}-ret-fields`, backdrop).style.display =
+      mode.value === "custom" ? "flex" : "none";
+  });
+}
+
+/* null = no override → the server falls back to backup.retention. */
+function collectRetention(backdrop, prefix) {
+  if ($(`#${prefix}-ret-mode`, backdrop).value !== "custom") return null;
+  const count = $(`#${prefix}-ret-count`, backdrop).value;
+  return {
+    count: count === "" ? null : Number(count),
+    unit: $(`#${prefix}-ret-unit`, backdrop).value,
+  };
+}
+
+/* Edit a VM's backup settings — PUT /clusters/{cluster}/vms/{uuid} (full
+ * replace; uuid is fixed, the injected `cluster` key is stripped). */
+function wireVmEditButtons(vms, root = main) {
+  root.querySelectorAll("[data-edit-vm]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const vm = vms.find((v) => v.uuid === btn.dataset.editVm);
+      if (vm) vmEditDialog(vm);
+    });
+  });
+}
+
+async function vmEditDialog(vm) {
+  const [backupCfg, units] = await Promise.all([
+    api("/config/backup").catch(() => null),
+    retentionUnits(),
+  ]);
+  const backdrop = openModal(`Edit VM ${vm.name || vm.uuid.slice(0, 8)}`, `
+    <label class="field"><span>UUID (fixed)</span><span class="mono">${esc(vm.uuid)}</span></label>
+    <label class="field"><span>Name</span>
+      <input type="text" id="e-name" value="${esc(vm.name || "")}"></label>
+    <label class="field"><span>Type</span>
+      <select id="e-type">
+        <option value="auto" ${vm.type === "auto" ? "selected" : ""}>auto (full + incremental chain)</option>
+        <option value="copy" ${vm.type === "copy" ? "selected" : ""}>copy (standalone full)</option>
+      </select></label>
+    ${cronFieldHtml("e-schedule", "Schedule (cron, empty = manual only)", vm.schedule || "", "0 2 * * *", SCHEDULE_HELP)}
+    ${cronFieldHtml("e-rotation", "Rotation (cron)", vm.rotation || "", "0 0 1 * *", ROTATION_HELP)}
+    <label class="field"><span>Disks (comma-separated target devs, empty = all)</span>
+      <input type="text" id="e-disks" class="mono" value="${esc((vm.disks || []).join(", "))}"></label>
+    ${retentionFieldHtml("e", vm.retention, backupCfg?.retention, units)}
+    <label class="check"><input type="checkbox" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
+    <label class="check"><input type="checkbox" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
+    <div class="form-error" id="e-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Save</button>
+    </div>`);
+  wireCronField(backdrop, "e-schedule", "schedule");
+  wireCronField(backdrop, "e-rotation", "rotation");
+  wireRetentionField(backdrop, "e");
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const { cluster, ...body } = vm; // model forbids unknown keys
+    body.retention = collectRetention(backdrop, "e");
+    body.name = $("#e-name", backdrop).value.trim() || null;
+    body.type = $("#e-type", backdrop).value;
+    body.schedule = $("#e-schedule", backdrop).value.trim() || null;
+    body.rotation = $("#e-rotation", backdrop).value.trim();
+    body.disks = $("#e-disks", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
+    body.compress = $("#e-compress", backdrop).checked;
+    body.raw = $("#e-raw", backdrop).checked;
+    try {
+      await api(`/clusters/${encodeURIComponent(cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
+      backdrop.remove();
+      toast(`VM ${body.name || vm.uuid.slice(0, 8)} updated`, "success");
+      route();
+    } catch (err) {
+      $("#e-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+/* Add VMs to a cluster: discover the hypervisors' domains, check the ones to
+ * add, give them shared backup properties, POST as one batch. */
+async function vmAddDialog(clusterName) {
+  const backdrop = openModal(`Add VMs to ${clusterName}`, `<p class="muted">discovering domains on the cluster's hypervisors…</p>`);
+  const [backupCfg, units] = await Promise.all([
+    api("/config/backup").catch(() => null),
+    retentionUnits(),
+  ]);
+  let data;
+  try {
+    data = await api(`/clusters/${encodeURIComponent(clusterName)}/domains`);
+  } catch (err) {
+    data = { domains: [], errors: [err.message] };
+  }
+  if (!backdrop.isConnected) return; // dialog closed while discovering
+  const available = (data.domains || []).filter((d) => !d.configured);
+
+  $(".modal-body", backdrop).innerHTML = `
+    ${data.errors?.length ? `<div class="form-error" style="margin:0 0 10px">${data.errors.map((e) => `⚠ ${esc(e)}`).join("<br>")}</div>` : ""}
+    ${available.length ? `
+      <span class="field-label">Domains not yet configured — check to add</span>
+      <div class="domain-list">
+        ${available.map((d, i) => `
+          <label class="check">
+            <input type="checkbox" data-dom="${i}">
+            <b>${esc(d.name)}</b>
+            <span class="pill ${d.state === "running" ? "pill-running" : "pill-neutral"}">${esc(d.state)}</span>
+            <span class="muted small">${esc(d.hypervisor)}</span>
+            <span class="mono small muted">${esc(d.uuid)}</span>
+          </label>`).join("")}
+      </div>`
+      : `<p class="muted small">No unconfigured domains were discovered.</p>`}
+    <label class="field"><span>Manual UUIDs (comma-separated, optional)</span>
+      <input type="text" id="a-uuids" class="mono" autocomplete="off"></label>
+
+    <h2 class="muted small">Shared properties for all added VMs</h2>
+    <label class="field"><span>Type</span>
+      <select id="a-type">
+        <option value="auto">auto (full + incremental chain)</option>
+        <option value="copy">copy (standalone full)</option>
+      </select></label>
+    ${cronFieldHtml("a-schedule", "Schedule (cron, empty = manual only)", "", "0 2 * * *", SCHEDULE_HELP)}
+    ${cronFieldHtml("a-rotation", "Rotation (cron)", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP)}
+    ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
+    <label class="check"><input type="checkbox" id="a-compress"> compress</label>
+    <label class="check"><input type="checkbox" id="a-raw"> include raw (non-qcow2) disks</label>
+    <div class="form-error" id="a-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Add selected</button>
+    </div>`;
+  wireCronField(backdrop, "a-schedule", "schedule");
+  wireCronField(backdrop, "a-rotation", "rotation");
+  wireRetentionField(backdrop, "a");
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const shared = {
+      type: $("#a-type", backdrop).value,
+      schedule: $("#a-schedule", backdrop).value.trim() || null,
+      rotation: $("#a-rotation", backdrop).value.trim(),
+      compress: $("#a-compress", backdrop).checked,
+      raw: $("#a-raw", backdrop).checked,
+      disks: [],
+      retention: collectRetention(backdrop, "a"),
+    };
+    const checked = available.filter((_, i) => $(`[data-dom="${i}"]`, backdrop)?.checked);
+    const manual = $("#a-uuids", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
+    const batch = [
+      ...checked.map((d) => ({ uuid: d.uuid, name: d.name, ...shared })),
+      ...manual.map((uuid) => ({ uuid, name: null, ...shared })),
+    ];
+    if (!batch.length) {
+      $("#a-error", backdrop).textContent = "check at least one domain or enter a UUID";
+      return;
+    }
+    try {
+      await api(`/clusters/${encodeURIComponent(clusterName)}/vms`, { method: "POST", body: batch });
+      backdrop.remove();
+      toast(`${batch.length} VM${batch.length === 1 ? "" : "s"} added to ${clusterName}`, "success");
+      route();
+    } catch (err) {
+      $("#a-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+function clusterAddDialog() {
+  const backdrop = openModal("Add cluster", `
+    <label class="field"><span>Name</span>
+      <input type="text" id="c-name" placeholder="cluster-a" autocomplete="off"></label>
+    <div class="form-error" id="c-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Add cluster</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const name = $("#c-name", backdrop).value.trim();
+    if (!name) { $("#c-error", backdrop).textContent = "name is required"; return; }
+    try {
+      await api("/clusters", { method: "POST", body: { name, hypervisors: [], vms: [] } });
+      backdrop.remove();
+      toast(`cluster ${name} added`, "success");
+      route();
+    } catch (err) {
+      $("#c-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+/* Edit (PUT) or add (POST) a hypervisor in a cluster. */
+function hypervisorEditDialog(clusterName, hv, isNew = false) {
+  const backdrop = openModal(
+    isNew ? `Add hypervisor to ${clusterName}` : `Edit hypervisor ${hv.name}`, `
+    ${isNew
+      ? `<label class="field"><span>Name</span>
+          <input type="text" id="h-name" class="mono" placeholder="hv101" autocomplete="off"></label>`
+      : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(hv.name)}</span></label>`}
+    <label class="field"><span>FQDN</span>
+      <input type="text" id="h-fqdn" class="mono" value="${esc(hv.fqdn)}"></label>
+    <label class="field"><span>Libvirt URI ({fqdn} substituted)</span>
+      <input type="text" id="h-uri" class="mono" value="${esc(hv.uri)}"></label>
+    <label class="field"><span>NBD IP (empty = use fqdn)</span>
+      <input type="text" id="h-nbd-ip" class="mono" value="${esc(hv.nbd_ip || "")}"></label>
+    <label class="check"><input type="checkbox" id="h-nbd-tls" ${hv.nbd_tls ? "checked" : ""}> NBD over TLS</label>
+    <div class="form-error" id="h-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Save</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const name = isNew ? $("#h-name", backdrop).value.trim() : hv.name;
+    if (!name) { $("#h-error", backdrop).textContent = "name is required"; return; }
+    const body = {
+      name,
+      fqdn: $("#h-fqdn", backdrop).value.trim(),
+      uri: $("#h-uri", backdrop).value.trim(),
+      nbd_ip: $("#h-nbd-ip", backdrop).value.trim() || null,
+      nbd_tls: $("#h-nbd-tls", backdrop).checked,
+    };
+    try {
+      if (isNew) {
+        await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors`, { method: "POST", body });
+      } else {
+        await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hv.name)}`, { method: "PUT", body });
+      }
+      backdrop.remove();
+      toast(`hypervisor ${name} ${isNew ? "added" : "updated"}`, "success");
+      route();
+    } catch (err) {
+      $("#h-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+const NEW_HYPERVISOR = {
+  name: "", fqdn: "", uri: "qemu+ssh://root@{fqdn}/system", nbd_ip: null, nbd_tls: false,
+};
+
+function hypervisorRemoveDialog(clusterName, hvName) {
+  const backdrop = openModal(`Remove hypervisor ${hvName}`, `
+    <p>Remove <b class="mono">${esc(hvName)}</b> from cluster <b>${esc(clusterName)}</b>?</p>
+    <p class="muted small">Only the config entry is removed — nothing on the host is touched.
+    VMs of this cluster stay configured; they just can no longer be discovered or backed up
+    via this hypervisor.</p>
+    <div class="form-error" id="hr-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="danger" data-go>Remove hypervisor</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    try {
+      await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hvName)}`, { method: "DELETE" });
+      backdrop.remove();
+      toast(`hypervisor ${hvName} removed`, "success");
+      route();
+    } catch (err) {
+      $("#hr-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+async function renderVms() {
+  const [{ clusters, vms }, orphans] = await Promise.all([
+    fetchAllVms(),
+    api("/orphans").catch(() => []),
+  ]);
+  main.innerHTML = `<h1>VMs</h1>
+    <div class="panel">
+      ${vms.length ? `<table>
+        <thead><tr><th>Name</th><th>Cluster</th><th>UUID</th><th>Type</th><th>Schedule</th><th></th></tr></thead>
+        <tbody>${vms.map((vm) => `
+          <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
+            <td>${esc(vm.name || "—")}</td>
+            <td>${esc(vm.cluster)}</td>
+            <td class="mono small">${esc(vm.uuid)}</td>
+            <td>${esc(vm.type)}</td>
+            <td class="mono small">${esc(vm.schedule || "manual")}</td>
+            <td class="actions" onclick="event.stopPropagation()">
+              <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
+              <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+              <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+            </td>
+          </tr>`).join("")}</tbody></table>` : `<div class="empty">no VMs configured</div>`}
+    </div>
+    ${orphans.length ? `
+    <h2>Orphaned backups (${orphans.length})</h2>
+    <p class="muted small">Backups of VMs that were removed from the config — still restorable
+    and prunable.</p>
+    <div class="panel">
+      <table>
+        <thead><tr><th>Name</th><th>UUID</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
+        <tbody>${orphans.map((o) => `
+          <tr class="clickable" onclick="location.hash='#/vms/${esc(o.uuid)}'">
+            <td>${esc(o.name || "—")}</td>
+            <td class="mono small">${esc(o.uuid)}</td>
+            <td>${esc(o.cluster || "—")}</td>
+            <td class="small">${fmtTime(o.deleted_at)}</td>
+            <td>${o.chains}</td>
+            <td>${fmtBytes(o.size_bytes)}</td>
+            <td class="actions" onclick="event.stopPropagation()">
+              <button class="slim" data-restore-orphan="${esc(o.uuid)}">Restore</button>
+              <button class="slim danger" data-prune="${esc(o.uuid)}">Prune…</button>
+            </td>
+          </tr>`).join("")}</tbody></table>
+    </div>` : ""}`;
+  wireBackupButtons();
+  wireVmEditButtons(vms);
+  wireVmRemoveButtons(vms);
+  wireOrphanButtons(orphans, clusters);
+}
+
+/* Restore/Prune buttons on orphan rows (VMs + Storage pages). */
+function wireOrphanButtons(orphans, clusters, root = main) {
+  const allHypervisors = clusters.flatMap((c) =>
+    (c.hypervisors || []).map((hv) => ({ name: hv.name, cluster: c.name })));
+  root.querySelectorAll("[data-restore-orphan]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uuid = btn.dataset.restoreOrphan;
+      const chains = await api(`/vms/${encodeURIComponent(uuid)}/backups`).catch(() => []);
+      restoreDialog(uuid, null, chains, { orphan: true, hypervisors: allHypervisors });
+    });
+  });
+  root.querySelectorAll("[data-prune]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const orphan = orphans.find((o) => o.uuid === btn.dataset.prune);
+      pruneOrphanDialog(btn.dataset.prune, orphan?.name);
+    });
+  });
+}
+
+/* ---------------- VM detail ---------------- */
+
+async function renderVmDetail(uuid) {
+  const { clusters, vms } = await fetchAllVms();
+  const vm = vms.find((v) => v.uuid === uuid);
+  const [storage, chains, jobs, orphans, backupCfg] = await Promise.all([
+    api(`/vms/${encodeURIComponent(uuid)}/storage`).catch(() => null),
+    api(`/vms/${encodeURIComponent(uuid)}/backups`).catch(() => []),
+    api(`/vms/${encodeURIComponent(uuid)}/jobs?limit=15`).catch(() => []),
+    vm ? Promise.resolve([]) : api("/orphans").catch(() => []),
+    vm ? api("/config/backup").catch(() => null) : Promise.resolve(null),
+  ]);
+  const cluster = clusters.find((c) => c.name === vm?.cluster);
+  const orphan = vm ? null : orphans.find((o) => o.uuid === uuid) || null;
+  const canRestore = Boolean(vm) || (orphan && chains.length);
+
+  main.innerHTML = `
+    <h1><span class="crumb"><a href="#/vms" style="color:inherit">VMs</a> / </span>${esc(vm?.name || orphan?.name || uuid)}
+      ${orphan ? `<span class="pill pill-cancelling">orphaned</span>` : ""}</h1>
+    <div class="panel">
+      <div class="toolbar" style="margin-bottom:0">
+        <dl class="kv" style="flex:1">
+          <dt>UUID</dt><dd class="mono">${esc(uuid)}</dd>
+          <dt>Backup server</dt><dd>${esc(currentServerInfo()?.label || currentServer || "—")}
+            ${currentServerInfo()?.url ? `<span class="muted mono small">${esc(currentServerInfo().url)}</span>` : ""}</dd>
+          ${orphan ? `
+          <dt>Last cluster</dt><dd>${esc(orphan.cluster || "unknown")}</dd>
+          <dt>Deleted</dt><dd>${fmtTime(orphan.deleted_at)}</dd>` : `
+          <dt>Cluster</dt><dd>${esc(vm?.cluster || "not in config")}</dd>
+          <dt>Type / schedule</dt><dd>${esc(vm?.type || "—")} · <span class="mono">${esc(vm?.schedule || "manual")}</span></dd>
+          <dt>Retention</dt><dd>${vm?.retention
+            ? `${esc(fmtRetention(vm.retention))} <span class="muted small">(this VM)</span>`
+            : backupCfg
+              ? `${esc(fmtRetention(backupCfg.retention))} <span class="muted small">(default)</span>`
+              : "—"}</dd>`}
+          <dt>Storage used</dt><dd>${fmtBytes(storage?.used_bytes)}</dd>
+          ${orphan ? "" : `<dt>Location</dt><dd id="vm-location" class="muted">unknown — <a href="#" id="locate-link">locate</a></dd>`}
+        </dl>
+        <div class="actions" style="align-self:flex-start">
+          <button class="primary" data-backup="${esc(uuid)}" ${vm ? "" : "disabled"}>Backup…</button>
+          <button id="restore-btn" ${canRestore ? "" : "disabled"}>Restore…</button>
+          <button data-edit-vm="${esc(uuid)}" ${vm ? "" : "disabled"}>Edit…</button>
+          ${vm ? `<button class="danger" data-rm-vm="${esc(uuid)}">Remove…</button>` : ""}
+          ${orphan ? `<button class="danger" id="prune-btn">Prune all backups…</button>` : ""}
+        </div>
+      </div>
+    </div>
+
+    ${cluster?.hypervisors?.length ? `
+    <h2>Connection <span class="muted small">— how ${esc(currentServerInfo()?.label || "the backup server")} reaches this VM's cluster</span></h2>
+    <div class="panel">
+      <table>
+        <thead><tr><th>Hypervisor</th><th>FQDN</th><th>Connection URI</th><th>NBD</th></tr></thead>
+        <tbody>${cluster.hypervisors.map((hv) => `<tr>
+          <td>${esc(hv.name)}</td>
+          <td class="mono small">${esc(hv.fqdn)}</td>
+          <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
+          <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
+        </tr>`).join("")}</tbody>
+      </table>
+    </div>` : ""}
+
+    <h2>Backups (${chains.length} chain${chains.length === 1 ? "" : "s"})</h2>
+    <div class="panel" id="chains-panel">
+      ${chains.length ? chains.map((c) => chainRow(uuid, c)).join("") : `<div class="empty">no backups on disk</div>`}
+    </div>
+
+    <h2>Jobs</h2>
+    <div class="panel">${jobsTable(jobs)}</div>`;
+
+  wireBackupButtons();
+  $("#locate-link")?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    const target = $("#vm-location");
+    target.textContent = "locating…";
+    try {
+      const loc = await api(`/vms/${encodeURIComponent(uuid)}/location`);
+      target.innerHTML = `<b>${esc(loc.hypervisor)}</b> · ${esc(loc.name)} · ${esc(loc.state)}`;
+      target.classList.remove("muted");
+    } catch (err) {
+      target.textContent = `locate failed: ${err.message}`;
+    }
+  });
+  $("#restore-btn")?.addEventListener("click", () => {
+    if (orphan) {
+      const allHypervisors = clusters.flatMap((c) =>
+        (c.hypervisors || []).map((hv) => ({ name: hv.name, cluster: c.name })));
+      restoreDialog(uuid, null, chains, { orphan: true, hypervisors: allHypervisors });
+    } else {
+      restoreDialog(uuid, cluster, chains);
+    }
+  });
+  $("#prune-btn")?.addEventListener("click", () => pruneOrphanDialog(uuid, orphan?.name));
+
+  wireVmEditButtons(vms);
+  wireVmRemoveButtons(vms);
+
+  // chain delete from the summary row (don't toggle the <details>)
+  main.querySelectorAll("[data-del-chain]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const node = btn.closest("details.chain");
+      deleteChainDialog(uuid, node.dataset.rotation, node.dataset.chain);
+    });
+  });
+
+  // expandable chain details + delete
+  main.querySelectorAll("details.chain").forEach((node) => {
+    node.addEventListener("toggle", async () => {
+      const body = $(".chain-body", node);
+      if (!node.open || body.dataset.loaded) return;
+      body.dataset.loaded = "1";
+      try {
+        const detail = await api(`/vms/${encodeURIComponent(uuid)}/backups/${encodeURIComponent(node.dataset.rotation)}/${encodeURIComponent(node.dataset.chain)}`);
+        body.innerHTML = `
+          <table class="small"><thead><tr><th>File</th><th>Size</th></tr></thead>
+          <tbody>${detail.files.map((f) => `<tr><td class="mono">${esc(f.name)}</td><td>${fmtBytes(f.size_bytes)}</td></tr>`).join("")}</tbody></table>
+          ${detail.dump ? `<h2 class="muted small">virtnbdrestore dump</h2><pre class="json">${esc(detail.dump)}</pre>` : ""}
+          <button class="slim danger" style="margin-top:8px" data-del>Delete chain…</button>`;
+        $("[data-del]", body).onclick = () => deleteChainDialog(uuid, node.dataset.rotation, node.dataset.chain);
+      } catch (err) {
+        body.innerHTML = `<span class="muted">${esc(err.message)}</span>`;
+      }
+    });
+  });
+}
+
+function chainRow(uuid, chain) {
+  return `<details class="chain" data-rotation="${esc(chain.rotation)}" data-chain="${esc(chain.chain)}">
+    <summary>
+      <span class="mono">${esc(chain.rotation)} / <b>${esc(chain.chain)}</b></span>
+      <span class="muted small">${chain.points} point${chain.points === 1 ? "" : "s"}</span>
+      <span class="muted small">${fmtBytes(chain.size_bytes)}</span>
+      <span class="muted small">modified ${fmtTime(chain.modified)}</span>
+      <span style="flex:1"></span>
+      <button class="slim danger" data-del-chain>Delete…</button>
+    </summary>
+    <div class="chain-body"><span class="muted small">loading…</span></div>
+  </details>`;
+}
+
+function deleteChainDialog(uuid, rotation, chain) {
+  const backdrop = openModal("Delete backup chain", `
+    <p>Delete chain <b class="mono">${esc(rotation)}/${esc(chain)}</b> of
+    <span class="mono">${esc(uuid)}</span> — a full backup and all its increments.</p>
+    <p class="muted small">The server refuses deletion unless it is forced
+    (and always refuses while a job is running for this VM).</p>
+    <label class="check"><input type="checkbox" id="force-delete"> force deletion</label>
+    <div class="form-error" id="del-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="danger" data-go>Delete chain</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const force = $("#force-delete", backdrop).checked;
+    try {
+      await api(`/vms/${encodeURIComponent(uuid)}/backups/${encodeURIComponent(rotation)}/${encodeURIComponent(chain)}?force=${force}`, { method: "DELETE" });
+      backdrop.remove();
+      toast(`chain ${rotation}/${chain} deleted`, "success");
+      route();
+    } catch (err) {
+      $("#del-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+/* Remove a VM from config: the server trims its backups to the newest chain,
+ * which stays on disk as an orphan. */
+function vmRemoveDialog(vm) {
+  const backdrop = openModal(`Remove VM ${vm.name || vm.uuid.slice(0, 8)}`, `
+    <p>Remove <b>${esc(vm.name || vm.uuid)}</b> from cluster <b>${esc(vm.cluster)}</b>?</p>
+    <p class="muted small">Its backups are trimmed to the <b>newest chain</b>, which stays on
+    disk as an <i>orphaned backup</i> — still visible, restorable and prunable later. All
+    older chains are deleted now. Refused while a job is running for this VM.</p>
+    <div class="form-error" id="vr-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="danger" data-go>Remove VM</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    try {
+      await api(`/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "DELETE" });
+      backdrop.remove();
+      toast(`VM ${vm.name || vm.uuid.slice(0, 8)} removed — newest chain kept as orphan`, "success");
+      route();
+    } catch (err) {
+      $("#vr-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+function wireVmRemoveButtons(vms, root = main) {
+  root.querySelectorAll("[data-rm-vm]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const vm = vms.find((v) => v.uuid === btn.dataset.rmVm);
+      if (vm) vmRemoveDialog(vm);
+    });
+  });
+}
+
+/* Prune an orphan: delete ALL of its backups incl. the {uuid} dir. Typed
+ * confirmation (first 8 uuid chars) since this is irreversible. */
+function pruneOrphanDialog(uuid, name) {
+  const confirmation = uuid.slice(0, 8);
+  const backdrop = openModal(`Prune all backups of ${name || confirmation}`, `
+    <p>This permanently deletes <b>every backup</b> of
+    <b>${esc(name || uuid)}</b> <span class="mono small">(${esc(uuid)})</span> —
+    the orphan disappears entirely. There is no undo.</p>
+    <label class="field"><span>Type <b class="mono">${esc(confirmation)}</b> to confirm</span>
+      <input type="text" id="prune-confirm" class="mono" autocomplete="off"></label>
+    <div class="form-error" id="prune-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="danger" data-go disabled>Prune everything</button>
+    </div>`);
+  const input = $("#prune-confirm", backdrop);
+  const go = $("[data-go]", backdrop);
+  input.addEventListener("input", () => { go.disabled = input.value.trim() !== confirmation; });
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  go.onclick = async () => {
+    try {
+      await api(`/vms/${encodeURIComponent(uuid)}/backups?force=true`, { method: "DELETE" });
+      backdrop.remove();
+      toast(`orphan ${name || confirmation} pruned`, "success");
+      location.hash = "#/vms";
+      route();
+    } catch (err) {
+      $("#prune-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+/* Delete a whole cluster: every VM in it is trimmed to its newest chain and
+ * orphaned. Typed confirmation (the cluster name). */
+function clusterRemoveDialog(cluster) {
+  const vmCount = (cluster.vms || []).length;
+  const backdrop = openModal(`Delete cluster ${cluster.name}`, `
+    <p>Delete cluster <b>${esc(cluster.name)}</b>
+    (${cluster.hypervisors?.length || 0} hypervisor(s), ${vmCount} VM(s))?</p>
+    <p class="muted small">Every VM's backups are trimmed to the <b>newest chain</b> and kept
+    on disk as <i>orphaned backups</i> (restorable, prunable). Older chains are deleted now.
+    Refused while any of its VMs has a running job.</p>
+    <label class="field"><span>Type the cluster name to confirm</span>
+      <input type="text" id="cr-confirm" class="mono" placeholder="${esc(cluster.name)}" autocomplete="off"></label>
+    <div class="form-error" id="cr-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="danger" data-go disabled>Delete cluster</button>
+    </div>`);
+  const input = $("#cr-confirm", backdrop);
+  const go = $("[data-go]", backdrop);
+  input.addEventListener("input", () => { go.disabled = input.value.trim() !== cluster.name; });
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  go.onclick = async () => {
+    try {
+      await api(`/clusters/${encodeURIComponent(cluster.name)}`, { method: "DELETE" });
+      backdrop.remove();
+      toast(`cluster ${cluster.name} deleted — its VMs' backups are now orphans`, "success");
+      route();
+    } catch (err) {
+      $("#cr-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+/* opts.orphan: the VM is not in config — the target hypervisor is mandatory
+ * and picked from opts.hypervisors ([{name, cluster}], all clusters). */
+function restoreDialog(uuid, cluster, chains, opts = {}) {
+  const targetOptions = opts.orphan
+    ? `<option value="">— choose a hypervisor —</option>
+       ${(opts.hypervisors || []).map((hv) =>
+         `<option value="${esc(hv.name)}">${esc(hv.name)} (${esc(hv.cluster)})</option>`).join("")}`
+    : `<option value="">auto (current owner)</option>
+       ${(cluster?.hypervisors || []).map((hv) =>
+         `<option value="${esc(hv.name)}">${esc(hv.name)}</option>`).join("")}`;
+  const backdrop = openModal(opts.orphan ? "Restore orphaned VM" : "Restore VM", `
+    ${opts.orphan ? `<p class="muted small">This VM is no longer in the config; pick the
+      hypervisor to restore onto explicitly.</p>` : ""}
+    <label class="field"><span>Restore from</span>
+      <select id="r-chain">
+        <option value="">latest chain</option>
+        ${chains.map((c) => `<option value="${esc(c.rotation)}|${esc(c.chain)}">${esc(c.rotation)} / ${esc(c.chain)}</option>`).join("")}
+      </select>
+    </label>
+    <label class="field"><span>Output path (on the hypervisor — never the live VM's storage)</span>
+      <input type="text" id="r-output" placeholder="/var/lib/libvirt/images/restore-${esc(uuid.slice(0, 8))}">
+    </label>
+    <label class="field"><span>Target hypervisor${opts.orphan ? " (required)" : ""}</span>
+      <select id="r-target">${targetOptions}</select>
+    </label>
+    <label class="field"><span>Mode</span>
+      <select id="r-mode">
+        <option value="define">define (restore + define as new domain)</option>
+        <option value="files_only">files only</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" id="r-redefine"> redefine over the original domain name</label>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Start restore</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const output = $("#r-output", backdrop).value.trim();
+    if (!output) { toast("output path is required", "error"); return; }
+    if (opts.orphan && !$("#r-target", backdrop).value) {
+      toast("pick a target hypervisor", "error");
+      return;
+    }
+    const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
+    const body = {
+      output_path: output,
+      mode: $("#r-mode", backdrop).value,
+      redefine: $("#r-redefine", backdrop).checked,
+    };
+    if (rotation) { body.rotation = rotation; body.chain = chain; }
+    const target = $("#r-target", backdrop).value;
+    if (target) body.target_hypervisor = target;
+    try {
+      const job = await api(`/vms/${encodeURIComponent(uuid)}/restore`, { method: "POST", body });
+      backdrop.remove();
+      toast(`restore queued (${job.id.slice(0, 8)})`, "success");
+      location.hash = `#/jobs/${job.id}`;
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+}
+
+/* ---------------- storage ---------------- */
+
+async function renderStorage() {
+  const [volume, { vms }, orphans] = await Promise.all([
+    api("/storage").catch(() => null),
+    fetchAllVms(),
+    api("/orphans").catch(() => []),
+  ]);
+  const rows = await Promise.all(vms.map(async (vm) => {
+    const [usage, chains] = await Promise.all([
+      api(`/vms/${encodeURIComponent(vm.uuid)}/storage`).catch(() => null),
+      api(`/vms/${encodeURIComponent(vm.uuid)}/backups`).catch(() => []),
+    ]);
+    return {
+      ...vm,
+      used: usage?.used_bytes ?? 0,
+      chains: chains.length,
+      points: chains.reduce((sum, c) => sum + (c.points || 0), 0),
+      newest: chains[0]?.modified || null,
+    };
+  }));
+  for (const o of orphans) {
+    rows.push({
+      uuid: o.uuid,
+      name: o.name,
+      cluster: `orphan${o.cluster ? ` · was ${o.cluster}` : ""}`,
+      orphan: true,
+      used: o.size_bytes,
+      chains: o.chains,
+      points: o.points,
+      newest: o.newest,
+    });
+  }
+  rows.sort((a, b) => b.used - a.used);
+
+  const backupsTotal = rows.reduce((sum, r) => sum + r.used, 0);
+  const usedPct = volume ? Math.round((volume.used_bytes / volume.total_bytes) * 100) : null;
+  const barClass = usedPct > 90 ? "err" : usedPct > 75 ? "warn" : "";
+  // per-VM bars scaled to the largest consumer, so differences stay readable
+  const maxUsed = Math.max(1, ...rows.map((r) => r.used));
+
+  main.innerHTML = `
+    <div class="toolbar"><h1 style="margin:0">Storage</h1><span class="spacer"></span>
+      <button id="cleanup-btn">Retention cleanup…</button></div>
+    <div class="cards">
+      <div class="card">
+        <div class="card-label">Backup volume</div>
+        <div class="card-value">${volume ? fmtBytes(volume.total_bytes) : "—"}</div>
+        ${volume ? `<div class="bar" style="width:200px"><div class="bar-fill ${barClass}" style="width:${usedPct}%"></div></div>
+        <div class="card-sub">${fmtBytes(volume.used_bytes)} used (${usedPct}%) · ${fmtBytes(volume.free_bytes)} free</div>`
+        : `<div class="card-sub">backup dir not configured</div>`}
+      </div>
+      <div class="card">
+        <div class="card-label">Backups</div>
+        <div class="card-value">${fmtBytes(backupsTotal)}</div>
+        <div class="card-sub">across ${rows.length} VM${rows.length === 1 ? "" : "s"}${volume ? ` · ${Math.round((backupsTotal / volume.total_bytes) * 100)}% of volume` : ""}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Chains</div>
+        <div class="card-value">${rows.reduce((sum, r) => sum + r.chains, 0)}</div>
+        <div class="card-sub">${rows.reduce((sum, r) => sum + r.points, 0)} restore points</div>
+      </div>
+    </div>
+
+    <h2>Per VM</h2>
+    <div class="panel">
+      ${rows.length ? `<table>
+        <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
+        <tbody>${rows.map((r) => `
+          <tr class="clickable" onclick="location.hash='#/vms/${esc(r.uuid)}'">
+            <td>${esc(r.name || "—")} <span class="muted mono small">${esc(r.uuid.slice(0, 8))}</span></td>
+            <td>${esc(r.cluster)}</td>
+            <td>${r.chains}</td>
+            <td>${r.points}</td>
+            <td class="small">${fmtTime(r.newest)}</td>
+            <td><div class="usage-cell">
+              <div class="bar"><div class="bar-fill" style="width:${Math.round((r.used / maxUsed) * 100)}%"></div></div>
+              <span>${fmtBytes(r.used)}</span>
+            </div></td>
+          </tr>`).join("")}</tbody></table>` : `<div class="empty">no VMs configured</div>`}
+    </div>`;
+  $("#cleanup-btn").addEventListener("click", cleanupDialog);
+}
+
+/* Retention cleanup: show the dry run first, delete only on confirmation. */
+async function cleanupDialog() {
+  const backdrop = openModal("Retention cleanup", `<p class="muted">computing dry run…</p>`);
+  let preview;
+  try {
+    preview = await api("/cleanup", { method: "POST" }); // dry run by default
+  } catch (err) {
+    $(".modal-body", backdrop).innerHTML = `<div class="form-error">${esc(err.message)}</div>
+      <div class="modal-actions"><button data-cancel>Close</button></div>`;
+    $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+    return;
+  }
+  if (!backdrop.isConnected) return;
+  const total = preview.vms.reduce((n, v) => n + v.chains.length, 0);
+  $(".modal-body", backdrop).innerHTML = `
+    <p class="muted small">Applies each VM's effective retention (override else the backup
+    default) to whole chains. The newest functional chain of a VM is never deleted.
+    Orphans are untouched — prune those individually.</p>
+    ${total ? `
+      <span class="field-label">Would delete ${total} chain${total === 1 ? "" : "s"}:</span>
+      <div class="domain-list">
+        ${preview.vms.map((v) => `
+          <div style="margin-bottom:8px">
+            <b>${esc(v.name || v.uuid.slice(0, 8))}</b>
+            <span class="muted small">(${esc(v.cluster)} · keep ${v.policy.count} ${esc(v.policy.unit)})</span><br>
+            ${v.chains.map((c) => `<span class="mono small">${esc(c.rotation)}/${esc(c.chain)} · ${fmtBytes(c.size_bytes)}</span>`).join("<br>")}
+          </div>`).join("")}
+      </div>`
+      : `<p>Nothing to delete — all chains are within retention.</p>`}
+    <div class="form-error" id="cl-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Close</button>
+      <button class="danger" data-go ${total ? "" : "disabled"}>Delete ${total} chain${total === 1 ? "" : "s"}</button>
+    </div>`;
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    try {
+      const result = await api("/cleanup?delete=true", { method: "POST" });
+      backdrop.remove();
+      const deleted = result.vms.reduce((n, v) => n + v.chains.length, 0);
+      const busy = result.skipped_busy.length;
+      toast(`retention cleanup: ${deleted} chain${deleted === 1 ? "" : "s"} deleted${busy ? `, ${busy} VM(s) skipped (busy)` : ""}`, "success");
+      route();
+    } catch (err) {
+      $("#cl-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+/* ---------------- jobs ---------------- */
+
+function jobsTable(jobs) {
+  if (!jobs?.length) return `<div class="empty">no jobs</div>`;
+  return `<table>
+    <thead><tr><th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
+    <tbody>${jobs.map((job) => `
+      <tr class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'">
+        <td class="mono small">${esc(job.id.slice(0, 8))}</td>
+        <td>${esc(job.kind)}</td>
+        <td>${esc(job.level || "—")}</td>
+        <td class="mono small">${esc(job.uuid)}</td>
+        <td>${pill(job.status)}</td>
+        <td class="small">${fmtTime(job.started_at || job.created_at)}</td>
+        <td class="small">${fmtDuration(job.started_at, job.ended_at)}</td>
+      </tr>`).join("")}</tbody></table>`;
+}
+
+async function renderJobs() {
+  main.innerHTML = `<h1>Jobs</h1>
+    <div class="toolbar">
+      <select id="f-status">
+        <option value="">all statuses</option>
+        ${["queued", "running", "succeeded", "failed", "cancelled", "interrupted"].map((s) => `<option>${s}</option>`).join("")}
+      </select>
+      <select id="f-type">
+        <option value="">all kinds</option><option>backup</option><option>restore</option>
+      </select>
+      <span class="spacer"></span>
+      <span class="muted small" id="jobs-count"></span>
+    </div>
+    <div class="panel" id="jobs-panel"></div>`;
+
+  async function refresh() {
+    const params = new URLSearchParams({ limit: "100" });
+    const status = $("#f-status").value;
+    const type = $("#f-type").value;
+    if (status) params.set("status", status);
+    if (type) params.set("type", type);
+    const jobs = await api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; });
+    const panel = $("#jobs-panel");
+    if (panel) {
+      panel.innerHTML = jobsTable(jobs);
+      $("#jobs-count").textContent = `${jobs.length} job${jobs.length === 1 ? "" : "s"}`;
+    }
+  }
+  $("#f-status").onchange = refresh;
+  $("#f-type").onchange = refresh;
+  const listener = () => refresh();
+  liveListeners.add(listener);
+  onCleanup(() => liveListeners.delete(listener));
+  await refresh();
+}
+
+/* ---------------- job detail ---------------- */
+
+async function renderJobDetail(jobId) {
+  let job = await api(`/jobs/${encodeURIComponent(jobId)}`);
+  const isLive = ["queued", "running", "cancelling"].includes(job.status);
+
+  main.innerHTML = `
+    <h1><span class="crumb"><a href="#/jobs" style="color:inherit">Jobs</a> / </span><span class="mono">${esc(job.id.slice(0, 8))}</span></h1>
+    <div class="panel">
+      <div class="toolbar" style="margin-bottom:0">
+        <dl class="kv" style="flex:1" id="job-kv"></dl>
+        <div class="actions" style="align-self:flex-start">
+          <button class="danger" id="cancel-btn" ${isLive ? "" : "disabled"}>Cancel job</button>
+        </div>
+      </div>
+    </div>
+    <h2>Output ${isLive ? '<span class="pill pill-running">live</span>' : ""}</h2>
+    <div class="log" id="job-log"></div>
+    <div id="commands-section"></div>`;
+
+  const kv = $("#job-kv");
+  function renderKv(j) {
+    kv.innerHTML = `
+      <dt>Status</dt><dd>${pill(j.status)}${j.error ? ` <span class="small" style="color:var(--err)">${esc(j.error)}</span>` : ""}</dd>
+      <dt>Kind / level</dt><dd>${esc(j.kind)} · ${esc(j.level || "—")}</dd>
+      <dt>VM</dt><dd><a href="#/vms/${esc(j.uuid)}" class="mono">${esc(j.uuid)}</a></dd>
+      <dt>Cluster / hypervisor</dt><dd>${esc(j.cluster || "—")} · ${esc(j.hypervisor || "—")}</dd>
+      <dt>Created</dt><dd>${fmtTime(j.created_at)}</dd>
+      <dt>Started / ended</dt><dd>${fmtTime(j.started_at)} → ${fmtTime(j.ended_at)} (${fmtDuration(j.started_at, j.ended_at)})</dd>
+      <dt>Exit code</dt><dd>${j.exit_code ?? "—"}</dd>`;
+  }
+  renderKv(job);
+
+  function renderCommands(commands) {
+    if (!commands?.length) return;
+    $("#commands-section").innerHTML = `<h2>Executed commands</h2>
+      <div class="log">${commands.map((c) => `<div class="cmd">[${esc(c.phase)}] ${esc((c.argv || []).join(" "))}</div>`).join("")}</div>`;
+  }
+  renderCommands(job.commands);
+
+  const logNode = $("#job-log");
+  const appendLine = (text, cls = "") => {
+    const atBottom = logNode.scrollTop + logNode.clientHeight >= logNode.scrollHeight - 30;
+    const div = document.createElement("div");
+    if (cls) div.className = cls;
+    div.textContent = text;
+    logNode.appendChild(div);
+    if (atBottom) logNode.scrollTop = logNode.scrollHeight;
+  };
+
+  $("#cancel-btn").onclick = async () => {
+    try {
+      await api(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+      toast("cancellation requested");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  // Stream via SSE — replays buffered output then follows; for finished jobs
+  // it replays the stored log and closes.
+  const source = new EventSource(`${serverBase()}/api/v1/jobs/${encodeURIComponent(jobId)}/stream`);
+  onCleanup(() => source.close());
+  source.onmessage = (msg) => {
+    let event;
+    try { event = JSON.parse(msg.data); } catch { return; }
+    if (event.type === "line") appendLine(event.data);
+    else if (event.type === "command") appendLine(`$ ${(event.data.argv || []).join(" ")}`, "cmd");
+    else if (event.type === "status") {
+      appendLine(`── ${event.data} ──`, "status-line");
+      api(`/jobs/${encodeURIComponent(jobId)}`).then((fresh) => {
+        job = fresh;
+        renderKv(fresh);
+        renderCommands(fresh.commands);
+        if (!["queued", "running", "cancelling"].includes(fresh.status)) $("#cancel-btn").disabled = true;
+      }).catch(() => {});
+    }
+  };
+  source.onerror = () => source.close(); // finished-job streams just end
+}
+
+/* ---------------- config (schema-driven) ----------------
+ * Forms are generated from the backup package's own pydantic models: the UI
+ * server imports nc_backup.config.AppConfig and serves its JSON schema at
+ * /ui/schema (no schema endpoint on the backup API, no duplicated schema).
+ * Types, enums, nullability and the notifications-provider union all come
+ * from there, so the forms can't drift from the server's validation. */
+
+let CONFIG_SCHEMA = null;
+async function configSchema() {
+  if (!CONFIG_SCHEMA) {
+    const response = await fetch("/ui/schema");
+    if (!response.ok) throw new Error("cannot load the config schema from the UI server");
+    CONFIG_SCHEMA = await response.json();
+  }
+  return CONFIG_SCHEMA;
+}
+const schemaDef = (name) => CONFIG_SCHEMA.$defs[name];
+const resolveRef = (node) => (node && node.$ref ? schemaDef(node.$ref.split("/").pop()) : node);
+
+/* anyOf [X, null] → {node: X, nullable: true} */
+function unwrapNullable(node) {
+  if (!node.anyOf) return { node, nullable: false };
+  const members = node.anyOf.filter((n) => n.type !== "null");
+  return {
+    node: members.length === 1 ? members[0] : { anyOf: members },
+    nullable: members.length !== node.anyOf.length,
+  };
+}
+
+/* $ref members of an anyOf carrying a `type` discriminator — the
+ * notifications provider union. New providers appear automatically. */
+function unionMemberDefs(node) {
+  if (!node.anyOf) return [];
+  return node.anyOf
+    .filter((n) => n.$ref).map((n) => n.$ref.split("/").pop())
+    .filter((name) => {
+      const t = schemaDef(name)?.properties?.type;
+      return t !== undefined && (t.const ?? t.default) !== undefined;
+    });
+}
+const discriminatorOf = (defName) => {
+  const t = schemaDef(defName).properties.type;
+  return t.const ?? t.default;
+};
+
+function schemaObjectHtml(def, value, prefix, skip = []) {
+  return Object.entries(def.properties || {})
+    .filter(([key]) => !skip.includes(key))
+    .map(([key, node]) =>
+      schemaFieldHtml(key, node, value == null ? undefined : value[key], prefix ? `${prefix}.${key}` : key))
+    .join("");
+}
+
+function schemaFieldHtml(key, rawNode, value, path) {
+  const union = unionMemberDefs(rawNode);
+  const { node: bare, nullable } = unwrapNullable(rawNode);
+  if (union.length) {
+    const current = union.find((n) => discriminatorOf(n) === value?.type) || null;
+    return `<div class="field"><span class="field-label">${esc(key)}</span>
+      <select data-union="${esc(path)}">
+        ${nullable ? `<option value="">none</option>` : ""}
+        ${union.map((n) => `<option value="${esc(n)}" ${n === current ? "selected" : ""}>${esc(discriminatorOf(n))}</option>`).join("")}
+      </select>
+      <div data-union-fields="${esc(path)}">
+        ${current ? `<fieldset class="nested">${schemaObjectHtml(schemaDef(current), value, path, ["type"])}</fieldset>` : ""}
+      </div></div>`;
+  }
+  const node = resolveRef(bare);
+  const id = `sf-${path}`;
+  if (node.enum) {
+    return `<label class="field"><span>${esc(key)}</span>
+      <select id="${esc(id)}" data-nullable="${nullable}">
+        ${nullable ? `<option value="" ${value == null ? "selected" : ""}>—</option>` : ""}
+        ${node.enum.map((v) => `<option ${v === (value ?? node.default) ? "selected" : ""}>${esc(v)}</option>`).join("")}
+      </select></label>`;
+  }
+  if (node.type === "boolean") {
+    return `<label class="check"><input type="checkbox" id="${esc(id)}" ${(value ?? node.default) ? "checked" : ""}> ${esc(key)}</label>`;
+  }
+  if (node.type === "integer" || node.type === "number") {
+    return `<label class="field"><span>${esc(key)}${nullable ? ' <span class="muted">(empty = null/default)</span>' : ""}</span>
+      <input type="number" id="${esc(id)}" data-nullable="${nullable}"
+        ${node.type === "integer" ? 'step="1"' : ""}
+        ${node.minimum != null ? `min="${node.minimum}"` : ""}
+        ${node.exclusiveMinimum != null ? `min="${node.exclusiveMinimum + 1}"` : ""}
+        value="${esc(value ?? node.default ?? "")}"></label>`;
+  }
+  if (node.type === "string") {
+    return `<label class="field"><span>${esc(key)}${nullable ? ' <span class="muted">(empty = null)</span>' : ""}</span>
+      <input type="text" id="${esc(id)}" class="mono" data-nullable="${nullable}" value="${esc(value ?? node.default ?? "")}"></label>`;
+  }
+  if (node.type === "array" && resolveRef(node.items || {}).type === "string") {
+    return `<label class="field"><span>${esc(key)} <span class="muted">(comma-separated list)</span></span>
+      <input type="text" id="${esc(id)}" class="mono" data-kind="strlist" value="${esc((value || []).join(", "))}"></label>`;
+  }
+  if (node.type === "object" && node.properties) {
+    const body = schemaObjectHtml(node, value, path);
+    if (nullable) {
+      const on = value != null;
+      return `<div class="subform">
+        <label class="check"><input type="checkbox" data-null-toggle="${esc(path)}" ${on ? "checked" : ""}>
+          ${esc(key)} <span class="muted small">(unchecked = null)</span></label>
+        <fieldset class="nested" data-fields-for="${esc(path)}" ${on ? "" : "hidden"}>${body}</fieldset>
+      </div>`;
+    }
+    return `<fieldset class="nested"><legend>${esc(key)}</legend>${body}</fieldset>`;
+  }
+  return `<label class="field"><span>${esc(key)} <span class="muted">(JSON)</span></span>
+    <textarea class="json-edit" style="min-height:90px" id="${esc(id)}" data-kind="json">${esc(JSON.stringify(value ?? node.default ?? null, null, 2))}</textarea></label>`;
+}
+
+function collectSchemaObject(def, root, prefix, skip = []) {
+  const out = {};
+  for (const [key, node] of Object.entries(def.properties || {})) {
+    if (skip.includes(key)) continue;
+    out[key] = collectSchemaField(node, root, prefix ? `${prefix}.${key}` : key);
+  }
+  return out;
+}
+
+function collectSchemaField(rawNode, root, path) {
+  const union = unionMemberDefs(rawNode);
+  const { node: bare, nullable } = unwrapNullable(rawNode);
+  if (union.length) {
+    const select = root.querySelector(`[data-union="${path}"]`);
+    if (!select || !select.value) return null;
+    const member = collectSchemaObject(schemaDef(select.value), root, path, ["type"]);
+    member.type = discriminatorOf(select.value);
+    return member;
+  }
+  const node = resolveRef(bare);
+  if (node.type === "object" && node.properties) {
+    const toggle = root.querySelector(`[data-null-toggle="${path}"]`);
+    if (nullable && toggle && !toggle.checked) return null;
+    return collectSchemaObject(node, root, path);
+  }
+  const el = root.querySelector(`[id="sf-${path}"]`);
+  if (!el) return null;
+  if (el.dataset.kind === "json") {
+    try { return JSON.parse(el.value); }
+    catch { throw new Error(`${path}: invalid JSON`); }
+  }
+  if (el.dataset.kind === "strlist") return el.value.split(",").map((s) => s.trim()).filter(Boolean);
+  if (el.type === "checkbox") return el.checked;
+  if (el.type === "number") return el.value === "" ? null : Number(el.value);
+  if (el.value === "" && el.dataset.nullable === "true") return null;
+  return el.value;
+}
+
+function wireSchemaForm(root) {
+  root.querySelectorAll("[data-null-toggle]").forEach((toggle) => {
+    toggle.addEventListener("change", () => {
+      const fields = root.querySelector(`[data-fields-for="${toggle.dataset.nullToggle}"]`);
+      if (fields) fields.hidden = !toggle.checked;
+    });
+  });
+  root.querySelectorAll("[data-union]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const container = root.querySelector(`[data-union-fields="${select.dataset.union}"]`);
+      container.innerHTML = select.value
+        ? `<fieldset class="nested">${schemaObjectHtml(schemaDef(select.value), null, select.dataset.union, ["type"])}</fieldset>`
+        : "";
+    });
+  });
+}
+
+async function renderConfig() {
+  const [config] = await Promise.all([api("/config"), configSchema()]);
+  // clusters/hypervisors/VMs are managed on the dedicated Clusters page, not
+  // as raw JSON here.
+  const sections = Object.keys(config).filter((s) => s !== "clusters");
+  let active = sections[0];
+
+  function tabBody() {
+    const footer = `<div class="form-error" id="cfg-error"></div>
+      <div class="modal-actions" style="justify-content:flex-start">
+        <button class="primary" id="cfg-save">Save ${esc(active)}</button>
+      </div>`;
+    // every shown section is a pydantic object (clusters is managed elsewhere)
+    return schemaObjectHtml(resolveRef(CONFIG_SCHEMA.properties[active]), config[active], "") + footer;
+  }
+
+  function collect() {
+    return collectSchemaObject(resolveRef(CONFIG_SCHEMA.properties[active]), $("#cfg-body"), "");
+  }
+
+  function render() {
+    main.innerHTML = `<h1>Config</h1>
+      <p class="muted small">Saving replaces the whole section (the full config is re-validated
+      server-side, other sections untouched). Secrets are shown redacted — re-enter them before
+      saving a section that contains any.</p>
+      <div class="tabs">${sections.map((s) =>
+        `<button class="tab ${s === active ? "active" : ""}" data-tab="${esc(s)}">${esc(s)}</button>`).join("")}</div>
+      <div class="panel" id="cfg-body">${tabBody()}</div>`;
+    wireSchemaForm($("#cfg-body"));
+    main.querySelectorAll("[data-tab]").forEach((tab) => {
+      tab.onclick = () => { active = tab.dataset.tab; render(); };
+    });
+    $("#cfg-save").onclick = async () => {
+      let body;
+      try { body = collect(); }
+      catch (err) { $("#cfg-error").textContent = err.message; return; }
+      try {
+        config[active] = await api(`/config/${encodeURIComponent(active)}`, { method: "PUT", body });
+        toast(`config section '${active}' saved`, "success");
+        render();
+      } catch (err) {
+        $("#cfg-error").textContent = err.message;
+      }
+    };
+  }
+  render();
+}
+
+/* ---------------- theme ---------------- */
+
+/* Explicit choice persisted in localStorage; first visit follows the OS. */
+function initTheme() {
+  const stored = localStorage.getItem("nc-theme");
+  const prefersLight = window.matchMedia
+    && window.matchMedia("(prefers-color-scheme: light)").matches;
+  applyTheme(stored || (prefersLight ? "light" : "dark"));
+  const toggle = $("#theme-toggle");
+  if (toggle) toggle.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    localStorage.setItem("nc-theme", next);
+    applyTheme(next);
+  });
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const toggle = $("#theme-toggle");
+  if (toggle) {
+    const toLight = theme === "dark"; // clicking switches to the *other* mode
+    toggle.innerHTML = `<span class="nav-icon">${toLight ? "☀" : "☾"}</span> ${toLight ? "Light mode" : "Dark mode"}`;
+  }
+}
+
+/* ---------------- auth + server selection ---------------- */
+
+/* The sidebar is hidden on the login screen; the login card centers in #main. */
+function showAppChrome(show) {
+  const sidebar = document.querySelector(".sidebar");
+  if (sidebar) sidebar.style.display = show ? "flex" : "none";
+  const logout = $("#logout-btn");
+  if (logout) logout.style.display = show && authMode !== "none" ? "flex" : "none";
+}
+
+function populateServerPicker() {
+  const sel = $("#server-picker");
+  if (!sel) return;
+  sel.innerHTML = availableServers
+    .map((s) => `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`)
+    .join("");
+  sel.onchange = () => switchServer(sel.value);
+  // Only worth showing when there's a choice to make.
+  $("#server-picker-wrap").style.display = availableServers.length > 1 ? "block" : "none";
+}
+
+function switchServer(id) {
+  if (id === currentServer) return;
+  currentServer = id;
+  localStorage.setItem("nc-server", id);
+  connectEvents();   // close+reopen the stream against the new backend
+  route();           // re-render the current view with the new server's data
+}
+
+/* Fetch session state; render the app if authed, the login screen otherwise. */
+async function boot() {
+  let me;
+  try {
+    const resp = await fetch("/auth/me");
+    if (resp.status === 401) { renderLogin(); return; }
+    me = await resp.json();
+  } catch {
+    main.innerHTML = `<div class="panel">Cannot reach the web UI server.</div>`;
+    return;
+  }
+  authMode = me.mode;
+  availableServers = me.servers || [];
+  if (!availableServers.some((s) => s.id === currentServer)) {
+    currentServer = availableServers[0]?.id || null;
+    if (currentServer) localStorage.setItem("nc-server", currentServer);
+  }
+  if (!currentServer) {
+    main.innerHTML = `<div class="panel">No backup servers are configured.</div>`;
+    return;
+  }
+  showAppChrome(true);
+  populateServerPicker();
+  connectEvents();
+  route();
+}
+
+function renderLogin() {
+  disconnectEvents();
+  showAppChrome(false);
+  // Fetch mode if we don't know it yet (first load lands here on 401).
+  const modePromise = authMode !== "none"
+    ? Promise.resolve(authMode)
+    : fetch("/auth/me").then((r) => r.status === 401 ? r.json().then((d) => d.mode || "local").catch(() => "local") : "local").catch(() => "local");
+  Promise.resolve(modePromise).then((mode) => {
+    authMode = mode;
+    const body = mode === "oauth"
+      ? `<p class="muted">Sign in to continue.</p>
+         <button class="primary" id="sso-btn" style="width:100%">Sign in with SSO</button>`
+      : `<label class="field"><span>Username</span><input type="text" id="login-user" autocomplete="username"></label>
+         <label class="field"><span>Password</span><input type="password" id="login-pass" autocomplete="current-password"></label>
+         <div class="form-error" id="login-error"></div>
+         <button class="primary" id="login-btn" style="width:100%">Sign in</button>`;
+    main.innerHTML = `<div class="login-wrap"><div class="panel login-card">
+      <div class="brand" style="justify-content:center; padding-top:0">
+        <span class="brand-mark">nc</span><span class="brand-name">backup</span>
+      </div>${body}</div></div>`;
+    if (mode === "oauth") {
+      $("#sso-btn").onclick = () => { location.href = "/auth/login"; };
+    } else {
+      const submit = async () => {
+        const username = $("#login-user").value.trim();
+        const password = $("#login-pass").value;
+        try {
+          const resp = await fetch("/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password }),
+          });
+          if (!resp.ok) {
+            const d = await resp.json().catch(() => ({}));
+            $("#login-error").textContent = d.detail || "sign-in failed";
+            return;
+          }
+          boot();
+        } catch {
+          $("#login-error").textContent = "cannot reach the server";
+        }
+      };
+      $("#login-btn").onclick = submit;
+      $("#login-pass").onkeydown = (e) => { if (e.key === "Enter") submit(); };
+      $("#login-user").focus();
+    }
+  });
+}
+
+async function logout() {
+  await fetch("/auth/logout", { method: "POST" }).catch(() => {});
+  authMode = "local";
+  renderLogin();
+}
+
+/* ---------------- boot ---------------- */
+
+initTheme();
+$("#logout-btn")?.addEventListener("click", logout);
+boot();

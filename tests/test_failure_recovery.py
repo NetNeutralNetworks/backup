@@ -13,7 +13,6 @@ from nc_backup.jobs import JobManager
 class FakeNotifier:
     def __init__(self):
         self.alerts = []
-        self.last_heartbeat = None
 
     @property
     def enabled(self):
@@ -21,9 +20,6 @@ class FakeNotifier:
 
     async def alert(self, message, description=None, priority="P3"):
         self.alerts.append((message, description))
-        return True
-
-    async def heartbeat(self, now=None):
         return True
 
 

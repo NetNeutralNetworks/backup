@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nc-backup</title>
+  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#128190;</text></svg>">
+  <script>
+    // Set the theme before first paint to avoid a flash of the wrong mode.
+    (function () {
+      var stored = localStorage.getItem("nc-theme");
+      var prefersLight = window.matchMedia
+        && window.matchMedia("(prefers-color-scheme: light)").matches;
+      document.documentElement.dataset.theme = stored || (prefersLight ? "light" : "dark");
+    })();
+  </script>
+</head>
+<body>
+  <div class="layout">
+    <nav class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">nc</span>
+        <span class="brand-name">backup</span>
+      </div>
+      <div id="server-picker-wrap" class="server-picker-wrap" style="display:none">
+        <select id="server-picker" class="server-picker"></select>
+      </div>
+      <a href="#/dashboard" class="nav-item" data-view="dashboard">
+        <span class="nav-icon">◧</span> Dashboard
+      </a>
+      <a href="#/servers" class="nav-item" data-view="servers">
+        <span class="nav-icon">▤</span> Servers
+      </a>
+      <a href="#/clusters" class="nav-item" data-view="clusters">
+        <span class="nav-icon">⬡</span> Clusters
+      </a>
+      <a href="#/vms" class="nav-item" data-view="vms">
+        <span class="nav-icon">▣</span> VMs
+      </a>
+      <a href="#/storage" class="nav-item" data-view="storage">
+        <span class="nav-icon">◔</span> Storage
+      </a>
+      <a href="#/jobs" class="nav-item" data-view="jobs">
+        <span class="nav-icon">≡</span> Jobs
+      </a>
+      <a href="#/config" class="nav-item" data-view="config">
+        <span class="nav-icon">⚙</span> Config
+      </a>
+      <button id="theme-toggle" class="theme-toggle" type="button" title="Toggle light/dark"></button>
+      <button id="logout-btn" class="theme-toggle" type="button" style="display:none; margin-top:0">
+        <span class="nav-icon">⏻</span> Sign out
+      </button>
+      <div class="sidebar-footer">
+        <span id="conn-dot" class="dot dot-unknown"></span>
+        <span id="conn-text">connecting…</span>
+      </div>
+    </nav>
+    <main id="main" class="main"></main>
+  </div>
+  <div id="toasts" class="toasts"></div>
+  <div id="modal-root"></div>
+  <script src="app.js?v=4"></script>
+</body>
+</html>

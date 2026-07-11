@@ -2,7 +2,7 @@ import asyncio
 
 from nc_backup.config import AppConfig
 from nc_backup.jobs import JobConflict, JobManager
-from nc_backup.scheduler import _HEARTBEAT_JOB_ID, BackupScheduler
+from nc_backup.scheduler import BackupScheduler
 
 
 def _cfg(tmp_path, schedule="0 0 * * *"):
@@ -61,21 +61,49 @@ def test_fire_unknown_vm_is_noop(tmp_path):
     asyncio.run(sched._fire("no-cluster", "u-1"))
 
 
-def _heartbeat_registered(sched):
-    return any(j.id == _HEARTBEAT_JOB_ID for j in sched._scheduler.get_jobs())
+def test_fire_discovery_failure_records_failed_job_and_alerts(tmp_path, monkeypatch):
+    """A scheduled run that can't start leaves a failed job + a failure alert
+    (a manual submission surfaces the same error as an HTTP response instead)."""
+    import nc_backup.discovery as discovery
+
+    class FakeNotifier:
+        def __init__(self):
+            self.alerts = []
+
+        @property
+        def enabled(self):
+            return True
+
+        async def alert(self, message, description=None, priority="P3"):
+            self.alerts.append((message, description))
+            return True
+
+    def not_found(hypervisors, uuid, *a, **k):
+        raise discovery.DomainNotFound(uuid)
+
+    monkeypatch.setattr(discovery, "locate", not_found)
+    cfg = _cfg(tmp_path)
+    notifier = FakeNotifier()
+    jm = JobManager(lambda: cfg, notifier=notifier)
+    sched = BackupScheduler(jm, lambda: cfg)
+
+    asyncio.run(sched._fire("c1", "u-1"))
+
+    (record,) = jm.history()
+    assert record["status"] == "failed"
+    assert record["uuid"] == "u-1"
+    assert "not defined on any hypervisor" in record["error"]
+    assert notifier.alerts and "u-1" in notifier.alerts[0][0]
+    assert not jm.is_active("u-1")  # the VM is not left locked
 
 
-def test_heartbeat_job_registered_only_when_notifications_enabled(tmp_path):
-    cfg = _cfg(tmp_path)  # notifications disabled by default
-    sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)
-    sched.reload()
-    assert not _heartbeat_registered(sched)
-    assert _HEARTBEAT_JOB_ID not in sched.next_runs()  # excluded from VM next_runs
-
+def test_no_internal_jobs_scheduled(tmp_path):
+    """Only VM cron triggers are registered — no heartbeat/internal jobs."""
     from nc_backup.config import JiraServiceManagementConfig
 
+    cfg = _cfg(tmp_path)
     cfg.notifications.enabled = True
     cfg.notifications.provider = JiraServiceManagementConfig(api_key="k")
+    sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)
     sched.reload()
-    assert _heartbeat_registered(sched)
-    assert _HEARTBEAT_JOB_ID not in sched.next_runs()
+    assert {j.id for j in sched._scheduler.get_jobs()} == {"u-1"}

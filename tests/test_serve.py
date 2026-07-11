@@ -4,14 +4,14 @@ import os
 import pytest
 
 from nc_backup import config as cfgmod
-from nc_backup.serve import _ensure_tls, _require_config_dir, serve
+from nc_backup.serve import _ensure_tls, _require_config_dir, serve_api
 
 
 def test_serve_exits_on_invalid_config(tmp_path):
     bad = tmp_path / "bad.yaml"
     bad.write_text("bogus_top_key: true\n")
     with pytest.raises(SystemExit) as excinfo:
-        serve(bad)
+        serve_api(bad)
     assert excinfo.value.code == 1
 
 
@@ -37,27 +37,140 @@ def test_require_config_dir_exits_when_not_writable(tmp_path):
 
 def test_ensure_tls_creates_missing_config(tmp_path):
     # First boot with no config: bootstrap creates it with the resolved TLS paths.
-    cfg = cfgmod.AppConfig(api={"tls": {"dir": str(tmp_path / "tls")}})
+    tls = cfgmod.TlsConfig(dir=tmp_path / "tls")
     config_path = tmp_path / "config.yaml"
-    _ensure_tls(cfg, config_path, logging.getLogger("test"))
+    _ensure_tls(tls, "nc-backup-admin", config_path, logging.getLogger("test"))
     assert config_path.exists()
-    assert cfg.api.tls.complete
-    assert cfgmod.load_config(config_path).api.tls.ca is not None
+    assert tls.complete
+    assert cfgmod.load_service_config(config_path).tls.ca is not None
 
 
-def test_ensure_tls_persists_and_preserves_vms(tmp_path):
-    # An existing config keeps its clusters/VMs and gains the TLS paths.
+def test_ensure_tls_persists_and_preserves_other_sections(tmp_path):
+    # An existing config keeps its backup_server (clusters/VMs) + management and
+    # gains the shared TLS paths.
     config_path = tmp_path / "config.yaml"
-    cfgmod.save_config(
-        cfgmod.AppConfig(
-            backup={"dir": "/var/lib/nc-backup"},
-            api={"tls": {"dir": str(tmp_path / "tls")}},
-            clusters=[{"name": "lab", "vms": [{"uuid": "u-1", "type": "auto"}]}],
-        ),
-        config_path,
+    service = cfgmod.ServiceConfig(
+        tls={"dir": str(tmp_path / "tls")},
+        backup_server={
+            "backup": {"dir": "/var/lib/nc-backup"},
+            "clusters": [{"name": "lab", "vms": [{"uuid": "u-1", "type": "auto"}]}],
+        },
+        management={"enabled": True, "session_secret": "keep-me"},
     )
-    cfg = cfgmod.load_config(config_path)
-    _ensure_tls(cfg, config_path, logging.getLogger("test"))
-    reloaded = cfgmod.load_config(config_path)
-    assert len(reloaded.clusters[0].vms) == 1  # VMs preserved
-    assert reloaded.api.tls.ca is not None  # TLS paths persisted
+    config_path.write_text(_dump_service(service))
+    reloaded_service = cfgmod.load_service_config(config_path)
+    _ensure_tls(
+        reloaded_service.tls, "nc-backup-admin", config_path, logging.getLogger("test")
+    )
+    reloaded = cfgmod.load_service_config(config_path)
+    assert len(reloaded.backup_server.clusters[0].vms) == 1  # backup_server preserved
+    assert reloaded.management.session_secret == "keep-me"  # management preserved
+    assert reloaded.tls.ca is not None  # TLS paths persisted
+
+
+def _dump_service(service) -> str:
+    import yaml
+
+    return yaml.safe_dump(service.model_dump(mode="json"))
+
+
+# ---- management (serve-ui) selection ----------------------------------------
+
+
+def _service_file(tmp_path, mgmt):
+    import yaml
+    from nc_backup.config import ServiceConfig
+    p = tmp_path / "config.yaml"
+    svc = ServiceConfig.model_validate({"management": mgmt})
+    p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
+    return p
+
+
+def test_serve_ui_noop_when_disabled(tmp_path, monkeypatch):
+    import uvicorn
+    from nc_backup.serve import serve_management
+    called = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: called.append(k))
+    serve_management(_service_file(tmp_path, {"enabled": False}))
+    assert called == []  # disabled → never starts uvicorn
+
+
+def test_serve_ui_https_without_cert_exits(tmp_path):
+    from nc_backup.serve import serve_management
+    p = _service_file(tmp_path, {"enabled": True, "https": True})  # no tls cert
+    with pytest.raises(SystemExit):
+        serve_management(p)
+
+
+def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
+    import uvicorn
+    import yaml
+    from nc_backup.config import ServiceConfig
+    from nc_backup.serve import serve_management
+
+    # a service with the shared tls cert set + management https on
+    p = tmp_path / "config.yaml"
+    svc = ServiceConfig.model_validate({
+        "tls": {"cert": "/tls/server.crt", "key": "/tls/server.key", "ca": "/tls/ca.crt"},
+        "management": {"enabled": True, "https": True,
+                      "servers": [{"id": "s", "label": "S", "url": "https://x",
+                                   "cert": "/c", "key": "/k", "cacert": "/ca"}]},
+    })
+    p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
+    captured = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **k: captured.update(k))
+    # avoid building real ssl contexts from fake server-side cert paths
+    from nc_backup.management import app as mgmtapp
+    monkeypatch.setattr(mgmtapp, "_ssl_context", lambda *a, **k: None)
+    serve_management(p)
+    assert captured["ssl_certfile"] == "/tls/server.crt"
+    assert captured["ssl_keyfile"] == "/tls/server.key"
+
+
+def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeypatch):
+    import uvicorn, yaml
+    from nc_backup import passwords
+    from nc_backup.config import ServiceConfig, load_service_config
+    from nc_backup.serve import serve_management
+
+    p = tmp_path / "config.yaml"
+    svc = ServiceConfig.model_validate({
+        "management": {"enabled": True, "https": False,  # plaintext pw, no session_secret
+                      "auth": {"mode": "local", "local": {"username": "admin", "password": "changeme"}}},
+    })
+    p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    serve_management(p)
+
+    reloaded = load_service_config(p)
+    stored = reloaded.management.auth.local.password
+    assert passwords.is_hashed(stored)                       # plaintext hashed + written back
+    assert passwords.verify_password("changeme", stored)     # still verifies
+    assert reloaded.management.session_secret                 # generated + persisted
+    secret1 = reloaded.management.session_secret
+
+    # Idempotent: a second start doesn't re-hash or regenerate.
+    serve_management(p)
+    reloaded2 = load_service_config(p)
+    assert reloaded2.management.auth.local.password == stored
+    assert reloaded2.management.session_secret == secret1
+
+
+def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
+    import uvicorn, yaml
+    from nc_backup.config import ServiceConfig, load_service_config
+    from nc_backup.serve import serve_management
+
+    p = tmp_path / "config.yaml"
+    svc = ServiceConfig.model_validate({
+        "tls": {"dir": "/keep-tls"},
+        "backup_server": {"backup": {"dir": "/keep-backup"}},
+        "management": {"enabled": True, "https": False,
+                      "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}},
+    })
+    p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    serve_management(p)
+    got = load_service_config(p)
+    assert str(got.tls.dir) == "/keep-tls"                 # other sections preserved
+    assert str(got.backup_server.backup.dir) == "/keep-backup"

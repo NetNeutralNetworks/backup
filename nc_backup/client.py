@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import ssl
 import sys
@@ -33,7 +34,10 @@ from typing import Any
 import httpx2 as httpx
 import yaml
 
-from .pki import DEFAULT_TLS_DIR
+from .config import (  # from config (not pki) → no cryptography import
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_TLS_DIR,
+)
 
 DEFAULT_URL = "https://localhost:8443"
 _ADMIN_CERT = DEFAULT_TLS_DIR / "admin.crt"
@@ -41,10 +45,44 @@ _ADMIN_KEY = DEFAULT_TLS_DIR / "admin.key"
 _ADMIN_CA = DEFAULT_TLS_DIR / "ca.crt"
 
 
+def _target(args: argparse.Namespace) -> Any:
+    """The backend to talk to, resolved from the unified config (cached on args).
+
+    `--server <id>` selects that management.servers entry (error if unknown);
+    otherwise the entry marked `default: true`, else the first. Returns None when
+    there's no config/servers — callers then fall back to the admin bundle +
+    localhost. Config-load failures are ignored (fall back), except an explicit
+    `--server` that can't be resolved.
+    """
+    if hasattr(args, "_target_cache"):
+        return args._target_cache
+    target = None
+    want = getattr(args, "server", None)
+    path = pathlib.Path(getattr(args, "config", None) or DEFAULT_CONFIG_PATH)
+    try:
+        from .config import load_service_config
+
+        servers = load_service_config(path).management.servers if path.exists() else []
+    except Exception:
+        servers = []
+    if want:
+        target = next((s for s in servers if s.id == want), None)
+        if target is None:
+            sys.stderr.write(f"error: no server '{want}' in {path}\n")
+            raise SystemExit(2)
+    elif servers:
+        target = next((s for s in servers if s.default), None) or servers[0]
+    args._target_cache = target
+    return target
+
+
 def _client_identity(args: argparse.Namespace) -> tuple[str, str] | None:
-    """(cert, key) for the client — explicit flags, else the local admin bundle."""
+    """(cert, key): explicit flags, else the config's server, else the admin bundle."""
     if args.cert:
         return args.cert, (args.key or args.cert)
+    target = _target(args)
+    if target is not None:
+        return str(target.cert), str(target.key)
     if _ADMIN_CERT.is_file() and _ADMIN_KEY.is_file():
         return str(_ADMIN_CERT), str(_ADMIN_KEY)
     return None
@@ -52,6 +90,7 @@ def _client_identity(args: argparse.Namespace) -> tuple[str, str] | None:
 
 def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
     """Build the client SSL context (client cert + server-trust policy)."""
+    target = _target(args)
     if args.insecure:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -61,7 +100,9 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
         ctx = ssl.create_default_context(cafile=args.server_cert)
         ctx.check_hostname = False
     else:
-        cafile = args.cacert or (str(_ADMIN_CA) if _ADMIN_CA.is_file() else None)
+        cafile = args.cacert or (str(target.cacert) if target is not None else None) or (
+            str(_ADMIN_CA) if _ADMIN_CA.is_file() else None
+        )
         ctx = ssl.create_default_context(cafile=cafile)
     identity = _client_identity(args)
     if identity:
@@ -69,14 +110,18 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
     return ctx
 
 
+def _base_url(args: argparse.Namespace) -> str:
+    target = _target(args)
+    return (args.url or (target.url if target is not None else None) or DEFAULT_URL).rstrip("/")
+
+
 def _transport(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     """Resolve (base_url, httpx.Client kwargs) for the HTTPS/mTLS connection."""
-    base = (args.url or DEFAULT_URL).rstrip("/")
-    return base, {"verify": _ssl_context(args)}
+    return _base_url(args), {"verify": _ssl_context(args)}
 
 
 def _where(args: argparse.Namespace) -> str:
-    return (args.url or DEFAULT_URL).rstrip("/")
+    return _base_url(args)
 
 
 def _api_request(
@@ -259,6 +304,12 @@ def _cmd_locate(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "GET", f"/api/v1/vms/{args.uuid}/location"))
 
 
+def _cmd_domains(args: argparse.Namespace) -> int:
+    return _emit(
+        args, _api_request(args, "GET", f"/api/v1/clusters/{args.cluster}/domains")
+    )
+
+
 def _cmd_backups_list(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "GET", f"/api/v1/vms/{args.uuid}/backups"))
 
@@ -272,6 +323,23 @@ def _cmd_backups_rm(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/backups/{args.rotation}/{args.chain}"
     params = {"force": "true"} if args.force else {}
     return _emit(args, _api_request(args, "DELETE", path, params=params))
+
+
+def _cmd_cleanup(args: argparse.Namespace) -> int:
+    params = {"delete": "true"} if args.delete else {}
+    return _emit(args, _api_request(args, "POST", "/api/v1/cleanup", params=params))
+
+
+def _cmd_orphans_list(args: argparse.Namespace) -> int:
+    return _emit(args, _api_request(args, "GET", "/api/v1/orphans"))
+
+
+def _cmd_orphans_prune(args: argparse.Namespace) -> int:
+    params = {"force": "true"} if args.force else {}
+    return _emit(
+        args,
+        _api_request(args, "DELETE", f"/api/v1/vms/{args.uuid}/backups", params=params),
+    )
 
 
 def _cmd_restore(args: argparse.Namespace) -> int:
@@ -357,9 +425,9 @@ def _cmd_jobs_stream(args: argparse.Namespace) -> int:
     return _stream_sse(args, f"/api/v1/jobs/{args.id}/stream")
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="nc-backup client", description="Talk to the nc-backup API."
+        prog=prog or "nc-backup client", description="Talk to the nc-backup API."
     )
     parser.add_argument(
         "--url", help=f"HTTPS base URL (default: {DEFAULT_URL})"
@@ -379,8 +447,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="hide the executed commands shown by default in job detail/stream",
     )
-    # Client-certificate identity (mTLS). Defaults to the local admin bundle.
-    parser.add_argument("--cert", help="client certificate (PEM); default: local admin cert")
+    # Target backend resolved from the unified config's management.servers.
+    parser.add_argument(
+        "--config", help=f"unified config file (default: {DEFAULT_CONFIG_PATH})"
+    )
+    parser.add_argument(
+        "--server", help="server id from the config to target (default: the marked/first)"
+    )
+    # Client-certificate identity (mTLS). Explicit flags override the config.
+    parser.add_argument("--cert", help="client certificate (PEM); default: config/admin cert")
     parser.add_argument("--key", help="client private key (PEM), if separate from --cert")
     # Server-trust policy.
     parser.add_argument("--cacert", help="CA bundle that signed the server certificate")
@@ -478,6 +553,12 @@ def build_parser() -> argparse.ArgumentParser:
     locate.add_argument("uuid", help="VM uuid")
     locate.set_defaults(func=_cmd_locate)
 
+    domains = subparsers.add_parser(
+        "domains", help="discover all libvirt domains on a cluster's hypervisors"
+    )
+    domains.add_argument("cluster", help="cluster name")
+    domains.set_defaults(func=_cmd_domains)
+
     jobs = subparsers.add_parser("jobs", help="inspect backup/restore jobs + history")
     jobs_sub = jobs.add_subparsers(dest="op", required=True)
     jobs_list = jobs_sub.add_parser("list", help="job history (newest first)")
@@ -521,6 +602,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("chain")
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=_cmd_backups_rm)
+
+    cleanup = subparsers.add_parser(
+        "cleanup", help="apply retention to all VMs (dry run unless --delete)"
+    )
+    cleanup.add_argument(
+        "--delete", action="store_true", help="actually delete (default: dry run)"
+    )
+    cleanup.set_defaults(func=_cmd_cleanup)
+
+    orphans = subparsers.add_parser(
+        "orphans", help="backups of VMs deleted from config (still restorable)"
+    )
+    o_sub = orphans.add_subparsers(dest="op", required=True)
+    p = o_sub.add_parser("list", help="list orphaned VM backups")
+    p.set_defaults(func=_cmd_orphans_list)
+    p = o_sub.add_parser(
+        "prune", help="delete ALL of an orphan's backups (requires --force)"
+    )
+    p.add_argument("uuid")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=_cmd_orphans_prune)
 
     restore = subparsers.add_parser("restore", help="restore a VM from a backup chain")
     restore.add_argument("uuid")
@@ -595,7 +697,11 @@ def _add_crud_group(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    # When launched via the `nc-backup-client` console script, show that name in
+    # help/usage; otherwise default to "nc-backup client" (the subcommand form).
+    invoked = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    prog = "nc-backup-client" if invoked == "nc-backup-client" else None
+    parser = build_parser(prog=prog)
     args = parser.parse_args(argv)
     try:
         return args.func(args)

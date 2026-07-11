@@ -9,6 +9,7 @@ are added in later slices, each alongside its client command and tests.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import enum
 import json
 import pathlib
@@ -21,7 +22,15 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from . import __version__, ca, catalog, discovery, storage
-from .config import AppConfig, Cluster, Hypervisor, Vm, redacted_dict, save_config
+from .config import (
+    AppConfig,
+    Cluster,
+    Hypervisor,
+    TlsConfig,
+    Vm,
+    redacted_dict,
+    save_service_section,
+)
 from .discovery import DomainAmbiguous, DomainNotFound
 from .engine import BackupLevel
 from .jobs import JobConflict, JobManager
@@ -77,15 +86,17 @@ class RestoreRequest(BaseModel):
     rotation: str | None = None  # chain to restore from; default = latest
     chain: str | None = None
     until: str | None = None  # point-in-time: restore up to this checkpoint
-    target_hypervisor: str | None = None  # default: current owner, else first in cluster
+    target_hypervisor: str | None = (
+        None  # default: current owner, else first in cluster
+    )
     mode: RestoreMode = RestoreMode.DEFINE
     redefine: bool = False  # define over the original domain name (default: isolated)
 
 
-def create_app(
+def create_api_app(
     config: AppConfig | None = None,
     config_path: pathlib.Path | None = None,
-    config_loaded: bool = False,
+    tls: TlsConfig | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -110,7 +121,8 @@ def create_app(
     )
     app.state.config = config if config is not None else AppConfig()
     app.state.config_path = pathlib.Path(config_path) if config_path else None
-    app.state.config_loaded = config_loaded
+    # Shared server TLS (ServiceConfig.tls); needed by `clients create` issuance.
+    app.state.tls = tls if tls is not None else TlsConfig()
     app.state.jobs = JobManager(lambda: app.state.config)
     app.state.scheduler = None  # set by lifespan when enabled
 
@@ -126,17 +138,19 @@ def create_app(
         return {
             "service": "nc-backup",
             "version": __version__,
-            "config_file": str(app.state.config_path) if app.state.config_path else None,
-            "config_loaded": app.state.config_loaded,
+            "config_file": str(app.state.config_path)
+            if app.state.config_path
+            else None,
             "backup_dir": str(config.backup.dir) if config.backup.dir else None,
             "scheduler": {
                 "enabled": config.scheduler.enabled,
                 "running": bool(app.state.scheduler and app.state.scheduler.running),
-                "next_runs": app.state.scheduler.next_runs() if app.state.scheduler else {},
+                "next_runs": app.state.scheduler.next_runs()
+                if app.state.scheduler
+                else {},
             },
             "notifications": {
                 "enabled": app.state.jobs.notifier.enabled,
-                "last_heartbeat": app.state.jobs.notifier.last_heartbeat,
             },
             "listeners": {
                 "https": {"host": config.api.host, "port": config.api.port},
@@ -154,13 +168,16 @@ def create_app(
                 detail="No config file path configured; cannot persist changes.",
             )
         try:
-            save_config(new_config, path)
+            # Write only the backup_server section so the shared `tls` and the
+            # `management` section (owned by the config file) are preserved.
+            section = new_config.model_dump(mode="json")
+            section["enabled"] = getattr(app.state.config, "enabled", True)
+            save_service_section(path, "backup_server", section)
         except OSError as exc:
             raise HTTPException(
                 status_code=500, detail=f"Failed to write config to {path}: {exc}"
             )
         app.state.config = new_config
-        app.state.config_loaded = True
         if app.state.scheduler is not None:  # pick up schedule changes
             app.state.scheduler.reload()
 
@@ -185,17 +202,19 @@ def create_app(
                 status_code=400,
                 detail=f"cannot issue another admin certificate (cn '{body.cn}')",
             )
-        tls = config.api.tls
+        tls: TlsConfig = app.state.tls
         if not tls.can_issue:
             raise HTTPException(
                 status_code=400,
-                detail="certificate issuance requires api.tls.ca and api.tls.ca_key",
+                detail="certificate issuance requires tls.ca and tls.ca_key",
             )
         try:
             ca_cert_pem = pathlib.Path(tls.ca).read_bytes()
             ca_key_pem = pathlib.Path(tls.ca_key).read_bytes()
         except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"cannot read CA material: {exc}")
+            raise HTTPException(
+                status_code=500, detail=f"cannot read CA material: {exc}"
+            )
         try:
             cert_pem, key_pem = ca.issue_client_cert(
                 ca_cert_pem, ca_key_pem, body.cn, body.sans, body.days
@@ -274,6 +293,28 @@ def create_app(
         clusters[idx] = cluster
         _save_clusters(clusters)
 
+    def _orphan_vm_backups(cluster_name: str, vm: Vm) -> str | None:
+        """Disk phase of deleting a VM from config: record last-known metadata
+        and trim its backups to the newest chain, leaving it as an orphan.
+
+        Runs *after* the config change is persisted — a failure here only
+        leaves extra chains behind (visible and prunable), whereas trimming
+        first could destroy chains and then fail to persist the delete.
+        Returns an error string instead of raising so cluster deletion can
+        attempt every VM.
+        """
+        backup_dir = app.state.config.backup.dir
+        if backup_dir is None:
+            return None  # no backup storage configured — config-only delete
+        try:
+            catalog.write_meta(
+                backup_dir, vm.uuid, name=vm.name, cluster=cluster_name, raw=vm.raw
+            )
+            catalog.trim_to_newest_chain(backup_dir, vm.uuid)
+        except OSError as exc:
+            return f"{vm.uuid}: {exc}"
+        return None
+
     @app.get("/api/v1/clusters")
     def list_clusters() -> list[Any]:
         """List all clusters."""
@@ -303,11 +344,23 @@ def create_app(
 
     @app.delete("/api/v1/clusters/{cluster}", status_code=204)
     def delete_cluster(cluster: str) -> None:
-        """Delete a cluster; 404 if unknown."""
-        idx, _ = _cluster_or_404(cluster)
+        """Delete a cluster; its VMs' backups are trimmed to the newest chain
+        and left on disk as orphans. 409 while any of its VMs has a job."""
+        idx, c = _cluster_or_404(cluster)
+        busy = [v.uuid for v in c.vms if app.state.jobs.is_active(v.uuid)]
+        if busy:
+            raise HTTPException(409, f"jobs are running for VM(s): {', '.join(busy)}")
         _save_clusters(
-            [c for i, c in enumerate(app.state.config.clusters) if i != idx]
+            [cl for i, cl in enumerate(app.state.config.clusters) if i != idx]
         )
+        # Attempt every VM even if one fails; report the failures together.
+        errors = [e for vm in c.vms if (e := _orphan_vm_backups(c.name, vm))]
+        if errors:
+            raise HTTPException(
+                500,
+                "cluster removed from config, but trimming backups failed for: "
+                + "; ".join(errors),
+            )
 
     @app.get("/api/v1/clusters/{cluster}/hypervisors")
     def list_hypervisors(cluster: str) -> list[Any]:
@@ -366,13 +419,53 @@ def create_app(
         return [_dump(v) for v in _cluster_or_404(cluster)[1].vms]
 
     @app.post("/api/v1/clusters/{cluster}/vms", status_code=201)
-    def add_vm(cluster: str, vm: Vm) -> Any:
-        """Add a VM to a cluster; 409 if the uuid exists in any cluster."""
+    def add_vm(cluster: str, vm: Vm | list[Vm]) -> Any:
+        """Add one VM or a batch to a cluster (all-or-nothing).
+
+        409 if any uuid already exists in any cluster, or the batch repeats a
+        uuid; on conflict nothing is added. Returns what was sent (dict/list).
+        """
         idx, c = _cluster_or_404(cluster)
-        if vm.uuid in _all_vm_uuids(app.state.config.clusters):
-            raise HTTPException(409, f"VM uuid '{vm.uuid}' already exists")
-        _replace_cluster(idx, c.model_copy(update={"vms": [*c.vms, vm]}))
-        return _dump(vm)
+        batch = vm if isinstance(vm, list) else [vm]
+        if not batch:
+            raise HTTPException(422, "empty VM list")
+        existing = _all_vm_uuids(app.state.config.clusters)
+        uuids = [v.uuid for v in batch]
+        dupes = sorted({u for u in uuids if u in existing or uuids.count(u) > 1})
+        if dupes:
+            raise HTTPException(
+                409, f"VM uuid(s) already exist or repeat: {', '.join(dupes)}"
+            )
+        _replace_cluster(idx, c.model_copy(update={"vms": [*c.vms, *batch]}))
+        return _dump(vm) if isinstance(vm, Vm) else [_dump(v) for v in batch]
+
+    @app.get("/api/v1/clusters/{cluster}/domains")
+    async def list_cluster_domains(cluster: str) -> Any:
+        """Discover all libvirt domains on the cluster's hypervisors (virsh).
+
+        Each domain is flagged `configured` when its uuid is already a VM in
+        any cluster; an unreachable hypervisor lands in `errors` instead of
+        failing the listing.
+        """
+        _, c = _cluster_or_404(cluster)
+        virsh = app.state.config.runner.virsh_command
+        domains, errors = await asyncio.to_thread(
+            discovery.list_domains, c.hypervisors, virsh
+        )
+        configured = _all_vm_uuids(app.state.config.clusters)
+        return {
+            "domains": [
+                {
+                    "uuid": d.uuid,
+                    "name": d.name,
+                    "state": d.state,
+                    "hypervisor": d.hypervisor,
+                    "configured": d.uuid in configured,
+                }
+                for d in domains
+            ],
+            "errors": errors,
+        }
 
     @app.get("/api/v1/clusters/{cluster}/vms/{uuid}")
     def get_vm(cluster: str, uuid: str) -> Any:
@@ -399,13 +492,23 @@ def create_app(
 
     @app.delete("/api/v1/clusters/{cluster}/vms/{uuid}", status_code=204)
     def delete_vm(cluster: str, uuid: str) -> None:
-        """Delete a VM from a cluster; 404 if unknown."""
+        """Delete a VM from config; its backups are trimmed to the newest
+        chain and left on disk as an orphan. 404 if unknown; 409 while a job
+        is running (same accepted check-then-act race as chain deletion)."""
         idx, c = _cluster_or_404(cluster)
         j = _index_by(c.vms, "uuid", uuid)
         if j < 0:
             raise HTTPException(404, f"unknown VM '{uuid}' in '{cluster}'")
+        if app.state.jobs.is_active(uuid):
+            raise HTTPException(409, f"a job is running for VM '{uuid}'")
+        vm = c.vms[j]
         vms = [v for k, v in enumerate(c.vms) if k != j]
         _replace_cluster(idx, c.model_copy(update={"vms": vms}))
+        error = _orphan_vm_backups(c.name, vm)
+        if error:
+            raise HTTPException(
+                500, f"VM removed from config, but trimming backups failed: {error}"
+            )
 
     # ---- backups & jobs ----------------------------------------------------
 
@@ -458,20 +561,64 @@ def create_app(
 
     @app.post("/api/v1/vms/{uuid}/restore", status_code=202)
     async def trigger_restore(uuid: str, body: RestoreRequest) -> Any:
-        """Restore a VM from a backup chain to `output_path` (isolated by default); 409 if busy."""
+        """Restore a VM from a backup chain to `output_path` (isolated by default); 409 if busy.
+
+        Also restores *orphans* (backups on disk whose VM was deleted from
+        config) — those require an explicit `target_hypervisor`, since an
+        orphan has no cluster to resolve one from.
+        """
         found = _find_vm(app.state.config, uuid)
-        if found is None:
-            raise HTTPException(404, f"unknown VM '{uuid}'")
-        cluster, vm = found
+        if found is not None:
+            cluster, vm = found
+        else:
+            backup_dir = _backup_dir()
+            if not (backup_dir / uuid).is_dir():
+                raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
+            if not body.target_hypervisor:
+                raise HTTPException(
+                    400,
+                    "restoring an orphaned VM requires 'target_hypervisor'",
+                )
+            matches = [
+                (c, h)
+                for c in app.state.config.clusters
+                for h in c.hypervisors
+                if h.name == body.target_hypervisor
+            ]
+            if not matches:
+                raise HTTPException(
+                    400, f"unknown hypervisor '{body.target_hypervisor}'"
+                )
+            if len(matches) > 1:
+                raise HTTPException(
+                    409,
+                    f"hypervisor name '{body.target_hypervisor}' exists in "
+                    f"multiple clusters: {', '.join(c.name for c, _ in matches)}",
+                )
+            cluster = matches[0][0]
+            meta = catalog.read_meta(backup_dir, uuid) or {}
+            last_name = meta.get("name")
+            vm = Vm(
+                uuid=uuid,
+                name=last_name if isinstance(last_name, str) else None,
+                raw=bool(meta.get("raw", False)),
+            )
         try:
             job = await app.state.jobs.submit_restore(
-                cluster, vm,
-                output_path=body.output_path, rotation=body.rotation, chain=body.chain,
-                until=body.until, target_hypervisor=body.target_hypervisor,
-                mode=body.mode.value, redefine=body.redefine,
+                cluster,
+                vm,
+                output_path=body.output_path,
+                rotation=body.rotation,
+                chain=body.chain,
+                until=body.until,
+                target_hypervisor=body.target_hypervisor,
+                mode=body.mode.value,
+                redefine=body.redefine,
             )
         except JobConflict as conflict:
-            raise HTTPException(409, {"message": str(conflict), "running_job": conflict.job_id})
+            raise HTTPException(
+                409, {"message": str(conflict), "running_job": conflict.job_id}
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         return job.summary()
@@ -493,14 +640,20 @@ def create_app(
     def backup_detail(uuid: str, rotation: str, chain: str) -> Any:
         """Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent."""
         detail = catalog.chain_detail(
-            _backup_dir(), uuid, rotation, chain, app.state.config.runner.restore_command
+            _backup_dir(),
+            uuid,
+            rotation,
+            chain,
+            app.state.config.runner.restore_command,
         )
         if detail is None:
             raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
         return detail
 
     @app.delete("/api/v1/vms/{uuid}/backups/{rotation}/{chain}", status_code=204)
-    def delete_backup(uuid: str, rotation: str, chain: str, force: bool = False) -> None:
+    def delete_backup(
+        uuid: str, rotation: str, chain: str, force: bool = False
+    ) -> None:
         """Delete a whole chain. Requires `?force=true`; 409 if a job is running for the VM."""
         if not force:
             raise HTTPException(409, "deleting a backup requires ?force=true")
@@ -508,6 +661,81 @@ def create_app(
             raise HTTPException(409, f"a job is running for VM '{uuid}'")
         if not catalog.delete_chain(_backup_dir(), uuid, rotation, chain):
             raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+
+    @app.post("/api/v1/cleanup")
+    def run_cleanup(delete: bool = False) -> Any:
+        """Apply retention to every configured VM's chains.
+
+        Dry run by default — the response lists what *would* go; `?delete=true`
+        actually deletes. Per VM the effective policy is its override else
+        `backup.retention` (None = keep forever → skipped). The newest
+        functional chain is never deleted. VMs with a running job are skipped
+        (reported in `skipped_busy`). Orphans are untouched — prune those
+        explicitly.
+        """
+        backup_dir = _backup_dir()
+        cfg: AppConfig = app.state.config
+        now = datetime.datetime.now(datetime.UTC)
+        report: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        for cluster in cfg.clusters:
+            for vm in cluster.vms:
+                policy = cfg.retention_for(vm)
+                if policy is None:
+                    continue  # keep forever
+                if delete and app.state.jobs.is_active(vm.uuid):
+                    skipped.append(vm.uuid)
+                    continue
+                victims = catalog.apply_retention(
+                    backup_dir,
+                    vm.uuid,
+                    policy.count,
+                    str(policy.unit),
+                    now=now,
+                    delete=delete,
+                )
+                if victims:
+                    report.append(
+                        {
+                            "uuid": vm.uuid,
+                            "name": vm.name,
+                            "cluster": cluster.name,
+                            "policy": {"count": policy.count, "unit": str(policy.unit)},
+                            "chains": victims,
+                        }
+                    )
+        return {"deleted": delete, "vms": report, "skipped_busy": skipped}
+
+    @app.get("/api/v1/orphans")
+    def list_orphans() -> list[Any]:
+        """On-disk backups whose VM is in no cluster (deleted VMs/clusters).
+
+        Filesystem-derived, enriched from each orphan's `meta.json`
+        (last-known name/cluster, written at delete time).
+        """
+        return catalog.list_orphans(
+            _backup_dir(), _all_vm_uuids(app.state.config.clusters)
+        )
+
+    @app.delete("/api/v1/vms/{uuid}/backups", status_code=204)
+    def prune_vm_backups(uuid: str, force: bool = False) -> None:
+        """Prune an orphan: delete ALL its backups including the `{uuid}` dir.
+
+        Requires `?force=true`; refused for configured VMs (remove the VM
+        first, or delete individual chains) and while a job is running.
+        """
+        if not force:
+            raise HTTPException(409, "pruning a VM's backups requires ?force=true")
+        if _find_vm(app.state.config, uuid) is not None:
+            raise HTTPException(
+                409,
+                f"VM '{uuid}' is in the config; delete individual chains or "
+                "remove the VM first",
+            )
+        if app.state.jobs.is_active(uuid):
+            raise HTTPException(409, f"a job is running for VM '{uuid}'")
+        if not catalog.delete_vm_dir(_backup_dir(), uuid):
+            raise HTTPException(404, f"no backups on disk for '{uuid}'")
 
     @app.get("/api/v1/storage")
     def storage_usage() -> Any:
@@ -531,8 +759,13 @@ def create_app(
     ) -> list[Any]:
         """Global job history, newest first; filter + keyset-paginate via query params."""
         return app.state.jobs.history(
-            status=status, kind=type, uuid=uuid, since=since, until=until,
-            limit=limit, cursor=cursor,
+            status=status,
+            kind=type,
+            uuid=uuid,
+            since=since,
+            until=until,
+            limit=limit,
+            cursor=cursor,
         )
 
     @app.get("/api/v1/vms/{uuid}/jobs")

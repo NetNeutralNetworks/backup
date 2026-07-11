@@ -52,7 +52,6 @@ def _enabled_config():
                 "type": "jira_service_management",
                 "api_key": "secret-key",
                 "region": "eu",
-                "heartbeat_name": "nc-backup-hb",
             },
         }
     )
@@ -64,7 +63,6 @@ def test_disabled_notifier_is_a_noop(monkeypatch):
     notifier = Notifier(lambda: AppConfig())  # notifications disabled by default
     assert notifier.enabled is False
     assert asyncio.run(notifier.alert("boom")) is False
-    assert asyncio.run(notifier.heartbeat(now="t")) is False
     assert calls == []  # never touched the network
 
 
@@ -79,17 +77,6 @@ def test_jsm_alert_hits_regional_endpoint_with_geniekey(monkeypatch):
     assert url == "https://api.eu.opsgenie.com/v2/alerts"
     assert headers["Authorization"] == "GenieKey secret-key"
     assert body == {"message": "backup failed", "description": "details", "priority": "P2"}
-
-
-def test_heartbeat_records_last_heartbeat(monkeypatch):
-    calls = []
-    _patch_httpx(monkeypatch, calls)
-    notifier = Notifier(_enabled_config)
-    assert asyncio.run(notifier.heartbeat(now="2026-07-10T00:00:00+00:00")) is True
-    assert notifier.last_heartbeat == "2026-07-10T00:00:00+00:00"
-    (method, url, _headers, _body), = calls
-    assert method == "GET"
-    assert url == "https://api.eu.opsgenie.com/v2/heartbeats/nc-backup-hb/ping"
 
 
 def test_alert_swallows_http_errors(monkeypatch):

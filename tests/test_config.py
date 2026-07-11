@@ -10,7 +10,6 @@ def test_missing_file_returns_defaults(tmp_path):
     assert config.api.host == "localhost"
     assert config.api.port == 8443
     assert config.api.admin_cn == "nc-backup-admin"
-    assert config.api.tls.complete is False
     assert config.clusters == []
 
 
@@ -76,8 +75,17 @@ def test_per_vm_retention_override():
     assert (glob.count, glob.unit) == (6, "months")  # falls back to global
 
 
-def test_retention_none_means_forever():
+def test_retention_defaults_to_two_months():
     config = AppConfig(clusters=[{"name": "c1", "vms": [{"uuid": "u"}]}])
+    default = config.retention_for(config.clusters[0].vms[0])
+    assert (default.count, default.unit) == (2, "months")
+
+
+def test_retention_explicit_none_means_forever():
+    config = AppConfig(
+        backup={"retention": None},
+        clusters=[{"name": "c1", "vms": [{"uuid": "u"}]}],
+    )
     assert config.retention_for(config.clusters[0].vms[0]) is None
 
 
@@ -210,16 +218,130 @@ def test_redaction_masks_provider_secret():
             "provider": {
                 "type": "jira_service_management",
                 "api_key": "supersecret",
-                "heartbeat_name": "hb",
+                "region": "eu",
             },
         },
     )
     data = redacted_dict(config)
     assert data["notifications"]["provider"]["api_key"] == "***"
-    assert data["notifications"]["provider"]["heartbeat_name"] == "hb"  # not a secret
+    assert data["notifications"]["provider"]["region"] == "eu"  # not a secret
     assert data["backup"]["dir"] == "/b"
 
 
 def test_redaction_without_provider_is_noop():
     data = redacted_dict(AppConfig())
     assert data["notifications"]["provider"] is None
+
+
+# ---- unified service config -------------------------------------------------
+
+
+def test_service_config_roundtrip(tmp_path):
+    from nc_backup.config import ServiceConfig, load_service_config
+    import yaml
+
+    p = tmp_path / "config.yaml"
+    service = ServiceConfig.model_validate(
+        {
+            "tls": {"dir": "/tls"},
+            "backup_server": {"enabled": True, "backup": {"dir": "/b"},
+                              "api": {"port": 9443}},
+            "management": {"enabled": True, "https": True,
+                          "auth": {"mode": "local", "local": {"username": "a", "password": "p"}},
+                          "servers": [{"id": "local", "label": "L", "url": "https://x",
+                                       "cert": "/c", "key": "/k", "cacert": "/ca", "default": True}]},
+        }
+    )
+    p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
+    got = load_service_config(p)
+    assert got.backup_server.api.port == 9443
+    assert not hasattr(got.backup_server.api, "tls")  # tls promoted to top level
+    assert got.tls.dir.name == "tls"
+    assert got.management.default_server().id == "local"
+
+
+def test_legacy_flat_config_autowraps(tmp_path):
+    from nc_backup.config import load_service_config
+    import yaml
+
+    p = tmp_path / "config.yaml"
+    # A pre-unification flat AppConfig file with api.tls.
+    p.write_text(yaml.safe_dump({
+        "backup": {"dir": "/b"},
+        "api": {"port": 7443, "tls": {"dir": "/legacy-tls"}},
+        "clusters": [],
+    }))
+    service = load_service_config(p)
+    assert service.backup_server.api.port == 7443
+    assert str(service.tls.dir) == "/legacy-tls"  # api.tls lifted to shared tls
+
+
+def test_save_service_section_preserves_others(tmp_path):
+    from nc_backup.config import (
+        BackupServerConfig, ServiceConfig, load_service_config, save_service_section,
+    )
+    import yaml
+
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
+        "tls": {"dir": "/tls"},
+        "backup_server": {"backup": {"dir": "/old"}},
+        "management": {"enabled": True, "session_secret": "SECRET",
+                      "servers": [{"id": "s", "label": "S", "url": "https://x",
+                                   "cert": "/c", "key": "/k", "cacert": "/ca"}]},
+    }).model_dump(mode="json")))
+    # A backup-API edit must not clobber tls/management.
+    save_service_section(p, "backup_server",
+                         BackupServerConfig(backup={"dir": "/new"}).model_dump(mode="json"))
+    got = load_service_config(p)
+    assert str(got.backup_server.backup.dir) == "/new"
+    assert got.management.session_secret == "SECRET"
+    assert got.management.servers[0].id == "s"
+    assert str(got.tls.dir) == "/tls"
+
+
+def test_load_service_config_initialize_writes_default(tmp_path):
+    from nc_backup.config import load_service_config
+
+    p = tmp_path / "config.yaml"
+    # No file, plain read → defaults, no file created.
+    assert not p.exists()
+    load_service_config(p)
+    assert not p.exists()
+
+    # initialize=True → a default config file is written.
+    svc = load_service_config(p, initialize=True)
+    assert p.exists()
+    assert svc.backup_server.enabled is True and svc.management.enabled is False
+
+
+def test_load_service_config_initialize_hardens_management(tmp_path):
+    import yaml
+    from nc_backup.config import ServiceConfig, load_service_config
+    from nc_backup import passwords
+
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
+        "management": {"enabled": True,
+                      "auth": {"mode": "local", "local": {"username": "a", "password": "changeme"}}},
+    }).model_dump(mode="json")))
+    svc = load_service_config(p, initialize=True)   # hashes pw + generates secret, persists
+    assert passwords.is_hashed(svc.management.auth.local.password)
+    assert svc.management.session_secret
+    # persisted to disk (a plain reload sees the hashed password)
+    assert passwords.is_hashed(load_service_config(p).management.auth.local.password)
+
+
+def test_load_service_config_no_harden_when_management_disabled(tmp_path):
+    import yaml
+    from nc_backup.config import ServiceConfig, load_service_config
+
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
+        "management": {"enabled": False, "session_secret": None,
+                      "auth": {"mode": "local", "local": {"username": "a", "password": "plain"}}},
+    }).model_dump(mode="json")))
+    svc = load_service_config(p, initialize=True)
+    # disabled → untouched (no hashing, no secret)
+    assert svc.management.auth.local.password == "plain"
+    assert svc.management.session_secret is None

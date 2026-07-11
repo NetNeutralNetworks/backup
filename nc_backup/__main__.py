@@ -13,16 +13,20 @@ import sys
 from . import config as config_mod
 
 
-def cmd_serve(args: argparse.Namespace) -> None:
-    """Run the control-plane API service (HTTPS + mandatory mTLS)."""
-    # Imported lazily so `serve` (and uvicorn) isn't loaded for other commands.
-    from .serve import serve
+def cmd_serve_api(args: argparse.Namespace) -> None:
+    """Run the backup control-plane API service (HTTPS + mandatory mTLS)."""
+    # Imported lazily so uvicorn/fastapi aren't loaded for the `client` command.
+    from .serve import serve_api
 
-    serve(
-        args.config_file,
-        host=args.host,
-        port=args.port,
-        log_level=args.log_level,
+    serve_api(args.config_file, host=args.host, port=args.port, log_level=args.log_level)
+
+
+def cmd_serve_ui(args: argparse.Namespace) -> None:
+    """Run the management web UI (separate process from the backup API)."""
+    from .serve import serve_management
+
+    serve_management(
+        args.config_file, host=args.host, port=args.port, log_level=args.log_level
     )
 
 
@@ -33,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     # Dispatch it before argparse so client flags (`--url`/`-v`/`--raw`) aren't
     # (mis)interpreted here. `python -m nc_backup -h` still lists `client`.
     if argv and argv[0] == "client":
-        # Imported lazily so httpx isn't loaded for the `serve` command.
+        # Imported lazily so httpx isn't loaded for the serve commands.
         from .client import main as client_main
 
         return client_main(argv[1:])
@@ -44,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command")
 
     parser_serve = subparsers.add_parser(
-        "serve", help="Run the control-plane API service."
+        "serve-api", help="Run the backup control-plane API service."
     )
     parser_serve.add_argument(
         "--config-file",
@@ -57,10 +61,29 @@ def main(argv: list[str] | None = None) -> int:
     parser_serve.add_argument(
         "--log-level",
         default="info",
-        choices=["critical", "error", "warning", "info", "debug", "trace"],
+        choices=["critical", "error", "warning", "info", "debug"],
         help="Log level (default: info).",
     )
-    parser_serve.set_defaults(func=cmd_serve)
+    parser_serve.set_defaults(func=cmd_serve_api)
+
+    parser_ui = subparsers.add_parser(
+        "serve-ui", help="Run the management web UI service."
+    )
+    parser_ui.add_argument(
+        "--config-file",
+        type=pathlib.Path,
+        default=config_mod.DEFAULT_CONFIG_PATH,
+        help="Configuration file path",
+    )
+    parser_ui.add_argument("--host", help="Override the UI bind address.")
+    parser_ui.add_argument("--port", type=int, help="Override the UI port.")
+    parser_ui.add_argument(
+        "--log-level",
+        default="info",
+        choices=["critical", "error", "warning", "info", "debug"],
+        help="Log level (default: info).",
+    )
+    parser_ui.set_defaults(func=cmd_serve_ui)
 
     # Registered for `-h` visibility; actual dispatch is the short-circuit above.
     subparsers.add_parser(
