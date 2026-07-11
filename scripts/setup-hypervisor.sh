@@ -8,13 +8,14 @@
 #   sudo ./scripts/setup-hypervisor.sh --key "ssh-ed25519 AAAA... backup"   # + authorize a remote key
 #   sudo ./scripts/setup-hypervisor.sh --key-file /path/to/id.pub
 #   sudo ./scripts/setup-hypervisor.sh --no-sudoers        # skip the passwordless-sudo drop-in
-#   sudo ./scripts/setup-hypervisor.sh --recreate          # delete + rebuild the guests from scratch
-#   sudo ./scripts/setup-hypervisor.sh teardown            # destroy+undefine guests, remove disks
+#   sudo ./scripts/setup-hypervisor.sh --recreate          # full teardown, then rebuild from scratch
+#   sudo ./scripts/setup-hypervisor.sh teardown            # destroy guests + disks + wipe backup dir
 #
 # Guests defined:
 #   * guest-off       — shut off, single disk        (offline 'copy' backups)
 #   * guest-twodisk   — running, two qcow2 disks      (multi-disk / disk selection)
 #   * guest-raw       — running, qcow2 + a raw disk   (--raw: raw disks full-copied)
+#   * guest-manual    — running, qcow2 + a 2G disk    (manual backups, no schedule)
 #
 # What it does:
 #   * installs libvirt/qemu/virtnbdbackup (+ openssh-server for the qemu+ssh path)
@@ -24,14 +25,28 @@
 #     need a *running* domain with qcow2 dirty bitmaps); the disk contents don't
 #     matter — the guests exist only to be backed up
 #   * is idempotent: existing guests are left as-is unless --recreate is given,
-#     which deletes and rebuilds them from scratch (keeping everything else)
-#   * optionally authorizes an SSH public key for root (remote qemu+ssh access)
+#     which runs a full teardown (guests, disks, backup storage, host changes)
+#     and then rebuilds everything from scratch
+#   * sets up ssh-to-localhost for nc-backup: reuses the SSH key of the current
+#     login session if you have one on disk (ssh-to-localhost authenticates
+#     through the same sshd/authorized_keys as your session — the same thing
+#     under the hood), else generates a dedicated key; authorizes it for root
+#     and seeds known_hosts. The generated config targets
+#     qemu+ssh://root@localhost/system, exercising the same ssh/host-key path a
+#     remote hypervisor would use
+#   * optionally authorizes an extra SSH public key for root (a SEPARATE
+#     nc-backup server; trust its host keys there via 'hostkeys scan/confirm')
 #   * grants the invoking (non-root) user passwordless sudo for virsh/virtnbdbackup/
 #     virtnbdrestore so the generated `sudo …` runner config works unattended
 #   * adds an AppArmor exception (if AppArmor is active) so the guest qemu may
 #     create virtnbdbackup's NBD sockets under /var/tmp (else the backup fails)
-#   * writes an example nc-backup config naming this hypervisor + all three guests
+#   * copies the example config (scripts/hypervisor-config.yaml) — naming the
+#     cluster + all four guests — to the nc-backup config path
 set -euo pipefail
+
+# Directory this script lives in — used to find the config template alongside it
+# (resolved before the sudo re-exec, and again after, since the script reruns).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # name  uuid                                    start  extra-disk
 # guest-off      shut off, no extra disk
@@ -40,20 +55,34 @@ set -euo pipefail
 OFF_NAME="${OFF_NAME:-guest-off}";         OFF_UUID="${OFF_UUID:-cafe0000-0000-4000-8000-000000000001}"
 TWO_NAME="${TWO_NAME:-guest-twodisk}";     TWO_UUID="${TWO_UUID:-cafe0000-0000-4000-8000-000000000002}"
 RAW_NAME="${RAW_NAME:-guest-raw}";         RAW_UUID="${RAW_UUID:-cafe0000-0000-4000-8000-000000000003}"
+MAN_NAME="${MAN_NAME:-guest-manual}";      MAN_UUID="${MAN_UUID:-cafe0000-0000-4000-8000-000000000004}"
 
 GUEST_MEM_MIB="${GUEST_MEM_MIB:-256}"          # CirrOS wants >=128; 256 is comfortable
 EXTRA_DISK_SIZE="${EXTRA_DISK_SIZE:-64M}"      # size of the secondary data disks
+MAN_DISK_SIZE="${MAN_DISK_SIZE:-2G}"           # guest-manual's data disk
+# Random data written into each vdb. Empty (default) fills the whole disk, so a
+# backup actually moves data; set a size (e.g. 64M, <= disk size) to fill less.
+DATA_FILL="${DATA_FILL:-}"
 CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
 CONFIG_OUT="${CONFIG_OUT:-/etc/ncubed/backup/config.yaml}"   # nc-backup's default config path
-URI="qemu:///system"
+CONFIG_SRC="${CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-config.yaml}"   # copied → CONFIG_OUT
+# Backup storage (matches backup.dir in hypervisor-config.yaml). Wiped by teardown.
+BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
+URI="qemu:///system"              # this script's own virsh calls (local root)
+SSH_DIR="${SSH_DIR:-/etc/ncubed/backup/ssh}"   # nc-backup's client key / known_hosts / authorized_keys
+SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/10-nc-backup.conf}"
 IMAGES_DIR="/var/lib/libvirt/images"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
 APPARMOR_LOCAL="${APPARMOR_LOCAL:-/etc/apparmor.d/local/abstractions/libvirt-qemu}"
 APPARMOR_MARK="# nc-backup: allow virtnbdbackup NBD sockets/scratch"
-PKGS=(virtnbdbackup libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit openssh-server curl)
+# virtnbdbackup is installed from the project's pinned .deb (below), not apt:
+# the archive lags and misses --ssh-private-key (2.47), which nc-backup needs
+# for the qemu+ssh data path.
+VIRTNBDBACKUP_VERSION="${VIRTNBDBACKUP_VERSION:-2.47}"
+PKGS=(libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit openssh-server curl)
 
-ALL_NAMES=("$OFF_NAME" "$TWO_NAME" "$RAW_NAME")
+ALL_NAMES=("$OFF_NAME" "$TWO_NAME" "$RAW_NAME" "$MAN_NAME")
 AUTHORIZED_KEY=""
 AUTHORIZED_KEY_FILE=""
 ACTION="setup"
@@ -72,7 +101,7 @@ while [ $# -gt 0 ]; do
     --key)             AUTHORIZED_KEY="${2:-}"; shift 2 ;;
     --key-file)        AUTHORIZED_KEY_FILE="${2:-}"; shift 2 ;;
     --no-sudoers)      SETUP_SUDOERS=0; shift ;;
-    -h|--help)         sed -n '2,38p' "$0"; exit 0 ;;
+    -h|--help)         sed -n '2,44p' "$0"; exit 0 ;;  # through the header's last bullet
     *)                 die "unknown argument: $1" ;;
   esac
 done
@@ -95,26 +124,51 @@ teardown_guests() {
   done
 }
 
-teardown() {
+# The full teardown: guests + disks, backup storage, and every host-level change
+# the setup makes (sudoers, sshd drop-in, AppArmor). Shared by the `teardown`
+# action and by --recreate (which tears everything down, then rebuilds), so both
+# take the exact same path. Leaves libvirtd/sshd, the SSH keys in ${SSH_DIR},
+# the config file and the TLS PKI in place.
+teardown_all() {
   teardown_guests
+  # Wipe the backup storage (all backups + the job DB). Guarded against an
+  # empty or root path so a mis-set BACKUP_DIR can never nuke the filesystem.
+  case "${BACKUP_DIR:-}" in
+    ""|/) warn "refusing to remove backup dir '${BACKUP_DIR:-}' — skipping." ;;
+    *)
+      if [ -d "$BACKUP_DIR" ]; then
+        log "Removing backup storage ${BACKUP_DIR}…"
+        rm -rf "${BACKUP_DIR:?}"
+      fi
+      ;;
+  esac
   if [ -f "$SUDOERS_FILE" ]; then
     log "Removing passwordless-sudo drop-in ${SUDOERS_FILE}…"
     rm -f "$SUDOERS_FILE"
   fi
+  if [ -f "$SSHD_DROPIN" ]; then
+    log "Removing sshd drop-in ${SSHD_DROPIN}… (keys in ${SSH_DIR} are kept)"
+    rm -f "$SSHD_DROPIN"
+    if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    fi
+  fi
   if [ -f "$APPARMOR_LOCAL" ] && grep -qF "$APPARMOR_MARK" "$APPARMOR_LOCAL"; then
     log "Removing AppArmor qemu exception from ${APPARMOR_LOCAL}…"
     # Drop our marker line and the rule that follows it; keep any other content.
-    sed -i "\#^${APPARMOR_MARK}\$#,+1d" "$APPARMOR_LOCAL"
+    # Delimiter is '@', not '#': APPARMOR_MARK starts with '#', which would
+    # otherwise close the address early ("extra characters after command").
+    sed -i "\@^${APPARMOR_MARK}\$@,+1d" "$APPARMOR_LOCAL"
     [ -s "$APPARMOR_LOCAL" ] || rm -f "$APPARMOR_LOCAL"
     if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
       systemctl reload apparmor 2>/dev/null || true
     fi
   fi
-  log "Done. (libvirtd/sshd left running.)"
 }
 
 if [ "$ACTION" = "teardown" ]; then
-  teardown
+  teardown_all
+  log "Done. (libvirtd/sshd left running.)"
   exit 0
 fi
 
@@ -219,10 +273,25 @@ else
   log "  all packages present."
 fi
 
-# virtnbdbackup >= 2.30 is required for the broken-chain auto-fallback-to-full.
-if command -v virtnbdbackup >/dev/null; then
-  ver="$(virtnbdbackup --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
-  [ -n "$ver" ] && log "  virtnbdbackup ${ver} detected"
+# virtnbdbackup from the project's pinned .deb (>= 2.47 for --ssh-private-key,
+# which nc-backup passes for the qemu+ssh data path). apt installs the .deb so
+# its compiled deps (python3-libnbd/-libvirt) resolve from the archive.
+cur_ver="$(command -v virtnbdbackup >/dev/null && virtnbdbackup --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
+if [ "$cur_ver" != "$VIRTNBDBACKUP_VERSION" ]; then
+  deb="virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb"
+  url="https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/${deb}"
+  log "Installing virtnbdbackup ${VIRTNBDBACKUP_VERSION} from ${url}…"
+  tmp="$(mktemp -d)"
+  if curl -fsSL -o "${tmp}/${deb}" "$url"; then
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${tmp}/${deb}" \
+      || die "failed to install ${deb}"
+  else
+    die "could not download ${url}"
+  fi
+  rm -rf "$tmp"
+else
+  log "  virtnbdbackup ${cur_ver} already present"
 fi
 
 # ---- libvirt daemon + network ------------------------------------------------
@@ -277,9 +346,40 @@ boot_disk() {  # <name> -> standalone bootable qcow2 from CirrOS
   [ -f "$path" ] || qemu-img convert -f qcow2 -O qcow2 "$base" "$path"
   echo "$path"
 }
-data_disk() {  # <name> <fmt> -> blank secondary disk (vdb)
+# Parse a qemu size (64M / 2G / bytes) into bytes.
+to_bytes() {
+  case "$1" in
+    *[Gg]) echo $(( ${1%[Gg]} * 1073741824 )) ;;
+    *[Mm]) echo $(( ${1%[Mm]} * 1048576 )) ;;
+    *[Kk]) echo $(( ${1%[Kk]} * 1024 )) ;;
+    *)     echo "$1" ;;
+  esac
+}
+# Fill <total> bytes of a disk with random data (/dev/urandom), format-aware via
+# qemu-io so it works for qcow2 as well as raw (a raw dd would corrupt a qcow2
+# header). Chunked because qemu-io's `write` buffers the whole length in memory,
+# so a single multi-GB write would try to allocate multiple GB.
+FILL_CHUNK_BYTES=$(( 64 * 1048576 ))
+fill_disk() {  # <path> <fmt> <total-bytes>
+  local path="$1" fmt="$2" total="$3" off=0 len
+  while [ "$off" -lt "$total" ]; do
+    len=$(( total - off < FILL_CHUNK_BYTES ? total - off : FILL_CHUNK_BYTES ))
+    qemu-io -f "$fmt" -c "write -s /dev/urandom $off $len" "$path" >/dev/null
+    off=$(( off + len ))
+  done
+}
+data_disk() {  # <name> <fmt> [size] -> secondary disk (vdb), seeded with data
+  local size="${3:-$EXTRA_DISK_SIZE}"
   local path="${IMAGES_DIR}/$1-vdb.$2"
-  [ -f "$path" ] || qemu-img create -f "$2" "$path" "$EXTRA_DISK_SIZE" >/dev/null
+  if [ ! -f "$path" ]; then
+    qemu-img create -f "$2" "$path" "$size" >/dev/null
+    # Seed random data so the disk has allocated extents to back up: a
+    # fully-sparse disk reports zero allocation and virtnbdbackup skips it.
+    # Default fills the whole disk (DATA_FILL empty) so backups are substantial.
+    # Written before the domain is defined/started, so the live guest is never
+    # touched.
+    fill_disk "$path" "$2" "$(to_bytes "${DATA_FILL:-$size}")"
+  fi
   echo "$path"
 }
 disk_xml() {   # <dev> <fmt> <path>
@@ -318,11 +418,13 @@ XML
   fi
 }
 
-# --recreate: wipe any existing guest definitions + disks so the define step
-# below rebuilds them from scratch (the base CirrOS image is kept, so it's fast).
+# --recreate: run the SAME full teardown as the `teardown` action (guests +
+# disks, backup storage, sudoers/sshd/AppArmor), then let the rest of this
+# script rebuild everything from scratch. libvirt is already up by here, so the
+# guest destroy works; the base CirrOS image is kept, so the rebuild is fast.
 if [ "$RECREATE" = "1" ]; then
-  log "Recreating guests from scratch (--recreate)…"
-  teardown_guests
+  log "Recreating from scratch (--recreate): full teardown first…"
+  teardown_all
 fi
 
 log "Defining guests…"
@@ -339,21 +441,112 @@ define_guest "$TWO_NAME" "$TWO_UUID" 1 \
 define_guest "$RAW_NAME" "$RAW_UUID" 1 \
   "$(disk_xml vda qcow2 "$(boot_disk "$RAW_NAME")")$(disk_xml vdb raw "$(data_disk "$RAW_NAME" raw)")"
 
+# 4) running, qcow2 boot + a 2G qcow2 data disk — backed up manually (no schedule).
+define_guest "$MAN_NAME" "$MAN_UUID" 1 \
+  "$(disk_xml vda qcow2 "$(boot_disk "$MAN_NAME")")$(disk_xml vdb qcow2 "$(data_disk "$MAN_NAME" qcow2 "$MAN_DISK_SIZE")")"
+
 virsh -c "$URI" list --all
 
-# ---- SSH access for a remote nc-backup server --------------------------------
-if [ -n "$AUTHORIZED_KEY" ]; then
-  log "Authorizing the provided key for root (qemu+ssh access)…"
-  install -d -m 700 /root/.ssh
-  touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
-  grep -qxF "$AUTHORIZED_KEY" /root/.ssh/authorized_keys || echo "$AUTHORIZED_KEY" >>/root/.ssh/authorized_keys
-  if ! grep -qE '^\s*PermitRootLogin' /etc/ssh/sshd_config; then
-    echo 'PermitRootLogin prohibit-password' >>/etc/ssh/sshd_config
-    if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
-      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+# ---- SSH access: nc-backup connects as root@localhost -------------------------
+# The generated config uses qemu+ssh://root@localhost/system — the same path a
+# remote nc-backup server would take — so the ssh transport and host-key trust
+# are exercised even in this single-host lab. Everything lives in ${SSH_DIR}:
+# the service's client key (picked up as keyfile= by nc-backup), known_hosts
+# (pre-seeded: scanning your own loopback can't be MITMed), and authorized_keys
+# (honored for root via an sshd drop-in). A remote server's key passed with
+# --key lands in the same authorized_keys; its OWN known_hosts is populated via
+# 'nc-backup client hostkeys scan/confirm' from that server.
+authorize_key() {
+  grep -qxF "$1" "${SSH_DIR}/authorized_keys" || echo "$1" >>"${SSH_DIR}/authorized_keys"
+}
+
+# Reuse the SSH key of the current login session if the operator has one on
+# disk (id_ed25519/ecdsa/rsa under their ~/.ssh). ssh-to-localhost authenticates
+# through the same sshd + authorized_keys as the current session, so reusing that
+# key means the localhost connection rides the exact credential that already
+# logs you in — no separate key to manage. The private key must be a file (an
+# agent-only/forwarded key can't be exported, and the root runner can't reach a
+# user's agent), so an agent-only session falls back to a generated key.
+# Copies the key into ${SSH_DIR} (root-owned) so nc-backup's ssh_dir stays
+# self-contained. Sets NCB_KEY to the resolved private-key path.
+NCB_KEY="${SSH_DIR}/id_ed25519"
+reuse_session_key() {
+  local u="${SUDO_USER:-}" home k
+  [ -n "$u" ] && [ "$u" != "root" ] || return 1
+  home="$(getent passwd "$u" | cut -d: -f6)"
+  [ -n "$home" ] && [ -d "${home}/.ssh" ] || return 1
+  for k in id_ed25519 id_ecdsa id_rsa; do
+    if [ -f "${home}/.ssh/${k}" ] && [ -f "${home}/.ssh/${k}.pub" ]; then
+      install -m 600 "${home}/.ssh/${k}" "${SSH_DIR}/${k}"
+      install -m 644 "${home}/.ssh/${k}.pub" "${SSH_DIR}/${k}.pub"
+      NCB_KEY="${SSH_DIR}/${k}"
+      log "Reusing your current-session SSH key (${home}/.ssh/${k})."
+      return 0
+    fi
+  done
+  return 1
+}
+
+setup_ssh_localhost() {
+  install -d -m 700 "$SSH_DIR"
+  touch "${SSH_DIR}/authorized_keys" && chmod 600 "${SSH_DIR}/authorized_keys"
+
+  # An existing nc-backup key wins (idempotent re-runs); else reuse the current
+  # session's key; else generate a dedicated one.
+  if [ -f "${SSH_DIR}/id_ed25519" ]; then
+    NCB_KEY="${SSH_DIR}/id_ed25519"
+  elif ! reuse_session_key; then
+    log "Generating nc-backup's SSH client key (${SSH_DIR}/id_ed25519)…"
+    ssh-keygen -q -t ed25519 -N "" -C "nc-backup@$(hostname -s)" -f "${SSH_DIR}/id_ed25519"
+    NCB_KEY="${SSH_DIR}/id_ed25519"
+  fi
+  authorize_key "$(cat "${NCB_KEY}.pub")"
+  if [ -n "$AUTHORIZED_KEY" ]; then
+    log "Authorizing the provided remote key for root (qemu+ssh access)…"
+    authorize_key "$AUTHORIZED_KEY"
+  fi
+
+  # Key-only root login, reading authorized_keys from the nc-backup dir (in
+  # addition to the default) — keeps all nc-backup ssh state in one place.
+  if [ ! -f "$SSHD_DROPIN" ]; then
+    log "Installing sshd drop-in ${SSHD_DROPIN}…"
+    install -d -m 755 "$(dirname "$SSHD_DROPIN")"
+    cat >"$SSHD_DROPIN" <<CONF
+# Managed by nc-backup setup-hypervisor.sh — remove with '$0 teardown'.
+PermitRootLogin prohibit-password
+Match User root
+    AuthorizedKeysFile .ssh/authorized_keys ${SSH_DIR}/authorized_keys
+CONF
+    if command -v sshd >/dev/null 2>&1 && ! sshd -t 2>/dev/null; then
+      warn "sshd rejected the generated drop-in — removing it. Contents were:"
+      sed 's/^/  /' "$SSHD_DROPIN" >&2
+      rm -f "$SSHD_DROPIN"
     fi
   fi
-fi
+  if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+  else
+    pgrep -x sshd >/dev/null || /usr/sbin/sshd
+  fi
+
+  # Pre-trust this host's own keys so the first backup needs no confirm step.
+  local scanned=""
+  scanned="$(ssh-keyscan -T 5 localhost 2>/dev/null || true)"
+  if [ -n "$scanned" ]; then
+    touch "${SSH_DIR}/known_hosts" && chmod 600 "${SSH_DIR}/known_hosts"
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      grep -qxF "$line" "${SSH_DIR}/known_hosts" || echo "$line" >>"${SSH_DIR}/known_hosts"
+    done <<<"$scanned"
+    log "localhost host keys trusted in ${SSH_DIR}/known_hosts:"
+    ssh-keygen -lf "${SSH_DIR}/known_hosts" 2>/dev/null | sed 's/^/    /' || true
+  else
+    warn "ssh-keyscan localhost returned nothing — trust it later with: nc-backup client hostkeys scan"
+  fi
+}
+
+setup_ssh_localhost
 
 # ---- passwordless sudo + AppArmor exception for the nc-backup runner ---------
 if [ "$SETUP_SUDOERS" = "1" ]; then
@@ -371,73 +564,13 @@ HOST_IP="${HOST_IP:-<this-host-ip>}"
 # ---- example nc-backup config ------------------------------------------------
 CONFIG_DIR="$(dirname "$CONFIG_OUT")"
 install -d -m 755 "$CONFIG_DIR"   # create the config directory if missing
-if [ -e "$CONFIG_OUT" ]; then
-  log "Config ${CONFIG_OUT} already exists — leaving it untouched (delete it to regenerate)."
+if [ ! -f "$CONFIG_SRC" ]; then
+  warn "config file not found (${CONFIG_SRC}) — skipping config generation."
 else
-  log "Writing example nc-backup config to ${CONFIG_OUT}"
-  cat >"$CONFIG_OUT" <<YAML
-# nc-backup config for the hypervisor set up by setup-hypervisor.sh.
-# Unified schema: shared tls + backup_server + management.
-
-tls:
-  dir:                               # bootstrapped under /etc/ncubed/backup/tls on first 'serve-api'
-
-backup_server:
-  enabled: true
-  backup:
-    dir: /var/lib/nc-backup          # adjust to your backup volume
-    retention: { count: 2, unit: months }   # the default; null = keep forever
-  runner:
-    backup_command: "sudo virtnbdbackup"
-    restore_command: "sudo virtnbdrestore"
-    virsh_command: "sudo virsh"
-  api:
-    host: localhost                  # loopback only; set "::" to expose to the network
-    port: 8443
-  clusters:
-    - name: lab
-      hypervisors:
-        # If nc-backup runs on THIS host, use the local socket:
-        - name: $(hostname -s)
-          fqdn: ${HOST_IP}
-          uri: "qemu:///system"
-          # If nc-backup runs on a SEPARATE host, use qemu+ssh instead
-          # (authorize its key via --key / --key-file) and set:
-          # uri: "qemu+ssh://root@{fqdn}/system"
-      vms:
-        - uuid: ${OFF_UUID}          # shut off -> offline copy
-          name: ${OFF_NAME}
-          type: copy
-        - uuid: ${TWO_UUID}          # running, two disks -> full/incremental
-          name: ${TWO_NAME}
-          type: auto
-          schedule: "*/15 * * * *"
-          # disks: [vda]             # uncomment to back up only vda
-        - uuid: ${RAW_UUID}          # running, has a raw disk
-          name: ${RAW_NAME}
-          type: auto
-          raw: true                  # include the raw disk (always full-copied)
-          schedule: "*/15 * * * *"
-
-# Web UI (optional). Enable it and run 'nc-backup serve-ui'.
-management:
-  enabled: false
-  host: localhost                    # web UI on https://localhost:9443
-  port: 9443
-  https: true                        # serves over the shared tls cert
-  session_secret:                    # generated + written back on first 'serve-ui'
-  auth:
-    mode: local
-    local: { username: admin, password: "changeme" }   # hashed on first 'serve-ui'
-  servers:
-    - id: local
-      label: "$(hostname -s)"
-      url: "https://localhost:8443"
-      cert: /etc/ncubed/backup/tls/admin.crt
-      key: /etc/ncubed/backup/tls/admin.key
-      cacert: /etc/ncubed/backup/tls/ca.crt
-      default: true                  # the CLI's default target
-YAML
+  # Always overwrite: the config is a copy of the in-repo example, so a re-run
+  # picks up its latest form (edit the source, not the installed copy).
+  log "Installing nc-backup config ${CONFIG_SRC} → ${CONFIG_OUT}"
+  install -m 644 "$CONFIG_SRC" "$CONFIG_OUT"
 fi
 
 cat <<EOF
@@ -446,19 +579,22 @@ cat <<EOF
     ${OFF_NAME}  (${OFF_UUID})  $(virsh -c "$URI" domstate "$OFF_NAME" 2>/dev/null)   single disk
     ${TWO_NAME}  (${TWO_UUID})  $(virsh -c "$URI" domstate "$TWO_NAME" 2>/dev/null)   vda+vdb qcow2
     ${RAW_NAME}  (${RAW_UUID})  $(virsh -c "$URI" domstate "$RAW_NAME" 2>/dev/null)   vda qcow2 + vdb raw
+    ${MAN_NAME}  (${MAN_UUID})  $(virsh -c "$URI" domstate "$MAN_NAME" 2>/dev/null)   vda qcow2 + vdb ${MAN_DISK_SIZE} (manual)
     accel:       ${DOMTYPE}
     config:      ${CONFIG_OUT}
     sudoers:     $( [ "$SETUP_SUDOERS" = "1" ] && { [ -f "$SUDOERS_FILE" ] && echo "${SUDOERS_FILE} (${SUDO_USER:-?} → NOPASSWD virsh/virtnbdbackup/virtnbdrestore)" || echo "not written (see warnings above)"; } || echo "skipped (--no-sudoers)" )
+    local URI:   qemu+ssh://root@localhost/system  (key ${NCB_KEY}, host keys pre-trusted)
     remote URI:  qemu+ssh://root@${HOST_IP}/system  $( [ -n "$AUTHORIZED_KEY" ] && echo "(key authorized)" || echo "(pass --key to enable)" )
 
-Back them up with nc-backup (from wherever nc-backup runs):
+Back them up with nc-backup (sudo: the ssh client key in ${SSH_DIR} is root-only):
 
-  python -m nc_backup serve-api --config-file ${CONFIG_OUT} &        # API on https://localhost:8443
+  sudo python -m nc_backup serve-api --config-file ${CONFIG_OUT} &   # API on https://localhost:8443
   # Optional web UI (set management.enabled: true first): https://localhost:9443
-  # python -m nc_backup serve-ui --config-file ${CONFIG_OUT} &
-  python -m nc_backup client backup ${OFF_UUID} --level copy    # offline copy
-  python -m nc_backup client backup ${TWO_UUID} --level full    # then --level inc
-  python -m nc_backup client backup ${RAW_UUID} --level full    # raw disk full-copied
+  # sudo python -m nc_backup serve-ui --config-file ${CONFIG_OUT} &
+  sudo python -m nc_backup client backup ${OFF_UUID} --level copy    # offline copy
+  sudo python -m nc_backup client backup ${TWO_UUID} --level full    # then --level inc
+  sudo python -m nc_backup client backup ${RAW_UUID} --level full    # raw disk full-copied
+  sudo python -m nc_backup client backup ${MAN_UUID} --level full    # manual (no schedule)
 
-Tear down with:  sudo $0 teardown
+Tear down with:  sudo $0 teardown   # destroys guests + disks and wipes ${BACKUP_DIR}
 EOF

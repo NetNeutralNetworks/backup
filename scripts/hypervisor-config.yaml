@@ -1,0 +1,90 @@
+# nc-backup config for the hypervisor set up by setup-hypervisor.sh.
+# Unified schema: shared tls + backup_server + management.
+#
+# setup-hypervisor.sh copies this file to the nc-backup config path as-is. Values
+# match the script's defaults (ssh_dir, guest UUIDs/names); if you override those
+# via the script's env vars, edit the copied config to match.
+
+tls:
+  dir:                               # bootstrapped under /etc/ncubed/backup/tls on first 'serve-api'
+
+backup_server:
+  enabled: true
+  system:
+    # Client key + known_hosts used for the qemu+ssh connection below; both
+    # were prepared by setup-hypervisor.sh (localhost is already trusted).
+    ssh_dir: /etc/ncubed/backup/ssh
+  backup:
+    dir: /var/lib/nc-backup          # adjust to your backup volume
+    retention: { count: 2, unit: months }   # the default; null = keep forever
+  runner:
+    backup_command: "virtnbdbackup"
+    restore_command: "virtnbdrestore"
+    virsh_command: "virsh"
+  api:
+    host: localhost                  # loopback only; set "::" to expose to the network
+    port: 8443
+  clusters:
+    - name: lab
+      hypervisors:
+        # libvirt is reached over ssh as root@localhost — the same transport a
+        # remote hypervisor would use (key: the private key in system.ssh_dir).
+        - name: localhost
+          fqdn: localhost
+          nbd_ip: 127.0.0.1
+          uri: "qemu+ssh://root@{fqdn}/system"
+          # If nc-backup runs on a SEPARATE host, point fqdn at this machine's
+          # IP, authorize that server's key via --key / --key-file, and trust
+          # this host's keys from there:
+          #   nc-backup client hostkeys scan && nc-backup client hostkeys confirm --all
+      vms:
+        - uuid: cafe0000-0000-4000-8000-000000000001   # shut off -> offline copy
+          name: guest-off
+          type: copy
+        - uuid: cafe0000-0000-4000-8000-000000000002   # running, two disks -> full/incremental
+          name: guest-twodisk
+          type: auto
+          schedule: "*/15 * * * *"
+          # disks: [vda]             # uncomment to back up only vda
+        - uuid: cafe0000-0000-4000-8000-000000000003   # running, has a raw disk
+          name: guest-raw
+          type: auto
+          raw: true                  # include the raw disk (always full-copied)
+          schedule: "*/15 * * * *"
+    - name: lab-local
+      hypervisors:
+        # libvirt is reached over ssh as root@localhost — the same transport a
+        # remote hypervisor would use (key: the private key in system.ssh_dir).
+        - name: localhost
+          fqdn: ""
+          nbd_ip:
+          uri: "qemu:///system"
+          # If nc-backup runs on a SEPARATE host, point fqdn at this machine's
+          # IP, authorize that server's key via --key / --key-file, and trust
+          # this host's keys from there:
+          #   nc-backup client hostkeys scan && nc-backup client hostkeys confirm --all
+      vms:
+        - uuid: cafe0000-0000-4000-8000-000000000004   # running, 2G data disk -> manual backups
+          name: guest-manual
+          type: auto
+          # no schedule: → never auto-fires; back it up on demand with
+          #   nc-backup client backup cafe0000-0000-4000-8000-000000000004 --level full
+
+# Web UI (optional). Enable it and run 'nc-backup serve-ui'.
+management:
+  enabled: true
+  host: localhost                    # web UI on https://localhost:9443
+  port: 9443
+  https: true                        # serves over the shared tls cert
+  session_secret:                    # generated + written back on first 'serve-ui'
+  auth:
+    mode: local
+    local: { username: admin, password: "changeme" }   # hashed on first 'serve-ui'
+  servers:
+    - id: local
+      label: "lab"
+      url: "https://localhost:8443"
+      cert: /etc/ncubed/backup/tls/admin.crt
+      key: /etc/ncubed/backup/tls/admin.key
+      cacert: /etc/ncubed/backup/tls/ca.crt
+      default: true                  # the CLI's default target
