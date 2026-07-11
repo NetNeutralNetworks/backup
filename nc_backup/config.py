@@ -259,6 +259,13 @@ class RunnerConfig(_Model):
     )
     start_domain: bool = False
     scratch_dir: pathlib.Path = pathlib.Path("/var/tmp")
+    # Per-virsh-call timeout (seconds) for discovery/recovery probes; bounds
+    # how long an unreachable hypervisor can stall a backup submission.
+    discovery_timeout: float = Field(default=30, gt=0)
+    # Wall-clock ceiling (seconds) for a backup/restore run; a job past it is
+    # cancelled via the normal SIGTERM→SIGKILL path and marked failed.
+    # None (default) = no limit.
+    job_timeout: float | None = Field(default=None, gt=0)
 
 
 class AppConfig(_Model):

@@ -96,7 +96,7 @@ def chain_detail(
             for f in cdir.iterdir()
             if f.is_file()
         ),
-        key=lambda f: f["name"],
+        key=lambda f: str(f["name"]),
     )
     dump: str | None = None
     try:
@@ -119,8 +119,30 @@ def delete_chain(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str)
     return True
 
 
-def count_chains(backup_dir: pathlib.Path, uuid: str) -> int:
-    return len(list_chains(backup_dir, uuid))
+def vm_report(backup_dir: pathlib.Path, uuid: str) -> dict[str, Any]:
+    """Storage summary for one VM in a single tree walk.
+
+    Chain count / restore points / newest timestamp plus total used bytes
+    (the chains, plus the `checkpoints/`/`logs/` overhead and `meta.json`).
+    Feeds the storage view, which needs all of this per VM — computing it
+    here avoids a second full stat-walk per VM (`storage.vm_usage`).
+    """
+    chains = list_chains(backup_dir, uuid)
+    root = pathlib.Path(backup_dir) / uuid
+    used = sum(c["size_bytes"] for c in chains)
+    for name in _RESERVED:
+        sub = root / name
+        if sub.is_dir():
+            used += _dir_size(sub)
+    meta = root / _META
+    if meta.is_file():
+        used += meta.stat().st_size
+    return {
+        "used_bytes": used,
+        "chains": len(chains),
+        "points": sum(c["points"] for c in chains),
+        "newest": chains[0]["modified"] if chains else None,
+    }
 
 
 # ---- retention --------------------------------------------------------------

@@ -1379,23 +1379,23 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
 
 async function renderStorage() {
   const [volume, { vms }, orphans] = await Promise.all([
-    api("/storage").catch(() => null),
+    api("/storage?vms=true").catch(() => null),
     fetchAllVms(),
     api("/orphans").catch(() => []),
   ]);
-  const rows = await Promise.all(vms.map(async (vm) => {
-    const [usage, chains] = await Promise.all([
-      api(`/vms/${encodeURIComponent(vm.uuid)}/storage`).catch(() => null),
-      api(`/vms/${encodeURIComponent(vm.uuid)}/backups`).catch(() => []),
-    ]);
+  // Per-VM usage comes embedded in /storage?vms=true (one request, one
+  // server-side walk per VM) instead of two requests per VM.
+  const usageByUuid = new Map((volume?.vms || []).map((v) => [v.uuid, v]));
+  const rows = vms.map((vm) => {
+    const usage = usageByUuid.get(vm.uuid);
     return {
       ...vm,
       used: usage?.used_bytes ?? 0,
-      chains: chains.length,
-      points: chains.reduce((sum, c) => sum + (c.points || 0), 0),
-      newest: chains[0]?.modified || null,
+      chains: usage?.chains ?? 0,
+      points: usage?.points ?? 0,
+      newest: usage?.newest || null,
     };
-  }));
+  });
   for (const o of orphans) {
     rows.push({
       uuid: o.uuid,

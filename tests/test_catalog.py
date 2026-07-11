@@ -56,10 +56,19 @@ def test_delete_chain_removes_and_prunes_empty_period(tmp_path):
     assert catalog.delete_chain(tmp_path, "u1", "r", "c") is False  # already gone
 
 
-def test_count_chains(tmp_path):
+def test_vm_report_single_walk_summary(tmp_path):
     _seed(tmp_path, "u1", "r", "c1")
     _seed(tmp_path, "u1", "r", "c2")
-    assert catalog.count_chains(tmp_path, "u1") == 2
+    # Reserved dirs count toward used bytes but are not chains.
+    ckpt = tmp_path / "u1" / "checkpoints"
+    ckpt.mkdir()
+    (ckpt / "cp").write_bytes(b"x" * 7)
+    report = catalog.vm_report(tmp_path, "u1")
+    assert report["chains"] == 2
+    assert report["points"] == 2
+    chain_bytes = sum(c["size_bytes"] for c in catalog.list_chains(tmp_path, "u1"))
+    assert report["used_bytes"] == chain_bytes + 7
+    assert report["newest"] is not None
 
 
 # ---- retention --------------------------------------------------------------

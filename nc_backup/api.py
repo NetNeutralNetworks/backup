@@ -505,9 +505,12 @@ def create_api_app(
         failing the listing.
         """
         _, c = _cluster_or_404(cluster)
-        virsh = app.state.config.runner.virsh_command
+        runner_cfg = app.state.config.runner
         domains, errors = await asyncio.to_thread(
-            discovery.list_domains, c.hypervisors, virsh
+            discovery.list_domains,
+            c.hypervisors,
+            runner_cfg.virsh_command,
+            timeout=runner_cfg.discovery_timeout,
         )
         configured = _all_vm_uuids(app.state.config.clusters)
         return {
@@ -601,10 +604,14 @@ def create_api_app(
         if found is None:
             raise HTTPException(404, f"unknown VM '{uuid}'")
         cluster, _ = found
-        virsh = app.state.config.runner.virsh_command
+        runner_cfg = app.state.config.runner
         try:
             loc = await asyncio.to_thread(
-                discovery.locate, cluster.hypervisors, uuid, virsh
+                discovery.locate,
+                cluster.hypervisors,
+                uuid,
+                runner_cfg.virsh_command,
+                timeout=runner_cfg.discovery_timeout,
             )
         except DomainNotFound as exc:
             raise HTTPException(404, str(exc))
@@ -798,9 +805,27 @@ def create_api_app(
             raise HTTPException(404, f"no backups on disk for '{uuid}'")
 
     @app.get("/api/v1/storage")
-    def storage_usage() -> Any:
-        """Backup volume total/used/free bytes."""
-        return storage.volume_usage(_backup_dir())
+    def storage_usage(vms: bool = False) -> Any:
+        """Backup volume total/used/free bytes.
+
+        With `?vms=true`, adds a per-configured-VM breakdown (used bytes,
+        chains, points, newest) computed in one tree walk per VM — so the
+        storage view needs one request instead of two per VM.
+        """
+        backup_dir = _backup_dir()
+        data: dict[str, Any] = storage.volume_usage(backup_dir)
+        if vms:
+            data["vms"] = [
+                {
+                    "uuid": vm.uuid,
+                    "name": vm.name,
+                    "cluster": cluster.name,
+                    **catalog.vm_report(backup_dir, vm.uuid),
+                }
+                for cluster in app.state.config.clusters
+                for vm in cluster.vms
+            ]
+        return data
 
     @app.get("/api/v1/vms/{uuid}/storage")
     def vm_storage_usage(uuid: str) -> Any:

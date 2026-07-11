@@ -8,6 +8,7 @@ later steps — here the host is resolved by a placeholder (first hypervisor).
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import datetime
 import json
 import logging
@@ -16,6 +17,7 @@ import pathlib
 import platform
 import shutil
 import signal
+import threading
 import uuid as uuidlib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -40,6 +42,13 @@ logger = logging.getLogger(__name__)
 TERMINAL = {"succeeded", "failed", "cancelled"}
 _NBD_PORT_BASE = 20000
 _CANCEL_GRACE_SECONDS = 10.0
+# Finished jobs kept in the live registry for cheap detail/stream replay;
+# older ones are evicted (their record + log live on in the store / on disk).
+_FINISHED_JOBS_KEPT = 100
+# Per-subscriber buffer bounds. A stalled SSE reader gets the oldest events
+# dropped instead of growing its queue without limit.
+_SUBSCRIBER_BUFFER = 2048
+_EVENT_BUFFER = 256
 
 # (kind, data) event; kind is "line" | "status" (data: str) or "command"
 # (data: {"phase", "argv"}).
@@ -123,15 +132,22 @@ class JobManager:
         # so merely constructing the app never touches the filesystem.
         self._store: JobStore | None = None
         self._store_initialized = False
+        self._store_init_lock = threading.Lock()
+        # All job-row writes go through this single-thread executor: off the
+        # event loop (a commit is an fsync) while keeping writes in FIFO order.
+        self._store_writer = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="jobstore"
+        )
 
     def _job_store(self) -> JobStore | None:
-        if not self._store_initialized:
-            self._store_initialized = True
-            backup_dir = self._config().backup.dir
-            if backup_dir is not None:
-                self._store = JobStore(backup_dir / "state" / "jobs.db")
-                self._store.recover_orphans()  # a prior crash left jobs "active"
-        return self._store  # a prior crash left jobs "active"
+        with self._store_init_lock:
+            if not self._store_initialized:
+                self._store_initialized = True
+                backup_dir = self._config().backup.dir
+                if backup_dir is not None:
+                    self._store = JobStore(backup_dir / "state" / "jobs.db")
+                    self._store.recover_orphans()  # a prior crash left jobs "active"
+        return self._store
 
     # ---- lookups -----------------------------------------------------------
 
@@ -172,12 +188,23 @@ class JobManager:
             return None
         return backup_dir / uuid / "logs" / f"{job_id}.log"
 
-    def _record(self, job: Job) -> None:
-        store = self._job_store()
-        if store is not None:
+    async def _persist_job(self, job: Job) -> None:
+        """Write the job's current state to the store, off the event loop.
+
+        The row is snapshotted inside the (single) writer thread, so however
+        concurrent persists interleave, the last write carries the job's
+        latest state — a stale snapshot can never overwrite a newer one.
+        """
+
+        def write() -> None:
+            store = self._job_store()
+            if store is None:
+                return
             row = job.summary()
             row["commands"] = json.dumps(row.get("commands") or [])
             store.upsert(row)
+
+        await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
 
     def _add_command(self, job: Job, phase: str, argv: list[str]) -> None:
         """Record + broadcast an executed command (kept separate from output)."""
@@ -186,7 +213,7 @@ class JobManager:
     def _emit_event(self, event_type: str, job: Job) -> None:
         payload = {"type": event_type, "job": job.summary()}
         for queue in list(self._events):
-            queue.put_nowait(payload)
+            self._offer(queue, payload)
 
     # ---- submission --------------------------------------------------------
 
@@ -201,7 +228,7 @@ class JobManager:
         try:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
-                runner=discovery._default_runner, record=probes.append,
+                timeout=cfg.runner.discovery_timeout, record=probes.append,
             )
             # "Back up only these disks" → exclude the complement (virtnbdbackup
             # --include is single-disk; --exclude takes a list).
@@ -212,16 +239,21 @@ class JobManager:
                     location.hypervisor,
                     vm.uuid,
                     cfg.runner.virsh_command,
+                    timeout=cfg.runner.discovery_timeout,
                     record=probes.append,
                 )
                 wanted = set(vm.disks)
                 exclude_disks = [d for d in all_disks if d not in wanted]
             now = datetime.datetime.now(datetime.UTC)
+            # Was the VM's last run broken? Read before this job is recorded,
+            # so it reflects the *previous* job. Drives both pre-flight
+            # recovery and the new-chain decision. Off the loop: it's a
+            # SQLite read, and _resolve_chain scans the chain folders.
+            preflight = await asyncio.to_thread(self._last_job_broken, vm.uuid)
             # Pick the chain folder + effective level (new full vs continue chain).
-            output_dir, eff_level = self._resolve_chain(vm, level, now)
-            # Pre-flight recovery when the VM's last run was broken (read before
-            # this job is recorded, so it reflects the *previous* job).
-            preflight = self._last_job_broken(vm.uuid)
+            output_dir, eff_level = await asyncio.to_thread(
+                self._resolve_chain, vm, level, now, preflight
+            )
             spec = self._build_spec(
                 location.hypervisor, vm, location.name, output_dir, eff_level,
                 exclude_disks,
@@ -242,7 +274,7 @@ class JobManager:
         self._active[vm.uuid] = job.id
         for argv in probes:
             self._add_command(job, "discovery", argv)
-        self._record(job)
+        await self._persist_job(job)
         self._emit_event("job.queued", job)
         asyncio.create_task(
             self._run(
@@ -276,12 +308,13 @@ class JobManager:
         )
         self._jobs[job.id] = job
         try:
-            self._record(job)
+            await self._persist_job(job)
         except Exception:  # pragma: no cover - defensive
             logger.exception("job %s: could not persist failed submission", job.id)
         self._emit_event("job.finished", job)
         await self._notify_failure(job)
         job.done.set()
+        self._evict_finished()
         return job
 
     def is_active(self, uuid: str) -> bool:
@@ -310,7 +343,10 @@ class JobManager:
         probes: list[list[str]] = []
         try:
             hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, probes)
-            rot, ch = self._resolve_restore_chain(cfg.backup.dir, vm.uuid, rotation, chain)
+            # Off the loop: stats every file of every chain to pick the latest.
+            rot, ch = await asyncio.to_thread(
+                self._resolve_restore_chain, cfg.backup.dir, vm.uuid, rotation, chain
+            )
             output_dir = pathlib.Path(output_path)
             define = mode == "define"
             name = None
@@ -350,7 +386,7 @@ class JobManager:
         self._active[vm.uuid] = job.id
         for argv in probes:
             self._add_command(job, "discovery", argv)
-        self._record(job)
+        await self._persist_job(job)
         self._emit_event("job.queued", job)
         asyncio.create_task(
             self._run(job, build_restore_argv(rspec), [output_dir], "restore")
@@ -377,7 +413,7 @@ class JobManager:
         try:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
-                runner=discovery._default_runner, record=probes.append,
+                timeout=cfg.runner.discovery_timeout, record=probes.append,
             )
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
@@ -408,13 +444,14 @@ class JobManager:
         )
 
     def _resolve_chain(
-        self, vm: Vm, level_req: str | None, now: datetime.datetime
+        self, vm: Vm, level_req: str | None, now: datetime.datetime, last_broken: bool
     ) -> tuple[pathlib.Path, str]:
         """Choose the chain folder + effective level.
 
         A new full (its own chain folder) is started when full/copy is requested,
         for `copy` VMs, when the rotation period has no chain yet, or when the
-        VM's last job was broken. Otherwise the latest chain is continued (inc).
+        VM's last job was broken (`last_broken`, from `_last_job_broken`).
+        Otherwise the latest chain is continued (inc).
         """
         cfg = self._config()
         if cfg.backup.dir is None:
@@ -428,7 +465,7 @@ class JobManager:
             requested in ("full", "copy")
             or vm.type == BackupType.COPY
             or latest is None
-            or self._last_job_broken(vm.uuid)
+            or last_broken
         )
         if new_full:
             output = period / chain_dir_name(now)
@@ -507,6 +544,7 @@ class JobManager:
                 scratch_dir=None if others_active else cfg.runner.scratch_dir,
                 output_dir=output_dir,
                 record=probes.append,
+                timeout=cfg.runner.discovery_timeout,
             )
         except Exception:  # recovery is best-effort; never mask the real outcome
             logger.exception("job %s: recovery failed", job.id)
@@ -606,7 +644,7 @@ class JobManager:
                 job.started_at = _now()
                 self._publish(job, "status", "running")
                 self._add_command(job, phase, argv)
-                self._record(job)
+                await self._persist_job(job)
                 self._emit_event("job.started", job)
                 try:
                     for directory in mkdirs:
@@ -632,21 +670,47 @@ class JobManager:
                     job.status = "failed"
                     return
                 job.proc = proc
-                assert proc.stdout is not None
-                async for raw in proc.stdout:
-                    line = raw.decode(errors="replace").rstrip("\n")
-                    if log_file is not None:
-                        log_file.write(line + "\n")
-                    self._publish(job, "line", line)
-                rc = await proc.wait()
+
+                async def consume() -> int:
+                    assert proc.stdout is not None
+                    async for raw in proc.stdout:
+                        line = raw.decode(errors="replace").rstrip("\n")
+                        if log_file is not None:
+                            # The file object is block-buffered, so this is a
+                            # memcpy; actual disk writes happen per ~8 KiB.
+                            log_file.write(line + "\n")
+                        self._publish(job, "line", line)
+                    return await proc.wait()
+
+                consume_task = asyncio.create_task(consume())
+                timeout = self._config().runner.job_timeout
+                timed_out = False
+                if timeout is not None:
+                    # asyncio.wait does NOT cancel the task on timeout, so we
+                    # keep draining output while SIGTERM (then SIGKILL, via the
+                    # grace escalation) brings the process down.
+                    finished, _ = await asyncio.wait({consume_task}, timeout=timeout)
+                    if not finished:
+                        timed_out = True
+                        job.error = f"timed out after {timeout:g}s"
+                        logger.warning("job %s: %s; terminating", job.id, job.error)
+                        self._publish(
+                            job, "line", f"[nc-backup] {job.error}; terminating"
+                        )
+                        self._signal(proc, signal.SIGTERM)
+                        if job.kill_task is None:
+                            job.kill_task = asyncio.create_task(
+                                self._kill_after_grace(job)
+                            )
+                rc = await consume_task
                 job.exit_code = rc
                 if job.status == "cancelling":
                     job.status = "cancelled"
-                elif rc == 0:
+                elif rc == 0 and not timed_out:
                     job.status = "succeeded"
                 else:
                     job.status = "failed"
-                    job.error = f"exit code {rc}"
+                    job.error = job.error or f"exit code {rc}"
         except Exception as exc:
             # Any unexpected error → a `failed` job carrying the reason, never a
             # task that dies silently and leaves the job stuck at `queued`.
@@ -696,11 +760,32 @@ class JobManager:
                     self._used_ports.discard(job.nbd_port)
                 self._publish(job, "status", job.status)
                 try:
-                    self._record(job)
+                    await self._persist_job(job)
                 except Exception:  # pragma: no cover - defensive
                     logger.exception("job %s: could not persist final state", job.id)
                 self._emit_event("job.finished", job)
                 job.done.set()
+                self._evict_finished()
+
+    def _evict_finished(self) -> None:
+        """Bound the live registry: drop the oldest finished jobs.
+
+        Keeps the newest `_FINISHED_JOBS_KEPT` in memory for cheap detail /
+        stream replay; anything older is served from the store + on-disk log.
+        Without this, every job (and its buffered output lines) would stay in
+        memory for the life of the process.
+        """
+        finished = [
+            j
+            for j in self._jobs.values()
+            if j.status in TERMINAL and j.done.is_set() and not j.subscribers
+        ]
+        excess = len(finished) - _FINISHED_JOBS_KEPT
+        if excess <= 0:
+            return
+        finished.sort(key=lambda j: j.ended_at or j.created_at)
+        for job in finished[:excess]:
+            self._jobs.pop(job.id, None)
 
     # ---- cancellation ------------------------------------------------------
 
@@ -713,7 +798,7 @@ class JobManager:
             return False
         job.status = "cancelling"
         self._publish(job, "status", "cancelling")
-        self._record(job)
+        await self._persist_job(job)
         proc = job.proc
         if proc is not None and proc.returncode is None:
             self._signal(proc, signal.SIGTERM)
@@ -769,13 +854,30 @@ class JobManager:
 
     # ---- pub/sub -----------------------------------------------------------
 
+    @staticmethod
+    def _offer(queue: asyncio.Queue[Any], item: Any) -> None:
+        """Non-blocking enqueue; on overflow drop the oldest entry.
+
+        A subscriber that stops draining (stalled SSE client) loses its
+        oldest events instead of growing its queue without bound.
+        """
+        while True:
+            try:
+                queue.put_nowait(item)
+                return
+            except asyncio.QueueFull:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    continue
+
     def _publish(self, job: Job, kind: str, data: Any) -> None:
         if kind == "line":
             job.lines.append(data)
         elif kind == "command":
             job.commands.append(data)
         for queue in list(job.subscribers):
-            queue.put_nowait((kind, data))
+            self._offer(queue, (kind, data))
 
     async def event_stream(self, job: Job) -> AsyncIterator[Event]:
         """Replay the buffered lines then follow live until terminal.
@@ -784,7 +886,7 @@ class JobManager:
         against `_publish` on the single event loop — no lines are missed or
         duplicated.
         """
-        queue: asyncio.Queue[Event] = asyncio.Queue()
+        queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=_SUBSCRIBER_BUFFER)
         backlog: list[Event] = [("command", c) for c in job.commands]
         backlog += [("line", line) for line in job.lines]
         finished = job.status in TERMINAL
@@ -806,16 +908,21 @@ class JobManager:
             job.subscribers.discard(queue)
 
     async def replay(self, job_id: str) -> AsyncIterator[Event]:
-        """Re-emit a finished job's stored log + terminal status (from disk)."""
-        store = self._job_store()
-        record = store.get(job_id) if store else None
+        """Re-emit a finished job's stored log + terminal status (from disk).
+
+        Runs on the event loop (SSE generator), so the store read and the
+        whole-log read are offloaded.
+        """
+        store = await asyncio.to_thread(self._job_store)
+        record = await asyncio.to_thread(store.get, job_id) if store else None
         if record is None:
             return
         for command in json.loads(record["commands"]) if record.get("commands") else []:
             yield ("command", command)
         log_path = self._log_path(record["uuid"], job_id)
         if log_path is not None and log_path.exists():
-            for line in log_path.read_text(encoding="utf-8").splitlines():
+            text = await asyncio.to_thread(log_path.read_text, encoding="utf-8")
+            for line in text.splitlines():
                 yield ("line", line)
         yield ("status", record["status"])
 
@@ -835,7 +942,7 @@ class JobManager:
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Subscribe to the global job lifecycle stream (queued/started/finished)."""
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_EVENT_BUFFER)
         self._events.add(queue)
         try:
             while True:

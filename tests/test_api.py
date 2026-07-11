@@ -357,7 +357,7 @@ def _stub(tmp_path, body: str) -> str:
     return str(script)
 
 
-def _fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None):
+def _fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None):
     from nc_backup.discovery import DomainLocation
 
     return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")

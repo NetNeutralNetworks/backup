@@ -73,10 +73,12 @@ def recover(
     virsh_command: str = "virsh",
     scratch_dir: Path | None = None,
     output_dir: Path | None = None,
-    runner: Runner = discovery._default_runner,
+    runner: Runner | None = None,
     record: Recorder | None = None,
+    timeout: float | None = None,
 ) -> RecoveryResult:
     """Clear leftover backup state for `uuid`. Never raises for expected misses."""
+    runner = discovery._resolve_runner(runner, timeout)
     result = RecoveryResult()
 
     # 1. Locate the domain. If it isn't defined anywhere (or is ambiguous), we
