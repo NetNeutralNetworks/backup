@@ -864,3 +864,64 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
         assert _wait(c, job_id) == "succeeded"
         assert "commands" not in c.get(f"/api/v1/jobs/{job_id}").json()
         assert '"type": "command"' not in c.get(f"/api/v1/jobs/{job_id}/stream").text
+
+
+# ---- regression: the runtime config is a BackupServerConfig -----------------
+# On a real server (serve.py) app.state.config is `service.backup_server`, a
+# BackupServerConfig — an AppConfig plus the service-level `enabled` flag.
+# Mutation endpoints used to re-validate dumps against bare AppConfig
+# (extra="forbid"), so every cluster CRUD call / config PUT failed with
+# `extra_forbidden` on `enabled`. Tests only ever passed plain AppConfig,
+# which is why it went unnoticed.
+
+
+def _server_app(tmp_path, **cfg_kwargs):
+    from nc_backup.config import BackupServerConfig
+
+    cfg = BackupServerConfig(**cfg_kwargs)
+    return create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+
+
+def test_cluster_crud_with_backup_server_config(tmp_path):
+    client = TestClient(_server_app(tmp_path))
+
+    resp = client.post("/api/v1/clusters", json={"name": "c1"})
+    assert resp.status_code == 201, resp.json()
+    resp = client.post(
+        "/api/v1/clusters/c1/hypervisors", json={"name": "hv1", "fqdn": "h"}
+    )
+    assert resp.status_code == 201, resp.json()
+    resp = client.post("/api/v1/clusters/c1/vms", json={"uuid": "u-1"})
+    assert resp.status_code == 201, resp.json()
+    resp = client.delete("/api/v1/clusters/c1/vms/u-1")
+    assert resp.status_code == 204, resp.text
+
+    # `enabled` survives the round-trip to disk.
+    assert load_service_config(tmp_path / "config.yaml").backup_server.enabled is True
+
+
+def test_put_config_section_with_backup_server_config(tmp_path):
+    client = TestClient(_server_app(tmp_path))
+    resp = client.put("/api/v1/config/backup", json={"dir": "/data/backups"})
+    assert resp.status_code == 200, resp.json()
+    assert resp.json()["dir"] == "/data/backups"
+
+
+def test_get_put_config_roundtrip_with_backup_server_config(tmp_path):
+    client = TestClient(_server_app(tmp_path))
+    body = client.get("/api/v1/config").json()
+    assert body["enabled"] is True  # the dump carries the service-level flag
+    body["backup"] = {"dir": "/data/backups"}
+    resp = client.put("/api/v1/config", json=body)
+    assert resp.status_code == 200, resp.json()
+    assert resp.json()["backup"]["dir"] == "/data/backups"
+
+
+def test_enabled_is_not_settable_over_the_api(tmp_path):
+    client = TestClient(_server_app(tmp_path))
+    body = client.get("/api/v1/config").json()
+    body["enabled"] = False
+    assert client.put("/api/v1/config", json=body).status_code == 200
+    # Pinned to its current value, in memory and on disk.
+    assert client.get("/api/v1/config").json()["enabled"] is True
+    assert load_service_config(tmp_path / "config.yaml").backup_server.enabled is True

@@ -85,6 +85,9 @@ class Job:
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     subscribers: set[asyncio.Queue[Event]] = field(default_factory=set)
     proc: asyncio.subprocess.Process | None = None
+    # The SIGKILL-escalation task a cancel starts; `_run` awaits it before
+    # releasing the per-VM lock so its recovery can't race a new submit.
+    kill_task: asyncio.Task[None] | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
     def summary(self) -> dict[str, Any]:
@@ -448,7 +451,8 @@ class JobManager:
     ) -> BackupSpec:
         cfg = self._config()
         backup_dir = cfg.backup.dir
-        assert backup_dir is not None  # _resolve_chain already checked
+        if backup_dir is None:  # _resolve_chain already checked
+            raise ValueError("backup.dir is not configured")
         return BackupSpec(
             command_template=cfg.runner.backup_command,
             uri=discovery.resolve_uri(hv),
@@ -488,6 +492,11 @@ class JobManager:
         """
         cfg = self._config()
         hypervisors = self._cluster_hypervisors(job.cluster)
+        # The scratch dir is shared by all VMs and virtnbdbackup's scratch/
+        # socket files aren't namespaced per domain, so clearing it while
+        # another job is running would destroy that job's live state. Only
+        # clear scratch when this job is the only active one.
+        others_active = any(u != job.uuid for u in self._active)
         probes: list[list[str]] = []
         try:
             result = await asyncio.to_thread(
@@ -495,7 +504,7 @@ class JobManager:
                 hypervisors,
                 job.uuid,
                 virsh_command=cfg.runner.virsh_command,
-                scratch_dir=cfg.runner.scratch_dir,
+                scratch_dir=None if others_active else cfg.runner.scratch_dir,
                 output_dir=output_dir,
                 record=probes.append,
             )
@@ -588,6 +597,11 @@ class JobManager:
             if output_target is not None and not output_target.exists():
                 job.cleanup_output = output_target
             async with self._sem:
+                if job.status == "cancelling":
+                    # Cancelled while still queued (waiting for a worker slot):
+                    # don't start the process at all.
+                    job.status = "cancelled"
+                    return
                 job.status = "running"
                 job.started_at = _now()
                 self._publish(job, "status", "running")
@@ -657,6 +671,11 @@ class JobManager:
             # removed; a hard failure additionally recovers the hypervisor and
             # alerts. (SIGKILL-escalated cancels recover in `_kill_after_grace`.)
             try:
+                if job.kill_task is not None:
+                    # A SIGKILL-escalated cancel owns hypervisor recovery; wait
+                    # for it so the per-VM lock isn't released (and no new job
+                    # starts) while that cleanup is still in flight.
+                    await job.kill_task
                 if job.status == "cancelled":
                     self._remove_partial(job)
                 elif job.status == "failed" and job.kind == "backup":
@@ -698,7 +717,7 @@ class JobManager:
         proc = job.proc
         if proc is not None and proc.returncode is None:
             self._signal(proc, signal.SIGTERM)
-            asyncio.create_task(self._kill_after_grace(job))
+            job.kill_task = asyncio.create_task(self._kill_after_grace(job))
         return True
 
     async def _kill_after_grace(self, job: Job) -> None:
@@ -710,10 +729,14 @@ class JobManager:
         killed by SIGKILL won't stop its container, so `docker kill` the named
         container too.
         """
-        await asyncio.sleep(_CANCEL_GRACE_SECONDS)
         proc = job.proc
-        if proc is None or proc.returncode is not None:
+        if proc is None:
             return
+        try:
+            await asyncio.wait_for(proc.wait(), _CANCEL_GRACE_SECONDS)
+            return  # exited within the grace period — SIGTERM teardown worked
+        except TimeoutError:
+            pass
         self._signal(proc, signal.SIGKILL)
         await self._docker_kill(job)
         await self._run_recovery(job, output_dir=job.cleanup_output)

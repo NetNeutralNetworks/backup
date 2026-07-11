@@ -13,7 +13,10 @@ clears these:
    qcow2 bitmaps, left to virtnbdbackup >=2.30's auto-fallback-to-full).
 4. Remove a partial output dir (only when the caller knows it is safe — a fresh
    chain, never an existing one whose earlier backups are still good).
-5. Remove stale `{scratch_dir}/virtnbdbackup.*` socket/scratch files.
+5. Remove stale `{scratch_dir}/virtnbdbackup.*` socket/scratch files. These are
+   NOT namespaced per domain, so the caller must only pass `scratch_dir` when no
+   other backup/restore could be using it (the JobManager passes None while
+   another job is active).
 
 Idempotent and best-effort: missing lock/checkpoint/domain are all fine, so it
 is safe to call pre-flight. Every executed command is handed to the optional

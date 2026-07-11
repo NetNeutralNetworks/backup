@@ -33,7 +33,9 @@ class FakeRecover:
         self, hypervisors, uuid, *, virsh_command="virsh", scratch_dir=None,
         output_dir=None, record=None,
     ):
-        self.calls.append({"uuid": uuid, "output_dir": output_dir})
+        self.calls.append(
+            {"uuid": uuid, "output_dir": output_dir, "scratch_dir": scratch_dir}
+        )
         if record is not None:
             record(["virsh", "-c", "uri", "domjobabort", "domA"])
         return recovery.RecoveryResult(ok=True, domain="domA", hypervisor="h")
@@ -81,6 +83,8 @@ def test_failure_triggers_recovery_and_alert(tmp_path, monkeypatch):
     # Recovery ran once, targeting the fresh partial chain this run created.
     assert len(recover.calls) == 1
     assert recover.calls[0]["output_dir"] == job.cleanup_output
+    # The only active job → the shared scratch dir is safe to clear.
+    assert recover.calls[0]["scratch_dir"] is not None
     # A failure alert was sent, and the recovery virsh command is attributed.
     assert len(notifier.alerts) == 1
     assert "u-1" in notifier.alerts[0][0]
@@ -110,6 +114,47 @@ def test_preflight_recovery_when_last_failed_is_bounded(tmp_path, monkeypatch):
     assert len(notifier.alerts) == 2
 
 
+def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch):
+    """The scratch dir is shared and not namespaced per VM: recovering one VM
+    must not clear it while another VM's job is still using it."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    stub = tmp_path / "vnb-mixed"
+    stub.write_text(
+        '#!/bin/bash\ncase "$*" in *u-1*) echo failing; exit 3;;'
+        " *) echo running; sleep 10;; esac\n"
+    )
+    stub.chmod(0o755)
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"backup_command": str(stub)},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
+                "vms": [{"uuid": "u-1", "type": "auto"}, {"uuid": "u-2", "type": "auto"}],
+            }
+        ],
+    )
+    recover = FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=FakeNotifier(), recover=recover)
+        cluster = cfg.clusters[0]
+        slow = await jm.submit_backup(cluster, cluster.vms[1], "full")  # u-2 runs
+        while slow.status != "running":
+            await asyncio.sleep(0.02)
+        fast = await jm.submit_backup(cluster, cluster.vms[0], "full")  # u-1 fails
+        await asyncio.wait_for(fast.done.wait(), timeout=15)
+        await jm.cancel(slow.id)
+        await asyncio.wait_for(slow.done.wait(), timeout=15)
+        return fast
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert len(recover.calls) == 1
+    assert recover.calls[0]["scratch_dir"] is None  # u-2 was still running
+
+
 def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     monkeypatch.setattr(jobs, "_CANCEL_GRACE_SECONDS", 0.3)
@@ -128,11 +173,9 @@ def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
             await asyncio.sleep(0.02)
         await jm.cancel(job.id)
         await asyncio.wait_for(job.done.wait(), timeout=15)
-        # _kill_after_grace runs recovery after SIGKILL, possibly after done.set().
-        for _ in range(200):
-            if recover.calls:
-                break
-            await asyncio.sleep(0.02)
+        # The escalation's recovery is awaited before the job is torn down, so
+        # by `done` it has already run and the per-VM lock is free again.
+        assert not jm.is_active("u-1")
         return job
 
     job = asyncio.run(scenario())

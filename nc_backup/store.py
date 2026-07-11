@@ -78,6 +78,11 @@ class JobStore:
             )
             self._conn.commit()
 
+    @staticmethod
+    def cursor_for(row: dict[str, Any]) -> str:
+        """The pagination cursor pointing just past `row` (see `query`)."""
+        return f"{row['created_at']}|{row['id']}"
+
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -96,8 +101,16 @@ class JobStore:
         limit: int = 50,
         cursor: str | None = None,
     ) -> list[dict[str, Any]]:
-        """History newest-first. `cursor` is the last-seen created_at (keyset)."""
-        clauses, params = [], []
+        """History newest-first. `cursor` is the last-seen row's keyset position.
+
+        The cursor is `"{created_at}|{id}"` (see `cursor_for`), matching the
+        `(created_at, id)` sort order — a bare created_at also works but can
+        skip rows that share the boundary timestamp. Several jobs can be
+        created in the same microsecond (e.g. one cron minute firing many
+        VMs), so the id tiebreaker is what makes pagination lossless.
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
         for col, val in (("uuid", uuid), ("status", status), ("kind", kind)):
             if val is not None:
                 clauses.append(f"{col} = ?")
@@ -109,8 +122,13 @@ class JobStore:
             clauses.append("created_at <= ?")
             params.append(until)
         if cursor is not None:
-            clauses.append("created_at < ?")
-            params.append(cursor)
+            created_at, _, job_id = cursor.partition("|")
+            if job_id:
+                clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+                params += [created_at, created_at, job_id]
+            else:
+                clauses.append("created_at < ?")
+                params.append(created_at)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 500)))
         with self._lock:

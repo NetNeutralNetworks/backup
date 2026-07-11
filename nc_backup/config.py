@@ -15,6 +15,7 @@ plus top-level system / backup / runner / notifications / api / scheduler settin
 
 from __future__ import annotations
 
+import copy
 import enum
 import logging
 import os
@@ -395,7 +396,7 @@ def _migrate_legacy(data: dict[str, Any]) -> dict[str, Any]:
     unchanged."""
     if not data or _SERVICE_KEYS & data.keys() or not (_LEGACY_KEYS & data.keys()):
         return data
-    backup = dict(data)
+    backup = copy.deepcopy(data)  # never mutate the caller's (nested) dict
     tls = (backup.get("api") or {}).pop("tls", None) if isinstance(backup.get("api"), dict) else None
     migrated: dict[str, Any] = {"backup_server": backup}
     if tls:

@@ -126,6 +126,11 @@ def count_chains(backup_dir: pathlib.Path, uuid: str) -> int:
 # ---- retention --------------------------------------------------------------
 
 
+def _chain_key(chain: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Stable identity of a chain listing entry (its path components)."""
+    return (chain["rotation"], chain["chain"]) if chain is not None else None
+
+
 def _chain_start(chain: dict[str, Any]) -> datetime.datetime:
     """When a chain began: parsed from its timestamp folder name, else mtime."""
     try:
@@ -181,8 +186,10 @@ def apply_retention(
             unit,
         )
         victims = [c for c in chains if _chain_start(c) < cutoff]
-    newest_functional = next((c for c in chains if c["points"] > 0), None)
-    victims = [c for c in victims if c is not newest_functional]
+    # Match on the stable (rotation, chain) key, not object identity, so the
+    # safety invariant holds even if the victim dicts are ever re-materialized.
+    newest_functional = _chain_key(next((c for c in chains if c["points"] > 0), None))
+    victims = [c for c in victims if _chain_key(c) != newest_functional]
     if delete:
         for chain in victims:
             delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
@@ -249,10 +256,10 @@ def trim_to_newest_chain(backup_dir: pathlib.Path, uuid: str) -> int:
     no chain is functional, all are deleted. Returns how many were deleted.
     """
     chains = list_chains(backup_dir, uuid)  # newest first
-    keep = next((c for c in chains if c["points"] > 0), None)
+    keep = _chain_key(next((c for c in chains if c["points"] > 0), None))
     deleted = 0
     for chain in chains:
-        if chain is keep:
+        if _chain_key(chain) == keep:
             continue
         delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
         deleted += 1

@@ -38,8 +38,27 @@ def test_cursor_pagination(tmp_path):
         store.upsert(_row(f"j{i}", "u", created_at=f"{ts}T00:00:00"))
     page1 = store.query(limit=2)
     assert [r["id"] for r in page1] == ["j2", "j1"]
-    page2 = store.query(limit=2, cursor=page1[-1]["created_at"])
+    page2 = store.query(limit=2, cursor=JobStore.cursor_for(page1[-1]))
     assert [r["id"] for r in page2] == ["j0"]
+
+
+def test_cursor_pagination_does_not_skip_created_at_ties(tmp_path):
+    # Several jobs can share a created_at (one cron minute firing many VMs).
+    # The compound (created_at, id) cursor must not drop the rows that share
+    # the boundary timestamp with the last row of the previous page.
+    store = JobStore(tmp_path / "db.sqlite")
+    for job_id in ("a1", "a2", "a3"):
+        store.upsert(_row(job_id, "u", created_at="2024-01-01T00:00:00"))
+    store.upsert(_row("b1", "u", created_at="2024-01-02T00:00:00"))
+
+    seen, cursor = [], None
+    while True:
+        page = store.query(limit=2, cursor=cursor)
+        if not page:
+            break
+        seen += [r["id"] for r in page]
+        cursor = JobStore.cursor_for(page[-1])
+    assert seen == ["b1", "a3", "a2", "a1"]  # every row on exactly one page
 
 
 def test_recover_orphans(tmp_path):
