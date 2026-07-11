@@ -297,9 +297,12 @@ def _crud(args: argparse.Namespace) -> int:
 
 def _cmd_backup(args: argparse.Namespace) -> int:
     body = {"level": args.level} if args.level else {}
-    return _emit(
-        args, _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/backup", json=body)
-    )
+    response = _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/backup", json=body)
+    if getattr(args, "follow", False) and response.is_success:
+        job_id = response.json()["id"]
+        print(f"== backup {job_id} started; following live output ==")
+        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream")
+    return _emit(args, response)
 
 
 def _cmd_locate(args: argparse.Namespace) -> int:
@@ -631,6 +634,10 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--level",
         choices=["auto", "full", "inc", "diff", "copy"],
         help="override the VM's default backup level",
+    )
+    backup.add_argument(
+        "-f", "--follow", action="store_true",
+        help="stream the job's live output after starting it",
     )
     backup.set_defaults(func=_cmd_backup)
 

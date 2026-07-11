@@ -328,3 +328,29 @@ def test_hostkeys_cli_warns_on_changed_keys(monkeypatch, capsys):
     assert args.func(args) == 0
     err = capsys.readouterr().err
     assert "CHANGED" in err and "SHA256:old" in err and "MITM" in err
+
+
+def test_backup_follow_streams_the_started_job(monkeypatch):
+    # `backup --follow` triggers the job, then streams that job's id — no
+    # fragile shell id-extraction needed.
+    resp = httpx.Response(202, json={"id": "abc123", "status": "queued"})
+    monkeypatch.setattr(client, "_api_request", lambda *a, **k: resp)
+    streamed = {}
+
+    def fake_stream(args, path):
+        streamed["path"] = path
+        return 0
+
+    monkeypatch.setattr(client, "_stream_sse", fake_stream)
+    rc = client._cmd_backup(_args(uuid="u-4", level="full", follow=True))
+    assert rc == 0
+    assert streamed["path"] == "/api/v1/jobs/abc123/stream"
+
+
+def test_backup_without_follow_does_not_stream(monkeypatch):
+    resp = httpx.Response(202, json={"id": "abc123"})
+    monkeypatch.setattr(client, "_api_request", lambda *a, **k: resp)
+    called = []
+    monkeypatch.setattr(client, "_stream_sse", lambda *a, **k: called.append(1))
+    client._cmd_backup(_args(uuid="u-4", level="full", follow=False))
+    assert not called
