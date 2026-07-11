@@ -11,6 +11,7 @@ import pathlib
 import sys
 
 from . import config as config_mod
+from .log import configure_logging
 
 
 def cmd_serve_api(args: argparse.Namespace) -> None:
@@ -94,6 +95,11 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "func", None):
         parser.print_help()
         return 1
+    # Logging is configured once, here at the entrypoint; every module logs
+    # through `logging.getLogger(__name__)` and inherits this setup. (The
+    # `client` command is dispatched above and never reaches this — it is a
+    # user-facing terminal tool that prints to stderr instead of logging.)
+    configure_logging(args.log_level.upper())
     args.func(args)
     return 0
 

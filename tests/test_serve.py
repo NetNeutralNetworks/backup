@@ -17,7 +17,7 @@ def test_serve_exits_on_invalid_config(tmp_path):
 
 def test_require_config_dir_creates_missing_dir(tmp_path):
     cfg = tmp_path / "sub" / "dir" / "config.yaml"
-    _require_config_dir(cfg, logging.getLogger("test"))  # no raise
+    _require_config_dir(cfg)  # no raise
     assert cfg.parent.is_dir()
 
 
@@ -29,7 +29,7 @@ def test_require_config_dir_exits_when_not_writable(tmp_path):
     d.chmod(0o500)  # r-x, no write
     try:
         with pytest.raises(SystemExit) as excinfo:
-            _require_config_dir(d / "config.yaml", logging.getLogger("test"))
+            _require_config_dir(d / "config.yaml")
         assert excinfo.value.code == 1
     finally:
         d.chmod(0o700)  # let pytest clean up
@@ -39,7 +39,7 @@ def test_ensure_tls_creates_missing_config(tmp_path):
     # First boot with no config: bootstrap creates it with the resolved TLS paths.
     tls = cfgmod.TlsConfig(dir=tmp_path / "tls")
     config_path = tmp_path / "config.yaml"
-    _ensure_tls(tls, "nc-backup-admin", config_path, logging.getLogger("test"))
+    _ensure_tls(tls, "nc-backup-admin", config_path)
     assert config_path.exists()
     assert tls.complete
     assert cfgmod.load_service_config(config_path).tls.ca is not None
@@ -59,9 +59,7 @@ def test_ensure_tls_persists_and_preserves_other_sections(tmp_path):
     )
     config_path.write_text(_dump_service(service))
     reloaded_service = cfgmod.load_service_config(config_path)
-    _ensure_tls(
-        reloaded_service.tls, "nc-backup-admin", config_path, logging.getLogger("test")
-    )
+    _ensure_tls(reloaded_service.tls, "nc-backup-admin", config_path)
     reloaded = cfgmod.load_service_config(config_path)
     assert len(reloaded.backup_server.clusters[0].vms) == 1  # backup_server preserved
     assert reloaded.management.session_secret == "keep-me"  # management preserved

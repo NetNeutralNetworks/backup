@@ -35,8 +35,11 @@ from .config import (
     load_service_config,
     save_service_section,
 )
-from .log import configure_logging
 from .security import ClientCertProtocol
+
+# Handler/format/level setup is central (log.configure_logging, called once by
+# __main__); modules — this one included — only ever name themselves.
+logger = logging.getLogger(__name__)
 
 
 # How long a Ctrl+C / SIGTERM waits for in-flight requests before force-closing
@@ -150,9 +153,7 @@ def https_config(
     )
 
 
-def _ensure_tls(
-    tls: TlsConfig, admin_cn: str, config_path: pathlib.Path, logger
-) -> bool:
+def _ensure_tls(tls: TlsConfig, admin_cn: str, config_path: pathlib.Path) -> bool:
     """Ensure the shared TLS material exists, bootstrapping a PKI if needed.
 
     Sets the resolved paths on `tls` and persists them under the top-level
@@ -189,7 +190,7 @@ def _ensure_tls(
     return True
 
 
-def _require_config_dir(config_path: pathlib.Path, logger) -> None:
+def _require_config_dir(config_path: pathlib.Path) -> None:
     """Ensure the config directory exists and is readable + writable, else exit.
 
     The service must read the config file and write to its directory (persist the
@@ -222,10 +223,8 @@ def serve_api(
     log_level: str = "info",
 ) -> None:
     """Run the backup control-plane API (a separate process from the web UI)."""
-    logger = configure_logging(log_level.upper())
-
     path = pathlib.Path(config_path)
-    _require_config_dir(path, logger)  # API persists TLS/config here; must be writable
+    _require_config_dir(path)  # API persists TLS/config here; must be writable
     try:
         service = load_service_config(path, initialize=True)
     except ValidationError as exc:
@@ -238,7 +237,7 @@ def serve_api(
         return
 
     try:
-        _ensure_tls(service.tls, config.api.admin_cn, path, logger)
+        _ensure_tls(service.tls, config.api.admin_cn, path)
     except OSError as exc:
         logger.error("could not bootstrap TLS material: %s", exc)
         raise SystemExit(1)
@@ -276,10 +275,8 @@ def serve_management(
     """Run the management web UI (a separate process from the backup API)."""
     from .management.app import create_app as create_ui_app
 
-    logger = configure_logging(log_level.upper())
-
     path = pathlib.Path(config_path)
-    _require_config_dir(path, logger)  # generates + hardens the config here
+    _require_config_dir(path)  # generates + hardens the config here
     try:
         service = load_service_config(path, initialize=True)
     except ValidationError as exc:

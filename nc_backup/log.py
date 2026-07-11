@@ -1,10 +1,12 @@
 """Logging setup for the service.
 
-A single package logger (`nc_backup`) with a stderr handler, isolated from the
-root logger (`propagate = False`) so it coexists cleanly with uvicorn's own
-logging config. Runtime diagnostics use module loggers
-(`logging.getLogger(__name__)`); the CLI client keeps printing to stderr since
-it's a user-facing terminal tool, not the service.
+Configured exactly once, by the entrypoint (`__main__.main`): a single package
+logger (`nc_backup`) with a stderr handler, isolated from the root logger
+(`propagate = False`) so it coexists cleanly with uvicorn's own logging
+config. Every module gets its own child logger with
+`logger = logging.getLogger(__name__)` at module top — no module configures
+handlers, formats or levels itself. The CLI client keeps printing to stderr
+since it's a user-facing terminal tool, not the service.
 """
 
 from __future__ import annotations
