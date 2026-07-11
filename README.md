@@ -112,7 +112,8 @@ See [config.example.yaml](config.example.yaml) — one file with the shared
 `tls` section, the `backup_server` section (system/backup/runner/
 notifications/api/scheduler/clusters) and the `management` UI section. The
 API writes config changes back to this file atomically; comments in the
-example describe every field.
+example describe every field. A legacy flat config file (top-level `hosts:`
+layout) is auto-migrated into the `backup_server` section on first load.
 
 To run virtnbdbackup from its container instead of a native install, set a
 docker template as the runner (placeholders `{backup_dir}`, `{ssh_dir}`,
@@ -159,13 +160,6 @@ virtnbdrestore -i ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN} -o verify
 modprobe nbd
 virtnbdmap -f ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}/vda.full.data
 ```
-
-## Legacy cron CLI
-
-The original stateless cron script (`main.py` with the flat `hosts:` config)
-still exists for older deployments but is superseded by the service. A legacy
-flat config file is auto-migrated into the `backup_server` section on first
-load by the service.
 
 ## Development
 

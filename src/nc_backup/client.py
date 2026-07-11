@@ -1,4 +1,4 @@
-"""Small API client CLI (`main.py client <cmd>`).
+"""Small API client CLI (`nc-backup client <cmd>`).
 
 Built in lockstep with the API: every endpoint gets a matching command here in
 the same slice. Defaults to a concise, pretty-printed summary; two global flags

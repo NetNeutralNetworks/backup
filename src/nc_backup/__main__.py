@@ -1,8 +1,4 @@
-"""Package entrypoint: `python -m nc_backup <serve|client> ...`.
-
-The legacy cron CLI stays in the repo-root `main.py`; the new service and its
-API client live here in the package.
-"""
+"""Package entrypoint: `python -m nc_backup <serve|client> ...`."""
 
 from __future__ import annotations
 

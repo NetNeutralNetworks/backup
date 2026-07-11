@@ -35,12 +35,13 @@ nc-backup = "nc_backup.__main__:main"
 nc-backup-client = "nc_backup.client:main"
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["nc_backup*"]
 
 [tool.setuptools.package-data]
 "nc_backup.management" = ["static/*"]
 
 [tool.pytest.ini_options]
-# Make the repo root importable so `nc_backup` resolves when running pytest.
-pythonpath = ["."]
+# Make src/ importable so `nc_backup` resolves when running pytest.
+pythonpath = ["src"]
 testpaths = ["tests"]
