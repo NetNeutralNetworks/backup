@@ -1812,8 +1812,9 @@ function wireSchemaForm(root) {
 async function renderConfig() {
   const [config] = await Promise.all([api("/config"), configSchema()]);
   // clusters/hypervisors/VMs are managed on the dedicated Clusters page, not
-  // as raw JSON here.
-  const sections = Object.keys(config).filter((s) => s !== "clusters");
+  // as raw JSON here. `enabled` is the service-level flag owned by serve-api
+  // (not part of the AppConfig schema the UI edits), so it gets no tab.
+  const sections = Object.keys(config).filter((s) => s !== "clusters" && s !== "enabled");
   let active = sections[0];
 
   function tabBody() {
