@@ -472,42 +472,56 @@ def _stream_sse(args: argparse.Namespace, path: str) -> int:
                 body = response.read().decode(errors="replace")
                 print(f"Error: {response.status_code} {body}", file=sys.stderr)
                 return 1
-            # Progress frames redraw in place (\r) on a tty; a committed line
-            # after a bar needs a newline first so it doesn't overwrite it.
+            # On a tty the progress bar is pinned to the bottom line, the way
+            # tqdm does it: a log line erases the bar, prints above it, then the
+            # bar is redrawn below — so it refreshes in place instead of
+            # marching down the screen. Only \r + spaces are used (no escape
+            # codes). Off a tty (piped) the bar is dropped for a clean capture.
             tty = sys.stdout.isatty()
-            bar_active = False
+            bar = ""       # current bar frame ("" = none shown)
+            bar_width = 0  # widest bar drawn, so we can blank the whole line
 
-            def commit_newline() -> None:
-                nonlocal bar_active
-                if bar_active:
-                    print()  # finish the in-place bar line
-                    bar_active = False
+            def draw_bar() -> None:
+                nonlocal bar_width
+                bar_width = max(bar_width, len(bar))
+                sys.stdout.write("\r" + bar.ljust(bar_width))
+                sys.stdout.flush()
+
+            def erase_bar() -> None:
+                if tty and bar:
+                    sys.stdout.write("\r" + " " * bar_width + "\r")
+
+            def log(text: str) -> None:  # print above the pinned bar, redraw it
+                erase_bar()
+                print(text)
+                if tty and bar:
+                    draw_bar()  # redraw the bar below the new line
 
             for line in response.iter_lines():
                 if not line.startswith("data:"):
                     continue
                 event = json.loads(line[len("data:"):].strip())
                 etype = event.get("type")
-                if etype == "progress":  # tqdm redraw: {type, data: str}
+                if etype == "progress":  # tqdm frame: {type, data: str}
                     if tty:
-                        print(f"\r{event['data']}", end="", flush=True)
-                        bar_active = True
-                    else:  # not a tty — emit each frame as its own line
-                        print(event["data"])
+                        bar = event["data"]
+                        draw_bar()
+                    # off a tty: dropped
                 elif etype == "command":  # {type, data: {phase, argv}}
                     if getattr(args, "no_commands", False):
                         continue
-                    commit_newline()
                     cmd = event["data"]
-                    print(f"$ [{cmd['phase']}] " + " ".join(cmd["argv"]))
-                elif "data" in event:  # per-job line/status: {type, data: str}
-                    commit_newline()
-                    prefix, suffix = ("== ", " ==") if etype == "status" else ("", "")
-                    print(f"{prefix}{event['data']}{suffix}")
+                    log(f"$ [{cmd['phase']}] " + " ".join(cmd["argv"]))
+                elif etype == "status":  # job reached a terminal state
+                    erase_bar()
+                    bar = ""  # retire the bar; the status line ends the output
+                    print(f"== {event['data']} ==")
+                elif "data" in event:  # per-job line: {type, data: str}
+                    log(event["data"])
                 else:  # global events: {type, job}
-                    commit_newline()
-                    print(json.dumps(event))
-            commit_newline()
+                    log(json.dumps(event))
+            if tty and bar:
+                print()  # terminate a still-running bar (stream ended early)
     return 0
 
 
