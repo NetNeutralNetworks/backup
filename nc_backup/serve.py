@@ -14,7 +14,9 @@ HTTPS binding:
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import logging
 import os
 import pathlib
 import socket
@@ -35,6 +37,36 @@ from .config import (
 )
 from .log import configure_logging
 from .security import ClientCertProtocol
+
+
+# How long a Ctrl+C / SIGTERM waits for in-flight requests before force-closing
+# the stragglers. Long-lived SSE streams (job/event streams, and the UI's
+# dashboard stream through the proxy) never end on their own, so without a
+# ceiling uvicorn would wait forever.
+_GRACEFUL_SHUTDOWN_SECONDS = 3
+
+
+class _ShutdownCancelledFilter(logging.Filter):
+    """Silence uvicorn's shutdown-cancellation traceback.
+
+    When the graceful-shutdown timeout expires, uvicorn cancels the remaining
+    request tasks with msg "Task cancelled, timeout graceful shutdown
+    exceeded"; its `run_asgi` then catches that CancelledError as a
+    BaseException and error-logs a full "Exception in ASGI application"
+    traceback. For a lingering SSE stream on Ctrl+C that is expected teardown,
+    not an error — drop exactly that record and keep everything else.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return not (
+            isinstance(exc, asyncio.CancelledError)
+            and "graceful shutdown exceeded" in str(exc)
+        )
+
+
+def _quiet_shutdown_cancellations() -> None:
+    logging.getLogger("uvicorn.error").addFilter(_ShutdownCancelledFilter())
 
 
 def _bind(
@@ -113,6 +145,8 @@ def https_config(
         ssl_ca_certs=str(tls.ca),
         ssl_cert_reqs=ssl.CERT_REQUIRED,  # reject any client without a CA-signed cert
         http=ClientCertProtocol,  # lift the peer cert into the ASGI scope
+        # Open SSE streams would otherwise make a Ctrl+C/SIGTERM wait forever.
+        timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
     )
 
 
@@ -222,6 +256,7 @@ def serve_api(
     server = uvicorn.Server(
         https_config(app, bind_host, bind_port, service.tls, log_level)
     )
+    _quiet_shutdown_cancellations()
     try:
         server.run(sockets=_listen_sockets(bind_host, bind_port))
     except KeyboardInterrupt:
@@ -275,11 +310,18 @@ def serve_management(
         scheme = "https"
 
     logger.info("management UI on %s://%s:%s", scheme, bind_host, bind_port)
-    uvicorn.run(
-        app,
-        host=bind_host,
-        port=bind_port,
-        log_level=log_level,
-        timeout_graceful_shutdown=2,
-        **ssl_kwargs,
-    )
+    _quiet_shutdown_cancellations()
+    try:
+        uvicorn.run(
+            app,
+            host=bind_host,
+            port=bind_port,
+            log_level=log_level,
+            timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
+            **ssl_kwargs,
+        )
+    except KeyboardInterrupt:
+        # Ctrl+C: uvicorn has already run its graceful shutdown; Python 3.14's
+        # asyncio.run re-raises the SIGINT as KeyboardInterrupt. Swallow it so
+        # we exit cleanly instead of dumping a traceback.
+        logger.info("shutting down")

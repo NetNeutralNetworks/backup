@@ -174,3 +174,35 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     got = load_service_config(p)
     assert str(got.tls.dir) == "/keep-tls"                 # other sections preserved
     assert str(got.backup_server.backup.dir) == "/keep-backup"
+
+
+def test_shutdown_cancelled_filter_drops_only_shutdown_noise():
+    """uvicorn error-logs the CancelledError it raises itself when the
+    graceful-shutdown timeout force-cancels a lingering SSE connection on
+    Ctrl+C; the filter drops exactly that record and nothing else."""
+    import asyncio
+    import sys
+
+    from nc_backup.serve import _ShutdownCancelledFilter
+
+    flt = _ShutdownCancelledFilter()
+
+    def record(exc):
+        try:
+            raise exc
+        except BaseException:
+            return logging.LogRecord(
+                "uvicorn.error", logging.ERROR, __file__, 1,
+                "Exception in ASGI application\n", None, sys.exc_info(),
+            )
+
+    shutdown = asyncio.CancelledError(
+        "Task cancelled, timeout graceful shutdown exceeded"
+    )
+    assert flt.filter(record(shutdown)) is False  # dropped
+    assert flt.filter(record(asyncio.CancelledError())) is True  # other cancels kept
+    assert flt.filter(record(RuntimeError("boom"))) is True  # real errors kept
+    plain = logging.LogRecord(
+        "uvicorn.error", logging.INFO, __file__, 1, "Shutting down", None, None
+    )
+    assert flt.filter(plain) is True  # records without exc_info kept
