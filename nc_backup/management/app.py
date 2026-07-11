@@ -102,6 +102,12 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         try:
             upstream_response = await client.send(upstream_request, stream=True)
         except httpx.HTTPError as exc:
+            # The browser gets the 502; leave a server-side trace too so
+            # backend connectivity problems show up in the UI's own log.
+            logger.warning(
+                "proxy: upstream %s unreachable (%s %s): %s",
+                client.base_url, request.method, upstream_path, exc,
+            )
             return Response(
                 f"upstream backup API unreachable: {exc}", status_code=502, media_type="text/plain"
             )
@@ -153,6 +159,11 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 str(body.get("password", "")), str(cfg.password)
             )
             if not ok:
+                client_host = request.client.host if request.client else "?"
+                logger.warning(
+                    "failed login for user '%s' from %s",
+                    body.get("username", ""), client_host,
+                )
                 return JSONResponse({"detail": "invalid credentials"}, status_code=401)
             request.session["user"] = cfg.username
             return JSONResponse({"user": cfg.username})

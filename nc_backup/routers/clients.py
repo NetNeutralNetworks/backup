@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import pathlib
 from typing import Any
 
@@ -12,6 +13,8 @@ from .. import ca
 from ..config import AppConfig, TlsConfig
 from ..security import require_admin_local
 from .common import persist_config
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -77,6 +80,11 @@ def create_client_cert(request: Request, body: ClientCertRequest) -> dict[str, A
                 updated.api.allowed_clients.append(body.cn)
                 persist_config(state, updated)
 
+    # Audit trail: a new key can now authenticate to this API.
+    logger.info(
+        "issued client certificate cn=%s sans=%s days=%d authorized=%s",
+        body.cn, body.sans, body.days, body.authorize,
+    )
     return {
         "cn": body.cn,
         "cert": cert_pem,

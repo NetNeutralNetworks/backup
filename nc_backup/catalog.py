@@ -16,6 +16,7 @@ from __future__ import annotations
 import calendar
 import datetime
 import json
+import logging
 import os
 import pathlib
 import shlex
@@ -24,6 +25,8 @@ import subprocess
 import tempfile
 from collections.abc import Callable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
@@ -280,7 +283,12 @@ def read_meta(backup_dir: pathlib.Path, uuid: str) -> dict[str, Any] | None:
     path = pathlib.Path(backup_dir) / uuid / _META
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return None  # no meta is normal (VM never deleted from config)
+    except (OSError, json.JSONDecodeError) as exc:
+        # A present-but-unreadable meta.json means the orphan loses its
+        # display name/cluster — say so instead of silently degrading.
+        logger.warning("unreadable %s for %s: %s", _META, uuid, exc)
         return None
     return data if isinstance(data, dict) else None
 
@@ -320,6 +328,9 @@ def orphan_vm(
         write_meta(backup_dir, uuid, name=name, cluster=cluster, raw=raw)
         trim_to_newest_chain(backup_dir, uuid)
     except OSError as exc:
+        # Also log it: the API surfaces this as a 500 to the caller, but a
+        # handled HTTPException leaves no trace in the server log.
+        logger.error("orphaning %s: trim/meta failed: %s", uuid, exc)
         return f"{uuid}: {exc}"
     return None
 

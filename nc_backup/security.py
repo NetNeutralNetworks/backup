@@ -142,12 +142,21 @@ def require_admin_local(request: Request) -> str:
     """
     admin_cn = request.app.state.config.api.admin_cn
     identities = cert_identities(peer_cert_from_scope(request))
+    client = request.scope.get("client")
     if admin_cn not in identities:
+        logger.warning(
+            "refused certificate issuance: caller %s from %s is not the admin",
+            identities or "(no CN/SAN)", client,
+        )
         raise HTTPException(
             status_code=403,
             detail="only the admin certificate may issue client certificates",
         )
     if not peer_is_loopback(request):
+        logger.warning(
+            "refused certificate issuance: admin cert used from non-loopback %s",
+            client,
+        )
         raise HTTPException(
             status_code=403,
             detail="certificate issuance is only permitted from localhost",

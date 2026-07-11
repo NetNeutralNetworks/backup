@@ -8,6 +8,7 @@ Every mutation splices into the current config, re-validates the whole
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -25,6 +26,8 @@ from .common import (
     require_body_matches,
     save_clusters,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -74,6 +77,10 @@ def delete_cluster(request: Request, cluster: str) -> None:
         if busy:
             raise HTTPException(409, f"jobs are running for VM(s): {', '.join(busy)}")
         save_clusters(state, [cl for i, cl in enumerate(state.config.clusters) if i != idx])
+    logger.info(
+        "cluster %s deleted from config; orphaning backups of %d VM(s)",
+        cluster, len(c.vms),
+    )
     # Disk phase outside the lock — trimming chains can be slow and must not
     # block other config writes. Attempt every VM even if one fails; report
     # the failures together.
@@ -238,6 +245,9 @@ def delete_vm(request: Request, cluster: str, uuid: str) -> None:
             raise HTTPException(409, f"a job is running for VM '{uuid}'")
         vms = [v for k, v in enumerate(c.vms) if k != j]
         replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
+    logger.info(
+        "VM %s deleted from cluster %s; orphaning its backups", uuid, cluster
+    )
     # Disk phase outside the lock (can be slow; see delete_cluster).
     error = orphan_vm_backups(state, c.name, vm)
     if error:

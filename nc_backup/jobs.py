@@ -147,7 +147,14 @@ class JobManager:
                 backup_dir = self._config().backup.dir
                 if backup_dir is not None:
                     self._store = JobStore(backup_dir / "state" / "jobs.db")
-                    self._store.recover_orphans()  # a prior crash left jobs "active"
+                    # A prior crash left jobs "active" — surface it, or the
+                    # interrupted runs would only be discoverable in history.
+                    interrupted = self._store.recover_orphans()
+                    if interrupted:
+                        logger.warning(
+                            "marked %d job(s) from a previous run as interrupted",
+                            interrupted,
+                        )
         return self._store
 
     # ---- lookups -----------------------------------------------------------
@@ -800,6 +807,7 @@ class JobManager:
             return None
         if job.status in TERMINAL:
             return False
+        logger.info("job %s: cancellation requested", job_id)
         job.status = "cancelling"
         self._publish(job, "status", "cancelling")
         await self._persist_job(job)
@@ -826,6 +834,12 @@ class JobManager:
             return  # exited within the grace period — SIGTERM teardown worked
         except TimeoutError:
             pass
+        logger.warning(
+            "job %s: still running %.0fs after SIGTERM; escalating to SIGKILL "
+            "+ hypervisor recovery",
+            job.id,
+            _CANCEL_GRACE_SECONDS,
+        )
         self._signal(proc, signal.SIGKILL)
         await self._docker_kill(job)
         await self._run_recovery(job, output_dir=job.cleanup_output)
@@ -846,8 +860,11 @@ class JobManager:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             await proc.wait()
-        except OSError:
-            pass
+        except OSError as exc:
+            # Best-effort, but the container may still be running on the
+            # hypervisor side — worth a trace.
+            logger.warning("job %s: docker kill nc-backup-%s failed: %s",
+                           job.id, job.uuid, exc)
 
     @staticmethod
     def _signal(proc: asyncio.subprocess.Process, sig: int) -> None:

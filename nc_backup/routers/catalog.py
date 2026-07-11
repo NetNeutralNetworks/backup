@@ -7,6 +7,7 @@ the job DB — so browsing/restore/delete keep working if `jobs.db` is lost.
 from __future__ import annotations
 
 import datetime
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -14,6 +15,8 @@ from fastapi import APIRouter, HTTPException, Request
 from .. import catalog, storage
 from ..config import AppConfig
 from .common import all_vm_uuids, backup_dir_or_400, find_vm
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -52,6 +55,7 @@ def delete_backup(
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
     if not catalog.delete_chain(backup_dir_or_400(state), uuid, rotation, chain):
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+    logger.info("deleted backup chain %s/%s of VM %s (forced)", rotation, chain, uuid)
 
 
 @router.post("/cleanup")
@@ -96,6 +100,12 @@ def run_cleanup(request: Request, delete: bool = False) -> Any:
                         "chains": victims,
                     }
                 )
+    if delete and report:
+        logger.info(
+            "cleanup deleted %d chain(s) across %d VM(s)",
+            sum(len(r["chains"]) for r in report),
+            len(report),
+        )
     return {"deleted": delete, "vms": report, "skipped_busy": skipped}
 
 
@@ -132,6 +142,7 @@ def prune_vm_backups(request: Request, uuid: str, force: bool = False) -> None:
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
     if not catalog.delete_vm_dir(backup_dir_or_400(state), uuid):
         raise HTTPException(404, f"no backups on disk for '{uuid}'")
+    logger.info("pruned orphan %s: all backups deleted (forced)", uuid)
 
 
 @router.get("/storage")

@@ -14,6 +14,7 @@ Routers reach app-wide state through `request.app.state` (set up by
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 from typing import Any
 
@@ -23,6 +24,8 @@ from starlette.datastructures import State
 
 from .. import catalog
 from ..config import AppConfig, Cluster, Vm, save_service_section
+
+logger = logging.getLogger(__name__)
 
 # Top-level config sections (system, backup, runner, notifications, api,
 # scheduler, clusters) — each viewable/replaceable on its own.
@@ -97,6 +100,8 @@ def persist_config(state: State, new_config: AppConfig) -> None:
         save_service_section(path, "backup_server", section)
     except OSError as exc:
         raise HTTPException(500, f"Failed to write config to {path}: {exc}")
+    # Every config mutation over the API funnels through here — one audit line.
+    logger.info("configuration updated via API; persisted to %s", path)
     state.config = new_config
     if state.scheduler is not None:  # pick up schedule changes
         state.scheduler.reload()
