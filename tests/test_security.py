@@ -71,3 +71,16 @@ def test_require_admin_local():
     # no cert at all → 403
     with pytest.raises(HTTPException):
         require_admin_local(_req(peer_cn=None, client=("127.0.0.1", 1)))
+
+
+def test_require_admin():
+    from nc_backup.security import require_admin
+
+    # no cert (in-process TestClient) → allowed
+    assert require_admin(_req(peer_cn=None)) is None
+    # the admin cert works from anywhere (unlike require_admin_local)
+    assert require_admin(_req(peer_cn=ADMIN, client=("10.0.0.5", 1))) == ADMIN
+    # any other authorized client is still not an admin
+    with pytest.raises(HTTPException) as e:
+        require_admin(_req(peer_cn="dash", client=("127.0.0.1", 1)))
+    assert e.value.status_code == 403

@@ -126,7 +126,9 @@ class Vm(_Model):
 
 class Hypervisor(_Model):
     name: str
-    fqdn: str
+    # Substituted into `uri`'s {fqdn}. Optional: a local URI (qemu:///system)
+    # needs none, so it may be omitted or empty.
+    fqdn: str | None = None
     uri: str = "qemu+ssh://root@{fqdn}/system"  # {fqdn} substituted at run time
     nbd_ip: str | None = None
     nbd_tls: bool = False
@@ -235,7 +237,7 @@ class NotificationsConfig(_Model):
 class SystemConfig(_Model):
     """How the backup server runs and connects to hypervisors."""
 
-    ssh_dir: pathlib.Path = pathlib.Path("/root/.ssh/")
+    ssh_dir: pathlib.Path = pathlib.Path("/etc/ncubed/backup/ssh/")
     max_workers: int | None = None  # max simultaneous backups (default: CPU count)
 
 
@@ -257,8 +259,17 @@ class RunnerConfig(_Model):
     virsh_command: str = (
         "virsh"  # used for discovery + recovery (same privilege as runner)
     )
+    keyscan_command: str = (
+        "ssh-keyscan"  # collects hypervisor SSH host keys (hostkeys API)
+    )
     start_domain: bool = False
     scratch_dir: pathlib.Path = pathlib.Path("/var/tmp")
+    # SSH private key virtnbdbackup/virtnbdrestore authenticate with for the
+    # qemu+ssh data path (passed as --ssh-private-key; their paramiko session
+    # ignores the URI's keyfile=). Unset (default) → auto-resolve the standard
+    # key from system.ssh_dir for ssh URIs. Set a path to force one; requires
+    # virtnbdbackup >= 2.47 (the release that added --ssh-private-key).
+    ssh_private_key: pathlib.Path | None = None
     # Per-virsh-call timeout (seconds) for discovery/recovery probes; bounds
     # how long an unreachable hypervisor can stall a backup submission.
     discovery_timeout: float = Field(default=30, gt=0)
@@ -394,7 +405,15 @@ class ServiceConfig(_Model):
 # Top-level keys that mark a file as already using the new nested schema.
 _SERVICE_KEYS = {"tls", "backup_server", "management"}
 # Top-level keys of the legacy flat AppConfig layout.
-_LEGACY_KEYS = {"system", "backup", "runner", "notifications", "api", "scheduler", "clusters"}
+_LEGACY_KEYS = {
+    "system",
+    "backup",
+    "runner",
+    "notifications",
+    "api",
+    "scheduler",
+    "clusters",
+}
 
 
 def _migrate_legacy(data: dict[str, Any]) -> dict[str, Any]:
@@ -404,7 +423,11 @@ def _migrate_legacy(data: dict[str, Any]) -> dict[str, Any]:
     if not data or _SERVICE_KEYS & data.keys() or not (_LEGACY_KEYS & data.keys()):
         return data
     backup = copy.deepcopy(data)  # never mutate the caller's (nested) dict
-    tls = (backup.get("api") or {}).pop("tls", None) if isinstance(backup.get("api"), dict) else None
+    tls = (
+        (backup.get("api") or {}).pop("tls", None)
+        if isinstance(backup.get("api"), dict)
+        else None
+    )
     migrated: dict[str, Any] = {"backup_server": backup}
     if tls:
         migrated["tls"] = tls

@@ -10,6 +10,7 @@ one currently has it — and get the domain's current name (to pass as
 from __future__ import annotations
 
 import logging
+import pathlib
 import shlex
 import subprocess
 import xml.etree.ElementTree as ET
@@ -18,11 +19,36 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+from . import hostkeys
 from .config import Hypervisor
 
 logger = logging.getLogger(__name__)
 
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
+
+# ssh's stderr when the hypervisor's host key isn't trusted (or worse, has
+# changed). Matched to turn a misleading "domain not found" into an
+# actionable "scan and confirm the host key" error.
+_HOSTKEY_ERRORS = (
+    "Host key verification failed",
+    "REMOTE HOST IDENTIFICATION HAS CHANGED",
+    "No RSA host key is known",
+    "No ECDSA host key is known",
+    "No ED25519 host key is known",
+)
+
+
+def _is_hostkey_error(stderr: str) -> bool:
+    return any(marker in stderr for marker in _HOSTKEY_ERRORS)
+
+
+def _hostkey_hint(hv_names: Sequence[str]) -> str:
+    return (
+        f"SSH host key not trusted for hypervisor(s): {', '.join(hv_names)} — "
+        "scan and confirm it first (CLI: 'hostkeys scan' then 'hostkeys "
+        "confirm'; API: POST /api/v1/hostkeys/scan)"
+    )
+
 
 # Per-virsh-call timeout. One unreachable hypervisor should slow discovery by
 # at most this much (probes run concurrently), not block a backup for long.
@@ -51,8 +77,18 @@ class DomainAmbiguous(Exception):
         self.hosts = hosts
 
 
-def resolve_uri(hv: Hypervisor) -> str:
-    return hv.uri.format(fqdn=hv.fqdn)
+class HostKeyUnverified(Exception):
+    """A probe failed because the hypervisor's SSH host key isn't trusted."""
+
+    def __init__(self, hosts: list[str]) -> None:
+        super().__init__(_hostkey_hint(hosts))
+        self.hosts = hosts
+
+
+def resolve_uri(hv: Hypervisor, ssh_dir: pathlib.Path | None = None) -> str:
+    """The hypervisor's connection URI; with `ssh_dir`, ssh transports are
+    pinned to its known_hosts (see `hostkeys.augment_uri`)."""
+    return hostkeys.augment_uri(hv.uri.format(fqdn=hv.fqdn or ""), ssh_dir)
 
 
 def _make_runner(timeout: float) -> Runner:
@@ -113,16 +149,30 @@ def locate(
     runner: Runner | None = None,
     record: Recorder | None = None,
     timeout: float | None = None,
+    ssh_dir: pathlib.Path | None = None,
 ) -> DomainLocation:
-    """Return where `uuid` is defined, or raise DomainNotFound / DomainAmbiguous."""
+    """Return where `uuid` is defined, or raise DomainNotFound / DomainAmbiguous.
+
+    A probe that failed because the host's SSH key isn't trusted is tracked
+    separately: if the VM is found nowhere and at least one host was
+    unverifiable, that (actionable) problem is raised as `HostKeyUnverified`
+    instead of a misleading `DomainNotFound`.
+    """
     run = _resolve_runner(runner, timeout)
+    hostkey_failures: list[str] = []
 
     def probe(hv: Hypervisor) -> DomainLocation | None:
-        uri = resolve_uri(hv)
+        uri = resolve_uri(hv, ssh_dir)
         try:
             result = _virsh(virsh_command, uri, "domname", uuid, run, record)
         except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning("discovery: virsh on '%s' (%s) failed: %s", hv.name, uri, exc)
+            logger.warning(
+                "discovery: virsh on '%s' (%s) failed: %s", hv.name, uri, exc
+            )
+            return None
+        if result.returncode != 0 and _is_hostkey_error(result.stderr):
+            logger.warning("discovery: SSH host key for '%s' is not trusted", hv.name)
+            hostkey_failures.append(hv.name)
             return None
         if result.returncode != 0 or not result.stdout.strip():
             return None
@@ -136,6 +186,8 @@ def locate(
 
     matches = [m for m in _probe_map(hypervisors, probe) if m is not None]
     if not matches:
+        if hostkey_failures:
+            raise HostKeyUnverified(sorted(hostkey_failures))
         raise DomainNotFound(uuid)
     if len(matches) > 1:
         raise DomainAmbiguous(uuid, [m.hypervisor.name for m in matches])
@@ -157,6 +209,7 @@ def list_domains(
     runner: Runner | None = None,
     record: Recorder | None = None,
     timeout: float | None = None,
+    ssh_dir: pathlib.Path | None = None,
 ) -> tuple[list[DomainInfo], list[str]]:
     """All domains defined across the given hypervisors (config-time discovery).
 
@@ -168,17 +221,28 @@ def list_domains(
     run = _resolve_runner(runner, timeout)
 
     def probe(hv: Hypervisor) -> tuple[list[DomainInfo], str | None]:
-        uri = resolve_uri(hv)
-        argv = shlex.split(virsh_command) + ["-c", uri, "list", "--all", "--uuid"]
+        uri = resolve_uri(hv, ssh_dir)
+        argv = shlex.split(virsh_command) + [
+            "-c",
+            uri,
+            "list",
+            "--all",
+            "--uuid",
+        ]
         if record is not None:
             record(argv)
         try:
             result = run(argv)
         except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning("discovery: virsh list on '%s' (%s) failed: %s", hv.name, uri, exc)
+            logger.warning(
+                "discovery: virsh list on '%s' (%s) failed: %s", hv.name, uri, exc
+            )
             return [], f"{hv.name}: {exc}"
         if result.returncode != 0:
-            reason = result.stderr.strip() or f"virsh exited {result.returncode}"
+            if _is_hostkey_error(result.stderr):
+                reason = _hostkey_hint([hv.name])
+            else:
+                reason = result.stderr.strip() or f"virsh exited {result.returncode}"
             logger.warning("discovery: virsh list on '%s' failed: %s", hv.name, reason)
             return [], f"{hv.name}: {reason}"
         found: list[DomainInfo] = []
@@ -214,10 +278,13 @@ def list_disks(
     runner: Runner | None = None,
     record: Recorder | None = None,
     timeout: float | None = None,
+    ssh_dir: pathlib.Path | None = None,
 ) -> list[str]:
     """Target dev names of a domain's `device='disk'` disks (via dumpxml)."""
     run = _resolve_runner(runner, timeout)
-    result = _virsh(virsh_command, resolve_uri(hv), "dumpxml", uuid, run, record)
+    result = _virsh(
+        virsh_command, resolve_uri(hv, ssh_dir), "dumpxml", uuid, run, record
+    )
     if result.returncode != 0:
         raise DomainNotFound(uuid)
     root = ET.fromstring(result.stdout)

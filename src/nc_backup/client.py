@@ -312,6 +312,70 @@ def _cmd_domains(args: argparse.Namespace) -> int:
     )
 
 
+def _warn_changed_keys(response: httpx.Response) -> None:
+    """Loud stderr warning for keys that differ from the trusted one (MITM?)."""
+    if not response.is_success:
+        return
+    try:
+        payload = response.json()
+    except ValueError:
+        return
+    if isinstance(payload, dict):  # scan response: results[].pending[]
+        entries = [p for r in payload.get("results", []) for p in r.get("pending", [])]
+    else:  # pending list response
+        entries = payload if isinstance(payload, list) else []
+    for e in entries:
+        if isinstance(e, dict) and e.get("status") == "changed":
+            print(
+                f"WARNING: host key CHANGED for {e.get('host')} ({e.get('key_type')}): "
+                f"trusted {e.get('old_fingerprint')}, offered {e.get('fingerprint')} "
+                "— possible MITM, confirm only if this change is expected",
+                file=sys.stderr,
+            )
+
+
+def _cmd_hostkeys_scan(args: argparse.Namespace) -> int:
+    body: dict[str, str] = {}
+    if args.cluster:
+        body["cluster"] = args.cluster
+    if args.hypervisor:
+        body["hypervisor"] = args.hypervisor
+    response = _api_request(args, "POST", "/api/v1/hostkeys/scan", json=body)
+    _warn_changed_keys(response)
+    return _emit(args, response)
+
+
+def _cmd_hostkeys_list(args: argparse.Namespace) -> int:
+    return _emit(args, _api_request(args, "GET", "/api/v1/hostkeys"))
+
+
+def _cmd_hostkeys_pending(args: argparse.Namespace) -> int:
+    response = _api_request(args, "GET", "/api/v1/hostkeys/pending")
+    _warn_changed_keys(response)
+    return _emit(args, response)
+
+
+def _cmd_hostkeys_resolve(args: argparse.Namespace) -> int:
+    """Shared confirm/reject dispatcher (`args.action` set by the parser)."""
+    given = [bool(args.fingerprints), args.host is not None, args.all]
+    if sum(given) != 1:
+        print(
+            "hostkeys: give exactly one of FINGERPRINT(s), --host or --all",
+            file=sys.stderr,
+        )
+        return 2
+    body: dict[str, object]
+    if args.fingerprints:
+        body = {"fingerprints": args.fingerprints}
+    elif args.host is not None:
+        body = {"host": args.host}
+    else:
+        body = {"all": True}
+    return _emit(
+        args, _api_request(args, "POST", f"/api/v1/hostkeys/{args.action}", json=body)
+    )
+
+
 def _cmd_backups_list(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "GET", f"/api/v1/vms/{args.uuid}/backups"))
 
@@ -405,21 +469,42 @@ def _stream_sse(args: argparse.Namespace, path: str) -> int:
                 body = response.read().decode(errors="replace")
                 print(f"Error: {response.status_code} {body}", file=sys.stderr)
                 return 1
+            # Progress frames redraw in place (\r) on a tty; a committed line
+            # after a bar needs a newline first so it doesn't overwrite it.
+            tty = sys.stdout.isatty()
+            bar_active = False
+
+            def commit_newline() -> None:
+                nonlocal bar_active
+                if bar_active:
+                    print()  # finish the in-place bar line
+                    bar_active = False
+
             for line in response.iter_lines():
                 if not line.startswith("data:"):
                     continue
                 event = json.loads(line[len("data:"):].strip())
                 etype = event.get("type")
-                if etype == "command":  # {type, data: {phase, argv}}
+                if etype == "progress":  # tqdm redraw: {type, data: str}
+                    if tty:
+                        print(f"\r{event['data']}", end="", flush=True)
+                        bar_active = True
+                    else:  # not a tty — emit each frame as its own line
+                        print(event["data"])
+                elif etype == "command":  # {type, data: {phase, argv}}
                     if getattr(args, "no_commands", False):
                         continue
+                    commit_newline()
                     cmd = event["data"]
                     print(f"$ [{cmd['phase']}] " + " ".join(cmd["argv"]))
                 elif "data" in event:  # per-job line/status: {type, data: str}
+                    commit_newline()
                     prefix, suffix = ("== ", " ==") if etype == "status" else ("", "")
                     print(f"{prefix}{event['data']}{suffix}")
                 else:  # global events: {type, job}
+                    commit_newline()
                     print(json.dumps(event))
+            commit_newline()
     return 0
 
 
@@ -560,6 +645,42 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     domains.add_argument("cluster", help="cluster name")
     domains.set_defaults(func=_cmd_domains)
+
+    hostkeys = subparsers.add_parser(
+        "hostkeys", help="SSH host-key trust for hypervisors (scan → confirm)"
+    )
+    hk_sub = hostkeys.add_subparsers(dest="op", required=True)
+    hk_scan = hk_sub.add_parser(
+        "scan", help="collect hypervisor host keys for review (trusts nothing)"
+    )
+    hk_scan.add_argument("--cluster", help="limit to one cluster")
+    hk_scan.add_argument(
+        "--hypervisor", help="limit to one hypervisor (requires --cluster)"
+    )
+    hk_scan.set_defaults(func=_cmd_hostkeys_scan)
+    hk_list = hk_sub.add_parser("list", help="keys currently trusted (known_hosts)")
+    hk_list.set_defaults(
+        func=_cmd_hostkeys_list, table_columns=["host", "key_type", "fingerprint"]
+    )
+    hk_pending = hk_sub.add_parser("pending", help="scanned keys awaiting confirmation")
+    hk_pending.set_defaults(
+        func=_cmd_hostkeys_pending,
+        table_columns=[
+            "host", "key_type", "fingerprint", "status", "hypervisor", "scanned_at",
+        ],
+    )
+    for op, helptext in (
+        ("confirm", "trust pending keys — writes known_hosts (admin cert required)"),
+        ("reject", "drop pending keys without trusting them (admin cert required)"),
+    ):
+        p = hk_sub.add_parser(op, help=helptext)
+        p.add_argument(
+            "fingerprints", nargs="*", metavar="FINGERPRINT",
+            help="SHA256:... fingerprints as shown by 'hostkeys pending'",
+        )
+        p.add_argument("--host", help="select every pending key of this host")
+        p.add_argument("--all", action="store_true", help="select all pending keys")
+        p.set_defaults(func=_cmd_hostkeys_resolve, action=op)
 
     jobs = subparsers.add_parser("jobs", help="inspect backup/restore jobs + history")
     jobs_sub = jobs.add_subparsers(dest="op", required=True)

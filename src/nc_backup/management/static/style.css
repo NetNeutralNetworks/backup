@@ -245,6 +245,9 @@ label.check { display: flex; gap: 8px; align-items: center; margin-bottom: 10px;
 }
 .log .cmd { color: var(--warn); }
 .log .status-line { color: var(--accent); }
+/* In-place progress bar (tqdm): dimmed, and never wrapped so a redraw stays
+   on one line as it updates. */
+.log .progress-line { color: var(--text-dim); white-space: pre; }
 
 /* events feed */
 
@@ -384,3 +387,8 @@ details.chain .chain-body { padding: 8px 4px 14px 22px; }
 .login-card .brand { font-size: 22px; margin-bottom: 18px; }
 .login-card .field input { width: 100%; }
 .login-card .primary { margin-top: 14px; }
+
+/* pending SSH host keys (clusters page banner) */
+.hostkeys-banner { border-left: 3px solid var(--warn); }
+.hostkey-changed td { background: rgba(224, 90, 78, .08); }
+.hostkey-mitm { color: var(--err); font-weight: 600; }

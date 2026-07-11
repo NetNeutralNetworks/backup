@@ -78,6 +78,8 @@ class BackupSpec:
     # Disk selection (optional):
     raw: bool = False  # --raw (include raw disks)
     exclude_disks: list[str] | None = None  # --exclude (target dev names)
+    # SSH key for virtnbdbackup's own (paramiko) session → --ssh-private-key.
+    ssh_private_key: str | None = None
 
 
 @dataclass
@@ -97,6 +99,8 @@ class RestoreSpec:
     ssh_dir: Path = Path("/")
     hostname: str = ""
     uuid: str = ""
+    # SSH key for virtnbdrestore's own (paramiko) session → --ssh-private-key.
+    ssh_private_key: str | None = None
 
 
 def build_restore_argv(spec: RestoreSpec) -> list[str]:
@@ -113,9 +117,10 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
         "--nocolor",
         "-i", str(spec.input_dir),
         "-o", str(spec.output_dir),
-        "--nbd-ip", spec.nbd_ip,
-        "--nbd-port", str(spec.nbd_port),
     ]
+    if spec.nbd_ip:  # omit for local (unix-socket) restores; see build_backup_argv
+        argv += ["--nbd-ip", spec.nbd_ip]
+    argv += ["--nbd-port", str(spec.nbd_port)]
     if spec.until:
         argv += ["-u", spec.until]
     if spec.define:
@@ -126,6 +131,8 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
         argv.append("-r")
     if spec.nbd_tls:
         argv.append("--tls")
+    if spec.ssh_private_key:
+        argv += ["--ssh-private-key", spec.ssh_private_key]
     return argv
 
 
@@ -150,11 +157,12 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         uuid=spec.uuid,
     )
     argv = shlex.split(prefix)
+    argv += ["--uri", spec.uri, "--nocolor", "--level", spec.level]
+    # Only for a real NBD endpoint (remote/TCP). A local qemu:///system backup
+    # has no nbd_ip and uses a unix socket — emitting an empty --nbd-ip is wrong.
+    if spec.nbd_ip:
+        argv += ["--nbd-ip", spec.nbd_ip]
     argv += [
-        "--uri", spec.uri,
-        "--nocolor",
-        "--level", spec.level,
-        "--nbd-ip", spec.nbd_ip,
         "--nbd-port", str(spec.nbd_port),
         "--domain", spec.domain,
         "--output", str(spec.output_dir),
@@ -173,4 +181,6 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         # virtnbdbackup --include takes only one disk, so "back up only these"
         # is expressed as excluding the complement (a list --exclude accepts).
         argv += ["--exclude", ",".join(spec.exclude_disks)]
+    if spec.ssh_private_key:
+        argv += ["--ssh-private-key", spec.ssh_private_key]
     return argv

@@ -190,3 +190,105 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     assert job.status == "failed"
     assert "timed out" in (job.error or "")
     assert not jm.is_active("u-1")
+
+
+def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
+    ssh = tmp_path / "ssh"
+    ssh.mkdir()
+    (ssh / "id_ed25519").write_text("k")
+    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"ssh_dir": str(ssh)})
+    jm = JobManager(lambda: cfg)
+    # ssh URI → the discovered key; non-ssh URIs get nothing.
+    assert jm._ssh_private_key("qemu+ssh://root@h/system") == str(ssh / "id_ed25519")
+    assert jm._ssh_private_key("qemu:///system") is None
+    assert jm._ssh_private_key("qemu+tcp://h/system") is None
+
+
+def test_ssh_private_key_explicit_override_wins(tmp_path):
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"ssh_private_key": "/custom/key"},
+    )
+    jm = JobManager(lambda: cfg)
+    # explicit override applies regardless of transport, without touching ssh_dir
+    assert jm._ssh_private_key("qemu+ssh://root@h/system") == "/custom/key"
+    assert jm._ssh_private_key("qemu:///system") == "/custom/key"
+
+
+def test_ssh_private_key_none_when_no_key_in_ssh_dir(tmp_path):
+    ssh = tmp_path / "ssh"
+    ssh.mkdir()  # empty — no id_* key
+    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"ssh_dir": str(ssh)})
+    jm = JobManager(lambda: cfg)
+    assert jm._ssh_private_key("qemu+ssh://root@h/system") is None
+
+
+# ---- output segmentation (progress-bar carriage returns) --------------------
+
+
+async def _collect_output(data: bytes):
+    from nc_backup.jobs import _iter_output
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(data)
+    reader.feed_eof()
+    return [seg async for seg in _iter_output(reader)]
+
+
+def test_iter_output_splits_cr_and_lf():
+    # tqdm redraws with \r; real log lines end with \n. \r\n is one line.
+    data = b"bar 1%\rbar 50%\rbar 100%\nINFO done\r\nnext\n"
+    segs = asyncio.run(_collect_output(data))
+    assert segs == [
+        ("bar 1%", "\r"),        # redraw
+        ("bar 50%", "\r"),       # redraw
+        ("bar 100%", "\n"),      # tqdm's final frame ends with \n → committed
+        ("INFO done", "\n"),     # \r\n collapses to one committed line
+        ("next", "\n"),
+    ]
+
+
+def test_iter_output_holds_trailing_cr_across_chunks():
+    from nc_backup.jobs import _iter_output
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        segs = []
+        gen = _iter_output(reader)
+        reader.feed_data(b"bar 100%\r")  # lone trailing \r — could be \r\n
+        reader.feed_data(b"\nINFO next\n")  # ...the \n arrives next chunk
+        reader.feed_eof()
+        async for seg in gen:
+            segs.append(seg)
+        return segs
+
+    # The \r\n split across reads must still collapse to a single committed line.
+    assert asyncio.run(scenario()) == [("bar 100%", "\n"), ("INFO next", "\n")]
+
+
+def test_iter_output_flushes_unterminated_tail():
+    assert asyncio.run(_collect_output(b"no newline at eof")) == [
+        ("no newline at eof", "\n")
+    ]
+
+
+def test_ansi_escapes_stripped_from_output():
+    # tqdm multi-bar emits cursor moves (ESC[A) even with --nocolor; they must
+    # be stripped so captured lines aren't littered with literal "[A".
+    from nc_backup.jobs import _ANSI_RE
+
+    assert _ANSI_RE.sub("", "\x1b[Asaving disk vdb: 50%\x1b[A") == "saving disk vdb: 50%"
+    assert _ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
+    assert _ANSI_RE.sub("", "plain line") == "plain line"  # untouched
+    assert _ANSI_RE.sub("", "\x1b[A") == ""                # escape-only frame
+
+
+def test_progress_regex_matches_tqdm_bars_only():
+    # Bar frames (\r- or \n-terminated) are recognised by the "<pct>%|"
+    # signature; ordinary log lines are not.
+    from nc_backup.jobs import _PROGRESS_RE
+
+    assert _PROGRESS_RE.search("saving disk vdb:   3%|OO   | 64.0M/2.00G")
+    assert _PROGRESS_RE.search("saving disk vda: 100%|OOOOO| 48.4M/48.4M")
+    assert not _PROGRESS_RE.search("[ts] INFO root disk - backup [vdb]: 2.0GiB")
+    assert not _PROGRESS_RE.search("Total saved disk data: [2.0GiB]")

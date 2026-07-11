@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from nc_backup import hostkeys
 from nc_backup.ca import generate_ca, issue_client_cert, issue_server_cert
 from nc_backup.discovery import DomainLocation
 
@@ -19,10 +20,29 @@ ADMIN_CN = "nc-backup-admin"  # matches ApiConfig.admin_cn default
 
 
 def fake_locate(
-    hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None
+    hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None,
+    timeout=None, ssh_dir=None,
 ):
     """discovery.locate stand-in: first hypervisor wins, name == uuid."""
     return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_keyscan(monkeypatch):
+    """Never spawn a real ssh-keyscan (hypervisor add/update auto-scans).
+
+    Tests that exercise scanning pass their own `runner=`; everything else
+    (e.g. hypervisor CRUD) gets a runner that fails fast, which `scan`
+    reports as a per-host error instead of touching the network.
+    """
+
+    def guard(timeout):
+        def run(argv):
+            raise RuntimeError("ssh-keyscan disabled in tests")
+
+        return run
+
+    monkeypatch.setattr(hostkeys, "_make_runner", guard)
 
 
 @pytest.fixture(scope="session")

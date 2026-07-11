@@ -12,7 +12,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .. import catalog, discovery
-from ..discovery import DomainAmbiguous, DomainNotFound
+from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..config import Vm
 from .common import backup_dir_or_400, find_vm
@@ -56,7 +56,7 @@ async def trigger_backup(
         job = await state.jobs.submit_backup(cluster, vm, level)
     except DomainNotFound as exc:
         raise HTTPException(404, str(exc))
-    except DomainAmbiguous as exc:
+    except (DomainAmbiguous, HostKeyUnverified) as exc:
         raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -79,10 +79,11 @@ async def vm_location(request: Request, uuid: str) -> Any:
             uuid,
             runner_cfg.virsh_command,
             timeout=runner_cfg.discovery_timeout,
+            ssh_dir=state.config.system.ssh_dir,
         )
     except DomainNotFound as exc:
         raise HTTPException(404, str(exc))
-    except DomainAmbiguous as exc:
+    except (DomainAmbiguous, HostKeyUnverified) as exc:
         raise HTTPException(409, str(exc))
     return {
         "cluster": cluster.name,
@@ -146,6 +147,8 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
             mode=body.mode.value,
             redefine=body.redefine,
         )
+    except HostKeyUnverified as exc:
+        raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return job.summary()

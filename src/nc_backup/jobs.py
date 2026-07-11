@@ -16,6 +16,7 @@ import logging
 import os
 import pathlib
 import platform
+import re
 import shutil
 import signal
 import threading
@@ -23,8 +24,9 @@ import uuid as uuidlib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
-from . import catalog, discovery, recovery
+from . import catalog, discovery, hostkeys, recovery
 from .config import AppConfig, BackupType, Cluster, Hypervisor, Vm
 from .engine import (
     BackupSpec,
@@ -51,8 +53,61 @@ _FINISHED_JOBS_KEPT = 100
 _SUBSCRIBER_BUFFER = 2048
 _EVENT_BUFFER = 256
 
-# (kind, data) event; kind is "line" | "status" (data: str) or "command"
-# (data: {"phase", "argv"}).
+# Read size for draining a subprocess pipe (see _iter_output).
+_READ_CHUNK = 65536
+
+# ANSI CSI escape sequences (cursor moves, line clears, colors). tqdm emits
+# cursor-up (ESC[A) between concurrent progress bars even with --nocolor;
+# stripped from captured output so they don't render as literal "[A".
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+# A tqdm progress-bar frame, by its "<pct>%|" signature (e.g. "  3%|▎   |").
+# Matches whether the frame is \r- or \n-terminated, so positioned multi-disk
+# bars (which end each frame with \n) are still treated as in-place progress.
+_PROGRESS_RE = re.compile(r"\d{1,3}%\|")
+
+
+async def _iter_output(stream: asyncio.StreamReader) -> AsyncIterator[tuple[str, str]]:
+    """Yield (text, terminator) output segments, splitting on both \\n and \\r.
+
+    The default `async for line in stream` splits on \\n only, so a progress
+    bar that redraws with carriage returns (tqdm, as virtnbdbackup uses) would
+    pile up as one giant line — or a flood of separate ones. Splitting on \\r
+    too makes each redraw a discrete segment tagged with its terminator:
+    "\\n" = a committed line, "\\r" = an in-place progress redraw. "\\r\\n" is
+    treated as a single "\\n". A lone trailing "\\r" is held back in case the
+    "\\n" of a "\\r\\n" lands in the next read.
+    """
+    buf = ""
+    while True:
+        chunk = await stream.read(_READ_CHUNK)
+        if not chunk:
+            break
+        buf += chunk.decode(errors="replace")
+        # A trailing "\r" might be the first half of "\r\n" — keep it buffered.
+        limit = len(buf) - 1 if buf.endswith("\r") else len(buf)
+        start = i = 0
+        while i < limit:
+            ch = buf[i]
+            if ch == "\n":
+                yield buf[start:i], "\n"
+                start = i = i + 1
+            elif ch == "\r":
+                if buf[i + 1] == "\n":  # \r\n → one committed line
+                    yield buf[start:i], "\n"
+                    start = i = i + 2
+                else:
+                    yield buf[start:i], "\r"
+                    start = i = i + 1
+            else:
+                i += 1
+        buf = buf[start:]
+    if buf:  # trailing partial with no terminator at EOF
+        yield buf, "\n"
+
+
+# (kind, data) event; kind is "line" | "status" (data: str), "command"
+# (data: {"phase", "argv"}), or "progress" (data: str — a redraw frame).
 Event = tuple[str, Any]
 
 
@@ -93,6 +148,9 @@ class Job:
     cleanup_output: pathlib.Path | None = None
     lines: list[str] = field(default_factory=list)
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
+    # Latest progress-bar redraw frame (tqdm), kept as a single value — never
+    # accumulated — so a late subscriber sees the current bar once, not a flood.
+    progress: str | None = None
     subscribers: set[asyncio.Queue[Event]] = field(default_factory=set)
     proc: asyncio.subprocess.Process | None = None
     # The SIGKILL-escalation task a cancel starts; `_run` awaits it before
@@ -237,6 +295,7 @@ class JobManager:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
                 timeout=cfg.runner.discovery_timeout, record=probes.append,
+                ssh_dir=cfg.system.ssh_dir,
             )
             # "Back up only these disks" → exclude the complement (virtnbdbackup
             # --include is single-disk; --exclude takes a list).
@@ -249,6 +308,7 @@ class JobManager:
                     cfg.runner.virsh_command,
                     timeout=cfg.runner.discovery_timeout,
                     record=probes.append,
+                    ssh_dir=cfg.system.ssh_dir,
                 )
                 wanted = set(vm.disks)
                 exclude_disks = [d for d in all_disks if d not in wanted]
@@ -363,9 +423,10 @@ class JobManager:
             if define:
                 base = vm.name or vm.uuid
                 name = base if redefine else f"{base}-restored"  # isolated by default
+            uri = discovery.resolve_uri(hv, cfg.system.ssh_dir)
             rspec = RestoreSpec(
                 command_template=cfg.runner.restore_command,
-                uri=discovery.resolve_uri(hv),
+                uri=uri,
                 input_dir=catalog.chain_path(cfg.backup.dir, vm.uuid, rot, ch),
                 output_dir=output_dir,
                 nbd_ip=hv.nbd_ip or hv.fqdn,
@@ -379,6 +440,7 @@ class JobManager:
                 ssh_dir=cfg.system.ssh_dir,
                 hostname=platform.node(),
                 uuid=vm.uuid,
+                ssh_private_key=self._ssh_private_key(uri),
             )
         except BaseException:
             # See submit_backup: release the reservation even on cancellation.
@@ -425,6 +487,7 @@ class JobManager:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
                 timeout=cfg.runner.discovery_timeout, record=probes.append,
+                ssh_dir=cfg.system.ssh_dir,
             )
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
@@ -501,9 +564,10 @@ class JobManager:
         backup_dir = cfg.backup.dir
         if backup_dir is None:  # _resolve_chain already checked
             raise ValueError("backup.dir is not configured")
+        uri = discovery.resolve_uri(hv, cfg.system.ssh_dir)
         return BackupSpec(
             command_template=cfg.runner.backup_command,
-            uri=discovery.resolve_uri(hv),
+            uri=uri,
             domain=domain,
             level=level,
             nbd_ip=hv.nbd_ip or hv.fqdn,
@@ -520,7 +584,24 @@ class JobManager:
             uuid=vm.uuid,
             raw=vm.raw,
             exclude_disks=exclude_disks or None,
+            ssh_private_key=self._ssh_private_key(uri),
         )
+
+    def _ssh_private_key(self, uri: str) -> str | None:
+        """The key to pass as --ssh-private-key for this URI, or None.
+
+        Explicit `runner.ssh_private_key` wins; otherwise auto-resolve the
+        standard key from `system.ssh_dir` for `*+ssh` URIs only (matching the
+        `keyfile=` that `discovery.resolve_uri` pins on the same URIs). virtnbd's
+        own paramiko session ignores the URI keyfile, so it must be told here.
+        """
+        cfg = self._config()
+        if cfg.runner.ssh_private_key is not None:
+            return str(cfg.runner.ssh_private_key)
+        if not urlsplit(uri).scheme.endswith("+ssh"):
+            return None
+        key = hostkeys.private_key(cfg.system.ssh_dir)
+        return str(key) if key is not None else None
 
     # ---- recovery & notifications -----------------------------------------
 
@@ -556,6 +637,7 @@ class JobManager:
                 output_dir=output_dir,
                 record=probes.append,
                 timeout=cfg.runner.discovery_timeout,
+                ssh_dir=cfg.system.ssh_dir,
             )
         except Exception:  # recovery is best-effort; never mask the real outcome
             logger.exception("job %s: recovery failed", job.id)
@@ -684,13 +766,27 @@ class JobManager:
 
                 async def consume() -> int:
                     assert proc.stdout is not None
-                    async for raw in proc.stdout:
-                        line = raw.decode(errors="replace").rstrip("\n")
+                    # Progress bars stream live as "progress" (rendered in place)
+                    # but are NEVER persisted — otherwise the log and UI fill
+                    # with thousands of near-identical frames. A frame is either
+                    # a \r-redraw OR a tqdm bar line (matched by its "<pct>%|"
+                    # signature): virtnbdbackup's positioned multi-disk bars end
+                    # each frame with \n, not \r, so terminator alone isn't enough.
+                    async for text, term in _iter_output(proc.stdout):
+                        # Strip ANSI control sequences (tqdm multi-bar emits
+                        # cursor-move escapes like ESC[A even with --nocolor);
+                        # left in, they show up as literal "[A" in the log/stream.
+                        text = _ANSI_RE.sub("", text)
+                        if term == "\r" or _PROGRESS_RE.search(text):
+                            if text.strip():  # skip empty / escape-only frames
+                                self._publish(job, "progress", text)
+                            continue
+                        if not text.strip():
+                            continue  # drop tqdm clear/padding (blank) lines
                         if log_file is not None:
-                            # The file object is block-buffered, so this is a
-                            # memcpy; actual disk writes happen per ~8 KiB.
-                            log_file.write(line + "\n")
-                        self._publish(job, "line", line)
+                            # Block-buffered: a memcpy; disk writes per ~8 KiB.
+                            log_file.write(text + "\n")
+                        self._publish(job, "line", text)
                     return await proc.wait()
 
                 consume_task = asyncio.create_task(consume())
@@ -897,6 +993,9 @@ class JobManager:
             job.lines.append(data)
         elif kind == "command":
             job.commands.append(data)
+        elif kind == "progress":
+            # Overwrite, don't accumulate — it's an in-place redraw.
+            job.progress = data
         for queue in list(job.subscribers):
             self._offer(queue, (kind, data))
 
@@ -910,6 +1009,8 @@ class JobManager:
         queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=_SUBSCRIBER_BUFFER)
         backlog: list[Event] = [("command", c) for c in job.commands]
         backlog += [("line", line) for line in job.lines]
+        if job.progress is not None:  # current bar frame, once
+            backlog.append(("progress", job.progress))
         finished = job.status in TERMINAL
         if finished:
             backlog.append(("status", job.status))

@@ -552,12 +552,54 @@ function serverContextLine() {
     · <span class="mono">${esc(info.url)}</span></p>`;
 }
 
+/* Pending SSH host keys: keys a scan collected that no one has confirmed yet.
+ * Backups to those hosts fail until an admin confirms (or rejects) each
+ * fingerprint, so surface them loudly on the clusters page. */
+function pendingKeysBanner(pending) {
+  if (!pending.length) return "";
+  return `
+    <div class="panel hostkeys-banner">
+      <h2 style="margin-top:0">⚠ SSH host keys awaiting confirmation</h2>
+      <p class="muted small">Connections to these hosts are refused until their
+      key is confirmed. Verify each fingerprint out-of-band before trusting it.</p>
+      <table>
+        <thead><tr><th>Host</th><th>Type</th><th>Fingerprint</th><th></th><th></th></tr></thead>
+        <tbody>${pending.map((k) => `<tr${k.status === "changed" ? ` class="hostkey-changed"` : ""}>
+          <td class="mono">${esc(k.host)}</td>
+          <td class="mono small">${esc(k.key_type)}</td>
+          <td class="mono small">${esc(k.fingerprint)}${k.status === "changed"
+            ? `<br><span class="hostkey-mitm">CHANGED — was ${esc(k.old_fingerprint || "?")} (possible MITM)</span>` : ""}</td>
+          <td class="actions"><button class="slim" data-hk-confirm="${esc(k.fingerprint)}">Confirm</button></td>
+          <td class="actions"><button class="slim danger" data-hk-reject="${esc(k.fingerprint)}">Reject</button></td>
+        </tr>`).join("")}</tbody>
+      </table>
+    </div>`;
+}
+
+function wireHostkeyButtons() {
+  const act = (action, fingerprint) => async () => {
+    try {
+      await api(`/hostkeys/${action}`, { method: "POST", body: { fingerprints: [fingerprint] } });
+      toast(`host key ${action}ed`, action === "confirm" ? "success" : "info");
+      route();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+  main.querySelectorAll("[data-hk-confirm]").forEach((btn) =>
+    btn.addEventListener("click", act("confirm", btn.dataset.hkConfirm)));
+  main.querySelectorAll("[data-hk-reject]").forEach((btn) =>
+    btn.addEventListener("click", act("reject", btn.dataset.hkReject)));
+}
+
 async function renderClusters() {
   const clusters = await api("/clusters");
+  const pendingKeys = await api("/hostkeys/pending").catch(() => []);
   main.innerHTML = `
     <div class="toolbar"><h1 style="margin:0">Clusters</h1><span class="spacer"></span>
       <button class="primary" id="add-cluster">Add cluster…</button></div>
-    ${serverContextLine()}`
+    ${serverContextLine()}
+    ${pendingKeysBanner(pendingKeys)}`
     + (clusters.length ? clusters.map((cluster) => `
     <div class="panel">
       <div class="toolbar" style="margin-bottom:4px">
@@ -571,7 +613,7 @@ async function renderClusters() {
       ${cluster.hypervisors?.length ? `<table>
         <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
         <tbody>${cluster.hypervisors.map((hv) => `<tr>
-          <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn)}</td>
+          <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn || "")}</td>
           <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
           <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
           <td class="actions">
@@ -583,6 +625,7 @@ async function renderClusters() {
       ${vmTable(cluster.vms || [], cluster.name)}
     </div>`).join("") : `<div class="panel empty">no clusters configured</div>`);
 
+  wireHostkeyButtons();
   wireBackupButtons();
   const allVms = clusters.flatMap((c) => (c.vms || []).map((vm) => ({ cluster: c.name, ...vm })));
   wireVmEditButtons(allVms);
@@ -909,7 +952,7 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
           <input type="text" id="h-name" class="mono" placeholder="hv101" autocomplete="off"></label>`
       : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(hv.name)}</span></label>`}
     <label class="field"><span>FQDN</span>
-      <input type="text" id="h-fqdn" class="mono" value="${esc(hv.fqdn)}"></label>
+      <input type="text" id="h-fqdn" class="mono" value="${esc(hv.fqdn || "")}"></label>
     <label class="field"><span>Libvirt URI ({fqdn} substituted)</span>
       <input type="text" id="h-uri" class="mono" value="${esc(hv.uri)}"></label>
     <label class="field"><span>NBD IP (empty = use fqdn)</span>
@@ -932,13 +975,17 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
       nbd_tls: $("#h-nbd-tls", backdrop).checked,
     };
     try {
+      let saved;
       if (isNew) {
-        await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors`, { method: "POST", body });
+        saved = await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors`, { method: "POST", body });
       } else {
-        await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hv.name)}`, { method: "PUT", body });
+        saved = await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hv.name)}`, { method: "PUT", body });
       }
       backdrop.remove();
       toast(`hypervisor ${name} ${isNew ? "added" : "updated"}`, "success");
+      // The server keyscans a new/changed host; unconfirmed keys need review.
+      const pending = saved?.hostkeys?.pending?.length || 0;
+      if (pending) toast(`${pending} SSH host key(s) awaiting confirmation`, "info");
       route();
     } catch (err) {
       $("#h-error", backdrop).textContent = err.message;
@@ -1098,7 +1145,7 @@ async function renderVmDetail(uuid) {
         <thead><tr><th>Hypervisor</th><th>FQDN</th><th>Connection URI</th><th>NBD</th></tr></thead>
         <tbody>${cluster.hypervisors.map((hv) => `<tr>
           <td>${esc(hv.name)}</td>
-          <td class="mono small">${esc(hv.fqdn)}</td>
+          <td class="mono small">${esc(hv.fqdn || "")}</td>
           <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
           <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
         </tr>`).join("")}</tbody>
@@ -1603,12 +1650,32 @@ async function renderJobDetail(jobId) {
   renderCommands(job.commands);
 
   const logNode = $("#job-log");
+  const nearBottom = () =>
+    logNode.scrollTop + logNode.clientHeight >= logNode.scrollHeight - 30;
   const appendLine = (text, cls = "") => {
-    const atBottom = logNode.scrollTop + logNode.clientHeight >= logNode.scrollHeight - 30;
+    const atBottom = nearBottom();
     const div = document.createElement("div");
     if (cls) div.className = cls;
     div.textContent = text;
     logNode.appendChild(div);
+    if (atBottom) logNode.scrollTop = logNode.scrollHeight;
+  };
+  // A tqdm progress bar redraws in place. Each bar keeps its own persistent
+  // line — refreshed where it first appeared — keyed by the text before the
+  // percentage (so a 2-disk backup gets one line per disk, and the varying
+  // whitespace before "  3%" vs "100%" doesn't spawn new lines).
+  const progressNodes = new Map();
+  const showProgress = (text) => {
+    const atBottom = nearBottom();
+    const label = text.replace(/\s*\d{1,3}%.*$/, "");
+    let node = progressNodes.get(label);
+    if (!node) {
+      node = document.createElement("div");
+      node.className = "progress-line";
+      logNode.appendChild(node);
+      progressNodes.set(label, node);
+    }
+    node.textContent = text;
     if (atBottom) logNode.scrollTop = logNode.scrollHeight;
   };
 
@@ -1629,6 +1696,7 @@ async function renderJobDetail(jobId) {
     let event;
     try { event = JSON.parse(msg.data); } catch { return; }
     if (event.type === "line") appendLine(event.data);
+    else if (event.type === "progress") showProgress(event.data);
     else if (event.type === "command") appendLine(`$ ${(event.data.argv || []).join(" ")}`, "cmd");
     else if (event.type === "status") {
       appendLine(`── ${event.data} ──`, "status-line");

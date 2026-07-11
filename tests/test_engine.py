@@ -52,8 +52,20 @@ def test_argv_standard_args():
     assert argv[argv.index("--domain") + 1] == "FW02"
     assert argv[argv.index("--output") + 1] == "/b/u-1/2024"
     assert argv[argv.index("--checkpointdir") + 1] == "/b/u-1/checkpoints"
+    assert argv[argv.index("--nbd-ip") + 1] == "10.0.0.1"
     assert argv[argv.index("--nbd-port") + 1] == "20001"
     assert not {"--compress=8", "--tls", "--start-domain"} & set(argv)
+
+
+def test_argv_omits_empty_nbd_ip():
+    # Local qemu:///system backups have no nbd_ip (unix socket) — the flag must
+    # be omitted entirely, not emitted with an empty value ("--nbd-ip  --nbd-port").
+    for ip in ("", None):
+        argv = build_backup_argv(_spec(nbd_ip=ip))
+        assert "--nbd-ip" not in argv
+        assert argv[argv.index("--nbd-port") + 1] == "20001"  # port still passed
+    argv = build_restore_argv(_rspec(nbd_ip=""))
+    assert "--nbd-ip" not in argv
 
 
 def test_argv_optional_flags():
@@ -70,6 +82,17 @@ def test_argv_raw_and_disk_selection():
 def test_argv_no_disk_filter_by_default():
     argv = build_backup_argv(_spec())
     assert "--raw" not in argv and "--exclude" not in argv
+
+
+def test_argv_ssh_private_key():
+    # virtnbdbackup's own SSH session ignores the URI keyfile=, so the key is
+    # passed explicitly as --ssh-private-key (v2.47+).
+    argv = build_backup_argv(_spec(ssh_private_key="/ssh/id_ed25519"))
+    assert argv[argv.index("--ssh-private-key") + 1] == "/ssh/id_ed25519"
+
+
+def test_argv_no_ssh_private_key_by_default():
+    assert "--ssh-private-key" not in build_backup_argv(_spec())
 
 
 def test_argv_docker_template_placeholders():
@@ -106,7 +129,12 @@ def test_restore_argv_files_only():
     assert argv[argv.index("-i") + 1] == "/b/u/r/c"
     assert argv[argv.index("-o") + 1] == "/out"
     assert argv[argv.index("--uri") + 1] == "qemu:///system"
-    assert not {"-c", "-D", "-N", "-r", "-u", "--tls"} & set(argv)
+    assert not {"-c", "-D", "-N", "-r", "-u", "--tls", "--ssh-private-key"} & set(argv)
+
+
+def test_restore_argv_ssh_private_key():
+    argv = build_restore_argv(_rspec(ssh_private_key="/ssh/id_ed25519"))
+    assert argv[argv.index("--ssh-private-key") + 1] == "/ssh/id_ed25519"
 
 
 def test_restore_argv_define_with_name_until_raw_tls():

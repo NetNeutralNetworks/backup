@@ -134,3 +134,72 @@ def test_list_domains_unreachable_hypervisor_reports_error():
     domains, errors = discovery.list_domains(hvs, runner=run)
     assert [(d.uuid, d.state) for d in domains] == [("u-9", "running")]
     assert len(errors) == 1 and errors[0].startswith("a:")
+
+
+# ---- SSH host-key handling ---------------------------------------------------
+
+
+def test_resolve_uri_pins_known_hosts(tmp_path):
+    hv = Hypervisor(name="a", fqdn="a.example.com")
+    uri = discovery.resolve_uri(hv, tmp_path)
+    assert uri.startswith("qemu+ssh://root@a.example.com/system?known_hosts=")
+    # without ssh_dir (and for non-ssh URIs) nothing changes
+    assert discovery.resolve_uri(hv) == "qemu+ssh://root@a.example.com/system"
+
+
+def _hostkey_failure(argv):
+    return subprocess.CompletedProcess(
+        argv, 255, stdout="", stderr="Host key verification failed.\r\n"
+    )
+
+
+def test_locate_raises_hostkey_unverified_instead_of_not_found():
+    with pytest.raises(discovery.HostKeyUnverified) as e:
+        locate(_hvs(), "u-1", runner=_hostkey_failure)
+    assert e.value.hosts == ["a", "b"]
+    assert "hostkeys scan" in str(e.value)  # actionable, not "not found"
+
+
+def test_locate_match_elsewhere_beats_hostkey_failure():
+    hvs = _hvs()
+    good = resolve_uri(hvs[1])
+
+    def run(argv):
+        uri = argv[argv.index("-c") + 1]
+        if uri != good:
+            return _hostkey_failure(argv)
+        sub = argv[argv.index("-c") + 2]
+        return _cp(0, "domB\n" if sub == "domname" else "running\n")
+
+    loc = locate(hvs, "u-1", runner=run)
+    assert loc.hypervisor.name == "b"
+
+
+def test_list_domains_hostkey_error_is_actionable():
+    hvs = _hvs()
+    good = resolve_uri(hvs[1])
+
+    def run(argv):
+        uri = argv[argv.index("-c") + 1]
+        if uri != good:
+            return _hostkey_failure(argv)
+        sub = argv[argv.index("-c") + 2]
+        if sub == "list":
+            return _cp(0, "u-9\n")
+        return _cp(0, "vm9\n" if sub == "domname" else "running\n")
+
+    domains, errors = discovery.list_domains(hvs, runner=run)
+    assert [d.uuid for d in domains] == ["u-9"]
+    assert len(errors) == 1 and errors[0].startswith("a:")
+    assert "hostkeys" in errors[0]
+
+
+def test_fqdn_optional_local_uri():
+    # A local hypervisor needs no fqdn; it must validate and resolve without
+    # substituting a literal "None" into the URI.
+    hv = Hypervisor(name="localhost", uri="qemu:///system")  # fqdn omitted
+    assert hv.fqdn is None
+    assert resolve_uri(hv) == "qemu:///system"
+    # An empty fqdn on an ssh template substitutes to empty, never "None".
+    hv2 = Hypervisor(name="h", fqdn="", uri="qemu+ssh://root@{fqdn}/system")
+    assert "None" not in resolve_uri(hv2)

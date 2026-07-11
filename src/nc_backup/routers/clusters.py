@@ -8,12 +8,14 @@ Every mutation splices into the current config, re-validates the whole
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
+from dataclasses import asdict
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .. import discovery
+from .. import discovery, hostkeys
 from ..config import Cluster, Hypervisor, Vm
 from .common import (
     all_vm_uuids,
@@ -99,9 +101,43 @@ def list_hypervisors(request: Request, cluster: str) -> list[Any]:
     return [dump(h) for h in cluster_or_404(request.app.state, cluster)[1].hypervisors]
 
 
+def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
+    """Scan a just-added/changed hypervisor's SSH host keys (best-effort).
+
+    Nothing is trusted here — new keys land in the pending store, and the
+    returned summary tells the caller which fingerprints await confirmation
+    (POST /api/v1/hostkeys/confirm). Returns None for non-ssh URIs; a scan
+    failure is reported in the summary, never fails the CRUD operation.
+    """
+    if hostkeys.ssh_target(hv) is None:
+        return None
+    cfg = state.config
+    try:
+        result = hostkeys.scan(
+            [hv],
+            cfg.system.ssh_dir,
+            keyscan_command=cfg.runner.keyscan_command,
+            timeout=cfg.runner.discovery_timeout,
+            now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        )[0]
+    except Exception as exc:  # never let a trust-scan break config CRUD
+        logger.warning("hostkeys: scan of new hypervisor '%s' failed: %s", hv.name, exc)
+        return {"trusted": [], "pending": [], "error": str(exc)}
+    return {
+        "trusted": [asdict(k) for k in result.trusted],
+        "pending": [asdict(p) for p in result.pending],
+        "error": result.error,
+    }
+
+
 @router.post("/clusters/{cluster}/hypervisors", status_code=201)
 def add_hypervisor(request: Request, cluster: str, hypervisor: Hypervisor) -> Any:
-    """Add a hypervisor to a cluster; 409 if the name exists."""
+    """Add a hypervisor to a cluster; 409 if the name exists.
+
+    The new host's SSH keys are scanned immediately; the response's
+    `hostkeys.pending` fingerprints (if any) must be confirmed via
+    POST /api/v1/hostkeys/confirm before the host can be reached.
+    """
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
@@ -112,7 +148,8 @@ def add_hypervisor(request: Request, cluster: str, hypervisor: Hypervisor) -> An
         replace_cluster(
             state, idx, c.model_copy(update={"hypervisors": [*c.hypervisors, hypervisor]})
         )
-    return dump(hypervisor)
+    # Outside the lock: a keyscan is network I/O and must not block config writes.
+    return {**dump(hypervisor), "hostkeys": _scan_hostkeys(state, hypervisor)}
 
 
 @router.get("/clusters/{cluster}/hypervisors/{name}")
@@ -124,16 +161,21 @@ def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
 
 @router.put("/clusters/{cluster}/hypervisors/{name}")
 def put_hypervisor(request: Request, cluster: str, name: str, body: Hypervisor) -> Any:
-    """Replace a hypervisor (body name must match the URL)."""
+    """Replace a hypervisor (body name must match the URL).
+
+    When the replacement changes where the host is reached (fqdn/uri), its SSH
+    keys are re-scanned — see `add_hypervisor` for the `hostkeys` field.
+    """
     require_body_matches(body.name, name, "hypervisor name")
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
-        j, _ = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+        j, old = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
         hvs = list(c.hypervisors)
         hvs[j] = body
         replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
-    return dump(body)
+    rescan = body.fqdn != old.fqdn or body.uri != old.uri
+    return {**dump(body), "hostkeys": _scan_hostkeys(state, body) if rescan else None}
 
 
 @router.delete("/clusters/{cluster}/hypervisors/{name}", status_code=204)
@@ -194,6 +236,7 @@ async def list_cluster_domains(request: Request, cluster: str) -> Any:
         c.hypervisors,
         runner_cfg.virsh_command,
         timeout=runner_cfg.discovery_timeout,
+        ssh_dir=state.config.system.ssh_dir,
     )
     configured = all_vm_uuids(state.config.clusters)
     return {

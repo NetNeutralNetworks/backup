@@ -31,7 +31,7 @@ class FakeRecover:
 
     def __call__(
         self, hypervisors, uuid, *, virsh_command="virsh", scratch_dir=None,
-        output_dir=None, record=None, timeout=None,
+        output_dir=None, record=None, timeout=None, ssh_dir=None,
     ):
         self.calls.append(
             {"uuid": uuid, "output_dir": output_dir, "scratch_dir": scratch_dir}
@@ -41,7 +41,10 @@ class FakeRecover:
         return recovery.RecoveryResult(ok=True, domain="domA", hypervisor="h")
 
 
-def _fake_locate(hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None, timeout=None):
+def _fake_locate(
+    hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None,
+    timeout=None, ssh_dir=None,
+):
     return discovery.DomainLocation(hypervisors[0], name="domA", state="shut off")
 
 

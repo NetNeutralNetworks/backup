@@ -403,6 +403,31 @@ def test_backup_runs_and_streams(tmp_path, monkeypatch):
         assert len(c.get("/api/v1/jobs").json()) == 1
 
 
+def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypatch):
+    # virtnbdbackup's positioned multi-disk tqdm bars end each frame with \n
+    # (not \r), plus blank clear/padding lines. Bar frames must be recognised by
+    # their "<pct>%|" signature and streamed as "progress" (rendered in place),
+    # never as committed "line"s, and must not flood the stored log.
+    stub = _stub(
+        tmp_path,
+        r"printf 'saving disk vdb:   3%%|OO   | 64.0M/2.00G\n'" "\n"
+        r"printf 'saving disk vdb: 100%%|OOOOO| 2.00G/2.00G\n'" "\n"
+        r"printf '        \n'" "\n"                    # tqdm blank/clear padding
+        'echo "INFO Finished successfully"\n'
+        "exit 0\n",
+    )
+    with _backup_client(tmp_path, stub, monkeypatch) as c:
+        job_id = c.post("/api/v1/vms/u-1/backup").json()["id"]
+        assert _wait(c, job_id) == "succeeded"
+        text = c.get(f"/api/v1/jobs/{job_id}/stream").text
+        # \n-terminated bar lines are still progress events, not committed lines.
+        assert '"type": "progress"' in text
+        assert '"type": "line", "data": "saving disk vdb' not in text
+        # The stored log holds real output only — no bar frames, no blank lines.
+        log = c.get(f"/api/v1/jobs/{job_id}/log").text
+        assert log.strip() == "INFO Finished successfully"
+
+
 def test_backup_unknown_vm_404(tmp_path, monkeypatch):
     with _backup_client(tmp_path, _stub(tmp_path, "exit 0\n"), monkeypatch) as c:
         assert c.post("/api/v1/vms/nope/backup").status_code == 404
@@ -922,3 +947,197 @@ def test_enabled_is_not_settable_over_the_api(tmp_path):
     # Pinned to its current value, in memory and on disk.
     assert client.get("/api/v1/config").json()["enabled"] is True
     assert load_service_config(tmp_path / "config.yaml").backup_server.enabled is True
+
+
+# ---- SSH host keys (hostkeys router + hypervisor auto-scan) -----------------
+
+
+def _hostkeys_client(tmp_path, clusters=None):
+    """API client whose ssh_dir is a tmp dir (never /etc/ncubed/backup/ssh)."""
+    cfg = AppConfig(
+        system={"ssh_dir": str(tmp_path / "ssh")},
+        clusters=clusters or [],
+    )
+    client = TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml"))
+    return client, tmp_path / "ssh"
+
+
+def _cluster_with_hv():
+    return [
+        {
+            "name": "c1",
+            "hypervisors": [{"name": "hv1", "fqdn": "hv1.example.com"}],
+            "vms": [],
+        }
+    ]
+
+
+def _keyscan_stub(keys_by_host):
+    import subprocess as sp
+
+    def run(argv):
+        host = argv[-1]
+        lines = "".join(f"{host} {t} {k}\n" for t, k in keys_by_host.get(host, []))
+        return sp.CompletedProcess(argv, 0 if lines else 1, stdout=lines, stderr="")
+
+    return run
+
+
+def test_hostkeys_scan_endpoint_routing(tmp_path, monkeypatch):
+    from nc_backup import hostkeys
+    from nc_backup.hostkeys import ScanResult
+
+    client, _ = _hostkeys_client(tmp_path, _cluster_with_hv())
+    seen = {}
+
+    def fake_scan(hvs, ssh_dir, **kwargs):
+        seen["hvs"] = [h.name for h in hvs]
+        seen["ssh_dir"] = ssh_dir
+        return [ScanResult("hv1", "hv1.example.com", [], [])]
+
+    monkeypatch.setattr(hostkeys, "scan", fake_scan)
+
+    resp = client.post("/api/v1/hostkeys/scan", json={"cluster": "c1"})
+    assert resp.status_code == 200
+    assert seen["hvs"] == ["hv1"]
+    assert str(seen["ssh_dir"]).endswith("ssh")
+    assert resp.json()["pending_total"] == 0
+
+    # single hypervisor / all clusters / bad selections
+    client.post("/api/v1/hostkeys/scan", json={"cluster": "c1", "hypervisor": "hv1"})
+    assert seen["hvs"] == ["hv1"]
+    client.post("/api/v1/hostkeys/scan", json={})
+    assert seen["hvs"] == ["hv1"]
+    assert (
+        client.post("/api/v1/hostkeys/scan", json={"cluster": "nope"}).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/v1/hostkeys/scan", json={"cluster": "c1", "hypervisor": "nope"}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post("/api/v1/hostkeys/scan", json={"hypervisor": "hv1"}).status_code
+        == 422
+    )
+
+
+def test_hostkeys_pending_confirm_reject_flow(tmp_path):
+    import base64
+
+    from nc_backup import hostkeys
+
+    key_a = base64.b64encode(b"a").decode()
+    key_b = base64.b64encode(b"b").decode()
+    client, ssh_dir = _hostkeys_client(tmp_path, _cluster_with_hv())
+    # stage two pending keys through the real module (fake keyscan runner)
+    hostkeys.scan(
+        [AppConfig(clusters=_cluster_with_hv()).clusters[0].hypervisors[0]],
+        ssh_dir,
+        runner=_keyscan_stub(
+            {"hv1.example.com": [("ssh-ed25519", key_a), ("ssh-rsa", key_b)]}
+        ),
+        now="t0",
+    )
+
+    pending = client.get("/api/v1/hostkeys/pending").json()
+    assert {p["key_type"] for p in pending} == {"ssh-ed25519", "ssh-rsa"}
+    fp_a = next(p["fingerprint"] for p in pending if p["key_type"] == "ssh-ed25519")
+
+    # exactly one selector
+    assert client.post("/api/v1/hostkeys/confirm", json={}).status_code == 422
+    assert (
+        client.post(
+            "/api/v1/hostkeys/confirm",
+            json={"fingerprints": [fp_a], "all": True},
+        ).status_code
+        == 422
+    )
+
+    resp = client.post("/api/v1/hostkeys/confirm", json={"fingerprints": [fp_a]})
+    assert resp.status_code == 200
+    assert resp.json()["remaining_pending"] == 1
+    assert [k["fingerprint"] for k in client.get("/api/v1/hostkeys").json()] == [fp_a]
+
+    # unknown fingerprint → 404; reject clears the rest
+    assert (
+        client.post(
+            "/api/v1/hostkeys/confirm", json={"fingerprints": [fp_a]}
+        ).status_code
+        == 404
+    )
+    resp = client.post("/api/v1/hostkeys/reject", json={"all": True})
+    assert resp.status_code == 200 and resp.json()["remaining_pending"] == 0
+    assert client.get("/api/v1/hostkeys/pending").json() == []
+
+
+def test_add_hypervisor_scans_and_reports_pending(tmp_path, monkeypatch):
+    from nc_backup import hostkeys
+    from nc_backup.hostkeys import PendingEntry, ScanResult
+
+    client, _ = _hostkeys_client(tmp_path)
+    client.post("/api/v1/clusters", json={"name": "c1"})
+    calls = []
+
+    def fake_scan(hvs, ssh_dir, **kwargs):
+        calls.append([h.name for h in hvs])
+        pend = PendingEntry(
+            host=hvs[0].fqdn,
+            key_type="ssh-ed25519",
+            key="QQ==",
+            fingerprint="SHA256:xyz",
+            hypervisor=hvs[0].name,
+            scanned_at="t0",
+            status="new",
+        )
+        return [ScanResult(hvs[0].name, hvs[0].fqdn, [], [pend])]
+
+    monkeypatch.setattr(hostkeys, "scan", fake_scan)
+
+    resp = client.post(
+        "/api/v1/clusters/c1/hypervisors", json={"name": "hv1", "fqdn": "hv1.x"}
+    )
+    assert resp.status_code == 201
+    assert calls == [["hv1"]]
+    assert [p["fingerprint"] for p in resp.json()["hostkeys"]["pending"]] == [
+        "SHA256:xyz"
+    ]
+
+    # PUT without changing fqdn/uri → no rescan
+    resp = client.put(
+        "/api/v1/clusters/c1/hypervisors/hv1", json={"name": "hv1", "fqdn": "hv1.x"}
+    )
+    assert resp.status_code == 200 and resp.json()["hostkeys"] is None
+    assert calls == [["hv1"]]
+
+    # PUT with a new fqdn → rescanned
+    resp = client.put(
+        "/api/v1/clusters/c1/hypervisors/hv1", json={"name": "hv1", "fqdn": "hv1.y"}
+    )
+    assert resp.json()["hostkeys"]["pending"]
+    assert calls == [["hv1"], ["hv1"]]
+
+
+def test_add_hypervisor_non_ssh_uri_skips_scan(tmp_path):
+    client, _ = _hostkeys_client(tmp_path)
+    client.post("/api/v1/clusters", json={"name": "c1"})
+    resp = client.post(
+        "/api/v1/clusters/c1/hypervisors",
+        json={"name": "hv1", "fqdn": "hv1.x", "uri": "qemu:///system"},
+    )
+    assert resp.status_code == 201 and resp.json()["hostkeys"] is None
+
+
+def test_add_hypervisor_scan_failure_never_fails_crud(tmp_path):
+    # conftest's autouse guard makes the real keyscan runner raise — the
+    # hypervisor is still created and the error is reported in-line.
+    client, _ = _hostkeys_client(tmp_path)
+    client.post("/api/v1/clusters", json={"name": "c1"})
+    resp = client.post(
+        "/api/v1/clusters/c1/hypervisors", json={"name": "hv1", "fqdn": "hv1.x"}
+    )
+    assert resp.status_code == 201
+    hk = resp.json()["hostkeys"]
+    assert hk["pending"] == [] and hk["error"]

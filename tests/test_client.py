@@ -259,3 +259,72 @@ def test_unknown_server_errors(tmp_path):
 def test_no_config_falls_back(tmp_path):
     args = _args(config=str(tmp_path / "absent.yaml"), server=None)
     assert client._base_url(args) == client.DEFAULT_URL
+
+
+def test_hostkeys_cli_paths_and_selectors(monkeypatch):
+    captured = {}
+
+    def fake_request(args, method, path, **kwargs):
+        captured.update(method=method, path=path, kwargs=kwargs)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(client, "_api_request", fake_request)
+    parser = client.build_parser()
+
+    args = parser.parse_args(["hostkeys", "scan", "--cluster", "c1"])
+    assert args.func(args) == 0
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/api/v1/hostkeys/scan"
+    assert captured["kwargs"]["json"] == {"cluster": "c1"}
+
+    args = parser.parse_args(["hostkeys", "list"])
+    assert args.func(args) == 0 and captured["path"] == "/api/v1/hostkeys"
+
+    args = parser.parse_args(["hostkeys", "pending"])
+    assert args.func(args) == 0 and captured["path"] == "/api/v1/hostkeys/pending"
+
+    args = parser.parse_args(["hostkeys", "confirm", "SHA256:abc", "SHA256:def"])
+    assert args.func(args) == 0
+    assert captured["path"] == "/api/v1/hostkeys/confirm"
+    assert captured["kwargs"]["json"] == {"fingerprints": ["SHA256:abc", "SHA256:def"]}
+
+    args = parser.parse_args(["hostkeys", "reject", "--host", "hv1.example.com"])
+    assert args.func(args) == 0
+    assert captured["path"] == "/api/v1/hostkeys/reject"
+    assert captured["kwargs"]["json"] == {"host": "hv1.example.com"}
+
+    args = parser.parse_args(["hostkeys", "confirm", "--all"])
+    assert args.func(args) == 0
+    assert captured["kwargs"]["json"] == {"all": True}
+
+
+def test_hostkeys_cli_requires_exactly_one_selector(monkeypatch, capsys):
+    monkeypatch.setattr(
+        client, "_api_request", lambda *a, **k: httpx.Response(200, json={})
+    )
+    parser = client.build_parser()
+    for argv in (
+        ["hostkeys", "confirm"],  # nothing selected
+        ["hostkeys", "confirm", "SHA256:x", "--all"],  # two selectors
+        ["hostkeys", "reject", "--host", "h", "--all"],
+    ):
+        args = parser.parse_args(argv)
+        assert args.func(args) == 2
+        assert "exactly one" in capsys.readouterr().err
+
+
+def test_hostkeys_cli_warns_on_changed_keys(monkeypatch, capsys):
+    changed = {
+        "host": "hv1.example.com", "key_type": "ssh-ed25519",
+        "fingerprint": "SHA256:new", "old_fingerprint": "SHA256:old",
+        "status": "changed", "hypervisor": "hv1", "key": "QQ==", "scanned_at": "t0",
+    }
+    monkeypatch.setattr(
+        client, "_api_request",
+        lambda *a, **k: httpx.Response(200, json=[changed]),
+    )
+    parser = client.build_parser()
+    args = parser.parse_args(["hostkeys", "pending"])
+    assert args.func(args) == 0
+    err = capsys.readouterr().err
+    assert "CHANGED" in err and "SHA256:old" in err and "MITM" in err

@@ -133,6 +133,32 @@ def require_client(request: Request) -> str | None:
     )
 
 
+def require_admin(request: Request) -> str | None:
+    """Authorize an admin-only action (host-key trust decisions).
+
+    Like `require_client`, an in-process caller (no peer cert — Starlette
+    TestClient; mTLS is mandatory on the network listener) is trusted. Any
+    network caller must present the admin certificate; unlike
+    `require_admin_local` there is no loopback requirement, so a remote admin
+    (or the management UI's admin bundle) can confirm keys.
+    """
+    peer_cert = peer_cert_from_scope(request)
+    if peer_cert is None:
+        return None  # in-process (no TLS) — trusted
+    admin_cn = request.app.state.config.api.admin_cn
+    identities = cert_identities(peer_cert)
+    if admin_cn not in identities:
+        logger.warning(
+            "refused admin action: caller %s from %s is not the admin",
+            identities or "(no CN/SAN)", request.scope.get("client"),
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="only the admin certificate may perform this action",
+        )
+    return admin_cn
+
+
 def require_admin_local(request: Request) -> str:
     """Authorize an admin-only, localhost-only action (client-cert issuance).
 

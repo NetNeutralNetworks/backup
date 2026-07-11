@@ -36,7 +36,13 @@ from pathlib import Path
 
 from . import discovery
 from .config import Hypervisor
-from .discovery import DomainAmbiguous, DomainNotFound, Recorder, Runner
+from .discovery import (
+    DomainAmbiguous,
+    DomainNotFound,
+    HostKeyUnverified,
+    Recorder,
+    Runner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,19 +82,22 @@ def recover(
     runner: Runner | None = None,
     record: Recorder | None = None,
     timeout: float | None = None,
+    ssh_dir: Path | None = None,
 ) -> RecoveryResult:
     """Clear leftover backup state for `uuid`. Never raises for expected misses."""
     runner = discovery._resolve_runner(runner, timeout)
     result = RecoveryResult()
 
-    # 1. Locate the domain. If it isn't defined anywhere (or is ambiguous), we
-    #    can't run the on-host virsh steps — but filesystem cleanup still runs.
+    # 1. Locate the domain. If it isn't defined anywhere (or is ambiguous, or
+    #    a host's SSH key isn't trusted), we can't run the on-host virsh steps
+    #    — but filesystem cleanup still runs.
     location = None
     try:
         location = discovery.locate(
-            hypervisors, uuid, virsh_command, runner=runner, record=record
+            hypervisors, uuid, virsh_command, runner=runner, record=record,
+            ssh_dir=ssh_dir,
         )
-    except (DomainNotFound, DomainAmbiguous) as exc:
+    except (DomainNotFound, DomainAmbiguous, HostKeyUnverified) as exc:
         result.steps.append(f"skipped host cleanup: {exc}")
     except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - defensive
         result.ok = False
@@ -97,7 +106,7 @@ def recover(
     if location is not None:
         result.domain = location.name
         result.hypervisor = location.hypervisor.name
-        uri = discovery.resolve_uri(location.hypervisor)
+        uri = discovery.resolve_uri(location.hypervisor, ssh_dir)
         domain = location.name
         try:
             _abort_job(virsh_command, uri, domain, runner, record, result)
