@@ -18,8 +18,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from . import __version__, ca, catalog, discovery, storage
@@ -112,8 +112,8 @@ def create_api_app(
             if app.state.scheduler is not None:
                 app.state.scheduler.shutdown()
 
-    # `require_client` runs for every route: a no-op for local Unix-socket
-    # callers (no peer cert), an allowlist check for HTTPS/mTLS callers.
+    # `require_client` runs for every route: an allowlist check for mTLS
+    # callers; a no-op for in-process callers (TestClient — no peer cert).
     app = FastAPI(
         title="nc-backup",
         version=__version__,
@@ -132,16 +132,30 @@ def create_api_app(
     app.state.jobs = JobManager(lambda: app.state.config)
     app.state.scheduler = None  # set by lifespan when enabled
 
+    @app.exception_handler(JobConflict)
+    async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:
+        # One place maps "a job is already running for this VM" to a 409 with
+        # the running job's id, instead of a try/except per submit route.
+        return JSONResponse(
+            status_code=409,
+            content={"detail": {"message": str(exc), "running_job": exc.job_id}},
+        )
+
     @app.get("/health")
     def health() -> dict[str, str]:
         """Liveness probe."""
         return {"status": "ok"}
 
     @app.get("/api/v1/status")
-    def status() -> dict[str, Any]:
-        """Service summary: version, config path/state, scheduler, mTLS."""
+    def status(identity: str | None = Depends(require_client)) -> dict[str, Any]:
+        """Service summary: version, config path/state, scheduler, mTLS.
+
+        The authorization roster (admin CN + allowlist) is included only for
+        the admin identity — any CA-signed cert may call /status, and the
+        roster shouldn't be broadcast to every client.
+        """
         config: AppConfig = app.state.config
-        return {
+        data = {
             "service": "nc-backup",
             "version": __version__,
             "config_file": str(app.state.config_path)
@@ -161,10 +175,14 @@ def create_api_app(
             "listeners": {
                 "https": {"host": config.api.host, "port": config.api.port},
                 "mtls": True,
-                "admin_cn": config.api.admin_cn,
-                "allowed_clients": config.api.allowed_clients,
             },
         }
+        # `identity` is None for in-process callers (TestClient / the local
+        # CLI over the admin bundle resolves to the admin CN).
+        if identity is None or identity == config.api.admin_cn:
+            data["listeners"]["admin_cn"] = config.api.admin_cn
+            data["listeners"]["allowed_clients"] = config.api.allowed_clients
+        return data
 
     def _validated_config(data: dict[str, Any]) -> AppConfig:
         """Validate a full config dump against the *runtime* config type.
@@ -183,15 +201,14 @@ def create_api_app(
         try:
             return cls.model_validate(data)
         except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=json.loads(exc.json()))
+            raise HTTPException(422, json.loads(exc.json()))
 
     def _persist(new_config: AppConfig) -> None:
         """Write the config to disk and swap it in. `config_lock` must be held."""
         path: pathlib.Path | None = app.state.config_path
         if path is None:
             raise HTTPException(
-                status_code=400,
-                detail="No config file path configured; cannot persist changes.",
+                400, "No config file path configured; cannot persist changes."
             )
         try:
             # Write only the backup_server section so the shared `tls` and the
@@ -201,9 +218,7 @@ def create_api_app(
                 section["enabled"] = getattr(app.state.config, "enabled", True)
             save_service_section(path, "backup_server", section)
         except OSError as exc:
-            raise HTTPException(
-                status_code=500, detail=f"Failed to write config to {path}: {exc}"
-            )
+            raise HTTPException(500, f"Failed to write config to {path}: {exc}")
         app.state.config = new_config
         if app.state.scheduler is not None:  # pick up schedule changes
             app.state.scheduler.reload()
@@ -226,8 +241,7 @@ def create_api_app(
         config: AppConfig = app.state.config
         if body.cn == config.api.admin_cn:
             raise HTTPException(
-                status_code=400,
-                detail=f"cannot issue another admin certificate (cn '{body.cn}')",
+                400, f"cannot issue another admin certificate (cn '{body.cn}')"
             )
         # SANs count as full identities during authorization (see
         # `security.cert_identities`), so an admin or allowlisted name smuggled
@@ -239,29 +253,24 @@ def create_api_app(
         )
         if smuggled:
             raise HTTPException(
-                status_code=400,
-                detail="SAN(s) would grant an existing identity: "
-                + ", ".join(smuggled),
+                400, "SAN(s) would grant an existing identity: " + ", ".join(smuggled)
             )
         tls: TlsConfig = app.state.tls
         if not tls.can_issue:
             raise HTTPException(
-                status_code=400,
-                detail="certificate issuance requires tls.ca and tls.ca_key",
+                400, "certificate issuance requires tls.ca and tls.ca_key"
             )
         try:
             ca_cert_pem = pathlib.Path(tls.ca).read_bytes()
             ca_key_pem = pathlib.Path(tls.ca_key).read_bytes()
         except OSError as exc:
-            raise HTTPException(
-                status_code=500, detail=f"cannot read CA material: {exc}"
-            )
+            raise HTTPException(500, f"cannot read CA material: {exc}")
         try:
             cert_pem, key_pem = ca.issue_client_cert(
                 ca_cert_pem, ca_key_pem, body.cn, body.sans, body.days
             )
         except ca.CertIssueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(400, str(exc))
 
         if body.authorize:
             with app.state.config_lock:
@@ -301,14 +310,14 @@ def create_api_app(
     def get_config_section(section: str) -> Any:
         """Return one top-level config section (redacted); 404 if unknown."""
         if section not in CONFIG_SECTIONS:
-            raise HTTPException(status_code=404, detail=_unknown_section(section))
+            raise HTTPException(404, _unknown_section(section))
         return redacted_dict(app.state.config)[section]
 
     @app.put("/api/v1/config/{section}")
     def put_config_section(section: str, value: Any = Body(...)) -> Any:
         """Replace one config section (full write); other sections preserved."""
         if section not in CONFIG_SECTIONS:
-            raise HTTPException(status_code=404, detail=_unknown_section(section))
+            raise HTTPException(404, _unknown_section(section))
         # Full write of the section: splice into the current config and
         # re-validate the whole thing (so cross-field rules still hold).
         with app.state.config_lock:
@@ -330,8 +339,21 @@ def create_api_app(
     def _cluster_or_404(name: str) -> tuple[int, Cluster]:
         idx = _index_by(app.state.config.clusters, "name", name)
         if idx < 0:
-            raise HTTPException(status_code=404, detail=f"unknown cluster '{name}'")
+            raise HTTPException(404, f"unknown cluster '{name}'")
         return idx, app.state.config.clusters[idx]
+
+    def _child_or_404(
+        items: list, attr: str, value: str, kind: str, cluster: str
+    ) -> tuple[int, Any]:
+        """Find a hypervisor/VM in a cluster by name/uuid, or 404."""
+        j = _index_by(items, attr, value)
+        if j < 0:
+            raise HTTPException(404, f"unknown {kind} '{value}' in '{cluster}'")
+        return j, items[j]
+
+    def _require_body_matches(body_value: str, url_value: str, what: str) -> None:
+        if body_value != url_value:
+            raise HTTPException(400, f"{what} in body must match the URL")
 
     def _replace_cluster(idx: int, cluster: Cluster) -> None:
         clusters = list(app.state.config.clusters)
@@ -339,26 +361,13 @@ def create_api_app(
         _save_clusters(clusters)
 
     def _orphan_vm_backups(cluster_name: str, vm: Vm) -> str | None:
-        """Disk phase of deleting a VM from config: record last-known metadata
-        and trim its backups to the newest chain, leaving it as an orphan.
-
-        Runs *after* the config change is persisted — a failure here only
-        leaves extra chains behind (visible and prunable), whereas trimming
-        first could destroy chains and then fail to persist the delete.
-        Returns an error string instead of raising so cluster deletion can
-        attempt every VM.
-        """
+        """Disk phase of a VM delete (see `catalog.orphan_vm`)."""
         backup_dir = app.state.config.backup.dir
         if backup_dir is None:
             return None  # no backup storage configured — config-only delete
-        try:
-            catalog.write_meta(
-                backup_dir, vm.uuid, name=vm.name, cluster=cluster_name, raw=vm.raw
-            )
-            catalog.trim_to_newest_chain(backup_dir, vm.uuid)
-        except OSError as exc:
-            return f"{vm.uuid}: {exc}"
-        return None
+        return catalog.orphan_vm(
+            backup_dir, vm.uuid, name=vm.name, cluster=cluster_name, raw=vm.raw
+        )
 
     @app.get("/api/v1/clusters")
     def list_clusters() -> list[Any]:
@@ -382,8 +391,7 @@ def create_api_app(
     @app.put("/api/v1/clusters/{cluster}")
     def put_cluster(cluster: str, body: Cluster) -> Any:
         """Replace a cluster (body name must match the URL)."""
-        if body.name != cluster:
-            raise HTTPException(400, "cluster name in body must match the URL")
+        _require_body_matches(body.name, cluster, "cluster name")
         with app.state.config_lock:
             idx, _ = _cluster_or_404(cluster)
             _replace_cluster(idx, body)
@@ -438,21 +446,15 @@ def create_api_app(
     def get_hypervisor(cluster: str, name: str) -> Any:
         """Get one hypervisor in a cluster; 404 if unknown."""
         _, c = _cluster_or_404(cluster)
-        j = _index_by(c.hypervisors, "name", name)
-        if j < 0:
-            raise HTTPException(404, f"unknown hypervisor '{name}' in '{cluster}'")
-        return _dump(c.hypervisors[j])
+        return _dump(_child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)[1])
 
     @app.put("/api/v1/clusters/{cluster}/hypervisors/{name}")
     def put_hypervisor(cluster: str, name: str, body: Hypervisor) -> Any:
         """Replace a hypervisor (body name must match the URL)."""
-        if body.name != name:
-            raise HTTPException(400, "hypervisor name in body must match the URL")
+        _require_body_matches(body.name, name, "hypervisor name")
         with app.state.config_lock:
             idx, c = _cluster_or_404(cluster)
-            j = _index_by(c.hypervisors, "name", name)
-            if j < 0:
-                raise HTTPException(404, f"unknown hypervisor '{name}' in '{cluster}'")
+            j, _ = _child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
             hvs = list(c.hypervisors)
             hvs[j] = body
             _replace_cluster(idx, c.model_copy(update={"hypervisors": hvs}))
@@ -463,9 +465,7 @@ def create_api_app(
         """Delete a hypervisor from a cluster; 404 if unknown."""
         with app.state.config_lock:
             idx, c = _cluster_or_404(cluster)
-            j = _index_by(c.hypervisors, "name", name)
-            if j < 0:
-                raise HTTPException(404, f"unknown hypervisor '{name}' in '{cluster}'")
+            j, _ = _child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
             hvs = [h for k, h in enumerate(c.hypervisors) if k != j]
             _replace_cluster(idx, c.model_copy(update={"hypervisors": hvs}))
 
@@ -479,7 +479,8 @@ def create_api_app(
         """Add one VM or a batch to a cluster (all-or-nothing).
 
         409 if any uuid already exists in any cluster, or the batch repeats a
-        uuid; on conflict nothing is added. Returns what was sent (dict/list).
+        uuid; on conflict nothing is added. The response is always a list of
+        the added VMs, whichever body shape was sent.
         """
         batch = vm if isinstance(vm, list) else [vm]
         if not batch:
@@ -494,7 +495,7 @@ def create_api_app(
                     409, f"VM uuid(s) already exist or repeat: {', '.join(dupes)}"
                 )
             _replace_cluster(idx, c.model_copy(update={"vms": [*c.vms, *batch]}))
-        return _dump(vm) if isinstance(vm, Vm) else [_dump(v) for v in batch]
+        return [_dump(v) for v in batch]
 
     @app.get("/api/v1/clusters/{cluster}/domains")
     async def list_cluster_domains(cluster: str) -> Any:
@@ -531,21 +532,15 @@ def create_api_app(
     def get_vm(cluster: str, uuid: str) -> Any:
         """Get one VM in a cluster; 404 if unknown."""
         _, c = _cluster_or_404(cluster)
-        j = _index_by(c.vms, "uuid", uuid)
-        if j < 0:
-            raise HTTPException(404, f"unknown VM '{uuid}' in '{cluster}'")
-        return _dump(c.vms[j])
+        return _dump(_child_or_404(c.vms, "uuid", uuid, "VM", cluster)[1])
 
     @app.put("/api/v1/clusters/{cluster}/vms/{uuid}")
     def put_vm(cluster: str, uuid: str, body: Vm) -> Any:
         """Replace a VM (body uuid must match the URL)."""
-        if body.uuid != uuid:
-            raise HTTPException(400, "VM uuid in body must match the URL")
+        _require_body_matches(body.uuid, uuid, "VM uuid")
         with app.state.config_lock:
             idx, c = _cluster_or_404(cluster)
-            j = _index_by(c.vms, "uuid", uuid)
-            if j < 0:
-                raise HTTPException(404, f"unknown VM '{uuid}' in '{cluster}'")
+            j, _ = _child_or_404(c.vms, "uuid", uuid, "VM", cluster)
             vms = list(c.vms)
             vms[j] = body
             _replace_cluster(idx, c.model_copy(update={"vms": vms}))
@@ -558,12 +553,9 @@ def create_api_app(
         is running (same accepted check-then-act race as chain deletion)."""
         with app.state.config_lock:
             idx, c = _cluster_or_404(cluster)
-            j = _index_by(c.vms, "uuid", uuid)
-            if j < 0:
-                raise HTTPException(404, f"unknown VM '{uuid}' in '{cluster}'")
+            j, vm = _child_or_404(c.vms, "uuid", uuid, "VM", cluster)
             if app.state.jobs.is_active(uuid):
                 raise HTTPException(409, f"a job is running for VM '{uuid}'")
-            vm = c.vms[j]
             vms = [v for k, v in enumerate(c.vms) if k != j]
             _replace_cluster(idx, c.model_copy(update={"vms": vms}))
         # Disk phase outside the lock (can be slow; see delete_cluster).
@@ -585,10 +577,6 @@ def create_api_app(
         level = body.level.value if body and body.level else None
         try:
             job = await app.state.jobs.submit_backup(cluster, vm, level)
-        except JobConflict as conflict:
-            raise HTTPException(
-                409, {"message": str(conflict), "running_job": conflict.job_id}
-            )
         except DomainNotFound as exc:
             raise HTTPException(404, str(exc))
         except DomainAmbiguous as exc:
@@ -681,10 +669,6 @@ def create_api_app(
                 target_hypervisor=body.target_hypervisor,
                 mode=body.mode.value,
                 redefine=body.redefine,
-            )
-        except JobConflict as conflict:
-            raise HTTPException(
-                409, {"message": str(conflict), "running_job": conflict.job_id}
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc))

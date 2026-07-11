@@ -80,7 +80,6 @@ def _login(client):
 def test_auth_gate_blocks_before_login(app):
     with TestClient(app) as client:
         assert client.get("/auth/me").status_code == 401
-        assert client.get("/ui/servers").status_code == 401
         assert client.get("/ui/schema").status_code == 401
         assert client.get("/s/a/api/v1/status").status_code == 401
 
@@ -93,8 +92,8 @@ def test_local_login_logout_flow(app):
         assert _login(client).status_code == 200
         body = client.get("/auth/me").json()
         assert body["user"] == "admin" and body["mode"] == "local"
-        assert [s["id"] for s in body["servers"]] == ["a", "b"]
-        assert client.get("/ui/servers").json() == [
+        # The SPA gets the server list from /auth/me (no separate endpoint).
+        assert body["servers"] == [
             {"id": "a", "label": "A", "url": "https://a.example:8443"},
             {"id": "b", "label": "B", "url": "https://b.example:8443"},
         ]
@@ -122,7 +121,7 @@ def test_mode_none_needs_no_login(monkeypatch):
     monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg(mode="none")
     with TestClient(mgmt.create_app(cfg)) as client:
-        assert client.get("/ui/servers").status_code == 200
+        assert client.get("/auth/me").status_code == 200
 
 
 def test_login_works_against_a_hashed_stored_password(monkeypatch):

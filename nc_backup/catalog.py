@@ -52,7 +52,12 @@ def chain_path(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -
 
 
 def list_chains(backup_dir: pathlib.Path, uuid: str) -> list[dict[str, Any]]:
-    """All chains for a VM, newest first (fast — filesystem metadata only)."""
+    """All chains for a VM, newest first.
+
+    Filesystem-derived (no external tools), but it stats every file of every
+    chain to sum sizes — O(files) syscalls, so callers on an event loop must
+    offload it.
+    """
     root = pathlib.Path(backup_dir) / uuid
     chains: list[dict[str, Any]] = []
     if not root.is_dir():
@@ -198,6 +203,22 @@ def apply_retention(
     so a VM always keeps one restorable backup. With `delete=False` nothing is
     removed — the would-be victims are returned (dry run).
     """
+    victims = select_retention_victims(backup_dir, uuid, count, unit, now=now)
+    if delete:
+        for chain in victims:
+            delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
+    return victims
+
+
+def select_retention_victims(
+    backup_dir: pathlib.Path,
+    uuid: str,
+    count: int,
+    unit: str,
+    *,
+    now: datetime.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Pure victim selection for `apply_retention` (deletes nothing)."""
     chains = list_chains(backup_dir, uuid)  # newest first
     if unit == "rotations":
         victims = chains[count:]
@@ -211,11 +232,7 @@ def apply_retention(
     # Match on the stable (rotation, chain) key, not object identity, so the
     # safety invariant holds even if the victim dicts are ever re-materialized.
     newest_functional = _chain_key(next((c for c in chains if c["points"] > 0), None))
-    victims = [c for c in victims if _chain_key(c) != newest_functional]
-    if delete:
-        for chain in victims:
-            delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
-    return victims
+    return [c for c in victims if _chain_key(c) != newest_functional]
 
 
 # ---- orphaned VMs (on disk but not in config) -------------------------------
@@ -286,6 +303,25 @@ def trim_to_newest_chain(backup_dir: pathlib.Path, uuid: str) -> int:
         delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
         deleted += 1
     return deleted
+
+
+def orphan_vm(
+    backup_dir: pathlib.Path, uuid: str, *, name: str | None, cluster: str, raw: bool
+) -> str | None:
+    """Disk phase of deleting a VM from config: record last-known metadata and
+    trim its backups to the newest functional chain, leaving it as an orphan.
+
+    Runs *after* the config change is persisted — a failure here only leaves
+    extra chains behind (visible and prunable), whereas trimming first could
+    destroy chains and then fail to persist the delete. Returns an error
+    string instead of raising so a cluster deletion can attempt every VM.
+    """
+    try:
+        write_meta(backup_dir, uuid, name=name, cluster=cluster, raw=raw)
+        trim_to_newest_chain(backup_dir, uuid)
+    except OSError as exc:
+        return f"{uuid}: {exc}"
+    return None
 
 
 def delete_vm_dir(backup_dir: pathlib.Path, uuid: str) -> bool:

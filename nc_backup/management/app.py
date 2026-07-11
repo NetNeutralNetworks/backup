@@ -136,11 +136,6 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             return JSONResponse({"detail": "authentication required"}, status_code=401)
         return JSONResponse(config_schema)
 
-    async def servers(request: Request) -> Response:
-        if not _authed(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
-        return JSONResponse(servers_meta)
-
     # ---- /auth ----
 
     async def auth_me(request: Request) -> Response:
@@ -191,7 +186,6 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         Route("/auth/callback", auth_callback, methods=["GET"]),
         Route("/auth/logout", auth_logout, methods=["POST"]),
         Route("/ui/schema", schema, methods=["GET"]),
-        Route("/ui/servers", servers, methods=["GET"]),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),
         Mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static"),

@@ -1,8 +1,9 @@
-"""In-memory job manager: run backups as async subprocesses, one per VM.
+"""Job manager: run backups/restores as async subprocesses, one per VM.
 
-Step 4 scope: manual backup trigger, live line streaming (pub/sub), and clean
-cancellation. History persistence (SQLite) and real host discovery arrive in
-later steps — here the host is resolved by a placeholder (first hypervisor).
+Owns the per-UUID mutual exclusion (a backup and a restore for the same VM
+never overlap), NBD-port allocation, live output pub/sub for SSE streaming,
+clean cancellation (SIGTERM grace → SIGKILL + hypervisor recovery), failure
+recovery/alerting, and durable history via the SQLite `JobStore`.
 """
 
 from __future__ import annotations
@@ -259,6 +260,8 @@ class JobManager:
                 exclude_disks,
             )
         except BaseException:
+            # BaseException on purpose: even a cancellation must release the
+            # uuid reservation before propagating, or the VM wedges as "busy".
             self._active.pop(vm.uuid, None)
             raise
         job = Job(
@@ -371,6 +374,7 @@ class JobManager:
                 uuid=vm.uuid,
             )
         except BaseException:
+            # See submit_backup: release the reservation even on cancellation.
             self._active.pop(vm.uuid, None)
             raise
         job = Job(
@@ -467,7 +471,7 @@ class JobManager:
             or latest is None
             or last_broken
         )
-        if new_full:
+        if latest is None or new_full:
             output = period / chain_dir_name(now)
             level = requested if requested in ("full", "copy") else (
                 "copy" if vm.type == BackupType.COPY else "full"

@@ -19,7 +19,15 @@ from croniter import croniter
 from .config import BackupType, Vm
 
 
-_SECRET_FLAGS = ("--password",)
+# Any flag whose name contains one of these is treated as carrying a secret.
+# Commands are recorded on job rows and broadcast on the SSE stream, so err on
+# the side of masking (a custom runner template may carry its own credentials).
+_SECRET_FLAG_MARKERS = ("password", "passphrase", "secret", "token", "api-key", "apikey")
+
+
+def _is_secret_flag(flag: str) -> bool:
+    name = flag.lstrip("-").lower()
+    return flag.startswith("-") and any(m in name for m in _SECRET_FLAG_MARKERS)
 
 
 def redact_argv(argv: list[str]) -> list[str]:
@@ -32,7 +40,7 @@ def redact_argv(argv: list[str]) -> list[str]:
             mask_next = False
             continue
         flag = token.split("=", 1)[0]
-        if flag in _SECRET_FLAGS:
+        if _is_secret_flag(flag):
             out.append(f"{flag}=***" if "=" in token else token)
             mask_next = "=" not in token
         else:

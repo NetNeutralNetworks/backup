@@ -131,3 +131,15 @@ def test_chain_dir_name_is_parseable_timestamp():
     name = chain_dir_name(now)
     assert name == "20240705_090807"
     datetime.datetime.strptime(name, "%Y%m%d_%H%M%S")  # round-trips
+
+
+def test_redact_argv_masks_secretish_flags_generically():
+    # Commands are stored/streamed; any secret-looking flag is masked, not
+    # just --password (a custom runner template may carry its own creds).
+    assert redact_argv(["x", "--api-key", "k"]) == ["x", "--api-key", "***"]
+    assert redact_argv(["x", "--auth-token=t"]) == ["x", "--auth-token=***"]
+    assert redact_argv(["x", "--client-secret", "s"]) == ["x", "--client-secret", "***"]
+    # Non-flag tokens containing marker words are left alone.
+    assert redact_argv(["backup-password-tool", "-d", "vm"]) == [
+        "backup-password-tool", "-d", "vm",
+    ]

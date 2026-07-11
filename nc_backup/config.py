@@ -498,27 +498,6 @@ def save_service_section(path: pathlib.Path | str, key: str, section: Any) -> No
     _atomic_write(path, text)
 
 
-def load_config(path: pathlib.Path | str) -> AppConfig:
-    """Parse the YAML config, or return defaults if the file is absent.
-
-    Raises `pydantic.ValidationError` if the file exists but is invalid.
-    """
-    path = pathlib.Path(path)
-    if not path.exists():
-        return AppConfig()
-    with open(path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    return AppConfig.model_validate(data)
-
-
-def save_config(config: AppConfig, path: pathlib.Path | str) -> None:
-    """Write the config to YAML atomically (temp file + os.replace)."""
-    path = pathlib.Path(path)
-    data = config.model_dump(mode="json")
-    text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
-    _atomic_write(path, text)
-
-
 def _atomic_write(path: pathlib.Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(
@@ -538,13 +517,29 @@ def _atomic_write(path: pathlib.Path, text: str) -> None:
         raise
 
 
-def redacted_dict(config: AppConfig) -> dict[str, Any]:
-    """JSON-serializable config with secret values masked (for API responses)."""
+def _redact_in_place(model: BaseModel, data: dict[str, Any]) -> None:
+    """Mask every field a model (or any nested model) lists in `secret_fields`."""
+    for name in getattr(model, "secret_fields", ()):
+        if data.get(name) is not None:
+            data[name] = REDACTED
+    for name, value in data.items():
+        attr = getattr(model, name, None)
+        if isinstance(attr, BaseModel) and isinstance(value, dict):
+            _redact_in_place(attr, value)
+        elif isinstance(attr, list) and isinstance(value, list):
+            for item_model, item_data in zip(attr, value):
+                if isinstance(item_model, BaseModel) and isinstance(item_data, dict):
+                    _redact_in_place(item_model, item_data)
+
+
+def redacted_dict(config: BaseModel) -> dict[str, Any]:
+    """JSON-serializable dump with secret values masked (for API responses).
+
+    Generic: walks the model tree and masks any field named in a
+    `secret_fields` ClassVar (notification provider keys, management
+    passwords/OAuth secrets, ...), so a new secret field only needs to be
+    declared on its model to be redacted everywhere.
+    """
     data = config.model_dump(mode="json")
-    provider = config.notifications.provider
-    if provider is not None:
-        provider_data = data["notifications"]["provider"]
-        for field in provider.secret_fields:
-            if provider_data.get(field) is not None:
-                provider_data[field] = REDACTED
+    _redact_in_place(config, data)
     return data

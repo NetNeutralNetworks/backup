@@ -169,7 +169,7 @@ def _require_config_dir(config_path: pathlib.Path, logger) -> None:
     except OSError as exc:
         logger.error("cannot create config directory '%s': %s", cfg_dir, exc)
         raise SystemExit(1)
-    try:  # writability probe (mirrors save_config's atomic write)
+    try:  # writability probe (mirrors the config's atomic write)
         fd, tmp = tempfile.mkstemp(dir=str(cfg_dir), prefix=".nc-backup-perm-")
         os.close(fd)
         os.unlink(tmp)

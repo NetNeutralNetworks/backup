@@ -1,12 +1,23 @@
 import pytest
 from pydantic import ValidationError
 
-from nc_backup.config import AppConfig, load_config, redacted_dict, save_config
+from nc_backup.config import (
+    AppConfig,
+    ServiceConfig,
+    load_service_config,
+    redacted_dict,
+    save_service_config,
+)
+
+
+def _load(path):
+    """Load through the production service loader; a legacy flat AppConfig
+    file is auto-wrapped into the `backup_server` section."""
+    return load_service_config(path).backup_server
 
 
 def test_missing_file_returns_defaults(tmp_path):
-    config = load_config(tmp_path / "does-not-exist.yaml")
-    assert config == AppConfig()
+    config = _load(tmp_path / "does-not-exist.yaml")
     assert config.api.host == "localhost"
     assert config.api.port == 8443
     assert config.api.admin_cn == "nc-backup-admin"
@@ -28,7 +39,7 @@ def test_parses_clusters_and_vms(tmp_path):
         "        type: copy\n"
         "        schedule: '0 0 * * *'\n"
     )
-    config = load_config(path)
+    config = _load(path)
     assert str(config.backup.dir) == "/data"
     vm = config.clusters[0].vms[0]
     assert vm.uuid == "u-1"
@@ -40,7 +51,7 @@ def test_invalid_unknown_key_raises(tmp_path):
     path = tmp_path / "c.yaml"
     path.write_text("nonsense_key: 1\n")
     with pytest.raises(ValidationError):
-        load_config(path)
+        _load(path)
 
 
 def test_invalid_vm_type_raises(tmp_path):
@@ -49,7 +60,7 @@ def test_invalid_vm_type_raises(tmp_path):
         "clusters:\n  - name: c1\n    vms:\n      - uuid: u\n        type: bogus\n"
     )
     with pytest.raises(ValidationError):
-        load_config(path)
+        _load(path)
 
 
 def test_per_vm_retention_override():
@@ -175,16 +186,18 @@ def test_rejects_duplicate_vm_uuid_across_clusters():
 
 def test_save_load_roundtrip(tmp_path):
     path = tmp_path / "c.yaml"
-    config = AppConfig(
-        backup={"dir": "/data"},
-        notifications={
-            "enabled": True,
-            "provider": {"type": "jira_service_management", "api_key": "secret"},
-        },
-        clusters=[{"name": "c1", "vms": [{"uuid": "u-1"}]}],
+    service = ServiceConfig(
+        backup_server={
+            "backup": {"dir": "/data"},
+            "notifications": {
+                "enabled": True,
+                "provider": {"type": "jira_service_management", "api_key": "secret"},
+            },
+            "clusters": [{"name": "c1", "vms": [{"uuid": "u-1"}]}],
+        }
     )
-    save_config(config, path)
-    assert load_config(path) == config
+    save_service_config(service, path)
+    assert load_service_config(path) == service
     # No leftover temp files from the atomic write.
     assert [p.name for p in tmp_path.iterdir()] == ["c.yaml"]
 
@@ -345,3 +358,21 @@ def test_load_service_config_no_harden_when_management_disabled(tmp_path):
     # disabled → untouched (no hashing, no secret)
     assert svc.management.auth.local.password == "plain"
     assert svc.management.session_secret is None
+
+
+def test_redaction_covers_management_secrets():
+    # Generic: every model's secret_fields is honored, wherever it nests.
+    service = ServiceConfig(
+        management={
+            "enabled": True,
+            "session_secret": "top-secret",
+            "auth": {
+                "mode": "local",
+                "local": {"username": "admin", "password": "pw"},
+            },
+        }
+    )
+    data = redacted_dict(service)
+    assert data["management"]["session_secret"] == "***"
+    assert data["management"]["auth"]["local"]["password"] == "***"
+    assert data["management"]["auth"]["local"]["username"] == "admin"

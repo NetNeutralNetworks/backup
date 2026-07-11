@@ -59,19 +59,21 @@ def _target(args: argparse.Namespace) -> Any:
     target = None
     want = getattr(args, "server", None)
     path = pathlib.Path(getattr(args, "config", None) or DEFAULT_CONFIG_PATH)
+    mgmt = None
     try:
         from .config import load_service_config
 
-        servers = load_service_config(path).management.servers if path.exists() else []
+        mgmt = load_service_config(path).management if path.exists() else None
     except Exception:
-        servers = []
+        mgmt = None
     if want:
+        servers = mgmt.servers if mgmt is not None else []
         target = next((s for s in servers if s.id == want), None)
         if target is None:
             sys.stderr.write(f"error: no server '{want}' in {path}\n")
             raise SystemExit(2)
-    elif servers:
-        target = next((s for s in servers if s.default), None) or servers[0]
+    elif mgmt is not None:
+        target = mgmt.default_server()  # marked default, else first
     args._target_cache = target
     return target
 
@@ -591,7 +593,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         func=_cmd_backups_list,
         table_columns=["rotation", "chain", "points", "size_bytes", "modified"],
     )
-    p = b_sub.add_parser("show", help="detail of one chain")
+    # `get`, matching the other groups' list/get/add/update/rm verbs;
+    # `show` kept as an alias for existing muscle memory.
+    p = b_sub.add_parser("get", aliases=["show"], help="detail of one chain")
     p.add_argument("uuid")
     p.add_argument("rotation")
     p.add_argument("chain")
