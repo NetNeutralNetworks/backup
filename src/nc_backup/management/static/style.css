@@ -391,5 +391,7 @@ details.chain .chain-body { padding: 8px 4px 14px 22px; }
 
 /* pending SSH host keys (clusters page banner) */
 .hostkeys-banner { border-left: 3px solid var(--warn); }
+.hostkey-host { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+.hostkey-host:first-of-type { margin-top: 0; border-top: 0; }
 .hostkey-changed td { background: rgba(224, 90, 78, .08); }
 .hostkey-mitm { color: var(--err); font-weight: 600; }
