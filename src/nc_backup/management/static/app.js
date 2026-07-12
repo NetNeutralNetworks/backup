@@ -1447,6 +1447,10 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
       </select>
     </label>
     <label class="check"><input type="checkbox" id="r-redefine"> redefine over the original domain name</label>
+    <div class="field" id="r-disks-field">
+      <span>Disks to restore (files-only; none checked = all)</span>
+      <div id="r-disks" class="domain-list"></div>
+    </div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
       <button class="primary" data-go>Start restore</button>
@@ -1467,7 +1471,19 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
     $("#r-until-field", backdrop).style.display = points.length ? "" : "none";
   };
   populateUntil();
-  $("#r-chain", backdrop).addEventListener("change", populateUntil);
+  // Per-disk file restore: a multi-select of the selected chain's disks, shown
+  // only in files-only mode (a define restore always does the whole domain).
+  const populateDisks = () => {
+    const filesOnly = $("#r-mode", backdrop).value === "files_only";
+    const disks = selectedChain()?.disks || [];
+    $("#r-disks", backdrop).innerHTML = disks.map((d) =>
+      `<label class="check"><input type="checkbox" data-disk="${esc(d)}" checked> <span class="mono">${esc(d)}</span></label>`
+    ).join("");
+    $("#r-disks-field", backdrop).style.display = filesOnly && disks.length ? "" : "none";
+  };
+  populateDisks();
+  $("#r-mode", backdrop).addEventListener("change", populateDisks);
+  $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); });
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
     const output = $("#r-output", backdrop).value.trim();
@@ -1485,6 +1501,16 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
     if (rotation) { body.rotation = rotation; body.chain = chain; }
     const until = $("#r-until", backdrop).value;
     if (until) body.until = until;
+    if (body.mode === "files_only") {
+      const boxes = [...backdrop.querySelectorAll("#r-disks [data-disk]")];
+      const checked = boxes.filter((b) => b.checked).map((b) => b.dataset.disk);
+      if (boxes.length && !checked.length) {
+        toast("select at least one disk (or switch mode)", "error");
+        return;
+      }
+      // A strict subset → send it; all (or none available) → omit = all disks.
+      if (checked.length && checked.length < boxes.length) body.disks = checked;
+    }
     const target = $("#r-target", backdrop).value;
     if (target) body.target_hypervisor = target;
     try {

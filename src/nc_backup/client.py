@@ -471,6 +471,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     ):
         if value is not None:
             body[key] = value
+    if args.disks:
+        body["disks"] = args.disks
     return _emit(args, _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/restore", json=body))
 
 
@@ -838,6 +840,10 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     restore.add_argument("--target", help="target hypervisor (default: current owner)")
     restore.add_argument("--mode", choices=["files_only", "define"], default="define")
     restore.add_argument("--redefine", action="store_true", help="overwrite the original domain")
+    restore.add_argument(
+        "--disk", action="append", dest="disks", metavar="DEV",
+        help="files-only: restore just this target dev (repeatable; default all)",
+    )
     restore.set_defaults(func=_cmd_restore)
 
     verify = subparsers.add_parser(

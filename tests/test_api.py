@@ -618,6 +618,46 @@ def test_restore_runs(tmp_path):
         assert _wait(c, resp.json()["id"]) == "succeeded"
 
 
+def test_restore_per_disk_files_only(tmp_path, monkeypatch):
+    # A files-only restore of a disk subset runs virtnbdrestore once per disk
+    # (its -d takes a single dev), all in one job.
+    import nc_backup.discovery as discovery
+
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    stub = _stub(tmp_path, 'echo "$@"\nexit 0\n')
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"restore_command": stub},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "type": "copy"}],
+            }
+        ],
+    )
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        resp = c.post(
+            "/api/v1/vms/u-1/restore",
+            json={
+                "output_path": str(tmp_path / "out"),
+                "rotation": "r", "chain": "c", "target_hypervisor": "hv1",
+                "mode": "files_only", "disks": ["vda", "vdb"],
+            },
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["id"]
+        assert _wait(c, job_id) == "succeeded"
+        cmds = [x for x in c.get(f"/api/v1/jobs/{job_id}").json()["commands"]
+                if x["phase"] == "restore"]
+        assert len(cmds) == 2  # one virtnbdrestore per selected disk
+        used = {x["argv"][x["argv"].index("-d") + 1] for x in cmds}
+        assert used == {"vda", "vdb"}
+
+
 def test_restore_unknown_vm_and_missing_output(tmp_path):
     c = TestClient(_catalog_app(tmp_path))
     # not in config AND nothing on disk → still 404

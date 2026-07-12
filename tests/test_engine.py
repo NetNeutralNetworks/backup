@@ -160,7 +160,12 @@ def test_restore_argv_files_only():
     assert argv[argv.index("-i") + 1] == "/b/u/r/c"
     assert argv[argv.index("-o") + 1] == "/out"
     assert argv[argv.index("--uri") + 1] == "qemu:///system"
-    assert not {"-c", "-D", "-N", "-r", "-u", "--tls", "--ssh-private-key"} & set(argv)
+    assert not {"-c", "-D", "-N", "-r", "-u", "-d", "--tls", "--ssh-private-key"} & set(argv)
+
+
+def test_restore_argv_single_disk():
+    argv = build_restore_argv(_rspec(disk="vdb"))
+    assert argv[argv.index("-d") + 1] == "vdb"
 
 
 def test_restore_argv_ssh_private_key():

@@ -179,11 +179,13 @@ def test_parser_wires_backups_restore_storage():
     assert a.func is client._cmd_backups_rm and a.force is True
 
     a = parser.parse_args(
-        ["restore", "u-1", "--output", "/out", "--mode", "files_only"]
+        ["restore", "u-1", "--output", "/out", "--mode", "files_only",
+         "--disk", "vda", "--disk", "vdb"]
     )
     assert (
         a.func is client._cmd_restore and a.output == "/out" and a.mode == "files_only"
     )
+    assert a.disks == ["vda", "vdb"]
 
     v = parser.parse_args(["verify", "u-1", "--rotation", "r", "--chain", "c", "-f"])
     assert v.func is client._cmd_verify

@@ -23,7 +23,7 @@ import subprocess
 import threading
 import uuid as uuidlib
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, TextIO
 from urllib.parse import urlsplit
 
@@ -459,6 +459,7 @@ class JobManager:
         target_hypervisor: str | None = None,
         mode: str = "define",
         redefine: bool = False,
+        disks: list[str] | None = None,
     ) -> Job:
         if vm.uuid in self._active:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
@@ -498,6 +499,15 @@ class JobManager:
                 uuid=vm.uuid,
                 ssh_private_key=self._ssh_private_key(uri),
             )
+            # Per-disk file restore: virtnbdrestore's -d takes a single dev, so
+            # a subset of disks becomes one invocation per disk (all writing to
+            # the same output dir). Only meaningful for files-only restores;
+            # a define/full restore always runs once with every disk.
+            selected = [] if define else (disks or [])
+            if selected:
+                argvs = [build_restore_argv(replace(rspec, disk=d)) for d in selected]
+            else:
+                argvs = [build_restore_argv(rspec)]
         except BaseException:
             # See submit_backup: release the reservation even on cancellation.
             self._active.pop(vm.uuid, None)
@@ -518,7 +528,9 @@ class JobManager:
         await self._persist_job(job)
         self._emit_event("job.queued", job)
         asyncio.create_task(
-            self._run(job, build_restore_argv(rspec), [output_dir], "restore")
+            self._run(
+                job, argvs[0], [output_dir], "restore", extra_phases=argvs[1:]
+            )
         )
         return job
 
@@ -1017,6 +1029,7 @@ class JobManager:
         phase: str,
         *,
         recover_preflight: bool = False,
+        extra_phases: list[list[str]] | None = None,
     ) -> None:
         log_file = None
         try:
@@ -1082,6 +1095,17 @@ class JobManager:
                     # written chain — see `verify_failed`.
                     elif phase == "backup":
                         await self._verify_after_backup(job, mkdirs, log_file)
+                    else:
+                        # Extra sequential phases (e.g. a per-disk restore runs
+                        # virtnbdrestore once per selected disk — -d is single).
+                        for extra in extra_phases or []:
+                            erc, etimed = await self._exec_phase(
+                                job, extra, phase, log_file
+                            )
+                            if erc != 0 or etimed:
+                                job.status = "failed"
+                                job.error = job.error or f"exit code {erc}"
+                                break
                 else:
                     job.status = "failed"
                     job.error = job.error or f"exit code {rc}"

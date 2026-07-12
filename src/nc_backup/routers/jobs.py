@@ -39,6 +39,7 @@ class RestoreRequest(BaseModel):
     )
     mode: RestoreMode = RestoreMode.DEFINE
     redefine: bool = False  # define over the original domain name (default: isolated)
+    disks: list[str] = []  # files-only: restore just these target devs ([] = all)
 
 
 @router.post("/vms/{uuid}/backup", status_code=202)
@@ -146,6 +147,7 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
             target_hypervisor=body.target_hypervisor,
             mode=body.mode.value,
             redefine=body.redefine,
+            disks=body.disks,
         )
     except HostKeyUnverified as exc:
         raise HTTPException(409, str(exc))

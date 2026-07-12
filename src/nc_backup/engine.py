@@ -95,6 +95,7 @@ class RestoreSpec:
     until: str | None = None  # -u: restore up to this checkpoint
     define: bool = False  # -c -D: register the domain (not started)
     name: str | None = None  # -N: define under this (non-conflicting) name
+    disk: str | None = None  # -d: restore only this target dev (files-only)
     raw: bool = False  # -r: copy raw disks as-is
     backup_dir: Path = Path("/")
     ssh_dir: Path = Path("/")
@@ -124,6 +125,8 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
     argv += ["--nbd-port", str(spec.nbd_port)]
     if spec.until:
         argv += ["-u", spec.until]
+    if spec.disk:
+        argv += ["-d", spec.disk]  # single dev; virtnbdrestore -d takes one
     if spec.define:
         argv += ["-c", "-D"]  # adjust-config + define (not started)
     if spec.name:

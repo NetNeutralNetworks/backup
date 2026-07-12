@@ -58,7 +58,15 @@ def chain_path(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -
 # virtnbdbackup data files: <disk>.<level>[.<checkpointName>].data — full/copy
 # carry no checkpoint segment; inc/diff embed the checkpoint name that
 # `virtnbdrestore --until` matches (e.g. "virtnbdbackup.1").
-_DATA_FILE_RE = re.compile(r"^.+?\.(?P<level>full|copy|inc|diff)(?:\.(?P<cpt>.+))?\.data$")
+_DATA_FILE_RE = re.compile(
+    r"^(?P<disk>.+?)\.(?P<level>full|copy|inc|diff)(?:\.(?P<cpt>.+))?\.data$"
+)
+
+
+def _chain_disks(names: Iterable[str]) -> list[str]:
+    """Target dev names present in a chain, from its .data filenames (sorted)."""
+    disks = {m.group("disk") for name in names if (m := _DATA_FILE_RE.match(name))}
+    return sorted(disks)
 
 
 def _restore_points(names: Iterable[str]) -> list[str]:
@@ -124,6 +132,7 @@ def list_chains(backup_dir: pathlib.Path, uuid: str) -> list[dict[str, Any]]:
                     "size_bytes": sum(f.stat().st_size for f in files),
                     "points": sum(1 for f in files if f.name.endswith(".data")),
                     "restore_points": _restore_points(f.name for f in files),
+                    "disks": _chain_disks(f.name for f in files),
                     "modified": _iso(chain.stat().st_mtime),
                 }
             )
@@ -158,11 +167,13 @@ def chain_detail(
         dump = result.stdout if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         dump = None
+    names = [str(f["name"]) for f in files]
     return {
         "rotation": rotation,
         "chain": chain,
         "files": files,
-        "restore_points": _restore_points(f["name"] for f in files),
+        "restore_points": _restore_points(names),
+        "disks": _chain_disks(names),
         "dump": dump,
     }
 

@@ -28,6 +28,15 @@ def test_restore_points_full_plus_increments():
     ]
 
 
+def test_chain_disks_from_data_files():
+    names = [
+        "vda.full.data", "vdb.full.data",
+        "vda.inc.virtnbdbackup.1.data", "vdb.inc.virtnbdbackup.1.data",
+        "vmconfig.full.xml",  # non-.data ignored
+    ]
+    assert catalog._chain_disks(names) == ["vda", "vdb"]
+
+
 def test_restore_points_single_backup_has_none():
     # A full-only chain (or copy) has no intermediate point to pick.
     assert catalog._restore_points(["vda.full.data", "vmconfig.full.xml"]) == []
@@ -47,10 +56,12 @@ def test_restore_points_in_chain_detail_and_list(tmp_path):
     assert catalog.restore_points(tmp_path, "u1", "20240701_000000", "20240701_000000") == points
     chains = catalog.list_chains(tmp_path, "u1")
     assert chains[0]["restore_points"] == points
+    assert chains[0]["disks"] == ["vda"]
     detail = catalog.chain_detail(
         tmp_path, "u1", "20240701_000000", "20240701_000000", restore_command="true"
     )
     assert detail["restore_points"] == points
+    assert detail["disks"] == ["vda"]
 
 
 def test_list_chains_newest_first_skips_reserved(tmp_path):
