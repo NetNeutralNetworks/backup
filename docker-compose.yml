@@ -1,0 +1,60 @@
+# nc-backup — API control-plane + management web UI in one container.
+#
+#   mkdir -p ./config ./backup                 # the local dirs the volumes bind to
+#   cp config.example.yaml ./config/config.yaml
+#   docker compose up -d --build               # build the image and start
+#   docker compose logs -f                     # follow logs
+#   docker compose down                        # stop (the ./config + ./backup dirs stay)
+#
+# Before the first start, edit ./config/config.yaml:
+#   - backup.dir: /mnt/backup                  # the backup-storage volume below
+#   - api.host: "::"  and  management.host: "::"
+#     (both default to localhost; bind all interfaces so the published ports
+#      below are reachable from outside the container)
+# On first start the service bootstraps its TLS PKI + admin cert into ./config
+# and hashes the UI password; keep that directory safe. Put the SSH key that
+# reaches your hypervisors under system.ssh_dir (e.g. ./config/ssh/) and trust
+# their host keys (`hostkeys scan` → `confirm`) for qemu+ssh://root@{fqdn}/system.
+
+services:
+  nc-backup:
+    build: .
+    # Or use a prebuilt image instead of building locally:
+    # image: nc-backup:latest
+    container_name: nc-backup
+    command: both # both (default) | api | ui
+    restart: unless-stopped
+    ports:
+      - "8443:8443" # control-plane API (mTLS HTTPS)
+      - "9443:9443" # management web UI (HTTPS)
+    volumes:
+      - config:/etc/ncubed/backup # config.yaml + bootstrapped TLS PKI + ssh/ known_hosts
+      - backup:/mnt/backup # backup storage (must match backup.dir in config.yaml)
+    # environment:
+    #   NC_BACKUP_CONFIG: /etc/ncubed/backup/config.yaml   # entrypoint default
+    stop_grace_period: 30s # both servers shut down gracefully on SIGTERM
+
+    # The container reaches hypervisors over SSH (qemu+ssh). With the default
+    # bridge network that works as long as the hypervisors are routable. If a
+    # hypervisor is the Docker host itself (a local qemu:///system lab), give the
+    # container access to the host's libvirt socket and use host networking, e.g.:
+    #   network_mode: host
+    #   volumes:
+    #     - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock
+
+# Named volumes bound to local directories next to this file. The directories
+# must already exist (the bind mount does not create them) — see `mkdir` above.
+# Swap ${PWD}/… for absolute paths if you prefer.
+volumes:
+  config:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../volumes/config
+  backup:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/NFS/Backup/nc-backup
