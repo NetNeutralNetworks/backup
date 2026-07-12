@@ -474,6 +474,19 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/restore", json=body))
 
 
+def _cmd_verify(args: argparse.Namespace) -> int:
+    body = {
+        k: v for k, v in (("rotation", args.rotation), ("chain", args.chain))
+        if v is not None
+    }
+    response = _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/verify", json=body)
+    if getattr(args, "follow", False) and response.is_success:
+        job_id = response.json()["id"]
+        print(f"== verify {job_id} started; following live output ==")
+        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream")
+    return _emit(args, response)
+
+
 def _cmd_storage(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/storage"
     return _emit(args, _api_request(args, "GET", path))
@@ -826,6 +839,18 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     restore.add_argument("--mode", choices=["files_only", "define"], default="define")
     restore.add_argument("--redefine", action="store_true", help="overwrite the original domain")
     restore.set_defaults(func=_cmd_restore)
+
+    verify = subparsers.add_parser(
+        "verify", help="verify a VM's backup chain (virtnbdrestore -o verify)"
+    )
+    verify.add_argument("uuid")
+    verify.add_argument("--rotation")
+    verify.add_argument("--chain")
+    verify.add_argument(
+        "-f", "--follow", action="store_true",
+        help="stream the verify job's live output after starting it",
+    )
+    verify.set_defaults(func=_cmd_verify)
 
     storage = subparsers.add_parser("storage", help="storage usage (volume, or one VM)")
     storage.add_argument("uuid", nargs="?", help="VM uuid; omit for the whole volume")

@@ -185,6 +185,10 @@ def test_parser_wires_backups_restore_storage():
         a.func is client._cmd_restore and a.output == "/out" and a.mode == "files_only"
     )
 
+    v = parser.parse_args(["verify", "u-1", "--rotation", "r", "--chain", "c", "-f"])
+    assert v.func is client._cmd_verify
+    assert (v.uuid, v.rotation, v.chain, v.follow) == ("u-1", "r", "c", True)
+
     assert parser.parse_args(["storage"]).uuid is None
     assert parser.parse_args(["storage", "u-1"]).uuid == "u-1"
 

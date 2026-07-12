@@ -23,7 +23,7 @@ import threading
 import uuid as uuidlib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 from . import catalog, discovery, hostkeys, recovery
@@ -33,6 +33,7 @@ from .engine import (
     RestoreSpec,
     build_backup_argv,
     build_restore_argv,
+    build_verify_argv,
     chain_dir_name,
     redact_argv,
     rotation_dir_name,
@@ -133,7 +134,7 @@ class Job:
     id: str
     uuid: str
     cluster: str
-    kind: str  # "backup" (restore later)
+    kind: str  # "backup" | "restore" | "verify"
     level: str
     hypervisor: str | None = None
     status: str = "queued"
@@ -146,6 +147,10 @@ class Job:
     # A partial output dir this run created and may safely delete on failure/
     # cancel (a fresh chain / restore target — never a pre-existing chain).
     cleanup_output: pathlib.Path | None = None
+    # Set when a backup process succeeded but its post-backup verify failed:
+    # the job is `failed` + alerted, but the (fully written) chain is kept and
+    # no hypervisor recovery runs — the tool exited cleanly, nothing to undo.
+    verify_failed: bool = False
     lines: list[str] = field(default_factory=list)
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
@@ -466,6 +471,55 @@ class JobManager:
         )
         return job
 
+    async def submit_verify(
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        *,
+        rotation: str | None = None,
+        chain: str | None = None,
+    ) -> Job:
+        """Verify a backup chain on demand (`virtnbdrestore -o verify`).
+
+        Runs read-only against the local backup files — no hypervisor, NBD port,
+        or output dir. Takes the per-VM lock so it never verifies a chain that a
+        backup is still writing; defaults to the newest chain.
+        """
+        if vm.uuid in self._active:
+            raise JobConflict(vm.uuid, self._active[vm.uuid])
+        cfg = self._config()
+        if cfg.backup.dir is None:
+            raise ValueError("backup.dir is not configured")
+        self._active[vm.uuid] = "pending"
+        try:
+            rot, ch = await asyncio.to_thread(
+                self._resolve_restore_chain, cfg.backup.dir, vm.uuid, rotation, chain
+            )
+            argv = build_verify_argv(
+                cfg.runner.restore_command,
+                catalog.chain_path(cfg.backup.dir, vm.uuid, rot, ch),
+                backup_dir=cfg.backup.dir,
+                ssh_dir=cfg.system.ssh_dir,
+                uuid=vm.uuid,
+            )
+        except BaseException:
+            # See submit_backup: release the reservation even on cancellation.
+            self._active.pop(vm.uuid, None)
+            raise
+        job = Job(
+            id=uuidlib.uuid4().hex[:12],
+            uuid=vm.uuid,
+            cluster=cluster.name,
+            kind="verify",
+            level=f"{rot}/{ch}",  # which chain, for display
+        )
+        self._jobs[job.id] = job
+        self._active[vm.uuid] = job.id
+        await self._persist_job(job)
+        self._emit_event("job.queued", job)
+        asyncio.create_task(self._run(job, argv, [], "verify"))
+        return job
+
     async def _restore_target(
         self,
         cluster: Cluster,
@@ -698,6 +752,112 @@ class JobManager:
 
     # ---- execution ---------------------------------------------------------
 
+    async def _exec_phase(
+        self,
+        job: Job,
+        argv: list[str],
+        phase: str,
+        log_file: "TextIO | None",
+    ) -> tuple[int, bool]:
+        """Launch one subprocess for `phase`, stream its output, return (rc, timed_out).
+
+        Records the command, publishes lines/progress, and enforces
+        runner.job_timeout via the SIGTERM→SIGKILL cancellation path. Lets a job
+        run more than one phase (e.g. backup then verify) under one worker slot,
+        lock, and log. Raises JobError if the process can't even be launched.
+        """
+        self._add_command(job, phase, argv)
+        logger.info("job %s: running %s", job.id, " ".join(argv))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,  # own process group → addressable for cancel
+            )
+        except OSError as exc:
+            raise JobError(f"failed to launch {argv[0]}: {exc}") from exc
+        job.proc = proc
+
+        async def consume() -> int:
+            assert proc.stdout is not None
+            # Progress bars stream live as "progress" (rendered in place) but are
+            # NEVER persisted — otherwise the log and UI fill with thousands of
+            # near-identical frames. A frame is either a \r-redraw OR a tqdm bar
+            # line (matched by its "<pct>%|" signature): virtnbdbackup's
+            # positioned multi-disk bars end each frame with \n, not \r, so the
+            # terminator alone isn't enough.
+            async for text, term in _iter_output(proc.stdout):
+                # Strip ANSI control sequences (tqdm multi-bar emits cursor-move
+                # escapes like ESC[A even with --nocolor); left in, they show up
+                # as literal "[A" in the log/stream.
+                text = _ANSI_RE.sub("", text)
+                if term == "\r" or _PROGRESS_RE.search(text):
+                    if text.strip():  # skip empty / escape-only frames
+                        self._publish(job, "progress", text)
+                    continue
+                if not text.strip():
+                    continue  # drop tqdm clear/padding (blank) lines
+                if log_file is not None:
+                    # Block-buffered: a memcpy; disk writes per ~8 KiB.
+                    log_file.write(text + "\n")
+                self._publish(job, "line", text)
+            return await proc.wait()
+
+        consume_task = asyncio.create_task(consume())
+        timeout = self._config().runner.job_timeout
+        timed_out = False
+        if timeout is not None:
+            # asyncio.wait does NOT cancel the task on timeout, so we keep
+            # draining output while SIGTERM (then SIGKILL, via the grace
+            # escalation) brings the process down.
+            finished, _ = await asyncio.wait({consume_task}, timeout=timeout)
+            if not finished:
+                timed_out = True
+                job.error = f"timed out after {timeout:g}s"
+                logger.warning("job %s: %s; terminating", job.id, job.error)
+                self._publish(job, "line", f"[nc-backup] {job.error}; terminating")
+                self._signal(proc, signal.SIGTERM)
+                if job.kill_task is None:
+                    job.kill_task = asyncio.create_task(self._kill_after_grace(job))
+        rc = await consume_task
+        return rc, timed_out
+
+    async def _verify_after_backup(
+        self, job: Job, mkdirs: list[pathlib.Path], log_file: "TextIO | None"
+    ) -> None:
+        """Verify the just-written chain in place; a failure fails the job.
+
+        Runs `virtnbdrestore -o verify` on the chain dir (mkdirs[0]). On failure
+        the job is marked `failed` and flagged `verify_failed` so the finally
+        alerts but keeps the chain and skips hypervisor recovery (the backup
+        process exited cleanly — there's no leftover state to undo).
+        """
+        chain_dir = mkdirs[0] if mkdirs else None
+        if chain_dir is None:
+            return
+        cfg = self._config()
+        argv = build_verify_argv(
+            cfg.runner.restore_command,
+            chain_dir,
+            backup_dir=cfg.backup.dir or pathlib.Path("/"),
+            ssh_dir=cfg.system.ssh_dir,
+            uuid=job.uuid,
+        )
+        # The "verify" command event marks the phase boundary in the stream/UI;
+        # no banner line (it would land in job.lines → the stored log).
+        rc, timed_out = await self._exec_phase(job, argv, "verify", log_file)
+        if job.status == "cancelling":
+            return  # a cancel during verify → the outer handler maps to cancelled
+        if rc != 0 or timed_out:
+            job.status = "failed"
+            job.verify_failed = True
+            job.error = (
+                "backup verification failed"
+                if timed_out
+                else f"backup verification failed (exit code {rc})"
+            )
+
     async def _run(
         self,
         job: Job,
@@ -737,7 +897,6 @@ class JobManager:
                 job.status = "running"
                 job.started_at = _now()
                 self._publish(job, "status", "running")
-                self._add_command(job, phase, argv)
                 await self._persist_job(job)
                 self._emit_event("job.started", job)
                 try:
@@ -751,71 +910,18 @@ class JobManager:
                         job.id, job.uuid,
                     )
                     await self._run_recovery(job)  # no output_dir: keep the fresh chain
-                logger.info("job %s: running %s", job.id, " ".join(argv))
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *argv,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,  # own process group → addressable for cancel
-                    )
-                except OSError as exc:
-                    job.error = f"failed to launch {argv[0]}: {exc}"
-                    job.status = "failed"
-                    return
-                job.proc = proc
-
-                async def consume() -> int:
-                    assert proc.stdout is not None
-                    # Progress bars stream live as "progress" (rendered in place)
-                    # but are NEVER persisted — otherwise the log and UI fill
-                    # with thousands of near-identical frames. A frame is either
-                    # a \r-redraw OR a tqdm bar line (matched by its "<pct>%|"
-                    # signature): virtnbdbackup's positioned multi-disk bars end
-                    # each frame with \n, not \r, so terminator alone isn't enough.
-                    async for text, term in _iter_output(proc.stdout):
-                        # Strip ANSI control sequences (tqdm multi-bar emits
-                        # cursor-move escapes like ESC[A even with --nocolor);
-                        # left in, they show up as literal "[A" in the log/stream.
-                        text = _ANSI_RE.sub("", text)
-                        if term == "\r" or _PROGRESS_RE.search(text):
-                            if text.strip():  # skip empty / escape-only frames
-                                self._publish(job, "progress", text)
-                            continue
-                        if not text.strip():
-                            continue  # drop tqdm clear/padding (blank) lines
-                        if log_file is not None:
-                            # Block-buffered: a memcpy; disk writes per ~8 KiB.
-                            log_file.write(text + "\n")
-                        self._publish(job, "line", text)
-                    return await proc.wait()
-
-                consume_task = asyncio.create_task(consume())
-                timeout = self._config().runner.job_timeout
-                timed_out = False
-                if timeout is not None:
-                    # asyncio.wait does NOT cancel the task on timeout, so we
-                    # keep draining output while SIGTERM (then SIGKILL, via the
-                    # grace escalation) brings the process down.
-                    finished, _ = await asyncio.wait({consume_task}, timeout=timeout)
-                    if not finished:
-                        timed_out = True
-                        job.error = f"timed out after {timeout:g}s"
-                        logger.warning("job %s: %s; terminating", job.id, job.error)
-                        self._publish(
-                            job, "line", f"[nc-backup] {job.error}; terminating"
-                        )
-                        self._signal(proc, signal.SIGTERM)
-                        if job.kill_task is None:
-                            job.kill_task = asyncio.create_task(
-                                self._kill_after_grace(job)
-                            )
-                rc = await consume_task
+                rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
                 job.exit_code = rc
                 if job.status == "cancelling":
                     job.status = "cancelled"
                 elif rc == 0 and not timed_out:
                     job.status = "succeeded"
+                    # A backup is only trustworthy once verified: run verify as a
+                    # second phase in the SAME job (same lock/log/stream). A
+                    # failed verify fails the job (finally alerts) but keeps the
+                    # written chain — see `verify_failed`.
+                    if phase == "backup":
+                        await self._verify_after_backup(job, mkdirs, log_file)
                 else:
                     job.status = "failed"
                     job.error = job.error or f"exit code {rc}"
@@ -850,6 +956,11 @@ class JobManager:
                     await job.kill_task
                 if job.status == "cancelled":
                     self._remove_partial(job)
+                elif job.verify_failed:
+                    # The backup wrote a complete chain; only its verify failed.
+                    # Keep the data (for inspection / retention) and skip
+                    # hypervisor recovery — the tool exited cleanly. Just alert.
+                    await self._notify_failure(job)
                 elif job.status == "failed" and job.kind == "backup":
                     await self._run_recovery(job, output_dir=job.cleanup_output)
                     await self._notify_failure(job)

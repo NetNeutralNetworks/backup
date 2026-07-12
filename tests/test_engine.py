@@ -95,6 +95,26 @@ def test_argv_no_threshold_by_default():
     assert "--threshold" not in build_backup_argv(_spec())
 
 
+def test_verify_argv():
+    from nc_backup.engine import build_verify_argv
+
+    argv = build_verify_argv("virtnbdrestore", Path("/b/u-1/rot/chain"), uuid="u-1")
+    assert argv == [
+        "virtnbdrestore", "--nocolor", "-i", "/b/u-1/rot/chain", "-o", "verify",
+    ]
+
+
+def test_verify_argv_template_placeholders():
+    from nc_backup.engine import build_verify_argv
+
+    tmpl = "docker run -v {backup_dir}:{backup_dir} img virtnbdrestore"
+    argv = build_verify_argv(
+        tmpl, Path("/b/u-1/rot/chain"), backup_dir=Path("/b"), uuid="u-1"
+    )
+    assert "/b:/b" in argv
+    assert argv[-4:] == ["-i", "/b/u-1/rot/chain", "-o", "verify"]
+
+
 def test_argv_ssh_private_key():
     # virtnbdbackup's own SSH session ignores the URI keyfile=, so the key is
     # passed explicitly as --ssh-private-key (v2.47+).

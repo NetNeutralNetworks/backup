@@ -75,9 +75,12 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
     stub = tmp_path / "vnb"
     stub.write_text("#!/bin/bash\necho hi\nexit 0\n")
     stub.chmod(0o755)
+    verify_stub = tmp_path / "vnbrestore"
+    verify_stub.write_text("#!/bin/bash\nexit 0\n")  # silent post-backup verify
+    verify_stub.chmod(0o755)
     cfg = AppConfig(
         backup={"dir": str(tmp_path / "b")},
-        runner={"backup_command": str(stub)},
+        runner={"backup_command": str(stub), "restore_command": str(verify_stub)},
         clusters=[
             {
                 "name": "c1",

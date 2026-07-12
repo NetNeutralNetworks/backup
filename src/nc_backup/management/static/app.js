@@ -1231,6 +1231,25 @@ async function renderVmDetail(uuid) {
     });
   });
 
+  // verify a chain in place (virtnbdrestore -o verify), then follow the job
+  main.querySelectorAll("[data-verify-chain]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const node = btn.closest("details.chain");
+      try {
+        const job = await api(`/vms/${encodeURIComponent(uuid)}/verify`, {
+          method: "POST",
+          body: { rotation: node.dataset.rotation, chain: node.dataset.chain },
+        });
+        toast(`verify queued (${job.id.slice(0, 8)})`, "success");
+        location.hash = `#/jobs/${job.id}`;
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
   // expandable chain details + delete
   main.querySelectorAll("details.chain").forEach((node) => {
     node.addEventListener("toggle", async () => {
@@ -1260,6 +1279,7 @@ function chainRow(uuid, chain) {
       <span class="muted small">${fmtBytes(chain.size_bytes)}</span>
       <span class="muted small">modified ${fmtTime(chain.modified)}</span>
       <span style="flex:1"></span>
+      <button class="slim" data-verify-chain>Verify</button>
       <button class="slim danger" data-del-chain>Delete…</button>
     </summary>
     <div class="chain-body"><span class="muted small">loading…</span></div>

@@ -365,9 +365,15 @@ def _backup_client(tmp_path, command: str, monkeypatch) -> TestClient:
     import nc_backup.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
+    # After a successful backup the job verifies the chain via restore_command
+    # (virtnbdrestore -o verify). Point it at a silent success stub so tests
+    # that assert on backup output/log aren't polluted by verify output.
+    verify_stub = tmp_path / "vnbrestore"
+    verify_stub.write_text("#!/bin/bash\nexit 0\n")
+    verify_stub.chmod(0o755)
     cfg = AppConfig(
         backup={"dir": str(tmp_path / "b")},
-        runner={"backup_command": command},
+        runner={"backup_command": command, "restore_command": str(verify_stub)},
         clusters=[
             {
                 "name": "c1",
@@ -690,9 +696,12 @@ def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
         'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
         'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
     )
+    verify_stub = tmp_path / "vnbrestore"
+    verify_stub.write_text("#!/bin/bash\nexit 0\n")
+    verify_stub.chmod(0o755)
     cfg = AppConfig(
         backup={"dir": str(tmp_path / "b")},
-        runner={"backup_command": stub},
+        runner={"backup_command": stub, "restore_command": str(verify_stub)},
         clusters=[
             {
                 "name": "c1",
@@ -717,6 +726,22 @@ def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
         # retention (keep 1 rotation) removed the old chain automatically
         assert len(chains) == 1 and chains[0]["rotation"] != "20200101_000000"
         assert not old.exists()
+
+
+def test_verify_endpoint_runs_job(tmp_path, monkeypatch):
+    # _backup_client points restore_command at a silent success stub.
+    with _backup_client(tmp_path, _stub(tmp_path, "exit 0\n"), monkeypatch) as c:
+        _seed_chain(tmp_path / "b", "u-1", "20240101_000000", "20240101_000000")
+        resp = c.post("/api/v1/vms/u-1/verify")
+        assert resp.status_code == 202
+        job = resp.json()
+        assert job["kind"] == "verify"
+        assert _wait(c, job["id"]) == "succeeded"
+
+
+def test_verify_unknown_vm_without_backups_404(tmp_path, monkeypatch):
+    with _backup_client(tmp_path, _stub(tmp_path, "exit 0\n"), monkeypatch) as c:
+        assert c.post("/api/v1/vms/nope/verify").status_code == 404
 
 
 # ---- orphaned VMs (deleted from config, backups kept on disk) ---------------

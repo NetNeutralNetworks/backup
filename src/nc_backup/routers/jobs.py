@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from .. import catalog, discovery
 from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
-from ..config import Vm
+from ..config import Cluster, Vm
 from .common import backup_dir_or_400, find_vm
 
 router = APIRouter(prefix="/api/v1")
@@ -149,6 +149,41 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
         )
     except HostKeyUnverified as exc:
         raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return job.summary()
+
+
+class VerifyRequest(BaseModel):
+    rotation: str | None = None  # chain to verify; default = latest
+    chain: str | None = None
+
+
+@router.post("/vms/{uuid}/verify", status_code=202)
+async def trigger_verify(
+    request: Request, uuid: str, body: VerifyRequest | None = None
+) -> Any:
+    """Verify a VM's backup chain (`virtnbdrestore -o verify`); default = latest. 409 if busy.
+
+    Works for orphaned backups too (VM removed from config but data on disk).
+    """
+    state = request.app.state
+    body = body or VerifyRequest()
+    found = find_vm(state.config, uuid)
+    if found is not None:
+        cluster, vm = found
+    else:
+        backup_dir = backup_dir_or_400(state)
+        if not (backup_dir / uuid).is_dir():
+            raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
+        meta = catalog.read_meta(backup_dir, uuid) or {}
+        last_name = meta.get("name")
+        cluster = Cluster(name="(orphan)")
+        vm = Vm(uuid=uuid, name=last_name if isinstance(last_name, str) else None)
+    try:
+        job = await state.jobs.submit_verify(
+            cluster, vm, rotation=body.rotation, chain=body.chain
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return job.summary()

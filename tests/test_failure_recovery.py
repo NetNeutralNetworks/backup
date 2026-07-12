@@ -184,3 +184,94 @@ def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
     job = asyncio.run(scenario())
     assert job.status == "cancelled"
     assert len(recover.calls) == 1  # SIGKILL escalation triggered hypervisor cleanup
+
+
+def _verify_cfg(tmp_path, backup_body, verify_body):
+    """Config whose backup + verify (restore_command) are separate stub scripts."""
+    backup = tmp_path / "vnb"
+    backup.write_text("#!/bin/bash\n" + backup_body)
+    backup.chmod(0o755)
+    verify = tmp_path / "vnbrestore"
+    verify.write_text("#!/bin/bash\n" + verify_body)
+    verify.chmod(0o755)
+    return AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"backup_command": str(backup), "restore_command": str(verify)},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
+                "vms": [{"uuid": "u-1", "type": "copy"}],
+            }
+        ],
+    )
+
+
+def test_backup_verified_after_success(tmp_path, monkeypatch):
+    """A successful backup runs a verify phase in the same job; both succeed."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _verify_cfg(
+        tmp_path,
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
+        "exit 0\n",
+    )
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded" and not job.verify_failed
+    assert [c["phase"] for c in job.commands] == ["backup", "verify"]
+    assert not notifier.alerts and not recover.calls
+
+
+def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
+    """A backup that writes fine but fails verify → job failed + alert, but the
+    chain is kept and no hypervisor recovery runs (the tool exited cleanly)."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _verify_cfg(
+        tmp_path,
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
+        "echo 'checksum mismatch'\nexit 1\n",
+    )
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed" and job.verify_failed
+    assert "verification failed" in (job.error or "")
+    assert len(notifier.alerts) == 1  # alerted
+    assert not recover.calls  # but NOT recovered — nothing to undo
+    assert job.cleanup_output is not None and job.cleanup_output.exists()  # chain kept
+
+
+def test_submit_verify_runs_standalone_job(tmp_path, monkeypatch):
+    """On-demand verify of the newest chain → its own kind='verify' job."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _verify_cfg(tmp_path, "exit 0\n", "exit 0\n")
+    (tmp_path / "b" / "u-1" / "20240101_000000" / "20240101_000000").mkdir(parents=True)
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=FakeNotifier(), recover=FakeRecover())
+        cluster = cfg.clusters[0]
+        job = await jm.submit_verify(cluster, cluster.vms[0])
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.kind == "verify" and job.status == "succeeded"
+    assert job.level == "20240101_000000/20240101_000000"
+    assert [c["phase"] for c in job.commands] == ["verify"]

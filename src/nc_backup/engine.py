@@ -137,6 +137,25 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
     return argv
 
 
+def build_verify_argv(
+    command_template: str,
+    chain_dir: Path,
+    *,
+    backup_dir: Path = Path("/"),
+    ssh_dir: Path = Path("/"),
+    uuid: str = "",
+) -> list[str]:
+    """virtnbdrestore argv that verifies a chain in place (`-o verify`).
+
+    Verify reads the local backup files on the backup server, so — unlike a real
+    restore — it needs no hypervisor URI, NBD endpoint, or SSH key.
+    """
+    prefix = command_template.format(
+        backup_dir=backup_dir, ssh_dir=ssh_dir, hostname="", uuid=uuid
+    )
+    return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", "verify"]
+
+
 def rotation_dir_name(vm: Vm, now: datetime.datetime) -> str:
     """Rotation-*period* folder name: the current rotation-period start (from the
     rotation cron). A period groups one or more chains."""
