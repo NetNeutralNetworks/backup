@@ -253,6 +253,10 @@ class BackupConfig(_Model):
     retention: RetentionPolicy | None = Field(
         default_factory=lambda: RetentionPolicy(count=2, unit=RetentionUnit.MONTHS)
     )
+    # Free space (percent of the backup volume) that must remain after this and
+    # every running/queued backup completes; a backup that would breach it is
+    # refused at start time. 0 disables the check.
+    min_free_percent: float = Field(default=10, ge=0, le=100)
 
 
 class RunnerConfig(_Model):

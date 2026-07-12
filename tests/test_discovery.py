@@ -4,7 +4,13 @@ import pytest
 
 from nc_backup import discovery
 from nc_backup.config import Hypervisor
-from nc_backup.discovery import DomainAmbiguous, DomainNotFound, locate, resolve_uri
+from nc_backup.discovery import (
+    DomainAmbiguous,
+    DomainNotFound,
+    disk_sizes,  # bound here → unaffected by the autouse disk_sizes stub
+    locate,
+    resolve_uri,
+)
 
 
 def _cp(returncode, stdout=""):
@@ -76,6 +82,30 @@ def test_list_disks_parses_dumpxml():
 
     disks = discovery.list_disks(_hvs()[0], "u-1", runner=run)
     assert disks == ["vda", "vdb"]  # cdrom excluded
+
+
+def test_disk_sizes_via_domblkinfo():
+    xml = """
+    <domain><devices>
+      <disk type='file' device='disk'><target dev='vda' bus='virtio'/></disk>
+      <disk type='file' device='disk'><target dev='vdb' bus='virtio'/></disk>
+    </devices></domain>
+    """
+
+    def run(argv):
+        sub = argv[argv.index("-c") + 2]
+        if sub == "dumpxml":
+            return _cp(0, xml)
+        if sub == "domblkinfo":
+            dev = argv[-1]
+            # vda: allocation < capacity → allocation used; vdb: allocation 0 → capacity
+            if dev == "vda":
+                return _cp(0, "Capacity:   2147483648\nAllocation: 1073741824\nPhysical: 1073741824\n")
+            return _cp(0, "Capacity:   5368709120\nAllocation: 0\nPhysical: 0\n")
+        return _cp(1)
+
+    sizes = disk_sizes(_hvs()[0], "u-1", runner=run)
+    assert sizes == {"vda": 1073741824, "vdb": 5368709120}
 
 
 def test_virsh_command_prefix_is_used():

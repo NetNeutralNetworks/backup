@@ -112,6 +112,51 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
     assert seen == ["job.queued", "job.started", "job.finished"]
 
 
+def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monkeypatch):
+    import nc_backup.jobs as jobs_mod
+    from nc_backup.jobs import Job, JobError
+
+    jm = _mgr(tmp_path)  # min_free_percent defaults to 10
+    monkeypatch.setattr(
+        jobs_mod.storage, "volume_usage",
+        lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
+    )
+    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full")
+    # 250 B reserved (this job + one other) vs a 100 B floor; 200-250 < 100.
+    jm._reservations = {"j1": 100, "other": 150}
+    with pytest.raises(JobError, match="insufficient free space"):
+        jm._check_free_space(job)
+
+
+def test_check_free_space_allows_within_floor(tmp_path, monkeypatch):
+    import nc_backup.jobs as jobs_mod
+    from nc_backup.jobs import Job
+
+    jm = _mgr(tmp_path)
+    monkeypatch.setattr(
+        jobs_mod.storage, "volume_usage",
+        lambda d: {"total_bytes": 1000, "used_bytes": 100, "free_bytes": 900},
+    )
+    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full")
+    jm._reservations = {"j1": 50}
+    jm._check_free_space(job)  # 900 - 50 = 850 >= 100 → no raise
+
+
+def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
+    import nc_backup.jobs as jobs_mod
+    from nc_backup.jobs import Job
+
+    cfg = AppConfig(backup={"dir": str(tmp_path / "b"), "min_free_percent": 0})
+    jm = JobManager(lambda: cfg)
+
+    def boom(d):  # must not even be consulted when disabled
+        raise AssertionError("volume_usage should not be called")
+
+    monkeypatch.setattr(jobs_mod.storage, "volume_usage", boom)
+    jm._reservations = {"x": 10 ** 12}
+    jm._check_free_space(Job(id="j", uuid="u", cluster="c", kind="backup", level="full"))
+
+
 def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
     """A workspace it cannot create → a `failed` job carrying the reason, not a
     task that dies silently leaving the job frozen at `queued` (and the VM

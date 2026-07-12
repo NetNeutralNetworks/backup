@@ -40,6 +40,10 @@ backup_server:
     retention:
       count: 2
       unit: months
+    # Free space (% of the backup volume) that must remain after this and every
+    # running/queued backup completes; a backup that would breach it is refused
+    # at start time. 0 disables the check. (default: 10)
+    min_free_percent: 10
 
   # How virtnbdbackup/virtnbdrestore are invoked (global).
   runner:

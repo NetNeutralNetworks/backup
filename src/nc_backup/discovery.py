@@ -297,3 +297,54 @@ def list_disks(
         if dev:
             disks.append(dev)
     return disks
+
+
+def _parse_domblkinfo(text: str) -> int:
+    """Bytes from `virsh domblkinfo --bytes`: Allocation (on-disk), else Capacity."""
+    capacity = allocation = 0
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        value = value.strip()
+        if not value.isdigit():
+            continue
+        if key.strip().lower() == "capacity":
+            capacity = int(value)
+        elif key.strip().lower() == "allocation":
+            allocation = int(value)
+    return allocation or capacity
+
+
+def disk_sizes(
+    hv: Hypervisor,
+    uuid: str,
+    virsh_command: str = "virsh",
+    *,
+    runner: Runner | None = None,
+    record: Recorder | None = None,
+    timeout: float | None = None,
+    ssh_dir: pathlib.Path | None = None,
+) -> dict[str, int]:
+    """Per-disk on-disk size in bytes (via `virsh domblkinfo`), keyed by dev.
+
+    Uses Allocation (actual bytes written), falling back to Capacity — a
+    conservative footprint estimate for a full/copy backup's free-space guard.
+    """
+    run = _resolve_runner(runner, timeout)
+    uri = resolve_uri(hv, ssh_dir)
+    devs = list_disks(
+        hv, uuid, virsh_command, runner=run, record=record, ssh_dir=ssh_dir
+    )
+    prefix = shlex.split(virsh_command)
+    sizes: dict[str, int] = {}
+    for dev in devs:
+        argv = prefix + ["-c", uri, "domblkinfo", "--bytes", uuid, dev]
+        if record is not None:
+            record(argv)
+        try:
+            result = run(argv)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("disk_sizes: domblkinfo %s on '%s' failed: %s", dev, hv.name, exc)
+            continue
+        if result.returncode == 0:
+            sizes[dev] = _parse_domblkinfo(result.stdout)
+    return sizes

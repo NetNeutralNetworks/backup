@@ -19,6 +19,7 @@ import platform
 import re
 import shutil
 import signal
+import subprocess
 import threading
 import uuid as uuidlib
 from collections.abc import AsyncIterator, Callable
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, TextIO
 from urllib.parse import urlsplit
 
-from . import catalog, discovery, hostkeys, recovery
+from . import catalog, discovery, hostkeys, recovery, storage
 from .config import AppConfig, BackupType, Cluster, Hypervisor, Vm
 from .engine import (
     BackupSpec,
@@ -47,6 +48,8 @@ TERMINAL = {"succeeded", "failed", "cancelled", "skipped"}
 # virtnbdbackup's log line when an increment is below --threshold (exit 0, no
 # data written). Its exact text is the only signal that a backup was skipped.
 _SKIPPED_RE = re.compile(r"skipping backup", re.IGNORECASE)
+# virtnbdbackup --printonly output: the estimated inc/diff backup size in bytes.
+_ESTIMATE_RE = re.compile(r"Estimated checkpoint backup size:\s*\[(\d+)\]")
 _NBD_PORT_BASE = 20000
 _CANCEL_GRACE_SECONDS = 10.0
 # Finished jobs kept in the live registry for cheap detail/stream replay;
@@ -154,6 +157,10 @@ class Job:
     # the job is `failed` + alerted, but the (fully written) chain is kept and
     # no hypervisor recovery runs — the tool exited cleanly, nothing to undo.
     verify_failed: bool = False
+    # Estimated bytes this backup will write; held as a reservation against the
+    # backup volume (see JobManager._reservations) so concurrent backups can't
+    # collectively overrun the free-space floor.
+    reserved_bytes: int = 0
     lines: list[str] = field(default_factory=list)
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
@@ -187,6 +194,10 @@ class JobManager:
         self._config = config_getter
         self._jobs: dict[str, Job] = {}  # live jobs (this process)
         self._active: dict[str, str] = {}  # uuid -> job_id
+        # Estimated bytes reserved by non-terminal backups (job_id -> bytes),
+        # summed by the free-space guard so concurrent/queued backups reserve
+        # collectively. Released when the job reaches a terminal state.
+        self._reservations: dict[str, int] = {}
         self._used_ports: set[int] = set()
         self._events: set[asyncio.Queue[dict[str, Any]]] = set()  # global lifecycle stream
         # Failure alerts and conservative hypervisor cleanup. Both are
@@ -334,6 +345,11 @@ class JobManager:
                 location.hypervisor, vm, location.name, output_dir, eff_level,
                 exclude_disks,
             )
+            # Estimate now (not at start) so this job's reservation is counted
+            # for backups queued behind it too — see the free-space guard.
+            reserved = await self._estimate_backup_size(
+                spec, eff_level, location.hypervisor, vm, exclude_disks, probes
+            )
         except BaseException:
             # BaseException on purpose: even a cancellation must release the
             # uuid reservation before propagating, or the VM wedges as "busy".
@@ -347,9 +363,11 @@ class JobManager:
             level=eff_level,
             hypervisor=location.hypervisor.name,
             nbd_port=spec.nbd_port,
+            reserved_bytes=reserved,
         )
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
+        self._reservations[job.id] = reserved
         for argv in probes:
             self._add_command(job, "discovery", argv)
         await self._persist_job(job)
@@ -783,6 +801,97 @@ class JobManager:
                 job.id, policy.count, policy.unit, chain["rotation"], chain["chain"],
             )
 
+    # ---- free-space guard --------------------------------------------------
+
+    async def _estimate_backup_size(
+        self,
+        spec: BackupSpec,
+        level: str,
+        hv: Hypervisor,
+        vm: Vm,
+        exclude_disks: list[str],
+        probes: list[list[str]],
+    ) -> int:
+        """Estimate the bytes this backup will write (0 if the guard is off).
+
+        Increments/differentials: ask virtnbdbackup for the dirty-data size
+        (`--printonly`). Fulls/copies (or if that fails): sum the included
+        disks' on-disk sizes. Best-effort — a failure returns 0 (this job then
+        reserves nothing, but the floor still holds against known reservations).
+        """
+        if self._config().backup.min_free_percent <= 0:
+            return 0  # guard disabled → skip the (subprocess) estimate entirely
+        if level in ("inc", "diff"):
+            size = await asyncio.to_thread(self._printonly_estimate, spec)
+            if size is not None:
+                return size
+        return await asyncio.to_thread(
+            self._disk_size_estimate, hv, vm.uuid, exclude_disks, probes
+        )
+
+    def _printonly_estimate(self, spec: BackupSpec) -> int | None:
+        argv = build_backup_argv(spec) + ["--printonly"]
+        timeout = self._config().runner.discovery_timeout
+        try:
+            result = subprocess.run(
+                argv, capture_output=True, text=True, timeout=timeout, check=False
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("size estimate (--printonly) failed to run: %s", exc)
+            return None
+        if result.returncode != 0:
+            logger.warning(
+                "size estimate (--printonly) exited %s: %s",
+                result.returncode, result.stderr.strip()[:200],
+            )
+            return None
+        match = _ESTIMATE_RE.search(result.stdout)
+        return int(match.group(1)) if match else None
+
+    def _disk_size_estimate(
+        self, hv: Hypervisor, uuid: str, exclude_disks: list[str],
+        probes: list[list[str]],
+    ) -> int:
+        cfg = self._config()
+        try:
+            sizes = discovery.disk_sizes(
+                hv, uuid, cfg.runner.virsh_command,
+                record=probes.append, timeout=cfg.runner.discovery_timeout,
+                ssh_dir=cfg.system.ssh_dir,
+            )
+        except Exception as exc:  # best-effort: never block a backup on estimation
+            logger.warning("disk size estimate for %s failed: %s", uuid, exc)
+            return 0
+        excluded = set(exclude_disks)
+        return sum(size for dev, size in sizes.items() if dev not in excluded)
+
+    def _check_free_space(self, job: Job) -> None:
+        """Refuse a backup that would breach the backup volume's free-space floor.
+
+        Reserves space for this job *and* every other running/queued backup, so
+        as they all complete the volume still keeps `min_free_percent` free.
+        Raises JobError (→ the job fails with the reason) when it wouldn't.
+        """
+        cfg = self._config()
+        backup_dir = cfg.backup.dir
+        min_pct = cfg.backup.min_free_percent
+        if backup_dir is None or min_pct <= 0:
+            return
+        try:
+            usage = storage.volume_usage(backup_dir)
+        except OSError as exc:  # can't stat → don't block; log it
+            logger.warning("job %s: could not stat backup volume: %s", job.id, exc)
+            return
+        total, free = usage["total_bytes"], usage["free_bytes"]
+        reserved = sum(self._reservations.values())  # includes this job's own
+        floor = total * min_pct / 100.0
+        if free - reserved < floor:
+            raise JobError(
+                f"insufficient free space on {backup_dir}: {free:,} B free, "
+                f"{reserved:,} B reserved for running/queued backups, must keep "
+                f"{min_pct:g}% ({floor:,.0f} B) free"
+            )
+
     # ---- execution ---------------------------------------------------------
 
     async def _exec_phase(
@@ -952,6 +1061,9 @@ class JobManager:
                         job.id, job.uuid,
                     )
                     await self._run_recovery(job)  # no output_dir: keep the fresh chain
+                if phase == "backup":
+                    # Checked here (slot acquired), against all live reservations.
+                    self._check_free_space(job)
                 rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
                 job.exit_code = rc
                 if job.status == "cancelling":
@@ -1023,6 +1135,7 @@ class JobManager:
             finally:
                 # These must happen no matter what, or the VM stays locked.
                 self._active.pop(job.uuid, None)
+                self._reservations.pop(job.id, None)  # free the space reservation
                 if job.nbd_port is not None:
                     self._used_ports.discard(job.nbd_port)
                 self._publish(job, "status", job.status)

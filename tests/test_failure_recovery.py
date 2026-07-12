@@ -258,6 +258,33 @@ def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
     assert job.cleanup_output is not None and job.cleanup_output.exists()  # chain kept
 
 
+def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):
+    """At start time, a backup that would breach the free-space floor fails
+    (before the process runs) and alerts."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    # Volume almost full → the default 10% floor cannot be met (reserved is 0
+    # here since disk_sizes is stubbed to {} by the autouse fixture).
+    monkeypatch.setattr(
+        jobs.storage, "volume_usage",
+        lambda d: {"total_bytes": 1000, "used_bytes": 995, "free_bytes": 5},
+    )
+    cfg = _config(tmp_path, "true")  # backup_command never runs; guard fails first
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert "insufficient free space" in (job.error or "")
+    assert len(notifier.alerts) == 1
+    assert not [c for c in job.commands if c["phase"] == "backup"]  # never launched
+
+
 def test_threshold_skip_marks_job_skipped(tmp_path, monkeypatch):
     """An increment below --threshold: virtnbdbackup logs a skip line and exits
     0. The job is `skipped` (not succeeded), verify does NOT run, no alert."""

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from nc_backup import hostkeys
+from nc_backup import discovery, hostkeys
 from nc_backup.ca import generate_ca, issue_client_cert, issue_server_cert
 from nc_backup.discovery import DomainLocation
 
@@ -25,6 +25,16 @@ def fake_locate(
 ):
     """discovery.locate stand-in: first hypervisor wins, name == uuid."""
     return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_disk_sizes(monkeypatch):
+    """The free-space guard estimates a full/copy backup's size via
+    `virsh domblkinfo`. Stub it so unit tests don't shell out to a real
+    (absent) hypervisor; tests that exercise the guard set the volume usage
+    and reservations explicitly instead.
+    """
+    monkeypatch.setattr(discovery, "disk_sizes", lambda *a, **k: {})
 
 
 @pytest.fixture(autouse=True)
