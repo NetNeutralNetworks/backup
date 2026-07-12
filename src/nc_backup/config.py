@@ -262,7 +262,7 @@ class RunnerConfig(_Model):
     keyscan_command: str = (
         "ssh-keyscan"  # collects hypervisor SSH host keys (hostkeys API)
     )
-    start_domain: bool = False
+    start_domain: bool = True
     scratch_dir: pathlib.Path = pathlib.Path("/var/tmp")
     # SSH private key virtnbdbackup/virtnbdrestore authenticate with for the
     # qemu+ssh data path (passed as --ssh-private-key; their paramiko session

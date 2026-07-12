@@ -47,7 +47,7 @@ backup_server:
     restore_command: virtnbdrestore
     virsh_command: virsh          # discovery + recovery (same privilege)
     keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
-    start_domain: false           # append --start-domain to backups
+    start_domain: true            # append --start-domain to backups (default)
     scratch_dir: /var/tmp         # --scratchdir (fleecing data)
     # SSH key virtnbdbackup/virtnbdrestore use for the qemu+ssh data path
     # (--ssh-private-key; needs virtnbdbackup >= 2.47). Unset → auto-resolve the

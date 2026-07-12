@@ -21,6 +21,7 @@ backup_server:
     backup_command: "virtnbdbackup"
     restore_command: "virtnbdrestore"
     virsh_command: "virsh"
+    start_domain: true               # append --start-domain to backups (default)
   api:
     host: localhost                  # loopback only; set "::" to expose to the network
     port: 8443
