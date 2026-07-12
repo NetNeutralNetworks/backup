@@ -19,11 +19,12 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,50 @@ def chain_path(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -
     return pathlib.Path(backup_dir) / uuid / rotation / chain
 
 
+# virtnbdbackup data files: <disk>.<level>[.<checkpointName>].data — full/copy
+# carry no checkpoint segment; inc/diff embed the checkpoint name that
+# `virtnbdrestore --until` matches (e.g. "virtnbdbackup.1").
+_DATA_FILE_RE = re.compile(r"^.+?\.(?P<level>full|copy|inc|diff)(?:\.(?P<cpt>.+))?\.data$")
+
+
+def _restore_points(names: Iterable[str]) -> list[str]:
+    """Checkpoint tokens valid as `virtnbdrestore --until`, oldest → newest.
+
+    The base full/copy is checkpoint 0 (`<name>.0`); each inc/diff embeds its
+    own checkpoint name. Returns [] for a single-backup chain (no increments) —
+    there's no intermediate point to pick, so "the whole chain" is the only
+    option.
+    """
+    has_base = False
+    base_name: str | None = None
+    incs: dict[int, str] = {}
+    for name in names:
+        m = _DATA_FILE_RE.match(name)
+        if not m:
+            continue
+        if m.group("level") in ("full", "copy"):
+            has_base = True
+        elif m.group("cpt"):
+            cpt = m.group("cpt")
+            try:
+                n = int(cpt.rsplit(".", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            incs[n] = cpt
+            base_name = base_name or cpt.rsplit(".", 1)[0]
+    if not has_base or not incs:
+        return []
+    return [f"{base_name}.0"] + [incs[n] for n in sorted(incs)]
+
+
+def restore_points(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> list[str]:
+    """`_restore_points` for a chain on disk (empty if it doesn't exist)."""
+    cdir = chain_path(backup_dir, uuid, rotation, chain)
+    if not cdir.is_dir():
+        return []
+    return _restore_points(f.name for f in cdir.iterdir() if f.is_file())
+
+
 def list_chains(backup_dir: pathlib.Path, uuid: str) -> list[dict[str, Any]]:
     """All chains for a VM, newest first.
 
@@ -78,6 +123,7 @@ def list_chains(backup_dir: pathlib.Path, uuid: str) -> list[dict[str, Any]]:
                     "chain": chain.name,
                     "size_bytes": sum(f.stat().st_size for f in files),
                     "points": sum(1 for f in files if f.name.endswith(".data")),
+                    "restore_points": _restore_points(f.name for f in files),
                     "modified": _iso(chain.stat().st_mtime),
                 }
             )
@@ -112,7 +158,13 @@ def chain_detail(
         dump = result.stdout if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         dump = None
-    return {"rotation": rotation, "chain": chain, "files": files, "dump": dump}
+    return {
+        "rotation": rotation,
+        "chain": chain,
+        "files": files,
+        "restore_points": _restore_points(f["name"] for f in files),
+        "dump": dump,
+    }
 
 
 def delete_chain(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> bool:

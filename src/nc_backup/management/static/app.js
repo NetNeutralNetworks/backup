@@ -1431,6 +1431,9 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
         ${chains.map((c) => `<option value="${esc(c.rotation)}|${esc(c.chain)}">${esc(c.rotation)} / ${esc(c.chain)}</option>`).join("")}
       </select>
     </label>
+    <label class="field" id="r-until-field"><span>Restore up to (point in time)</span>
+      <select id="r-until"></select>
+    </label>
     <label class="field"><span>Output path (on the hypervisor — never the live VM's storage)</span>
       <input type="text" id="r-output" placeholder="/var/lib/libvirt/images/restore-${esc(uuid.slice(0, 8))}">
     </label>
@@ -1448,6 +1451,23 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
       <button data-cancel>Cancel</button>
       <button class="primary" data-go>Start restore</button>
     </div>`);
+  // Point-in-time: populate the "restore up to" list from the selected chain's
+  // restore points (newest-first list → "latest chain" is chains[0]). Hidden
+  // for single-backup chains (no intermediate point to choose).
+  const chainByKey = new Map(chains.map((c) => [`${c.rotation}|${c.chain}`, c]));
+  const selectedChain = () => {
+    const v = $("#r-chain", backdrop).value;
+    return v ? chainByKey.get(v) : chains[0];
+  };
+  const populateUntil = () => {
+    const points = selectedChain()?.restore_points || [];
+    $("#r-until", backdrop).innerHTML =
+      `<option value="">entire chain (newest point)</option>` +
+      points.map((p, i) => `<option value="${esc(p)}">${esc(p)}${i === points.length - 1 ? " (= entire chain)" : ""}</option>`).join("");
+    $("#r-until-field", backdrop).style.display = points.length ? "" : "none";
+  };
+  populateUntil();
+  $("#r-chain", backdrop).addEventListener("change", populateUntil);
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
     const output = $("#r-output", backdrop).value.trim();
@@ -1463,6 +1483,8 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
       redefine: $("#r-redefine", backdrop).checked,
     };
     if (rotation) { body.rotation = rotation; body.chain = chain; }
+    const until = $("#r-until", backdrop).value;
+    if (until) body.until = until;
     const target = $("#r-target", backdrop).value;
     if (target) body.target_hypervisor = target;
     try {
