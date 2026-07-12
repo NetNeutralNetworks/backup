@@ -115,9 +115,11 @@ class Vm(_Model):
     retention: RetentionPolicy | None = (
         None  # overrides top-level retention for this VM
     )
-    # Minimum backed-up data size in bytes (virtnbdbackup --threshold): a
-    # per-disk delta smaller than this is skipped. None/unset = no threshold.
-    # API accepts bytes only; the CLI/UI convert human sizes (e.g. "1MB").
+    # Minimum amount of changed data (bytes) required to run an incremental or
+    # differential backup (virtnbdbackup --threshold). When less than this has
+    # changed since the last checkpoint the inc/diff is skipped; a full is never
+    # skipped. None/unset = always back up. API takes bytes only; the CLI/UI
+    # accept human sizes (e.g. "1MB") and convert before sending.
     threshold: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")

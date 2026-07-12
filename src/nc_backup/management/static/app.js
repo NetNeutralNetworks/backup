@@ -847,7 +847,7 @@ async function vmEditDialog(vm) {
     ${cronFieldHtml("e-rotation", "Rotation (cron)", vm.rotation || "", "0 0 1 * *", ROTATION_HELP)}
     <label class="field"><span>Disks (comma-separated target devs, empty = all)</span>
       <input type="text" id="e-disks" class="mono" value="${esc((vm.disks || []).join(", "))}"></label>
-    <label class="field"><span>Min backup size (e.g. 1MB, 2.3GB; empty = none)</span>
+    <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
       <input type="text" id="e-threshold" value="${vm.threshold != null ? vm.threshold : ""}"></label>
     ${retentionFieldHtml("e", vm.retention, backupCfg?.retention, units)}
     <label class="check"><input type="checkbox" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
@@ -873,7 +873,7 @@ async function vmEditDialog(vm) {
     body.raw = $("#e-raw", backdrop).checked;
     const threshold = parseSize($("#e-threshold", backdrop).value);
     if (Number.isNaN(threshold)) {
-      $("#e-error", backdrop).textContent = "invalid min backup size (try e.g. 1MB, 2.3GB)";
+      $("#e-error", backdrop).textContent = "invalid incremental threshold (try e.g. 1MB, 2.3GB)";
       return;
     }
     body.threshold = threshold;
@@ -931,7 +931,7 @@ async function vmAddDialog(clusterName) {
       </select></label>
     ${cronFieldHtml("a-schedule", "Schedule (cron, empty = manual only)", "", "0 2 * * *", SCHEDULE_HELP)}
     ${cronFieldHtml("a-rotation", "Rotation (cron)", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP)}
-    <label class="field"><span>Min backup size (e.g. 1MB, 2.3GB; empty = none)</span>
+    <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
       <input type="text" id="a-threshold"></label>
     ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
     <label class="check"><input type="checkbox" id="a-compress"> compress</label>
@@ -948,7 +948,7 @@ async function vmAddDialog(clusterName) {
   $("[data-go]", backdrop).onclick = async () => {
     const threshold = parseSize($("#a-threshold", backdrop).value);
     if (Number.isNaN(threshold)) {
-      $("#a-error", backdrop).textContent = "invalid min backup size (try e.g. 1MB, 2.3GB)";
+      $("#a-error", backdrop).textContent = "invalid incremental threshold (try e.g. 1MB, 2.3GB)";
       return;
     }
     const shared = {

@@ -84,15 +84,24 @@ def test_argv_no_disk_filter_by_default():
     assert "--raw" not in argv and "--exclude" not in argv
 
 
-def test_argv_threshold():
-    argv = build_backup_argv(_spec(threshold=3311264))
-    assert argv[argv.index("--threshold") + 1] == "3311264"
+def test_argv_threshold_for_inc_diff_and_auto():
+    # threshold gates runs that can be incremental (auto resolves to inc)...
+    for level in ("inc", "diff", "auto"):
+        argv = build_backup_argv(_spec(level=level, threshold=3311264))
+        assert argv[argv.index("--threshold") + 1] == "3311264"
     # 0 is a valid explicit threshold (not the same as "unset")
-    assert "--threshold" in build_backup_argv(_spec(threshold=0))
+    assert "--threshold" in build_backup_argv(_spec(level="inc", threshold=0))
+
+
+def test_argv_threshold_never_skips_full_or_copy():
+    # ...but a full/copy has no parent checkpoint, so --threshold must not be
+    # passed — a full is never skipped for being smaller than the threshold.
+    for level in ("full", "copy"):
+        assert "--threshold" not in build_backup_argv(_spec(level=level, threshold=10))
 
 
 def test_argv_no_threshold_by_default():
-    assert "--threshold" not in build_backup_argv(_spec())
+    assert "--threshold" not in build_backup_argv(_spec(level="inc"))
 
 
 def test_verify_argv():

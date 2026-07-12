@@ -78,7 +78,7 @@ class BackupSpec:
     # Disk selection (optional):
     raw: bool = False  # --raw (include raw disks)
     exclude_disks: list[str] | None = None  # --exclude (target dev names)
-    threshold: int | None = None  # --threshold: min per-disk delta in bytes
+    threshold: int | None = None  # --threshold: min changed bytes to run an inc/diff
     # SSH key for virtnbdbackup's own (paramiko) session → --ssh-private-key.
     ssh_private_key: str | None = None
 
@@ -204,7 +204,12 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         # virtnbdbackup --include takes only one disk, so "back up only these"
         # is expressed as excluding the complement (a list --exclude accepts).
         argv += ["--exclude", ",".join(spec.exclude_disks)]
-    if spec.threshold is not None:
+    # --threshold gates a run that can be incremental: virtnbdbackup skips it
+    # when the data changed since the last checkpoint is below the threshold.
+    # It has no effect on a full/copy (no parent checkpoint) so a full is never
+    # skipped — emit it for inc/diff and auto (which resolves to inc when a chain
+    # exists, else full), but never for an explicit full/copy.
+    if spec.threshold is not None and spec.level in ("auto", "inc", "diff"):
         argv += ["--threshold", str(spec.threshold)]
     if spec.ssh_private_key:
         argv += ["--ssh-private-key", spec.ssh_private_key]
