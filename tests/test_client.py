@@ -2,6 +2,7 @@ import argparse
 import ssl
 
 import httpx2 as httpx
+import pytest
 
 from nc_backup import client
 
@@ -354,3 +355,29 @@ def test_backup_without_follow_does_not_stream(monkeypatch):
     monkeypatch.setattr(client, "_stream_sse", lambda *a, **k: called.append(1))
     client._cmd_backup(_args(uuid="u-4", level="full", follow=False))
     assert not called
+
+
+def test_parse_size_units():
+    assert client.parse_size("1024") == 1024
+    assert client.parse_size("1MB") == 1_000_000
+    assert client.parse_size("2.3GB") == 2_300_000_000
+    assert client.parse_size("500K") == 500_000
+    assert client.parse_size("1MiB") == 1_048_576
+    assert client.parse_size(" 10 gib ") == 10 * 1024 ** 3
+
+
+def test_parse_size_rejects_garbage():
+    for bad in ("", "abc", "1XB", "MB"):
+        with pytest.raises(ValueError):
+            client.parse_size(bad)
+
+
+def test_normalize_sizes_converts_threshold_string():
+    assert client._normalize_sizes({"uuid": "u", "threshold": "1MB"}) == {
+        "uuid": "u", "threshold": 1_000_000,
+    }
+    # already numeric / absent / null → untouched
+    assert client._normalize_sizes({"threshold": 5}) == {"threshold": 5}
+    assert client._normalize_sizes({"threshold": None}) == {"threshold": None}
+    assert client._normalize_sizes({"uuid": "u"}) == {"uuid": "u"}
+    assert client._normalize_sizes([{"threshold": "1MB"}]) == [{"threshold": "1MB"}]  # list body: skipped

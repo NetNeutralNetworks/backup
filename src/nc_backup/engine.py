@@ -78,6 +78,7 @@ class BackupSpec:
     # Disk selection (optional):
     raw: bool = False  # --raw (include raw disks)
     exclude_disks: list[str] | None = None  # --exclude (target dev names)
+    threshold: int | None = None  # --threshold: min per-disk delta in bytes
     # SSH key for virtnbdbackup's own (paramiko) session → --ssh-private-key.
     ssh_private_key: str | None = None
 
@@ -181,6 +182,8 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         # virtnbdbackup --include takes only one disk, so "back up only these"
         # is expressed as excluding the complement (a list --exclude accepts).
         argv += ["--exclude", ",".join(spec.exclude_disks)]
+    if spec.threshold is not None:
+        argv += ["--threshold", str(spec.threshold)]
     if spec.ssh_private_key:
         argv += ["--ssh-private-key", spec.ssh_private_key]
     return argv

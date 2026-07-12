@@ -584,6 +584,7 @@ class JobManager:
             uuid=vm.uuid,
             raw=vm.raw,
             exclude_disks=exclude_disks or None,
+            threshold=vm.threshold,
             ssh_private_key=self._ssh_private_key(uri),
         )
 

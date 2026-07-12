@@ -48,6 +48,24 @@ function fmtBytes(n) {
   return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+// Inverse of fmtBytes: "1MB"/"2.3GiB"/"500K"/"1024" → bytes. The API is
+// bytes-only, so forms convert before sending. Returns null for empty input
+// (field unset) and NaN for anything unparseable (caller shows an error).
+function parseSize(str) {
+  if (str == null) return null;
+  const s = String(str).trim();
+  if (!s) return null;
+  const m = s.match(/^([0-9]*\.?[0-9]+)\s*([a-zA-Z]*)$/);
+  if (!m) return NaN;
+  const units = {
+    "": 1, b: 1, k: 1e3, kb: 1e3, kib: 1024, m: 1e6, mb: 1e6, mib: 1024 ** 2,
+    g: 1e9, gb: 1e9, gib: 1024 ** 3, t: 1e12, tb: 1e12, tib: 1024 ** 4,
+  };
+  const unit = m[2].toLowerCase();
+  if (!(unit in units)) return NaN;
+  return Math.round(parseFloat(m[1]) * units[unit]);
+}
+
 function fmtTime(iso) {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -800,6 +818,8 @@ async function vmEditDialog(vm) {
     ${cronFieldHtml("e-rotation", "Rotation (cron)", vm.rotation || "", "0 0 1 * *", ROTATION_HELP)}
     <label class="field"><span>Disks (comma-separated target devs, empty = all)</span>
       <input type="text" id="e-disks" class="mono" value="${esc((vm.disks || []).join(", "))}"></label>
+    <label class="field"><span>Min backup size (e.g. 1MB, 2.3GB; empty = none)</span>
+      <input type="text" id="e-threshold" value="${vm.threshold != null ? vm.threshold : ""}"></label>
     ${retentionFieldHtml("e", vm.retention, backupCfg?.retention, units)}
     <label class="check"><input type="checkbox" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
     <label class="check"><input type="checkbox" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
@@ -822,6 +842,12 @@ async function vmEditDialog(vm) {
     body.disks = $("#e-disks", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
     body.compress = $("#e-compress", backdrop).checked;
     body.raw = $("#e-raw", backdrop).checked;
+    const threshold = parseSize($("#e-threshold", backdrop).value);
+    if (Number.isNaN(threshold)) {
+      $("#e-error", backdrop).textContent = "invalid min backup size (try e.g. 1MB, 2.3GB)";
+      return;
+    }
+    body.threshold = threshold;
     try {
       await api(`/clusters/${encodeURIComponent(cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
       backdrop.remove();
@@ -876,6 +902,8 @@ async function vmAddDialog(clusterName) {
       </select></label>
     ${cronFieldHtml("a-schedule", "Schedule (cron, empty = manual only)", "", "0 2 * * *", SCHEDULE_HELP)}
     ${cronFieldHtml("a-rotation", "Rotation (cron)", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP)}
+    <label class="field"><span>Min backup size (e.g. 1MB, 2.3GB; empty = none)</span>
+      <input type="text" id="a-threshold"></label>
     ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
     <label class="check"><input type="checkbox" id="a-compress"> compress</label>
     <label class="check"><input type="checkbox" id="a-raw"> include raw (non-qcow2) disks</label>
@@ -889,6 +917,11 @@ async function vmAddDialog(clusterName) {
   wireRetentionField(backdrop, "a");
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
+    const threshold = parseSize($("#a-threshold", backdrop).value);
+    if (Number.isNaN(threshold)) {
+      $("#a-error", backdrop).textContent = "invalid min backup size (try e.g. 1MB, 2.3GB)";
+      return;
+    }
     const shared = {
       type: $("#a-type", backdrop).value,
       schedule: $("#a-schedule", backdrop).value.trim() || null,
@@ -896,6 +929,7 @@ async function vmAddDialog(clusterName) {
       compress: $("#a-compress", backdrop).checked,
       raw: $("#a-raw", backdrop).checked,
       disks: [],
+      threshold,
       retention: collectRetention(backdrop, "a"),
     };
     const checked = available.filter((_, i) => $(`[data-dom="${i}"]`, backdrop)?.checked);

@@ -84,6 +84,17 @@ def test_argv_no_disk_filter_by_default():
     assert "--raw" not in argv and "--exclude" not in argv
 
 
+def test_argv_threshold():
+    argv = build_backup_argv(_spec(threshold=3311264))
+    assert argv[argv.index("--threshold") + 1] == "3311264"
+    # 0 is a valid explicit threshold (not the same as "unset")
+    assert "--threshold" in build_backup_argv(_spec(threshold=0))
+
+
+def test_argv_no_threshold_by_default():
+    assert "--threshold" not in build_backup_argv(_spec())
+
+
 def test_argv_ssh_private_key():
     # virtnbdbackup's own SSH session ignores the URI keyfile=, so the key is
     # passed explicitly as --ssh-private-key (v2.47+).

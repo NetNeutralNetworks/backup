@@ -115,6 +115,10 @@ class Vm(_Model):
     retention: RetentionPolicy | None = (
         None  # overrides top-level retention for this VM
     )
+    # Minimum backed-up data size in bytes (virtnbdbackup --threshold): a
+    # per-disk delta smaller than this is skipped. None/unset = no threshold.
+    # API accepts bytes only; the CLI/UI convert human sizes (e.g. "1MB").
+    threshold: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _validate_crons(self) -> Vm:

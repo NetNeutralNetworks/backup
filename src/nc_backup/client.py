@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import ssl
 import sys
 import time
@@ -258,6 +259,44 @@ def _cmd_clients_create(args: argparse.Namespace) -> int:
     return 0
 
 
+_SIZE_UNITS = {
+    "": 1, "B": 1,
+    "K": 1000, "KB": 1000, "KIB": 1024,
+    "M": 1000**2, "MB": 1000**2, "MIB": 1024**2,
+    "G": 1000**3, "GB": 1000**3, "GIB": 1024**3,
+    "T": 1000**4, "TB": 1000**4, "TIB": 1024**4,
+    "P": 1000**5, "PB": 1000**5, "PIB": 1024**5,
+}
+_SIZE_RE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([a-zA-Z]*)\s*$")
+
+
+def parse_size(text: str) -> int:
+    """Parse a human size ("1MB", "2.3GiB", "500K", "1024") into whole bytes.
+
+    Decimal units (KB/MB/GB/…) are powers of 1000 (matching the UI's fmtBytes);
+    binary units (KiB/MiB/…) are powers of 1024; a bare number is bytes.
+    Raises ValueError on anything unparseable.
+    """
+    m = _SIZE_RE.match(str(text))
+    if not m:
+        raise ValueError(f"invalid size: {text!r}")
+    value, unit = m.group(1), m.group(2).upper()
+    if unit not in _SIZE_UNITS:
+        raise ValueError(f"unknown size unit in {text!r}")
+    return int(float(value) * _SIZE_UNITS[unit])
+
+
+def _normalize_sizes(body: Any) -> Any:
+    """Convert human-size string fields to bytes before sending (API is bytes-only).
+
+    Currently only the VM `threshold` field; a string like "1MB" becomes an int.
+    A value that's already numeric (or null/absent) is left untouched.
+    """
+    if isinstance(body, dict) and isinstance(body.get("threshold"), str):
+        body = {**body, "threshold": parse_size(body["threshold"])}
+    return body
+
+
 def _load_body(args: argparse.Namespace) -> Any:
     """Read a request body from --json, else --file, else stdin (YAML/JSON)."""
     if getattr(args, "json", None) is not None:
@@ -291,7 +330,14 @@ def _crud(args: argparse.Namespace) -> int:
     POST/PUT read a body from --json/--file/stdin.
     """
     path = args.path_template.format(**vars(args))
-    kwargs = {"json": _load_body(args)} if args.method in ("POST", "PUT") else {}
+    if args.method in ("POST", "PUT"):
+        try:
+            kwargs = {"json": _normalize_sizes(_load_body(args))}
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        kwargs = {}
     return _emit(args, _api_request(args, args.method, path, **kwargs))
 
 
