@@ -42,7 +42,7 @@ def test_fire_submits_backup(tmp_path, monkeypatch):
     assert seen["uuid"] == "u-1"
 
 
-def test_fire_skips_busy_vm(tmp_path, monkeypatch):
+def test_fire_skips_busy_vm_records_skipped(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     jm = JobManager(lambda: cfg)
 
@@ -52,6 +52,9 @@ def test_fire_skips_busy_vm(tmp_path, monkeypatch):
     monkeypatch.setattr(jm, "submit_backup", busy)
     sched = BackupScheduler(jm, lambda: cfg)
     asyncio.run(sched._fire("c1", "u-1"))  # JobConflict swallowed, no raise
+    # ...but recorded as a `skipped` job so it's visible in history.
+    recorded = [j for j in jm._jobs.values() if j.uuid == "u-1"]
+    assert len(recorded) == 1 and recorded[0].status == "skipped"
 
 
 def test_fire_unknown_vm_is_noop(tmp_path):

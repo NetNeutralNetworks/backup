@@ -258,6 +258,31 @@ def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
     assert job.cleanup_output is not None and job.cleanup_output.exists()  # chain kept
 
 
+def test_threshold_skip_marks_job_skipped(tmp_path, monkeypatch):
+    """An increment below --threshold: virtnbdbackup logs a skip line and exits
+    0. The job is `skipped` (not succeeded), verify does NOT run, no alert."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _verify_cfg(
+        tmp_path,
+        'echo "Backup size [10] does not meet required threshold [999], '
+        'skipping backup."\nexit 0\n',
+        "exit 0\n",
+    )
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], None)
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "skipped"
+    assert [c["phase"] for c in job.commands] == ["backup"]  # verify NOT run
+    assert not notifier.alerts and not recover.calls
+
+
 def test_submit_verify_runs_standalone_job(tmp_path, monkeypatch):
     """On-demand verify of the newest chain → its own kind='verify' job."""
     monkeypatch.setattr(discovery, "locate", _fake_locate)

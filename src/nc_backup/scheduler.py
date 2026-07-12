@@ -71,6 +71,12 @@ class BackupScheduler:
             await self._jobs.submit_backup(cluster, vm, None)
         except JobConflict:
             logger.info("scheduled backup for %s skipped: already running", uuid)
+            try:
+                await self._jobs.record_skipped_backup(
+                    cluster, vm, "skipped: a backup is already running for this VM"
+                )
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("could not record skipped backup for %s", uuid)
         except Exception as exc:
             # A scheduled run that can't even start (e.g. the VM isn't defined
             # on any configured hypervisor) must not fail invisibly: record it

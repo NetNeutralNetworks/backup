@@ -86,7 +86,7 @@ function fmtDuration(startIso, endIso) {
 }
 
 function pill(status) {
-  const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted"];
+  const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted", "skipped"];
   const cls = known.includes(status) ? `pill-${status}` : "pill-neutral";
   return `<span class="pill ${cls}">${esc(status)}</span>`;
 }
@@ -1632,7 +1632,7 @@ async function renderJobs() {
     <div class="toolbar">
       <select id="f-status">
         <option value="">all statuses</option>
-        ${["queued", "running", "succeeded", "failed", "cancelled", "interrupted"].map((s) => `<option>${s}</option>`).join("")}
+        ${["queued", "running", "succeeded", "skipped", "failed", "cancelled", "interrupted"].map((s) => `<option>${s}</option>`).join("")}
       </select>
       <select id="f-type">
         <option value="">all kinds</option><option>backup</option><option>restore</option>

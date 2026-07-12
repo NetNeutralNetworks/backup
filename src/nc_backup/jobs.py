@@ -43,7 +43,10 @@ from .store import JobStore
 
 logger = logging.getLogger(__name__)
 
-TERMINAL = {"succeeded", "failed", "cancelled"}
+TERMINAL = {"succeeded", "failed", "cancelled", "skipped"}
+# virtnbdbackup's log line when an increment is below --threshold (exit 0, no
+# data written). Its exact text is the only signal that a backup was skipped.
+_SKIPPED_RE = re.compile(r"skipping backup", re.IGNORECASE)
 _NBD_PORT_BASE = 20000
 _CANCEL_GRACE_SECONDS = 10.0
 # Finished jobs kept in the live registry for cheap detail/stream replay;
@@ -388,6 +391,36 @@ class JobManager:
             logger.exception("job %s: could not persist failed submission", job.id)
         self._emit_event("job.finished", job)
         await self._notify_failure(job)
+        job.done.set()
+        self._evict_finished()
+        return job
+
+    async def record_skipped_backup(
+        self, cluster: Cluster, vm: Vm, reason: str
+    ) -> Job:
+        """Record a backup that was intentionally not run as a `skipped` job.
+
+        Used for *scheduled* runs the scheduler declines to start (e.g. a backup
+        is already running for the VM): without a record the skip would be
+        invisible in history. Unlike a failure it sends no alert — nothing went
+        wrong. Manual API submissions get a 409 instead and don't come here.
+        """
+        job = Job(
+            id=uuidlib.uuid4().hex[:12],
+            uuid=vm.uuid,
+            cluster=cluster.name,
+            kind="backup",
+            level=str(vm.type),
+            status="skipped",
+            ended_at=_now(),  # never started; created_at/ended_at bound it
+            error=reason,
+        )
+        self._jobs[job.id] = job
+        try:
+            await self._persist_job(job)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("job %s: could not persist skipped backup", job.id)
+        self._emit_event("job.finished", job)
         job.done.set()
         self._evict_finished()
         return job
@@ -823,6 +856,15 @@ class JobManager:
         rc = await consume_task
         return rc, timed_out
 
+    @staticmethod
+    def _threshold_skipped(job: Job) -> bool:
+        """True if virtnbdbackup skipped the backup (increment below --threshold).
+
+        Detected from its output line, since it exits 0 either way. Only the
+        current run's lines are present at this point (before any verify phase).
+        """
+        return any(_SKIPPED_RE.search(line) for line in job.lines)
+
     async def _verify_after_backup(
         self, job: Job, mkdirs: list[pathlib.Path], log_file: "TextIO | None"
     ) -> None:
@@ -916,11 +958,17 @@ class JobManager:
                     job.status = "cancelled"
                 elif rc == 0 and not timed_out:
                     job.status = "succeeded"
+                    # virtnbdbackup exits 0 without writing anything when an
+                    # increment's dirty data is below the VM's --threshold. That
+                    # isn't a real backup: mark it `skipped` and don't verify
+                    # (there's no new data, and the existing chain is untouched).
+                    if phase == "backup" and self._threshold_skipped(job):
+                        job.status = "skipped"
                     # A backup is only trustworthy once verified: run verify as a
                     # second phase in the SAME job (same lock/log/stream). A
                     # failed verify fails the job (finally alerts) but keeps the
                     # written chain — see `verify_failed`.
-                    if phase == "backup":
+                    elif phase == "backup":
                         await self._verify_after_backup(job, mkdirs, log_file)
                 else:
                     job.status = "failed"

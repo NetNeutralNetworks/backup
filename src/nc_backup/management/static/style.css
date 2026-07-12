@@ -186,6 +186,7 @@ tr.clickable:hover td { background: var(--bg-hover); }
 .pill-failed, .pill-interrupted { background: rgba(224,90,78,.15); color: var(--err); }
 .pill-running, .pill-queued { background: rgba(77,163,255,.15); color: var(--run); }
 .pill-cancelling, .pill-cancelled { background: rgba(224,166,58,.15); color: var(--warn); }
+.pill-skipped { background: var(--bg-hover); color: var(--text-dim); }
 .pill-neutral { background: var(--bg-hover); color: var(--text-dim); }
 
 /* buttons + inputs */
