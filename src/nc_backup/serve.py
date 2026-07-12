@@ -308,8 +308,12 @@ def serve_management(
 
     logger.info("management UI on %s://%s:%s", scheme, bind_host, bind_port)
     _quiet_shutdown_cancellations()
-    try:
-        uvicorn.run(
+    # Bind through _listen_sockets (as serve_api does), not uvicorn's own
+    # host binding: an IPv6 wildcard ("::") is then created with IPV6_V6ONLY=0
+    # so it also accepts IPv4. uvicorn.run(host="::") binds IPv6-only, which
+    # silently refuses (RSTs) IPv4 clients reaching the UI remotely.
+    server = uvicorn.Server(
+        uvicorn.Config(
             app,
             host=bind_host,
             port=bind_port,
@@ -317,6 +321,9 @@ def serve_management(
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
             **ssl_kwargs,
         )
+    )
+    try:
+        server.run(sockets=_listen_sockets(bind_host, bind_port))
     except KeyboardInterrupt:
         # Ctrl+C: uvicorn has already run its graceful shutdown; Python 3.14's
         # asyncio.run re-raises the SIGINT as KeyboardInterrupt. Swallow it so
