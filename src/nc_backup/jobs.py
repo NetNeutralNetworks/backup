@@ -1258,19 +1258,26 @@ class JobManager:
                 if job.status == "cancelling":
                     job.status = "cancelled"
                 elif rc == 0 and not timed_out:
-                    job.status = "succeeded"
-                    # virtnbdbackup exits 0 without writing anything when an
-                    # increment's dirty data is below the VM's --threshold. That
-                    # isn't a real backup: mark it `skipped` and don't verify
-                    # (there's no new data, and the existing chain is untouched).
+                    # Stay `running` until every phase of this job has finished:
+                    # `succeeded` is set only at the very end. Marking it before
+                    # the verify (or per-disk restore) phase let the detail view
+                    # (in-memory) read "succeeded" while the list (persisted
+                    # "running") and the log still showed the phase in progress.
                     if phase == "backup" and self._threshold_skipped(job):
+                        # virtnbdbackup exits 0 without writing anything when an
+                        # increment's dirty data is below the VM's --threshold.
+                        # Not a real backup: mark `skipped`, don't verify (no new
+                        # data, existing chain untouched).
                         job.status = "skipped"
-                    # A backup is only trustworthy once verified: run verify as a
-                    # second phase in the SAME job (same lock/log/stream). A
-                    # failed verify fails the job (finally alerts) but keeps the
-                    # written chain — see `verify_failed`.
                     elif phase == "backup":
+                        # A backup is only trustworthy once verified: run verify
+                        # as a second phase in the SAME job (same lock/log/stream).
+                        # It flips the job to `failed` on failure (finally alerts,
+                        # chain kept — see `verify_failed`); otherwise the job
+                        # stays `running` and we mark it succeeded below.
                         await self._verify_after_backup(job, mkdirs, log_file)
+                        if job.status == "running":
+                            job.status = "succeeded"
                     else:
                         # Extra sequential phases (e.g. a per-disk restore runs
                         # virtnbdrestore once per selected disk — -d is single).
@@ -1282,6 +1289,8 @@ class JobManager:
                                 job.status = "failed"
                                 job.error = job.error or self._failure_reason(job, erc)
                                 break
+                        if job.status == "running":
+                            job.status = "succeeded"
                 else:
                     job.status = "failed"
                     job.error = job.error or self._failure_reason(job, rc)

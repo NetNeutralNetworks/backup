@@ -415,6 +415,41 @@ def test_backup_verified_after_success(tmp_path, monkeypatch):
     assert not notifier.alerts and not recover.calls
 
 
+def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):
+    """`succeeded` must not be set until the verify phase completes. Setting it
+    before verify let the detail view (in-memory) read succeeded while the list
+    (persisted `running`) and the log still showed verify in progress."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _verify_cfg(
+        tmp_path,
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
+        # verify: announce it started, then block until the test releases it.
+        'd="$(dirname "$0")"; touch "$d/verify-started"\n'
+        'while [ ! -e "$d/verify-release" ]; do sleep 0.02; done\nexit 0\n',
+    )
+    started, release = tmp_path / "verify-started", tmp_path / "verify-release"
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        for _ in range(500):  # wait until the verify phase is actually running
+            if started.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert started.exists(), "verify never started"
+        # Regression: mid-verify the job must still be `running`, not succeeded.
+        assert job.status == "running"
+        release.touch()
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded" and not job.verify_failed
+
+
 def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
     """A backup that writes fine but fails verify → job failed + alert, but the
     chain is kept and no hypervisor recovery runs (the tool exited cleanly)."""

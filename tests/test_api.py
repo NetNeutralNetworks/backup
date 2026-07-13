@@ -932,9 +932,12 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     stub = _stub(tmp_path, "echo hi\nexit 0\n")
+    verify = tmp_path / "vnbrestore"  # silent post-backup verify → job succeeds
+    verify.write_text("#!/bin/bash\nexit 0\n")
+    verify.chmod(0o755)
     cfg = AppConfig(
         backup={"dir": str(tmp_path / "b")},
-        runner={"backup_command": stub},
+        runner={"backup_command": stub, "restore_command": str(verify)},
         api={"expose_commands": False},
         clusters=[
             {

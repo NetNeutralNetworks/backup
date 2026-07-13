@@ -444,16 +444,6 @@ async function loadVmNames() {
   try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
 }
 
-/* Coalesce a burst of calls into one trailing call. Used for SSE-driven list
- * refreshes so a flurry of events becomes a single fetch of the latest state. */
-function debounce(fn, ms = 150) {
-  let timer = null;
-  return (...args) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), ms);
-  };
-}
-
 /* ---------------- dashboard ---------------- */
 
 async function renderDashboard() {
@@ -511,20 +501,16 @@ async function renderDashboard() {
       </div>
     </div>`;
 
-  const listener = debounce(() => {
+  const listener = () => {
     const feed = $("#event-feed");
     if (feed) feed.innerHTML = recentEvents.map(feedItem).join("");
     refreshRecentJobs();
-  });
+  };
   liveListeners.add(listener);
   onCleanup(() => liveListeners.delete(listener));
 
-  // Latest-wins (see renderJobs): drop a stale response that resolves late.
-  let seq = 0;
   async function refreshRecentJobs() {
-    const mine = ++seq;
     const fresh = await api("/jobs?limit=8").catch(() => null);
-    if (mine !== seq) return; // superseded by a newer refresh
     const panel = main.querySelectorAll(".panel")[0];
     if (fresh && panel) panel.innerHTML = jobsTable(fresh);
   }
@@ -1766,19 +1752,13 @@ async function renderJobs() {
     </div>
     <div class="panel" id="jobs-panel"></div>`;
 
-  // Latest-wins: SSE events fire refreshes faster than they complete, so a
-  // slower earlier response (e.g. a job still "running") must not paint over a
-  // newer one ("succeeded"). Only the most recent request is allowed to render.
-  let seq = 0;
   async function refresh() {
-    const mine = ++seq;
     const params = new URLSearchParams({ limit: "100" });
     const status = $("#f-status").value;
     const type = $("#f-type").value;
     if (status) params.set("status", status);
     if (type) params.set("type", type);
     const jobs = await api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; });
-    if (mine !== seq) return; // superseded by a newer refresh
     const panel = $("#jobs-panel");
     if (panel) {
       panel.innerHTML = jobsTable(jobs);
@@ -1787,7 +1767,7 @@ async function renderJobs() {
   }
   $("#f-status").onchange = refresh;
   $("#f-type").onchange = refresh;
-  const listener = debounce(refresh);
+  const listener = () => refresh();
   liveListeners.add(listener);
   onCleanup(() => liveListeners.delete(listener));
   await loadVmNames();
