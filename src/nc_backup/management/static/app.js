@@ -444,6 +444,14 @@ async function loadVmNames() {
   try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
 }
 
+/* The standard VM identity cell used across every table: the name over the
+ * uuid, or just the uuid when the name isn't known (e.g. an orphan). Keeps a
+ * single consistent format everywhere a VM is shown. */
+function vmCell(name, uuid) {
+  const u = `<span class="mono small muted">${esc(uuid || "")}</span>`;
+  return name ? `${esc(name)}<br>${u}` : `<span class="mono small">${esc(uuid || "—")}</span>`;
+}
+
 /* ---------------- dashboard ---------------- */
 
 async function renderDashboard() {
@@ -492,7 +500,7 @@ async function renderDashboard() {
         <h2 style="margin-top:0">Next scheduled runs</h2>
         ${nextRuns.length ? `<table><thead><tr><th>VM</th><th>Next run</th></tr></thead><tbody>${
           nextRuns.map(([uuid, at]) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(uuid)}'">
-            <td class="mono">${esc(uuid)}</td><td>${fmtTime(at)}</td></tr>`).join("")
+            <td>${vmCell(vmNames[uuid], uuid)}</td><td>${fmtTime(at)}</td></tr>`).join("")
         }</tbody></table>` : `<div class="empty">no scheduled VMs</div>`}
       </div>
       <div class="panel" style="flex:1; min-width:320px;">
@@ -725,11 +733,10 @@ async function renderClusters() {
 function vmTable(vms, clusterName) {
   if (!vms.length) return `<div class="empty">no VMs</div>`;
   return `<table>
-    <thead><tr><th>Name</th><th>UUID</th><th>Type</th><th>Schedule</th><th>Rotation</th><th></th></tr></thead>
+    <thead><tr><th>VM</th><th>Type</th><th>Schedule</th><th>Rotation</th><th></th></tr></thead>
     <tbody>${vms.map((vm) => `
       <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
-        <td>${esc(vm.name || "—")}</td>
-        <td class="mono small">${esc(vm.uuid)}</td>
+        <td>${vmCell(vm.name, vm.uuid)}</td>
         <td>${esc(vm.type)}</td>
         <td class="mono small">${esc(vm.schedule || "manual")}</td>
         <td class="mono small">${esc(vm.rotation || "—")}</td>
@@ -1117,12 +1124,11 @@ async function renderVms() {
   main.innerHTML = `<h1>VMs</h1>
     <div class="panel">
       ${vms.length ? `<table>
-        <thead><tr><th>Name</th><th>Cluster</th><th>UUID</th><th>Type</th><th>Schedule</th><th></th></tr></thead>
+        <thead><tr><th>VM</th><th>Cluster</th><th>Type</th><th>Schedule</th><th></th></tr></thead>
         <tbody>${vms.map((vm) => `
           <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
-            <td>${esc(vm.name || "—")}</td>
+            <td>${vmCell(vm.name, vm.uuid)}</td>
             <td>${esc(vm.cluster)}</td>
-            <td class="mono small">${esc(vm.uuid)}</td>
             <td>${esc(vm.type)}</td>
             <td class="mono small">${esc(vm.schedule || "manual")}</td>
             <td class="actions" onclick="event.stopPropagation()">
@@ -1138,11 +1144,10 @@ async function renderVms() {
     and prunable.</p>
     <div class="panel">
       <table>
-        <thead><tr><th>Name</th><th>UUID</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
+        <thead><tr><th>VM</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
         <tbody>${orphans.map((o) => `
           <tr class="clickable" onclick="location.hash='#/vms/${esc(o.uuid)}'">
-            <td>${esc(o.name || "—")}</td>
-            <td class="mono small">${esc(o.uuid)}</td>
+            <td>${vmCell(o.name, o.uuid)}</td>
             <td>${esc(o.cluster || "—")}</td>
             <td class="small">${fmtTime(o.deleted_at)}</td>
             <td>${o.chains}</td>
@@ -1648,7 +1653,7 @@ async function renderStorage() {
         <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
         <tbody>${rows.map((r) => `
           <tr class="clickable" onclick="location.hash='#/vms/${esc(r.uuid)}'">
-            <td>${esc(r.name || "—")} <span class="muted mono small">${esc(r.uuid.slice(0, 8))}</span></td>
+            <td>${vmCell(r.name, r.uuid)}</td>
             <td>${esc(r.cluster)}</td>
             <td>${r.chains}</td>
             <td>${r.points}</td>
@@ -1713,14 +1718,6 @@ async function cleanupDialog() {
 
 /* ---------------- jobs ---------------- */
 
-/* VM cell for the jobs list: current name over the uuid, or just the uuid when
- * the name isn't known (e.g. an orphaned/removed VM). */
-function jobVmCell(job) {
-  const name = vmNames[job.uuid];
-  const uuid = `<span class="mono small muted">${esc(job.uuid || "")}</span>`;
-  return name ? `${esc(name)}<br>${uuid}` : `<span class="mono small">${esc(job.uuid || "—")}</span>`;
-}
-
 function jobsTable(jobs) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
   return `<table>
@@ -1730,7 +1727,7 @@ function jobsTable(jobs) {
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
         <td>${esc(job.level || "—")}</td>
-        <td>${jobVmCell(job)}</td>
+        <td>${vmCell(vmNames[job.uuid], job.uuid)}</td>
         <td>${pill(job.status)}</td>
         <td class="small">${fmtTime(job.started_at || job.created_at)}</td>
         <td class="small">${fmtDuration(job.started_at, job.ended_at)}</td>
