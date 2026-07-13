@@ -27,10 +27,11 @@ services:
     build: .
     image: nc-backup:latest      # built here; the UI reuses this tag
     container_name: nc-backup-api
+    network_mode: "host"
     command: api
     restart: unless-stopped
-    ports:
-      - "8443:8443"              # control-plane API (mTLS HTTPS)
+    #ports:
+    #  - "8443:8443"              # control-plane API (mTLS HTTPS)
     volumes:
       - config:/etc/ncubed/backup   # config.yaml + TLS PKI + ssh/ known_hosts
       - backup:/mnt/backup          # backup storage (must match backup.dir)
@@ -45,11 +46,12 @@ services:
     image: nc-backup:latest      # same image as the API (no separate build)
     container_name: nc-backup-ui
     command: ui
+    network_mode: "host"
     restart: unless-stopped
     depends_on:
       - nc-backup-api
-    ports:
-      - "9443:9443"              # management web UI (HTTPS)
+    #ports:
+    #  - "9443:9443"              # management web UI (HTTPS)
     volumes:
       - config:/etc/ncubed/backup   # shares the API's config + PKI (read of CA +
                                      # client bundle; writes session_secret/pw hash)
