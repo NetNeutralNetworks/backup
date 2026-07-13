@@ -111,7 +111,11 @@ class Vm(_Model):
         default_factory=list
     )  # target dev names to back up; empty = all
     schedule: str | None = None  # cron; no schedule → not auto-backed-up
-    rotation: str = "0 0 1 * *"
+    # Rotation-period cron for chained (`auto`) VMs — when a new period folder
+    # (fresh chain) starts. `copy` VMs are standalone fulls (each backup is its
+    # own folder), so they have no rotation: it must be unset for a copy, and
+    # defaults to monthly for an auto VM.
+    rotation: str | None = None
     retention: RetentionPolicy | None = (
         None  # overrides top-level retention for this VM
     )
@@ -126,7 +130,18 @@ class Vm(_Model):
     def _validate_crons(self) -> Vm:
         if self.schedule is not None:
             _validate_cron(self.schedule, "schedule")
-        _validate_cron(self.rotation, "rotation")
+        if self.type == BackupType.COPY:
+            # A copy is a standalone full — each backup lands in its own folder,
+            # so a rotation period is meaningless and must not be set.
+            if self.rotation is not None:
+                raise ValueError(
+                    "rotation: 'copy' VMs do not use a rotation (each copy is a "
+                    "standalone full in its own folder); leave it unset"
+                )
+        else:
+            if self.rotation is None:
+                self.rotation = "0 0 1 * *"  # monthly default for chained VMs
+            _validate_cron(self.rotation, "rotation")
         return self
 
 

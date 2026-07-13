@@ -160,8 +160,15 @@ def build_verify_argv(
 
 
 def rotation_dir_name(vm: Vm, now: datetime.datetime) -> str:
-    """Rotation-*period* folder name: the current rotation-period start (from the
-    rotation cron). A period groups one or more chains."""
+    """Rotation-*period* folder name.
+
+    For chained (`auto`) VMs this is the current rotation-period start from the
+    rotation cron; a period groups one or more chains. A `copy` VM has no
+    rotation (`vm.rotation is None`) — each copy is a standalone full that needs
+    its own folder — so its period is just this backup's timestamp.
+    """
+    if vm.rotation is None:
+        return chain_dir_name(now)
     it: croniter = croniter(vm.rotation, now, ret_type=datetime.datetime)
     return it.get_prev().strftime("%Y%m%d_%H%M%S")
 

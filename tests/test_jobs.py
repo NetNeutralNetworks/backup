@@ -61,7 +61,7 @@ def test_resolve_chain_manual_full_starts_new_chain(tmp_path):
 
 def test_resolve_chain_copy_always_new_chain(tmp_path):
     jm = _mgr(tmp_path)
-    vm = Vm(uuid="u1", type="copy", rotation="0 0 1 * *")
+    vm = Vm(uuid="u1", type="copy")  # copy has no rotation
     (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
     output, level = jm._resolve_chain(
         vm, None, datetime.datetime(2024, 7, 16, 10, 0, tzinfo=_UTC), last_broken=False

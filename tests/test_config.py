@@ -4,6 +4,7 @@ from pydantic import ValidationError
 from nc_backup.config import (
     AppConfig,
     ServiceConfig,
+    Vm,
     load_service_config,
     redacted_dict,
     save_service_config,
@@ -44,7 +45,17 @@ def test_parses_clusters_and_vms(tmp_path):
     vm = config.clusters[0].vms[0]
     assert vm.uuid == "u-1"
     assert vm.type == "copy"
+    assert vm.rotation is None  # a copy has no rotation
     assert config.clusters[0].hypervisors[0].uri == "qemu+ssh://root@{fqdn}/system"
+
+
+def test_copy_vm_rejects_a_rotation():
+    # A copy is a standalone full (its own folder per backup) — rotation is
+    # meaningless and rejected, while an auto VM gets the monthly default.
+    with pytest.raises(ValidationError):
+        Vm(uuid="u", type="copy", rotation="0 0 1 * *")
+    assert Vm(uuid="u", type="copy").rotation is None
+    assert Vm(uuid="u", type="auto").rotation == "0 0 1 * *"
 
 
 def test_invalid_unknown_key_raises(tmp_path):

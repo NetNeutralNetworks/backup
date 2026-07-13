@@ -192,11 +192,18 @@ def test_restore_argv_define_with_name_until_raw_tls():
     assert "-r" in argv and "--tls" in argv
 
 
-def test_rotation_dir_name_is_cron_period():
+def test_rotation_dir_name_auto_is_cron_period():
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
-    # Monthly rotation → the period start, for both auto and copy VMs.
+    # Monthly rotation → the period start for a chained (auto) VM.
     assert rotation_dir_name(Vm(uuid="u", type="auto", rotation="0 0 1 * *"), now) == "20240701_000000"
-    assert rotation_dir_name(Vm(uuid="u", type="copy", rotation="0 0 1 * *"), now) == "20240701_000000"
+
+
+def test_rotation_dir_name_copy_is_per_backup():
+    now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
+    vm = Vm(uuid="u", type="copy")  # a copy has no rotation
+    assert vm.rotation is None
+    # Each copy gets its own folder → the period is this backup's timestamp.
+    assert rotation_dir_name(vm, now) == "20240715_120000"
 
 
 def test_chain_dir_name_is_parseable_timestamp():

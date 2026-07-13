@@ -746,7 +746,7 @@ function vmTable(vms, clusterName) {
         <td class="mono small">${esc(vm.uuid)}</td>
         <td>${esc(vm.type)}</td>
         <td class="mono small">${esc(vm.schedule || "manual")}</td>
-        <td class="mono small">${esc(vm.rotation)}</td>
+        <td class="mono small">${esc(vm.rotation || "—")}</td>
         <td class="actions" onclick="event.stopPropagation()">
           <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
           <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
@@ -871,7 +871,7 @@ async function vmEditDialog(vm) {
         <option value="copy" ${vm.type === "copy" ? "selected" : ""}>copy (standalone full)</option>
       </select></label>
     ${cronFieldHtml("e-schedule", "Schedule (cron, empty = manual only)", vm.schedule || "", "0 2 * * *", SCHEDULE_HELP)}
-    ${cronFieldHtml("e-rotation", "Rotation (cron)", vm.rotation || "", "0 0 1 * *", ROTATION_HELP)}
+    <div id="e-rotation-row">${cronFieldHtml("e-rotation", "Rotation (cron)", vm.rotation || "", "0 0 1 * *", ROTATION_HELP)}</div>
     <label class="field"><span>Disks (comma-separated target devs, empty = all)</span>
       <input type="text" id="e-disks" class="mono" value="${esc((vm.disks || []).join(", "))}"></label>
     <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
@@ -887,6 +887,11 @@ async function vmEditDialog(vm) {
   wireCronField(backdrop, "e-schedule", "schedule");
   wireCronField(backdrop, "e-rotation", "rotation");
   wireRetentionField(backdrop, "e");
+  // A copy VM is a standalone full (its own folder per backup) — no rotation.
+  const eType = $("#e-type", backdrop);
+  const eRotToggle = () => { $("#e-rotation-row", backdrop).hidden = eType.value === "copy"; };
+  eType.addEventListener("change", eRotToggle);
+  eRotToggle();
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
     const { cluster, ...body } = vm; // model forbids unknown keys
@@ -894,7 +899,8 @@ async function vmEditDialog(vm) {
     body.name = $("#e-name", backdrop).value.trim() || null;
     body.type = $("#e-type", backdrop).value;
     body.schedule = $("#e-schedule", backdrop).value.trim() || null;
-    body.rotation = $("#e-rotation", backdrop).value.trim();
+    // copy VMs have no rotation; auto VMs send their cron (blank → server default)
+    body.rotation = body.type === "copy" ? null : ($("#e-rotation", backdrop).value.trim() || null);
     body.disks = $("#e-disks", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
     body.compress = $("#e-compress", backdrop).checked;
     body.raw = $("#e-raw", backdrop).checked;
@@ -957,7 +963,7 @@ async function vmAddDialog(clusterName) {
         <option value="copy">copy (standalone full)</option>
       </select></label>
     ${cronFieldHtml("a-schedule", "Schedule (cron, empty = manual only)", "", "0 2 * * *", SCHEDULE_HELP)}
-    ${cronFieldHtml("a-rotation", "Rotation (cron)", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP)}
+    <div id="a-rotation-row">${cronFieldHtml("a-rotation", "Rotation (cron)", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP)}</div>
     <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
       <input type="text" id="a-threshold"></label>
     ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
@@ -971,6 +977,11 @@ async function vmAddDialog(clusterName) {
   wireCronField(backdrop, "a-schedule", "schedule");
   wireCronField(backdrop, "a-rotation", "rotation");
   wireRetentionField(backdrop, "a");
+  // A copy VM is a standalone full (its own folder per backup) — no rotation.
+  const aType = $("#a-type", backdrop);
+  const aRotToggle = () => { $("#a-rotation-row", backdrop).hidden = aType.value === "copy"; };
+  aType.addEventListener("change", aRotToggle);
+  aRotToggle();
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
     const threshold = parseSize($("#a-threshold", backdrop).value);
@@ -978,10 +989,11 @@ async function vmAddDialog(clusterName) {
       $("#a-error", backdrop).textContent = "invalid incremental threshold (try e.g. 1MB, 2.3GB)";
       return;
     }
+    const addType = $("#a-type", backdrop).value;
     const shared = {
-      type: $("#a-type", backdrop).value,
+      type: addType,
       schedule: $("#a-schedule", backdrop).value.trim() || null,
-      rotation: $("#a-rotation", backdrop).value.trim(),
+      rotation: addType === "copy" ? null : ($("#a-rotation", backdrop).value.trim() || null),
       compress: $("#a-compress", backdrop).checked,
       raw: $("#a-raw", backdrop).checked,
       disks: [],
