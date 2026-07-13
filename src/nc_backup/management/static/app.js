@@ -71,7 +71,8 @@ function fmtTime(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return esc(iso);
   return d.toLocaleString(undefined, {
-    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
+    month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
   });
 }
 
@@ -527,7 +528,7 @@ async function renderDashboard() {
 function feedItem(event) {
   const job = event.job || {};
   return `<div class="feed-item">
-    <span class="feed-time">${event.at ? event.at.toLocaleTimeString() : ""}</span>
+    <span class="feed-time">${event.at ? event.at.toLocaleTimeString(undefined, { hour12: false }) : ""}</span>
     <span>${esc(event.type)} — ${esc(job.kind || "")} <a href="#/jobs/${esc(job.id)}" class="mono">${esc((job.id || "").slice(0, 8))}</a>
     ${pill(job.status || "?")} <span class="muted mono small">${esc(job.uuid || "")}</span></span>
   </div>`;
