@@ -52,6 +52,8 @@ RUN apt-get update \
         # qemu+ssh:// transport to the hypervisors
         openssh-client \
         ca-certificates \
+        # init/PID 1 that reaps orphaned ssh/virtnbdbackup grandchildren
+        tini \
     && rm -rf /var/lib/apt/lists/* /tmp/virtnbdbackup.deb
 
 COPY --from=builder /opt/venv /opt/venv
@@ -68,5 +70,5 @@ VOLUME ["/etc/ncubed/backup", "/mnt/backup"]
 # run the container with --network host) to reach them from outside.
 EXPOSE 8443 9443
 
-ENTRYPOINT ["docker-entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]
 CMD ["both"]
