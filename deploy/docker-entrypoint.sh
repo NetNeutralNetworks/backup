@@ -50,6 +50,10 @@ fi
 
 case "$mode" in
 api)
+    # serve-api bootstraps the shared TLS PKI on first start (idempotent):
+    # ca + server + admin certs, plus a non-admin `ui-user.crt`/`ui-user.key`
+    # client cert for the management UI. Both containers share the tls dir, so
+    # the UI picks these up from the volume.
     exec nc-backup serve-api --config-file "$config_file" "$@"
     ;;
 ui)

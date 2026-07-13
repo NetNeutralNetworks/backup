@@ -10,6 +10,9 @@ Layout (under ``tls_dir``):
   server.crt / server.key  the HTTPS server cert (serverAuth)
   admin.crt / admin.key    the admin client cert (the only identity allowed to
                            issue further certs, and only from localhost)
+  ui-user.crt / ui-user.key  a non-admin client cert for the management UI to
+                           authenticate to the API over mTLS (any CA-signed cert
+                           is accepted unless ``api.allowed_clients`` restricts it)
 
 The admin bundle to hand to the local operator is ``admin.crt`` + ``admin.key``
 + ``ca.crt`` in this directory.
@@ -25,6 +28,9 @@ from . import ca
 
 logger = logging.getLogger(__name__)
 
+# CN of the client cert minted for the management UI (non-admin identity).
+UI_USER_CN = "nc-backup-ui"
+
 
 @dataclasses.dataclass(frozen=True)
 class ResolvedTls:
@@ -35,6 +41,8 @@ class ResolvedTls:
     server_key: pathlib.Path
     admin_cert: pathlib.Path
     admin_key: pathlib.Path
+    ui_user_cert: pathlib.Path
+    ui_user_key: pathlib.Path
 
 
 def _write(path: pathlib.Path, text: str, mode: int) -> None:
@@ -61,6 +69,8 @@ def bootstrap(
         server_key=tls_dir / "server.key",
         admin_cert=tls_dir / "admin.crt",
         admin_key=tls_dir / "admin.key",
+        ui_user_cert=tls_dir / "ui-user.crt",
+        ui_user_key=tls_dir / "ui-user.key",
     )
 
     if not (r.ca_cert.exists() and r.ca_key.exists()):
@@ -88,5 +98,11 @@ def bootstrap(
         cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=admin_cn)
         _write(r.admin_cert, cert, 0o644)
         _write(r.admin_key, key, 0o600)
+
+    if not (r.ui_user_cert.exists() and r.ui_user_key.exists()):
+        logger.info("bootstrap: generating UI client cert (CN=%s)", UI_USER_CN)
+        cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=UI_USER_CN)
+        _write(r.ui_user_cert, cert, 0o644)
+        _write(r.ui_user_key, key, 0o600)
 
     return r

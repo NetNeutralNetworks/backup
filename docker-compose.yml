@@ -20,7 +20,8 @@
 #         reach the API by its compose service name (see below), with the
 #         entry's cert/key/cacert pointing at the shared PKI in this dir
 # The API bootstraps the PKI and the UI hashes its password / writes a session
-# secret on first start; `depends_on` starts the API first so the PKI exists.
+# secret on first start. The UI `depends_on` the API's healthcheck (below), so
+# it won't start until the API is up, serving mTLS, and the shared PKI exists.
 
 services:
   nc-backup-api:
@@ -35,6 +36,22 @@ services:
     volumes:
       - config:/etc/ncubed/backup   # config.yaml + TLS PKI + ssh/ known_hosts
       - backup:/mnt/backup          # backup storage (must match backup.dir)
+    healthcheck:
+      # mTLS liveness probe. The API is mandatory-mTLS, so the probe must present
+      # a CA-signed client cert — the client CLI does that itself with the
+      # bootstrapped admin bundle (no curl/openssl needed). A pass means the API
+      # is up AND serving mTLS; the UI's `depends_on` waits for it. Explicit
+      # --url/--cert/--cacert keep it independent of config's management.servers.
+      test: ["CMD", "nc-backup-client",
+              "--url", "https://localhost:8443",
+              "--cert", "/etc/ncubed/backup/tls/admin.crt",
+              "--key", "/etc/ncubed/backup/tls/admin.key",
+              "--cacert", "/etc/ncubed/backup/tls/ca.crt",
+              "status"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s          # first boot bootstraps the PKI before serving
     stop_grace_period: 30s
     # If a hypervisor is the Docker host itself (local qemu:///system lab), the
     # API needs the host's libvirt socket + host networking:
@@ -49,7 +66,8 @@ services:
     network_mode: "host"
     restart: unless-stopped
     depends_on:
-      - nc-backup-api
+      nc-backup-api:
+        condition: service_healthy   # wait until the API's healthcheck passes
     #ports:
     #  - "9443:9443"              # management web UI (HTTPS)
     volumes:
