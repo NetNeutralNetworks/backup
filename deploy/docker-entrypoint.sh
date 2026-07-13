@@ -13,6 +13,36 @@ set -euo pipefail
 
 config_file="${NC_BACKUP_CONFIG:-/etc/ncubed/backup/config.yaml}"
 
+# Point ~/.ssh/known_hosts at nc-backup's managed host-key store.
+#
+# The libvirt qemu+ssh transport is pinned to that store by nc-backup (URI
+# `known_hosts=`), but virtnbdbackup's own SSH session (paramiko) reads
+# ~/.ssh/known_hosts via load_system_host_keys() and has no option to point it
+# elsewhere. Linking it makes virtnbdbackup verify against the same keys you
+# confirmed through the hostkeys API instead of an empty in-container default.
+# (An operator-provided real file at ~/.ssh/known_hosts is left untouched.)
+link_known_hosts() {
+    local ssh_dir home target
+    ssh_dir="$(python3 - "$config_file" <<'PY' 2>/dev/null || true
+import sys, yaml
+try:
+    cfg = yaml.safe_load(open(sys.argv[1])) or {}
+except Exception:
+    cfg = {}
+system = (cfg.get("backup_server") or {}).get("system") or {}
+print(system.get("ssh_dir") or "/etc/ncubed/backup/ssh")
+PY
+)"
+    target="${ssh_dir:-/etc/ncubed/backup/ssh}"
+    target="${target%/}/known_hosts"
+    home="${HOME:-/root}"
+    mkdir -p "$home/.ssh" && chmod 700 "$home/.ssh"
+    if [ ! -e "$home/.ssh/known_hosts" ] || [ -L "$home/.ssh/known_hosts" ]; then
+        ln -sfn "$target" "$home/.ssh/known_hosts"
+    fi
+}
+link_known_hosts
+
 mode="${1:-both}"
 if [ "$#" -gt 0 ]; then
     shift
