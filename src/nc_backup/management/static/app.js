@@ -429,7 +429,29 @@ async function fetchAllVms() {
   for (const cluster of clusters) {
     for (const vm of cluster.vms || []) vms.push({ cluster: cluster.name, ...vm });
   }
+  indexVmNames(vms);
   return { clusters, vms };
+}
+
+/* Best-effort uuid -> current VM name, for labelling the jobs list (jobs carry
+ * only the uuid). Populated whenever VMs are fetched; a renamed/removed VM's
+ * label lags until the next fetch, which is fine for a display hint. */
+let vmNames = {};
+function indexVmNames(vms) {
+  for (const vm of vms || []) if (vm.name) vmNames[vm.uuid] = vm.name;
+}
+async function loadVmNames() {
+  try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
+}
+
+/* Coalesce a burst of calls into one trailing call. Used for SSE-driven list
+ * refreshes so a flurry of events becomes a single fetch of the latest state. */
+function debounce(fn, ms = 150) {
+  let timer = null;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
 }
 
 /* ---------------- dashboard ---------------- */
@@ -439,6 +461,7 @@ async function renderDashboard() {
     api("/status"),
     api("/storage").catch(() => null),
     api("/jobs?limit=8").catch(() => []),
+    loadVmNames(),  // so the recent-jobs table can label VMs by name
   ]);
 
   const nextRuns = Object.entries(status.scheduler?.next_runs || {});
@@ -488,16 +511,20 @@ async function renderDashboard() {
       </div>
     </div>`;
 
-  const listener = () => {
+  const listener = debounce(() => {
     const feed = $("#event-feed");
     if (feed) feed.innerHTML = recentEvents.map(feedItem).join("");
     refreshRecentJobs();
-  };
+  });
   liveListeners.add(listener);
   onCleanup(() => liveListeners.delete(listener));
 
+  // Latest-wins (see renderJobs): drop a stale response that resolves late.
+  let seq = 0;
   async function refreshRecentJobs() {
+    const mine = ++seq;
     const fresh = await api("/jobs?limit=8").catch(() => null);
+    if (mine !== seq) return; // superseded by a newer refresh
     const panel = main.querySelectorAll(".panel")[0];
     if (fresh && panel) panel.innerHTML = jobsTable(fresh);
   }
@@ -1688,6 +1715,14 @@ async function cleanupDialog() {
 
 /* ---------------- jobs ---------------- */
 
+/* VM cell for the jobs list: current name over the uuid, or just the uuid when
+ * the name isn't known (e.g. an orphaned/removed VM). */
+function jobVmCell(job) {
+  const name = vmNames[job.uuid];
+  const uuid = `<span class="mono small muted">${esc(job.uuid || "")}</span>`;
+  return name ? `${esc(name)}<br>${uuid}` : `<span class="mono small">${esc(job.uuid || "—")}</span>`;
+}
+
 function jobsTable(jobs) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
   return `<table>
@@ -1697,7 +1732,7 @@ function jobsTable(jobs) {
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
         <td>${esc(job.level || "—")}</td>
-        <td class="mono small">${esc(job.uuid)}</td>
+        <td>${jobVmCell(job)}</td>
         <td>${pill(job.status)}</td>
         <td class="small">${fmtTime(job.started_at || job.created_at)}</td>
         <td class="small">${fmtDuration(job.started_at, job.ended_at)}</td>
@@ -1719,13 +1754,19 @@ async function renderJobs() {
     </div>
     <div class="panel" id="jobs-panel"></div>`;
 
+  // Latest-wins: SSE events fire refreshes faster than they complete, so a
+  // slower earlier response (e.g. a job still "running") must not paint over a
+  // newer one ("succeeded"). Only the most recent request is allowed to render.
+  let seq = 0;
   async function refresh() {
+    const mine = ++seq;
     const params = new URLSearchParams({ limit: "100" });
     const status = $("#f-status").value;
     const type = $("#f-type").value;
     if (status) params.set("status", status);
     if (type) params.set("type", type);
     const jobs = await api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; });
+    if (mine !== seq) return; // superseded by a newer refresh
     const panel = $("#jobs-panel");
     if (panel) {
       panel.innerHTML = jobsTable(jobs);
@@ -1734,9 +1775,10 @@ async function renderJobs() {
   }
   $("#f-status").onchange = refresh;
   $("#f-type").onchange = refresh;
-  const listener = () => refresh();
+  const listener = debounce(refresh);
   liveListeners.add(listener);
   onCleanup(() => liveListeners.delete(listener));
+  await loadVmNames();
   await refresh();
 }
 
