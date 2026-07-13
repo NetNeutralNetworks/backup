@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import datetime
 import json
 import logging
@@ -302,6 +303,10 @@ class JobManager:
         self._recover = recover if recover is not None else recovery.recover
         workers = config_getter().system.max_workers or (os.cpu_count() or 4)
         self._sem = asyncio.Semaphore(workers)
+        # Per-hypervisor concurrent-backup cap. One semaphore per hypervisor
+        # name, created lazily at that hv's effective limit and fixed for the
+        # process lifetime (like max_workers — a limit change needs a restart).
+        self._hv_sems: dict[str, asyncio.Semaphore] = {}
         # Durable history — created lazily on first use (once a backup dir exists),
         # so merely constructing the app never touches the filesystem.
         self._store: JobStore | None = None
@@ -1205,10 +1210,12 @@ class JobManager:
             output_target = mkdirs[0] if mkdirs else None
             if output_target is not None and not output_target.exists():
                 job.cleanup_output = output_target
-            async with self._sem:
+            # Per-hypervisor cap first (backups only), so a job queued on a full
+            # hypervisor doesn't hold a global worker slot while it waits.
+            async with self._hv_gate(job), self._sem:
                 if job.status == "cancelling":
-                    # Cancelled while still queued (waiting for a worker slot):
-                    # don't start the process at all.
+                    # Cancelled while still queued (waiting for a slot): don't
+                    # start the process at all.
                     job.status = "cancelled"
                     return
                 job.status = "running"
@@ -1544,3 +1551,28 @@ class JobManager:
             port += 1
         self._used_ports.add(port)
         return port
+
+    def _max_per_hypervisor(self, hv_name: str) -> int:
+        """Effective concurrent-backup cap for a hypervisor (per-hv override wins)."""
+        cfg = self._config()
+        for cluster in cfg.clusters:
+            for hv in cluster.hypervisors:
+                if hv.name == hv_name and hv.max_concurrent_backups is not None:
+                    return hv.max_concurrent_backups
+        return cfg.system.max_concurrent_backups_per_hypervisor
+
+    def _hv_gate(self, job: Job) -> "contextlib.AbstractAsyncContextManager[Any]":
+        """Per-hypervisor concurrent-backup gate (a no-op for non-backups).
+
+        Acquired *outside* the global worker semaphore so a backup queued on a
+        full hypervisor waits without holding a worker slot (which would starve
+        other hypervisors). The semaphore is created once per hv name at its
+        effective limit; excess backups queue (status stays `queued`).
+        """
+        if job.kind != "backup" or job.hypervisor is None:
+            return contextlib.nullcontext()
+        sem = self._hv_sems.get(job.hypervisor)
+        if sem is None:
+            sem = asyncio.Semaphore(self._max_per_hypervisor(job.hypervisor))
+            self._hv_sems[job.hypervisor] = sem
+        return sem

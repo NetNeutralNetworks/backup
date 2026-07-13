@@ -1,0 +1,148 @@
+"""Per-hypervisor concurrent-backup cap (system.max_concurrent_backups_per_hypervisor)."""
+
+import asyncio
+
+from nc_backup import discovery
+from nc_backup.config import AppConfig
+from nc_backup.discovery import DomainLocation
+from nc_backup.jobs import JobManager
+
+
+def _slow_stub(tmp_path):
+    """A backup that starts, then blocks *indefinitely* until torn down.
+
+    Blocking forever (vs a fixed sleep) keeps the running/queued state stable for
+    the whole test, so the assertions can't miss a transient window under load.
+    A cancel's SIGTERM tears it down promptly.
+    """
+    stub = tmp_path / "vnb-slow"
+    stub.write_text("#!/bin/bash\necho running\nwhile true; do sleep 1; done\n")
+    stub.chmod(0o755)
+    return stub
+
+
+def _locate_by_map(mapping):
+    """discovery.locate that pins each uuid to a named hypervisor."""
+
+    def locate(hypervisors, uuid, *args, **kwargs):
+        name = mapping[uuid]
+        hv = next(h for h in hypervisors if h.name == name)
+        return DomainLocation(hypervisor=hv, name=uuid, state="shut off")
+
+    return locate
+
+
+def _cfg(tmp_path, hvs, vms, *, per_hv=2):
+    return AppConfig(
+        backup={"dir": str(tmp_path / "b"), "min_free_percent": 0},
+        runner={"backup_command": str(_slow_stub(tmp_path))},
+        # High global cap so the per-hypervisor cap is the only limiter.
+        system={"max_workers": 10, "max_concurrent_backups_per_hypervisor": per_hv},
+        clusters=[{"name": "c1", "hypervisors": hvs, "vms": vms}],
+    )
+
+
+async def _wait_until(predicate, timeout=15.0):
+    for _ in range(int(timeout / 0.02)):
+        if predicate():
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
+async def _cancel_all(jm, jobs):
+    """Tear down: cancel every job first, *then* await them.
+
+    Cancel-then-await-each would deadlock when a queued job is cancelled before
+    the running job holding its (capped) slot — the queued one can't finish until
+    that slot frees. Cancelling all first lets the running jobs release their
+    slots so the queued ones can drain.
+    """
+    for j in jobs:
+        await jm.cancel(j.id)
+    for j in jobs:
+        await asyncio.wait_for(j.done.wait(), timeout=15)
+
+
+def test_third_backup_on_same_hypervisor_queues(tmp_path, monkeypatch):
+    """With a cap of 2, a third backup on the same hypervisor stays `queued`
+    until a slot frees, then runs."""
+    monkeypatch.setattr(
+        discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h", "u-3": "h"})
+    )
+    cfg = _cfg(
+        tmp_path,
+        hvs=[{"name": "h", "fqdn": "h.example.com"}],
+        vms=[{"uuid": u, "type": "copy"} for u in ("u-1", "u-2", "u-3")],
+        per_hv=2,
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+        jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
+        assert await _wait_until(
+            lambda: sum(j.status == "running" for j in jobs) == 2
+            and sum(j.status == "queued" for j in jobs) == 1
+        ), [j.status for j in jobs]
+        third = next(j for j in jobs if j.status == "queued")
+        # Free the two running slots → the queued backup starts.
+        for j in [j for j in jobs if j.status == "running"]:
+            await jm.cancel(j.id)
+        assert await _wait_until(lambda: third.status == "running"), third.status
+        await _cancel_all(jm, jobs)
+
+    asyncio.run(scenario())
+
+
+def test_backups_on_different_hypervisors_run_concurrently(tmp_path, monkeypatch):
+    """A cap of 1 per hypervisor still lets two hypervisors run a backup each at
+    the same time (the cap is per-hypervisor, not global)."""
+    monkeypatch.setattr(
+        discovery, "locate", _locate_by_map({"u-1": "h1", "u-2": "h2"})
+    )
+    cfg = _cfg(
+        tmp_path,
+        hvs=[
+            {"name": "h1", "fqdn": "h1.example.com"},
+            {"name": "h2", "fqdn": "h2.example.com"},
+        ],
+        vms=[{"uuid": "u-1", "type": "copy"}, {"uuid": "u-2", "type": "copy"}],
+        per_hv=1,
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+        jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
+        assert await _wait_until(
+            lambda: sum(j.status == "running" for j in jobs) == 2
+        ), [j.status for j in jobs]
+        await _cancel_all(jm, jobs)
+
+    asyncio.run(scenario())
+
+
+def test_per_hypervisor_override_is_honored(tmp_path, monkeypatch):
+    """A hypervisor's own max_concurrent_backups overrides the system default."""
+    monkeypatch.setattr(
+        discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h"})
+    )
+    cfg = _cfg(
+        tmp_path,
+        hvs=[{"name": "h", "fqdn": "h.example.com", "max_concurrent_backups": 1}],
+        vms=[{"uuid": "u-1", "type": "copy"}, {"uuid": "u-2", "type": "copy"}],
+        per_hv=2,  # system default 2, but the hv caps itself at 1
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+        jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
+        assert await _wait_until(
+            lambda: sum(j.status == "running" for j in jobs) == 1
+            and sum(j.status == "queued" for j in jobs) == 1
+        ), [j.status for j in jobs]
+        await _cancel_all(jm, jobs)
+
+    asyncio.run(scenario())

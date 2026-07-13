@@ -138,6 +138,9 @@ class Hypervisor(_Model):
     uri: str = "qemu+ssh://root@{fqdn}/system"  # {fqdn} substituted at run time
     nbd_ip: str | None = None
     nbd_tls: bool = False
+    # Per-hypervisor override for the max simultaneous backups on this host;
+    # None uses system.max_concurrent_backups_per_hypervisor.
+    max_concurrent_backups: int | None = Field(default=None, ge=1)
 
 
 class Cluster(_Model):
@@ -245,6 +248,9 @@ class SystemConfig(_Model):
 
     ssh_dir: pathlib.Path = pathlib.Path("/etc/ncubed/backup/ssh/")
     max_workers: int | None = None  # max simultaneous backups (default: CPU count)
+    # Max simultaneous backups per hypervisor; excess backups queue (they are
+    # not skipped). A per-hypervisor override wins (Hypervisor.max_concurrent_backups).
+    max_concurrent_backups_per_hypervisor: int = Field(default=2, ge=1)
 
 
 class BackupConfig(_Model):

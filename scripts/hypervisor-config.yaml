@@ -14,6 +14,9 @@ backup_server:
     # Client key + known_hosts used for the qemu+ssh connection below; both
     # were prepared by setup-hypervisor.sh (localhost is already trusted).
     ssh_dir: /etc/ncubed/backup/ssh
+    # Cap simultaneous backups per hypervisor; excess backups queue (default 2).
+    # A hypervisor entry can override this with its own max_concurrent_backups.
+    max_concurrent_backups_per_hypervisor: 2
   backup:
     dir: /var/lib/nc-backup          # adjust to your backup volume
     retention: { count: 2, unit: months }   # the default; null = keep forever
@@ -35,6 +38,7 @@ backup_server:
           fqdn: localhost
           nbd_ip: 127.0.0.1
           uri: "qemu+ssh://root@{fqdn}/system"
+          # max_concurrent_backups: 2   # optional; overrides the system default
           # If nc-backup runs on a SEPARATE host, point fqdn at this machine's
           # IP, authorize that server's key via --key / --key-file, and trust
           # this host's keys from there:
