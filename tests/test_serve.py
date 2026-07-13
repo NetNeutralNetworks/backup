@@ -7,6 +7,32 @@ from nc_backup import config as cfgmod
 from nc_backup.serve import _ensure_tls, _require_config_dir, serve_api
 
 
+def _stub_ui_server(monkeypatch):
+    """Stop serve_management from actually binding/serving.
+
+    It now runs `uvicorn.Server(config).run(sockets=_listen_sockets(...))`
+    (like serve_api, for dual-stack IPv6/IPv4). Replace the server with a
+    capture, and _listen_sockets with a no-op so nothing is bound. Returns the
+    captured `{config, sockets}`.
+    """
+    import uvicorn
+
+    from nc_backup import serve as serve_mod
+
+    captured: dict = {}
+
+    class _FakeServer:
+        def __init__(self, config):
+            captured["config"] = config
+
+        def run(self, sockets=None):
+            captured["sockets"] = sockets
+
+    monkeypatch.setattr(uvicorn, "Server", _FakeServer)
+    monkeypatch.setattr(serve_mod, "_listen_sockets", lambda host, port: [])
+    return captured
+
+
 def test_serve_exits_on_invalid_config(tmp_path):
     bad = tmp_path / "bad.yaml"
     bad.write_text("bogus_top_key: true\n")
@@ -85,12 +111,29 @@ def _service_file(tmp_path, mgmt):
 
 
 def test_serve_ui_noop_when_disabled(tmp_path, monkeypatch):
-    import uvicorn
+    from nc_backup import serve as serve_mod
     from nc_backup.serve import serve_management
-    called = []
-    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: called.append(k))
+    started = []
+    monkeypatch.setattr(serve_mod, "_listen_sockets", lambda h, p: started.append((h, p)))
     serve_management(_service_file(tmp_path, {"enabled": False}))
-    assert called == []  # disabled → never starts uvicorn
+    assert started == []  # disabled → never binds a socket
+
+
+def test_listen_sockets_ipv6_wildcard_is_dual_stack():
+    """An IPv6 wildcard ('::') binds one dual-stack socket (IPV6_V6ONLY=0) so it
+    also accepts IPv4 — the fix for the UI refusing remote IPv4 clients."""
+    import socket
+
+    from nc_backup.serve import _listen_sockets
+
+    socks = _listen_sockets("::", 0)  # port 0 → ephemeral, no conflict
+    try:
+        assert len(socks) == 1
+        assert socks[0].family == socket.AF_INET6
+        assert socks[0].getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 0
+    finally:
+        for s in socks:
+            s.close()
 
 
 def test_serve_ui_https_without_cert_exits(tmp_path):
@@ -101,7 +144,6 @@ def test_serve_ui_https_without_cert_exits(tmp_path):
 
 
 def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
-    import uvicorn
     import yaml
     from nc_backup.config import ServiceConfig
     from nc_backup.serve import serve_management
@@ -115,18 +157,18 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
                                    "cert": "/c", "key": "/k", "cacert": "/ca"}]},
     })
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
-    captured = {}
-    monkeypatch.setattr(uvicorn, "run", lambda app, **k: captured.update(k))
+    captured = _stub_ui_server(monkeypatch)
     # avoid building real ssl contexts from fake server-side cert paths
     from nc_backup.management import app as mgmtapp
     monkeypatch.setattr(mgmtapp, "_ssl_context", lambda *a, **k: None)
     serve_management(p)
-    assert captured["ssl_certfile"] == "/tls/server.crt"
-    assert captured["ssl_keyfile"] == "/tls/server.key"
+    assert captured["config"].ssl_certfile == "/tls/server.crt"
+    assert captured["config"].ssl_keyfile == "/tls/server.key"
+    assert captured["sockets"] == []  # bound via _listen_sockets, not host
 
 
 def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeypatch):
-    import uvicorn, yaml
+    import yaml
     from nc_backup import passwords
     from nc_backup.config import ServiceConfig, load_service_config
     from nc_backup.serve import serve_management
@@ -137,7 +179,7 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
                       "auth": {"mode": "local", "local": {"username": "admin", "password": "changeme"}}},
     })
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
-    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    _stub_ui_server(monkeypatch)
     serve_management(p)
 
     reloaded = load_service_config(p)
@@ -155,7 +197,7 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
 
 
 def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
-    import uvicorn, yaml
+    import yaml
     from nc_backup.config import ServiceConfig, load_service_config
     from nc_backup.serve import serve_management
 
@@ -167,7 +209,7 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
                       "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}},
     })
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
-    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    _stub_ui_server(monkeypatch)
     serve_management(p)
     got = load_service_config(p)
     assert str(got.tls.dir) == "/keep-tls"                 # other sections preserved
