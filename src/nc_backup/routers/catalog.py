@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -150,23 +151,36 @@ def storage_usage(request: Request, vms: bool = False) -> Any:
     """Backup volume total/used/free bytes.
 
     With `?vms=true`, adds a per-configured-VM breakdown (used bytes, chains,
-    points, newest) computed in one tree walk per VM — so the storage view
-    needs one request instead of two per VM.
+    points, newest) computed in one tree walk per VM. The walks run
+    concurrently: on a high-latency backup volume (NFS/spinning disks) they are
+    stat-bound, so overlapping them keeps the whole view from taking the serial
+    sum of every VM's walk. This endpoint is sync (runs in the threadpool), so
+    the blocking walks never touch the event loop.
     """
     state = request.app.state
     backup_dir = backup_dir_or_400(state)
     data: dict[str, Any] = storage.volume_usage(backup_dir)
     if vms:
-        data["vms"] = [
-            {
-                "uuid": vm.uuid,
-                "name": vm.name,
-                "cluster": cluster.name,
-                **catalog.vm_report(backup_dir, vm.uuid),
-            }
+        configured = [
+            (cluster.name, vm)
             for cluster in state.config.clusters
             for vm in cluster.vms
         ]
+
+        def report(item: Any) -> dict[str, Any]:
+            cluster_name, vm = item
+            return {
+                "uuid": vm.uuid,
+                "name": vm.name,
+                "cluster": cluster_name,
+                **catalog.vm_report(backup_dir, vm.uuid),
+            }
+
+        if configured:
+            with ThreadPoolExecutor(max_workers=min(8, len(configured))) as pool:
+                data["vms"] = list(pool.map(report, configured))
+        else:
+            data["vms"] = []
     return data
 
 

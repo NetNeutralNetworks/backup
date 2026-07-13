@@ -27,6 +27,8 @@ import tempfile
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from . import storage
+
 logger = logging.getLogger(__name__)
 
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
@@ -48,7 +50,42 @@ def _iso(mtime: float) -> str:
 
 
 def _dir_size(path: pathlib.Path) -> int:
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    return storage.dir_size(path)
+
+
+def _entry_is_dir(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def _subdirs(path: str | os.PathLike[str]) -> list[os.DirEntry[str]]:
+    """Immediate subdirectory entries of `path` (empty if missing/unreadable)."""
+    try:
+        with os.scandir(os.fspath(path)) as it:
+            return [e for e in it if _entry_is_dir(e)]
+    except OSError:
+        return []
+
+
+def _scandir_files(path: str | os.PathLike[str]) -> list[tuple[str, int]]:
+    """(name, size) for regular files directly in `path`, one stat each.
+
+    Non-recursive (chain files are flat) and single-stat per entry — the cheap
+    path for a chain's size + file list on NFS (see storage.iter_files)."""
+    files: list[tuple[str, int]] = []
+    try:
+        with os.scandir(os.fspath(path)) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        files.append((entry.name, entry.stat().st_size))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return files
 
 
 def chain_path(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> pathlib.Path:
@@ -118,21 +155,20 @@ def list_chains(backup_dir: pathlib.Path, uuid: str) -> list[dict[str, Any]]:
     chains: list[dict[str, Any]] = []
     if not root.is_dir():
         return chains
-    for period in root.iterdir():
-        if not period.is_dir() or period.name in _RESERVED:
+    for period in _subdirs(root):
+        if period.name in _RESERVED:
             continue
-        for chain in period.iterdir():
-            if not chain.is_dir():
-                continue
-            files = [f for f in chain.iterdir() if f.is_file()]
+        for chain in _subdirs(period.path):
+            files = _scandir_files(chain.path)  # [(name, size)] — one stat each
+            names = [name for name, _ in files]
             chains.append(
                 {
                     "rotation": period.name,
                     "chain": chain.name,
-                    "size_bytes": sum(f.stat().st_size for f in files),
-                    "points": sum(1 for f in files if f.name.endswith(".data")),
-                    "restore_points": _restore_points(f.name for f in files),
-                    "disks": _chain_disks(f.name for f in files),
+                    "size_bytes": sum(size for _, size in files),
+                    "points": sum(1 for name in names if name.endswith(".data")),
+                    "restore_points": _restore_points(names),
+                    "disks": _chain_disks(names),
                     "modified": _iso(chain.stat().st_mtime),
                 }
             )
