@@ -31,10 +31,13 @@ class FakeRecover:
 
     def __call__(
         self, hypervisors, uuid, *, virsh_command="virsh", scratch_dir=None,
-        output_dir=None, record=None, timeout=None, ssh_dir=None,
+        output_dir=None, checkpoints=True, record=None, timeout=None, ssh_dir=None,
     ):
         self.calls.append(
-            {"uuid": uuid, "output_dir": output_dir, "scratch_dir": scratch_dir}
+            {
+                "uuid": uuid, "output_dir": output_dir,
+                "scratch_dir": scratch_dir, "checkpoints": checkpoints,
+            }
         )
         if record is not None:
             record(["virsh", "-c", "uri", "domjobabort", "domA"])
@@ -115,6 +118,187 @@ def test_preflight_recovery_when_last_failed_is_bounded(tmp_path, monkeypatch):
     # unbounded retry loop (each run recovers at most pre-flight + on-failure).
     assert len(recover.calls) == 3
     assert len(notifier.alerts) == 2
+
+
+def _verify_cfg_from_backup(tmp_path, backup_stub):
+    """Config using a pre-built backup stub + a trivial passing verify stub."""
+    verify = tmp_path / "vnbrestore-ok"
+    verify.write_text("#!/bin/bash\nexit 0\n")
+    verify.chmod(0o755)
+    return AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"backup_command": str(backup_stub), "restore_command": str(verify)},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
+                "vms": [{"uuid": "u-1", "type": "auto"}],
+            }
+        ],
+    )
+
+
+def test_state_change_lock_is_retried_and_can_succeed(tmp_path, monkeypatch):
+    """A backup that hits the state-change lock is retried once after domjobabort;
+    the retry (block job cleared) succeeds and the job ends `succeeded`."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    # Fails the first run with the lock error, succeeds on the second — keyed on
+    # a marker file so the two invocations differ.
+    stub = tmp_path / "vnb-lock"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'flag="$(dirname "$0")/tried"\n'
+        'if [ ! -e "$flag" ]; then touch "$flag"\n'
+        '  echo "ERROR Timed out during operation: cannot acquire state change lock"\n'
+        "  exit 1\n"
+        "fi\n"
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n'
+    )
+    stub.chmod(0o755)
+    cfg = _verify_cfg_from_backup(tmp_path, stub)
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded"
+    # Exactly one recovery ran (the pre-retry domjobabort), and it left the
+    # checkpoints intact so an in-place retry keeps its chain.
+    assert len(recover.calls) == 1
+    assert recover.calls[0]["checkpoints"] is False
+    assert not notifier.alerts  # it ultimately succeeded — no failure alert
+
+
+def test_state_change_lock_retry_that_still_fails_is_classified(tmp_path, monkeypatch):
+    """When the lock is still held after the retry, the job fails with the
+    actionable classifier hint (not a bare exit code)."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    stub = tmp_path / "vnb-lock-stuck"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'echo "ERROR Timed out during operation: cannot acquire state change lock"\n'
+        "exit 1\n"
+    )
+    stub.chmod(0o755)
+    cfg = _config(tmp_path, str(stub))
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert "cannot acquire state change lock" not in (job.error or "")  # not raw
+    assert "domjobabort" in (job.error or "") and "virsh domjobinfo" in (job.error or "")
+    # Pre-retry domjobabort (checkpoints=False) + the terminal on-failure recovery.
+    assert [c["checkpoints"] for c in recover.calls] == [False, True]
+    assert len(notifier.alerts) == 1
+
+
+def test_qcow2_v2_failure_is_classified_without_retry(tmp_path, monkeypatch):
+    """A permanent failure (qcow2 v2) fails with an actionable hint and is NOT
+    retried — only the single terminal on-failure recovery runs."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    stub = tmp_path / "vnb-qcow2v2"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'echo "ERROR internal error: unable to execute QEMU command dirty '
+        'bitmaps in qcow2 v2 files"\n'
+        "exit 1\n"
+    )
+    stub.chmod(0o755)
+    cfg = _config(tmp_path, str(stub))
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert "qcow3" in (job.error or "") and "copy" in (job.error or "")
+    # No retry: exactly the terminal on-failure recovery (checkpoints intact).
+    assert [c["checkpoints"] for c in recover.calls] == [True]
+    assert len(notifier.alerts) == 1
+
+
+def test_dangling_bitmap_is_cleared_and_retry_succeeds(tmp_path, monkeypatch):
+    """A full that fails with 'Bitmap already exists' triggers a chain-abandoning
+    recovery (which clears the dangling bitmap) and an in-place retry; the retry
+    succeeds and the job ends `succeeded`."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    stub = tmp_path / "vnb-bitmap"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'flag="$(dirname "$0")/tried-bm"\n'
+        'if [ ! -e "$flag" ]; then touch "$flag"\n'
+        "  echo \"ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]\"\n"
+        "  exit 1\n"
+        "fi\n"
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n'
+    )
+    stub.chmod(0o755)
+    cfg = _verify_cfg_from_backup(tmp_path, stub)
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded"
+    # One chain-abandoning recovery (checkpoints=True → clears the dangling
+    # bitmap), keeping the fresh chain (no output_dir removal).
+    assert len(recover.calls) == 1
+    assert recover.calls[0]["checkpoints"] is True
+    assert recover.calls[0]["output_dir"] is None
+    assert not notifier.alerts
+
+
+def test_dangling_bitmap_retry_that_still_fails_is_classified(tmp_path, monkeypatch):
+    """When the bitmap can't be cleared and the retry still collides, the job
+    fails with the actionable hint (not a bare exit code) and does not loop."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    stub = tmp_path / "vnb-bitmap-stuck"
+    stub.write_text(
+        "#!/bin/bash\n"
+        "echo \"ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]\"\n"
+        "exit 1\n"
+    )
+    stub.chmod(0o755)
+    cfg = _config(tmp_path, str(stub))
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert "dirty bitmap" in (job.error or "") and "block-dirty-bitmap-remove" in (job.error or "")
+    # Pre-retry clear (checkpoints=True) + terminal on-failure recovery.
+    assert [c["checkpoints"] for c in recover.calls] == [True, True]
+    assert len(notifier.alerts) == 1
 
 
 def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch):

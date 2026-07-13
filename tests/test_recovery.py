@@ -1,3 +1,4 @@
+import json
 import subprocess
 
 from nc_backup import recovery
@@ -61,8 +62,160 @@ def test_recover_aborts_job_and_deletes_backup_checkpoints():
     assert len(deletes) == 2
     deleted_names = {a[a.index("--checkpointname") + 1] for a in deletes}
     assert deleted_names == {"virtnbdbackup.0", "virtnbdbackup.1"}
+    # A real delete (no --metadata) so libvirt also drops the qcow2 bitmap;
+    # leaving the bitmap would strand it and break the next full.
     for a in deletes:
-        assert "--metadata" in a
+        assert "--metadata" not in a
+
+
+def test_delete_checkpoint_falls_back_to_metadata_when_real_delete_fails():
+    """An inconsistent checkpoint that can't be fully deleted still has its
+    libvirt metadata dropped (so it stops tracking a stale entry)."""
+    hvs = _hvs()
+    seen = []
+    defined = resolve_uri(hvs[1])
+
+    def run(argv):
+        seen.append(argv)
+        uri = argv[argv.index("-c") + 1]
+        sub = argv[argv.index("-c") + 2]
+        if sub == "domname":
+            return _cp(0, "domA\n") if uri == defined else _cp(1)
+        if sub == "domstate":
+            return _cp(0, "shut off\n") if uri == defined else _cp(1)
+        if sub == "domjobabort":
+            return _cp(0)
+        if sub == "checkpoint-list":
+            return _cp(0, "virtnbdbackup.0\n")
+        if sub == "checkpoint-delete":
+            return _cp(0) if "--metadata" in argv else _cp(1)  # real delete fails
+        return _cp(1)
+
+    result = recovery.recover(hvs, "u-1", runner=run)
+    assert result.ok
+    deletes = [a for a in seen if a[a.index("-c") + 2] == "checkpoint-delete"]
+    # First a real delete (no --metadata) is attempted, then the metadata-only
+    # fallback.
+    assert [("--metadata" in a) for a in deletes] == [False, True]
+    assert any("deleted checkpoint metadata virtnbdbackup.0" in s for s in result.steps)
+
+
+def test_clear_dangling_bitmap_live_via_qmp_on_running_domain():
+    """On a running domain, a dangling virtnbdbackup.* bitmap is removed live via
+    QMP block-dirty-bitmap-remove; a foreign bitmap is left alone."""
+    hvs = _hvs()
+    seen = []
+    defined = resolve_uri(hvs[1])
+    query_block = json.dumps(
+        {
+            "return": [
+                {
+                    "inserted": {
+                        "node-name": "node0",
+                        "dirty-bitmaps": [
+                            {"name": "virtnbdbackup.0"},
+                            {"name": "some-user-bitmap"},
+                        ],
+                    }
+                }
+            ]
+        }
+    )
+
+    def run(argv):
+        seen.append(argv)
+        uri = argv[argv.index("-c") + 1]
+        sub = argv[argv.index("-c") + 2]
+        if sub == "domname":
+            return _cp(0, "domA\n") if uri == defined else _cp(1)
+        if sub == "domstate":
+            return _cp(0, "running\n") if uri == defined else _cp(1)
+        if sub == "domjobabort":
+            return _cp(0)
+        if sub == "checkpoint-list":
+            return _cp(0, "\n")  # no libvirt checkpoints — the bitmap is dangling
+        if sub == "qemu-monitor-command":
+            cmd = json.loads(argv[-1])
+            if cmd["execute"] == "query-block":
+                return _cp(0, query_block)
+            return _cp(0, json.dumps({"return": {}}))  # block-dirty-bitmap-remove
+        return _cp(1)
+
+    result = recovery.recover(hvs, "u-1", runner=run)
+    assert result.ok
+    removes = [
+        json.loads(a[-1])
+        for a in seen
+        if a[a.index("-c") + 2] == "qemu-monitor-command"
+        and json.loads(a[-1])["execute"] == "block-dirty-bitmap-remove"
+    ]
+    assert len(removes) == 1
+    assert removes[0]["arguments"] == {"node": "node0", "name": "virtnbdbackup.0"}
+    assert any("virtnbdbackup.0" in s for s in result.steps)
+
+
+def test_clear_dangling_bitmap_offline_via_qemu_img_on_local_hypervisor():
+    """On a shut-off domain on a local hypervisor, dangling virtnbdbackup.*
+    bitmaps are removed with qemu-img; a foreign bitmap is left alone."""
+    hv = Hypervisor(name="local", uri="qemu:///system")
+    seen = []
+    info = json.dumps(
+        {
+            "format-specific": {
+                "data": {"bitmaps": [{"name": "virtnbdbackup.0"}, {"name": "snap1"}]}
+            }
+        }
+    )
+
+    def run(argv):
+        seen.append(argv)
+        if argv[0] == "qemu-img":
+            if argv[1] == "info":
+                return _cp(0, info)
+            return _cp(0)  # bitmap --remove
+        uri = argv[argv.index("-c") + 1]
+        sub = argv[argv.index("-c") + 2]
+        if sub == "domname":
+            return _cp(0, "domA\n")
+        if sub == "domstate":
+            return _cp(0, "shut off\n")
+        if sub == "domjobabort":
+            return _cp(0)
+        if sub == "checkpoint-list":
+            return _cp(0, "\n")
+        if sub == "domblklist":
+            return _cp(0, "Type Device Target Source\nfile disk vda /var/lib/libvirt/images/a.qcow2\n")
+        return _cp(1)
+
+    result = recovery.recover([hv], "u-1", runner=run)
+    assert result.ok
+    removes = [a for a in seen if a[0] == "qemu-img" and a[1] == "bitmap"]
+    assert len(removes) == 1
+    assert removes[0] == [
+        "qemu-img", "bitmap", "--remove",
+        "/var/lib/libvirt/images/a.qcow2", "virtnbdbackup.0",
+    ]
+
+
+def test_recover_checkpoints_false_aborts_only():
+    """checkpoints=False releases the state-change lock but keeps checkpoints
+    (used by the in-place lock-timeout retry, which must not break the chain)."""
+    hvs = _hvs()
+    seen = []
+    result = recovery.recover(
+        hvs,
+        "u-1",
+        checkpoints=False,
+        runner=_runner(
+            resolve_uri(hvs[1]),
+            checkpoints=["virtnbdbackup.0", "virtnbdbackup.1"],
+            seen=seen,
+        ),
+    )
+    assert result.ok
+    subs = [a[a.index("-c") + 2] for a in seen]
+    assert "domjobabort" in subs
+    assert "checkpoint-list" not in subs and "checkpoint-delete" not in subs
 
 
 def test_recover_domain_not_found_is_not_an_error():

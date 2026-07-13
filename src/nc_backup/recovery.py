@@ -8,15 +8,25 @@ clears these:
 
 1. Resolve which hypervisor currently defines the domain (discovery).
 2. `virsh domjobabort <domain>` — release the state-change lock.
-3. `virsh checkpoint-delete <domain> --checkpointname <cp> --metadata` for any
-   leftover `virtnbdbackup.*` checkpoint (metadata only — never touches the
-   qcow2 bitmaps, left to virtnbdbackup >=2.30's auto-fallback-to-full).
-4. Remove a partial output dir (only when the caller knows it is safe — a fresh
+3. `virsh checkpoint-delete <domain> --checkpointname <cp>` for any leftover
+   `virtnbdbackup.*` checkpoint — a *real* delete (not `--metadata`), so libvirt
+   also removes the checkpoint's qcow2 dirty bitmap. Leaving the bitmap behind
+   (metadata-only) strands it, and the next full then recreates the same
+   checkpoint name and QEMU rejects it ("Bitmap already exists").
+4. Remove any *dangling* `virtnbdbackup.*` dirty bitmap still in the disks — one
+   with no matching libvirt checkpoint (e.g. one virtnbdbackup itself orphaned
+   via a metadata-only delete). Live via QMP `block-dirty-bitmap-remove` on a
+   running domain, else offline via `qemu-img bitmap --remove`. Safe because
+   recovery always abandons the chain (the next backup is a fresh full).
+5. Remove a partial output dir (only when the caller knows it is safe — a fresh
    chain, never an existing one whose earlier backups are still good).
-5. Remove stale `{scratch_dir}/virtnbdbackup.*` socket/scratch files. These are
+6. Remove stale `{scratch_dir}/virtnbdbackup.*` socket/scratch files. These are
    NOT namespaced per domain, so the caller must only pass `scratch_dir` when no
    other backup/restore could be using it (the JobManager passes None while
    another job is active).
+
+Steps 3–4 run only when `checkpoints=True` (both discard chain state, so they
+are skipped for an in-place retry that must keep its chain).
 
 Idempotent and best-effort: missing lock/checkpoint/domain are all fine, so it
 is safe to call pre-flight. Every executed command is handed to the optional
@@ -26,6 +36,7 @@ is safe to call pre-flight. Every executed command is handed to the optional
 
 from __future__ import annotations
 
+import json
 import logging
 import shlex
 import shutil
@@ -33,8 +44,9 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from . import discovery
+from . import discovery, hostkeys
 from .config import Hypervisor
 from .discovery import (
     DomainAmbiguous,
@@ -47,6 +59,8 @@ from .discovery import (
 logger = logging.getLogger(__name__)
 
 _CHECKPOINT_PREFIX = "virtnbdbackup"
+# QMP query for a running domain's block devices + their dirty bitmaps.
+_QUERY_BLOCK = json.dumps({"execute": "query-block"})
 
 
 @dataclass
@@ -79,12 +93,19 @@ def recover(
     virsh_command: str = "virsh",
     scratch_dir: Path | None = None,
     output_dir: Path | None = None,
+    checkpoints: bool = True,
     runner: Runner | None = None,
     record: Recorder | None = None,
     timeout: float | None = None,
     ssh_dir: Path | None = None,
 ) -> RecoveryResult:
-    """Clear leftover backup state for `uuid`. Never raises for expected misses."""
+    """Clear leftover backup state for `uuid`. Never raises for expected misses.
+
+    `checkpoints=False` releases only the state-change lock (`domjobabort`) and
+    leaves the domain's `virtnbdbackup.*` checkpoints *and* dirty bitmaps intact
+    — used to clear a stale block job before retrying a backup *in place*, where
+    discarding the chain state would break the chain the retry continues.
+    """
     runner = discovery._resolve_runner(runner, timeout)
     result = RecoveryResult()
 
@@ -110,7 +131,12 @@ def recover(
         domain = location.name
         try:
             _abort_job(virsh_command, uri, domain, runner, record, result)
-            _delete_checkpoints(virsh_command, uri, domain, runner, record, result)
+            if checkpoints:
+                _delete_checkpoints(virsh_command, uri, domain, runner, record, result)
+                _clear_backup_bitmaps(
+                    virsh_command, location.hypervisor, uri, domain, location.state,
+                    runner, record, result, ssh_dir=ssh_dir,
+                )
         except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover
             result.ok = False
             result.steps.append(f"virsh cleanup error: {exc}")
@@ -164,15 +190,192 @@ def _delete_checkpoints(
         if line.strip().startswith(_CHECKPOINT_PREFIX)
     ]
     for name in names:
+        # Real delete (no --metadata): libvirt removes the checkpoint AND its
+        # qcow2 dirty bitmap. Metadata-only would strand the bitmap, and the
+        # next full — recreating the same checkpoint name — would then fail with
+        # "Bitmap already exists". We abandon the chain on recovery, so removing
+        # the bitmap is safe.
         proc = _virsh(
-            virsh_command,
-            uri,
-            ["checkpoint-delete", domain, "--checkpointname", name, "--metadata"],
-            runner,
-            record,
+            virsh_command, uri, ["checkpoint-delete", domain, "--checkpointname", name],
+            runner, record,
         )
         if proc.returncode == 0:
             result.steps.append(f"deleted checkpoint {name}")
+            continue
+        # An inconsistent checkpoint can't be fully deleted; at least drop
+        # libvirt's record so it stops tracking a stale entry. Any bitmap left
+        # behind is swept up by _clear_backup_bitmaps.
+        meta = _virsh(
+            virsh_command, uri,
+            ["checkpoint-delete", domain, "--checkpointname", name, "--metadata"],
+            runner, record,
+        )
+        if meta.returncode == 0:
+            result.steps.append(f"deleted checkpoint metadata {name}")
+
+
+def _run_recorded(
+    runner: Runner, record: Recorder | None, argv: list[str]
+) -> subprocess.CompletedProcess[str]:
+    """Run a non-virsh command (qemu-img, ssh) through the runner + record hook."""
+    if record is not None:
+        record(argv)
+    return runner(argv)
+
+
+def _clear_backup_bitmaps(
+    virsh_command: str,
+    hv: Hypervisor,
+    uri: str,
+    domain: str,
+    state: str,
+    runner: Runner,
+    record: Recorder | None,
+    result: RecoveryResult,
+    *,
+    ssh_dir: Path | None,
+) -> None:
+    """Remove any dangling `virtnbdbackup.*` dirty bitmap from the domain's disks.
+
+    A dangling bitmap (present in the qcow2 but with no libvirt checkpoint) makes
+    the next full collide ("Bitmap already exists"). Live on a running domain via
+    QMP (no downtime); offline via qemu-img when it is shut off. Best-effort — a
+    bitmap that can't be reached is left for manual cleanup (the failure hint).
+    """
+    if state == "running":
+        _clear_bitmaps_live(virsh_command, uri, domain, runner, record, result)
+    else:
+        _clear_bitmaps_offline(
+            virsh_command, hv, uri, domain, runner, record, result, ssh_dir
+        )
+
+
+def _backup_bitmaps(query_block: dict) -> list[tuple[str, str]]:
+    """(node-name, bitmap) pairs for `virtnbdbackup.*` bitmaps in a query-block reply."""
+    pairs: list[tuple[str, str]] = []
+    for dev in query_block.get("return", []) or []:
+        inserted = dev.get("inserted") or {}
+        node = inserted.get("node-name")
+        for bitmap in inserted.get("dirty-bitmaps", []) or []:
+            name = bitmap.get("name", "")
+            if node and name.startswith(_CHECKPOINT_PREFIX):
+                pairs.append((node, name))
+    return pairs
+
+
+def _clear_bitmaps_live(
+    virsh_command: str,
+    uri: str,
+    domain: str,
+    runner: Runner,
+    record: Recorder | None,
+    result: RecoveryResult,
+) -> None:
+    proc = _virsh(
+        virsh_command, uri, ["qemu-monitor-command", domain, _QUERY_BLOCK], runner, record
+    )
+    if proc.returncode != 0:
+        return
+    try:
+        data = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return
+    for node, name in _backup_bitmaps(data):
+        cmd = json.dumps(
+            {
+                "execute": "block-dirty-bitmap-remove",
+                "arguments": {"node": node, "name": name},
+            }
+        )
+        rm = _virsh(virsh_command, uri, ["qemu-monitor-command", domain, cmd], runner, record)
+        if rm.returncode == 0:
+            result.steps.append(f"removed dangling bitmap {name} ({node})")
+
+
+def _disk_images(domblklist: str) -> list[str]:
+    """Source paths of `disk` devices from `virsh domblklist --details` output."""
+    images: list[str] = []
+    for line in domblklist.splitlines():
+        cols = line.split()
+        # Columns: Type Device Target Source. Keep file/block *disks* with a path.
+        if len(cols) >= 4 and cols[1] == "disk" and cols[3] not in ("-", ""):
+            images.append(cols[3])
+    return images
+
+
+def _image_bitmaps(qemu_img_info: dict) -> list[str]:
+    """`virtnbdbackup.*` bitmap names from `qemu-img info --output=json`."""
+    data = (qemu_img_info.get("format-specific") or {}).get("data") or {}
+    return [
+        b.get("name", "")
+        for b in data.get("bitmaps", []) or []
+        if b.get("name", "").startswith(_CHECKPOINT_PREFIX)
+    ]
+
+
+def _qemu_img_prefix(hv: Hypervisor, ssh_dir: Path | None) -> list[str] | None:
+    """Command prefix to run qemu-img on the hypervisor: [] local, ssh wrapper for
+    a `+ssh` URI, or None when a remote run can't be set up (→ manual cleanup)."""
+    target = hostkeys.ssh_target(hv)
+    if target is None:
+        return []  # local hypervisor — run qemu-img directly
+    if ssh_dir is None:
+        return None
+    key = hostkeys.private_key(ssh_dir)
+    if key is None:
+        return None
+    host, port = target
+    user = urlsplit(hv.uri.format(fqdn=hv.fqdn or "")).username
+    dest = f"{user}@{host}" if user else host
+    return [
+        "ssh", "-p", str(port), "-i", str(key),
+        "-o", f"UserKnownHostsFile={ssh_dir / hostkeys.KNOWN_HOSTS_NAME}",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "BatchMode=yes",
+        dest,
+    ]
+
+
+def _clear_bitmaps_offline(
+    virsh_command: str,
+    hv: Hypervisor,
+    uri: str,
+    domain: str,
+    runner: Runner,
+    record: Recorder | None,
+    result: RecoveryResult,
+    ssh_dir: Path | None,
+) -> None:
+    listing = _virsh(virsh_command, uri, ["domblklist", domain, "--details"], runner, record)
+    if listing.returncode != 0:
+        return
+    images = _disk_images(listing.stdout)
+    if not images:
+        return
+    prefix = _qemu_img_prefix(hv, ssh_dir)
+    if prefix is None:
+        result.steps.append(
+            "skipped offline bitmap cleanup (no ssh key/target); if a backup "
+            "fails with 'Bitmap already exists', remove the virtnbdbackup.* "
+            "bitmap manually with 'qemu-img bitmap --remove'"
+        )
+        return
+    for path in images:
+        info = _run_recorded(
+            runner, record, [*prefix, "qemu-img", "info", "--output=json", path]
+        )
+        if info.returncode != 0:
+            continue
+        try:
+            meta = json.loads(info.stdout)
+        except (ValueError, TypeError):
+            continue
+        for name in _image_bitmaps(meta):
+            rm = _run_recorded(
+                runner, record, [*prefix, "qemu-img", "bitmap", "--remove", path, name]
+            )
+            if rm.returncode == 0:
+                result.steps.append(f"removed dangling bitmap {name} from {path}")
 
 
 def _clear_scratch(scratch_dir: Path, uuid: str, result: RecoveryResult) -> None:

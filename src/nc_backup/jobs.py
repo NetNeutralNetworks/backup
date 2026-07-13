@@ -50,6 +50,102 @@ TERMINAL = {"succeeded", "failed", "cancelled", "skipped"}
 _SKIPPED_RE = re.compile(r"skipping backup", re.IGNORECASE)
 # virtnbdbackup --printonly output: the estimated inc/diff backup size in bytes.
 _ESTIMATE_RE = re.compile(r"Estimated checkpoint backup size:\s*\[(\d+)\]")
+
+
+@dataclass(frozen=True)
+class _FailureClass:
+    """A recognised virtnbdbackup/libvirt failure and how to react to it.
+
+    `hint` becomes the job's error (an actionable message instead of a bare
+    "exit code N"). `remediation` names an automatic one-shot recovery+retry the
+    failure is worth (None = diagnostic only): "abort-retry" clears a stale block
+    job with `domjobabort`; "clear-bitmap-retry" removes a dangling dirty bitmap.
+    """
+
+    name: str
+    pattern: re.Pattern[str]
+    hint: str
+    remediation: str | None = None
+
+
+# Matched (in order) against a failed backup/restore's captured output to turn
+# the exit code into an actionable reason — and, for the remediable cases, to
+# drive a single automatic recovery + retry. Mirrors how virsh host-key errors
+# are classified in discovery.py. See the virtnbdbackup troubleshooting docs.
+_FAILURE_CLASSES: tuple[_FailureClass, ...] = (
+    _FailureClass(
+        name="state-change-lock",
+        pattern=re.compile(r"cannot acquire state change lock", re.IGNORECASE),
+        hint=(
+            "libvirt state-change lock held by a stale block job; an automatic "
+            "domjobabort + retry did not clear it — check 'virsh domjobinfo' on "
+            "the hypervisor for an operation still in progress (e.g. a live "
+            "migration or another backup)"
+        ),
+        remediation="abort-retry",
+    ),
+    _FailureClass(
+        name="qcow2-v2",
+        pattern=re.compile(r"dirty bitmaps in qcow2 v2 files", re.IGNORECASE),
+        hint=(
+            "disk image is qcow2 v2, which cannot store the dirty bitmaps that "
+            "full/incremental backups require; convert the image to qcow3 "
+            "('qemu-img amend -o compat=1.1 <image>') or set this VM's backup "
+            "type to 'copy'"
+        ),
+    ),
+    _FailureClass(
+        name="backup-features-unsupported",
+        pattern=re.compile(r"does not support required backup features", re.IGNORECASE),
+        hint=(
+            "the hypervisor's libvirt does not expose the features required for "
+            "full/incremental backups; enable them (see the virtnbdbackup docs "
+            "on libvirt < 7.6.0) or set this VM's backup type to 'copy'"
+        ),
+    ),
+    _FailureClass(
+        name="dangling-bitmap",
+        pattern=re.compile(r"Bitmap already exists", re.IGNORECASE),
+        hint=(
+            "a qcow2 dirty bitmap exists with no matching libvirt checkpoint and "
+            "could not be removed automatically; clear the virtnbdbackup.* bitmap "
+            "(running VM: 'virsh qemu-monitor-command <dom> block-dirty-bitmap-"
+            "remove'; shut off: 'qemu-img bitmap --remove <image> <bitmap>') then "
+            "run a fresh full backup"
+        ),
+        remediation="clear-bitmap-retry",
+    ),
+    _FailureClass(
+        name="bitmap-inconsistency",
+        pattern=re.compile(r"Bitmap inconsistency detected", re.IGNORECASE),
+        hint=(
+            "broken bitmap chain; virtnbdbackup normally falls back to a full "
+            "automatically — if this recurs, delete the VM's checkpoints with "
+            "'virsh checkpoint-delete <domain> --checkpointname <cp> --metadata' "
+            "and run a fresh full backup"
+        ),
+    ),
+    _FailureClass(
+        name="checkpoint-not-in-backing-chain",
+        pattern=re.compile(r"not found in backing chain", re.IGNORECASE),
+        hint=(
+            "libvirt has checkpoints whose qcow2 bitmaps no longer exist; remove "
+            "them with 'virsh checkpoint-delete <domain> --checkpointname <cp> "
+            "--metadata' and run a fresh full backup"
+        ),
+    ),
+    _FailureClass(
+        name="apparmor-socket",
+        pattern=re.compile(r"Failed to bind socket", re.IGNORECASE),
+        hint=(
+            "qemu could not create its NBD socket under /var/tmp (an apparmor "
+            "denial on the hypervisor); allow '/var/tmp/virtnbdbackup.* rw' in "
+            "the libvirt-qemu apparmor profile and reload apparmor (see "
+            "virtnbdbackup troubleshooting)"
+        ),
+    ),
+)
+
 _NBD_PORT_BASE = 20000
 _CANCEL_GRACE_SECONDS = 10.0
 # Finished jobs kept in the live registry for cheap detail/stream replay;
@@ -730,12 +826,18 @@ class JobManager:
         return list(cluster.hypervisors) if cluster is not None else []
 
     async def _run_recovery(
-        self, job: Job, *, output_dir: pathlib.Path | None = None
+        self,
+        job: Job,
+        *,
+        output_dir: pathlib.Path | None = None,
+        checkpoints: bool = True,
     ) -> recovery.RecoveryResult | None:
         """Run conservative hypervisor cleanup for the job's VM (off the loop).
 
         Records each executed virsh command against the job (phase "recovery")
-        so it shows up in the job detail + stream.
+        so it shows up in the job detail + stream. `checkpoints=False` releases
+        only the state-change lock, leaving the chain's checkpoints intact (for
+        an in-place retry — see the lock-timeout path in `_run`).
         """
         cfg = self._config()
         hypervisors = self._cluster_hypervisors(job.cluster)
@@ -753,6 +855,7 @@ class JobManager:
                 virsh_command=cfg.runner.virsh_command,
                 scratch_dir=None if others_active else cfg.runner.scratch_dir,
                 output_dir=output_dir,
+                checkpoints=checkpoints,
                 record=probes.append,
                 timeout=cfg.runner.discovery_timeout,
                 ssh_dir=cfg.system.ssh_dir,
@@ -986,6 +1089,56 @@ class JobManager:
         """
         return any(_SKIPPED_RE.search(line) for line in job.lines)
 
+    @staticmethod
+    def _classify_failure(job: Job) -> _FailureClass | None:
+        """Match the job's captured output against known failure signatures.
+
+        Returns the first `_FailureClass` whose pattern appears anywhere in the
+        output, or None. Scanned newest-line-first so that when a retry appended
+        a second attempt's output, its failure wins.
+        """
+        for line in reversed(job.lines):
+            for cls in _FAILURE_CLASSES:
+                if cls.pattern.search(line):
+                    return cls
+        return None
+
+    def _failure_reason(self, job: Job, rc: int) -> str:
+        """An actionable error for a failed job — the classifier hint, or the code."""
+        failure = self._classify_failure(job)
+        return failure.hint if failure is not None else f"exit code {rc}"
+
+    async def _remediate_and_retry(
+        self,
+        job: Job,
+        argv: list[str],
+        phase: str,
+        log_file: "TextIO | None",
+        failure: _FailureClass,
+    ) -> tuple[int, bool]:
+        """Run the failure's one-shot recovery, then re-run the backup once.
+
+        Returns the retry's (rc, timed_out). `abort-retry` (stale block job)
+        clears only the state-change lock, keeping the chain so an inc can
+        continue. `clear-bitmap-retry` (dangling bitmap) runs the full
+        chain-abandoning recovery — which removes the stranded `virtnbdbackup.*`
+        bitmap via `recovery._clear_backup_bitmaps` — before retrying the
+        (always-full) backup. Neither passes `output_dir`, so the fresh chain
+        this run created is never deleted.
+        """
+        checkpoints = failure.remediation != "abort-retry"
+        action = (
+            "clearing the stale block job"
+            if failure.remediation == "abort-retry"
+            else "clearing the dangling bitmap"
+        )
+        logger.info("job %s: %s; %s and retrying once", job.id, failure.name, action)
+        self._publish(
+            job, "line", f"[nc-backup] {failure.name}: {action} and retrying once"
+        )
+        await self._run_recovery(job, checkpoints=checkpoints)
+        return await self._exec_phase(job, argv, phase, log_file)
+
     async def _verify_after_backup(
         self, job: Job, mkdirs: list[pathlib.Path], log_file: "TextIO | None"
     ) -> None:
@@ -1078,6 +1231,22 @@ class JobManager:
                     # Checked here (slot acquired), against all live reservations.
                     self._check_free_space(job)
                 rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
+                # A backup that failed on a recoverable condition gets one
+                # automatic recovery + in-place retry, so a crashed prior run (or
+                # a stranded bitmap) doesn't force the operator to wait for the
+                # next scheduled backup. One retry only — a failure that survives
+                # it is a real problem, reported via the classifier hint.
+                if (
+                    phase == "backup"
+                    and rc != 0
+                    and not timed_out
+                    and job.status != "cancelling"
+                ):
+                    failure = self._classify_failure(job)
+                    if failure is not None and failure.remediation is not None:
+                        rc, timed_out = await self._remediate_and_retry(
+                            job, argv, phase, log_file, failure
+                        )
                 job.exit_code = rc
                 if job.status == "cancelling":
                     job.status = "cancelled"
@@ -1104,11 +1273,11 @@ class JobManager:
                             )
                             if erc != 0 or etimed:
                                 job.status = "failed"
-                                job.error = job.error or f"exit code {erc}"
+                                job.error = job.error or self._failure_reason(job, erc)
                                 break
                 else:
                     job.status = "failed"
-                    job.error = job.error or f"exit code {rc}"
+                    job.error = job.error or self._failure_reason(job, rc)
         except Exception as exc:
             # Any unexpected error → a `failed` job carrying the reason, never a
             # task that dies silently and leaves the job stuck at `queued`.
