@@ -18,14 +18,19 @@ clears these:
    via a metadata-only delete). Live via QMP `block-dirty-bitmap-remove` on a
    running domain, else offline via `qemu-img bitmap --remove`. Safe because
    recovery always abandons the chain (the next backup is a fresh full).
-5. Remove a partial output dir (only when the caller knows it is safe — a fresh
+5. Empty virtnbdbackup's own checkpoint store (`checkpoint_dir`, on the backup
+   server). Its saved checkpoint definitions no longer match libvirt or the
+   qcow2 bitmaps just removed; left in place, the next full fails trying to
+   *redefine* them ("missing or broken bitmap"). Only passed for a chained
+   backup being abandoned.
+6. Remove a partial output dir (only when the caller knows it is safe — a fresh
    chain, never an existing one whose earlier backups are still good).
-6. Remove stale `{scratch_dir}/virtnbdbackup.*` socket/scratch files. These are
+7. Remove stale `{scratch_dir}/virtnbdbackup.*` socket/scratch files. These are
    NOT namespaced per domain, so the caller must only pass `scratch_dir` when no
    other backup/restore could be using it (the JobManager passes None while
    another job is active).
 
-Steps 3–4 run only when `checkpoints=True` (both discard chain state, so they
+Steps 3–5 run only when `checkpoints=True` (all discard chain state, so they
 are skipped for an in-place retry that must keep its chain).
 
 Idempotent and best-effort: missing lock/checkpoint/domain are all fine, so it
@@ -93,6 +98,7 @@ def recover(
     virsh_command: str = "virsh",
     scratch_dir: Path | None = None,
     output_dir: Path | None = None,
+    checkpoint_dir: Path | None = None,
     checkpoints: bool = True,
     runner: Runner | None = None,
     record: Recorder | None = None,
@@ -105,6 +111,11 @@ def recover(
     leaves the domain's `virtnbdbackup.*` checkpoints *and* dirty bitmaps intact
     — used to clear a stale block job before retrying a backup *in place*, where
     discarding the chain state would break the chain the retry continues.
+
+    `checkpoint_dir` (a chained backup's per-VM virtnbdbackup checkpoint store)
+    is emptied when `checkpoints=True`, keeping it in sync with the checkpoints
+    and bitmaps this call removes; pass None for a copy/restore, which do not own
+    that store.
     """
     runner = discovery._resolve_runner(runner, timeout)
     result = RecoveryResult()
@@ -141,7 +152,12 @@ def recover(
             result.ok = False
             result.steps.append(f"virsh cleanup error: {exc}")
 
-    # 4. Partial output dir (caller vouches it is safe to remove).
+    # 5. virtnbdbackup's own checkpoint store (kept in sync with the checkpoints
+    #    + bitmaps removed above, so the next full doesn't fail redefining them).
+    if checkpoints and checkpoint_dir is not None:
+        _clear_checkpointdir(checkpoint_dir, result)
+
+    # 6. Partial output dir (caller vouches it is safe to remove).
     if output_dir is not None and output_dir.exists():
         try:
             shutil.rmtree(output_dir)
@@ -150,11 +166,35 @@ def recover(
             result.ok = False
             result.steps.append(f"could not remove {output_dir}: {exc}")
 
-    # 5. Stale scratch/socket files on the backup server.
+    # 7. Stale scratch/socket files on the backup server.
     if scratch_dir is not None:
         _clear_scratch(scratch_dir, uuid, result)
 
     return result
+
+
+def _clear_checkpointdir(checkpoint_dir: Path, result: RecoveryResult) -> None:
+    """Empty virtnbdbackup's checkpoint store (keep the dir; drop its contents).
+
+    Best-effort: a missing/unreadable dir is fine (nothing saved yet)."""
+    try:
+        entries = list(checkpoint_dir.iterdir())
+    except OSError:
+        return
+    removed = 0
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError as exc:  # pragma: no cover - defensive
+            result.steps.append(f"could not remove {entry}: {exc}")
+    if removed:
+        result.steps.append(
+            f"cleared {removed} stale checkpoint file(s) in {checkpoint_dir}"
+        )
 
 
 def _abort_job(

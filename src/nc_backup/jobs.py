@@ -136,6 +136,19 @@ _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
         ),
     ),
     _FailureClass(
+        name="checkpoint-redefine",
+        pattern=re.compile(
+            r"missing or broken bitmap|Failed to redefine checkpoints", re.IGNORECASE
+        ),
+        hint=(
+            "virtnbdbackup could not redefine a saved checkpoint — its dirty "
+            "bitmap is missing or broken (e.g. a qcow2 v2 image, which cannot "
+            "store bitmaps, or a checkpoint left by an earlier full). Use backup "
+            "type 'copy' for images that can't store bitmaps; for a chained VM, "
+            "remove the VM's checkpoints directory and run a fresh full"
+        ),
+    ),
+    _FailureClass(
         name="apparmor-socket",
         pattern=re.compile(r"Failed to bind socket", re.IGNORECASE),
         hint=(
@@ -792,7 +805,17 @@ class JobManager:
             nbd_port=self._alloc_port(),
             nbd_tls=hv.nbd_tls,
             output_dir=output_dir,
-            checkpoint_dir=backup_dir / vm.uuid / "checkpoints",
+            # A copy is a standalone full with NO checkpoints/bitmaps (the only
+            # mode a qcow2-v2 image, which can't store bitmaps, supports). It
+            # must NOT share the per-VM checkpoint store: virtnbdbackup redefines
+            # whatever checkpoints live there at startup, and a stale/absent
+            # bitmap (e.g. from an earlier full) makes that redefine fail. Give
+            # copy its own empty per-backup dir so there's nothing to redefine.
+            checkpoint_dir=(
+                output_dir / "checkpoints"
+                if level == "copy"
+                else backup_dir / vm.uuid / "checkpoints"
+            ),
             compress=vm.compress,
             start_domain=cfg.runner.start_domain,
             scratch_dir=cfg.runner.scratch_dir,
@@ -851,6 +874,18 @@ class JobManager:
         # another job is running would destroy that job's live state. Only
         # clear scratch when this job is the only active one.
         others_active = any(u != job.uuid for u in self._active)
+        # The per-VM checkpoint store belongs to a *chained* backup. Empty it on
+        # recovery so its stale definitions (whose bitmaps we removed) can't fail
+        # the next full's redefine. A copy owns no shared store (its checkpointdir
+        # is per-backup, removed with the partial output), and a restore mustn't
+        # touch the backup chain — so only pass it for chained backup jobs.
+        checkpoint_dir = None
+        if (
+            cfg.backup.dir is not None
+            and job.kind == "backup"
+            and job.level != "copy"
+        ):
+            checkpoint_dir = cfg.backup.dir / job.uuid / "checkpoints"
         probes: list[list[str]] = []
         try:
             result = await asyncio.to_thread(
@@ -860,6 +895,7 @@ class JobManager:
                 virsh_command=cfg.runner.virsh_command,
                 scratch_dir=None if others_active else cfg.runner.scratch_dir,
                 output_dir=output_dir,
+                checkpoint_dir=checkpoint_dir,
                 checkpoints=checkpoints,
                 record=probes.append,
                 timeout=cfg.runner.discovery_timeout,

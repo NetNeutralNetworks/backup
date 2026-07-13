@@ -197,6 +197,35 @@ def test_clear_dangling_bitmap_offline_via_qemu_img_on_local_hypervisor():
     ]
 
 
+def test_recover_clears_checkpoint_store_when_abandoning(tmp_path):
+    """checkpoints=True empties virtnbdbackup's checkpoint store (keeping the
+    dir) so its stale definitions can't fail the next full's redefine."""
+    hvs = _hvs()
+    cpdir = tmp_path / "checkpoints"
+    cpdir.mkdir()
+    (cpdir / "virtnbdbackup.0.xml").write_text("x")
+    (cpdir / "vda.cpt").write_text("y")
+    result = recovery.recover(
+        hvs, "u-1", checkpoint_dir=cpdir, runner=_runner(resolve_uri(hvs[1]))
+    )
+    assert result.ok
+    assert cpdir.is_dir() and not any(cpdir.iterdir())  # emptied, dir kept
+
+
+def test_recover_keeps_checkpoint_store_for_in_place_retry(tmp_path):
+    """checkpoints=False (lock retry) leaves the checkpoint store intact — the
+    retry continues the same chain."""
+    hvs = _hvs()
+    cpdir = tmp_path / "checkpoints"
+    cpdir.mkdir()
+    (cpdir / "virtnbdbackup.0.xml").write_text("x")
+    recovery.recover(
+        hvs, "u-1", checkpoint_dir=cpdir, checkpoints=False,
+        runner=_runner(resolve_uri(hvs[1])),
+    )
+    assert (cpdir / "virtnbdbackup.0.xml").exists()
+
+
 def test_recover_checkpoints_false_aborts_only():
     """checkpoints=False releases the state-change lock but keeps checkpoints
     (used by the in-place lock-timeout retry, which must not break the chain)."""

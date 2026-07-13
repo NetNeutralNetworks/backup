@@ -70,6 +70,25 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
     assert output.name == "20240716_100000"
 
 
+def test_copy_uses_isolated_checkpoint_dir(tmp_path):
+    """A copy is standalone (a qcow2-v2 image can't store bitmaps), so it must
+    not share the per-VM checkpoint store — else virtnbdbackup would redefine a
+    chained VM's stale checkpoint and fail. Copy gets its own per-backup dir; a
+    chained level keeps the shared store."""
+    from nc_backup.config import Hypervisor
+
+    jm = _mgr(tmp_path)
+    hv = Hypervisor(name="h", fqdn="h")
+    out = tmp_path / "b" / "u1" / "20240716_100000" / "20240716_100000"
+    shared = tmp_path / "b" / "u1" / "checkpoints"
+
+    copy_spec = jm._build_spec(hv, Vm(uuid="u1", type="copy"), "dom", out, "copy")
+    assert copy_spec.checkpoint_dir == out / "checkpoints"  # isolated, per-backup
+
+    full_spec = jm._build_spec(hv, Vm(uuid="u1", type="auto"), "dom", out, "full")
+    assert full_spec.checkpoint_dir == shared  # chained VMs share the store
+
+
 def test_global_events_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", fake_locate)
     stub = tmp_path / "vnb"

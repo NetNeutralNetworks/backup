@@ -31,12 +31,14 @@ class FakeRecover:
 
     def __call__(
         self, hypervisors, uuid, *, virsh_command="virsh", scratch_dir=None,
-        output_dir=None, checkpoints=True, record=None, timeout=None, ssh_dir=None,
+        output_dir=None, checkpoint_dir=None, checkpoints=True, record=None,
+        timeout=None, ssh_dir=None,
     ):
         self.calls.append(
             {
                 "uuid": uuid, "output_dir": output_dir,
                 "scratch_dir": scratch_dir, "checkpoints": checkpoints,
+                "checkpoint_dir": checkpoint_dir,
             }
         )
         if record is not None:
@@ -91,6 +93,8 @@ def test_failure_triggers_recovery_and_alert(tmp_path, monkeypatch):
     assert recover.calls[0]["output_dir"] == job.cleanup_output
     # The only active job → the shared scratch dir is safe to clear.
     assert recover.calls[0]["scratch_dir"] is not None
+    # A chained (full) backup → its per-VM checkpoint store is cleared too.
+    assert recover.calls[0]["checkpoint_dir"] == tmp_path / "b" / "u-1" / "checkpoints"
     # A failure alert was sent, and the recovery virsh command is attributed.
     assert len(notifier.alerts) == 1
     assert "u-1" in notifier.alerts[0][0]
@@ -233,6 +237,35 @@ def test_qcow2_v2_failure_is_classified_without_retry(tmp_path, monkeypatch):
     # No retry: exactly the terminal on-failure recovery (checkpoints intact).
     assert [c["checkpoints"] for c in recover.calls] == [True]
     assert len(notifier.alerts) == 1
+
+
+def test_checkpoint_redefine_failure_is_classified(tmp_path, monkeypatch):
+    """A checkpoint whose qcow2 bitmap is missing/broken (e.g. a qcow2 v2 image
+    that can't store bitmaps) fails virtnbdbackup's redefine with an actionable
+    hint rather than a bare exit code."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    stub = tmp_path / "vnb-redefine"
+    stub.write_text(
+        "#!/bin/bash\n"
+        "echo \"ERROR checkpoint - redefine: checkpoint inconsistent: missing or "
+        "broken bitmap 'virtnbdbackup.0' for disk 'vda'\"\n"
+        'echo "ERROR virtnbdbackup - main: Failed to redefine checkpoints."\n'
+        "exit 1\n"
+    )
+    stub.chmod(0o755)
+    cfg = _config(tmp_path, str(stub))
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert "redefine" in (job.error or "") and "copy" in (job.error or "")
 
 
 def test_dangling_bitmap_is_cleared_and_retry_succeeds(tmp_path, monkeypatch):

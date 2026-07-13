@@ -66,7 +66,7 @@ class BackupSpec:
     nbd_port: int
     nbd_tls: bool
     output_dir: Path  # {backup_dir}/{uuid}/{rotation}
-    checkpoint_dir: Path  # {backup_dir}/{uuid}/checkpoints
+    checkpoint_dir: Path  # chained: {backup_dir}/{uuid}/checkpoints; copy: per-backup
     compress: bool
     start_domain: bool
     scratch_dir: Path
