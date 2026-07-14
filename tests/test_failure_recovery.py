@@ -448,6 +448,50 @@ def test_backup_verified_after_success(tmp_path, monkeypatch):
     assert not notifier.alerts and not recover.calls
 
 
+def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
+    """A qemu+tls hypervisor's backup command carries ?pkipath=<qemu_tls> on --uri
+    (regression: the backup spec must resolve the URI with system.qemu_tls)."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    backup = tmp_path / "vnb"
+    backup.write_text(
+        "#!/bin/bash\n"
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.copy.data"\nexit 0\n'
+    )
+    backup.chmod(0o755)
+    verify = tmp_path / "vnbrestore"
+    verify.write_text("#!/bin/bash\nexit 0\n")
+    verify.chmod(0o755)
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b"), "min_free_percent": 0},
+        system={"qemu_tls": "/etc/ncubed/backup/api/qemu-tls"},
+        runner={"backup_command": str(backup), "restore_command": str(verify)},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [
+                    {"name": "h", "fqdn": "h", "uri": "qemu+tls://root@{fqdn}/system"}
+                ],
+                "vms": [{"uuid": "u-1", "type": "copy"}],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=FakeNotifier(), recover=FakeRecover())
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    backup_cmds = [c for c in job.commands if c["phase"] == "backup"]
+    assert backup_cmds, job.commands
+    argv = backup_cmds[0]["argv"]
+    uri = argv[argv.index("--uri") + 1]
+    assert uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/backup/api/qemu-tls", uri
+
+
 def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):
     """`succeeded` must not be set until the verify phase completes. Setting it
     before verify let the detail view (in-memory) read succeeded while the list

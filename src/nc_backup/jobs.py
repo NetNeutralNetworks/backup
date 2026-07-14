@@ -796,7 +796,7 @@ class JobManager:
         backup_dir = cfg.backup.dir
         if backup_dir is None:  # _resolve_chain already checked
             raise ValueError("backup.dir is not configured")
-        uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh)
+        uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh, cfg.system.qemu_tls)
         return BackupSpec(
             command_template=cfg.runner.backup_command,
             uri=uri,
