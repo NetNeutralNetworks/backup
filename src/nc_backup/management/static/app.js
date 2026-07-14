@@ -1586,9 +1586,9 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
 
 /* ---------------- storage ---------------- */
 
-async function renderStorage() {
+async function renderStorage(opts = {}) {
   const [volume, { vms }, orphans] = await Promise.all([
-    api("/storage?vms=true").catch(() => null),
+    api(`/storage?vms=true${opts.refresh ? "&refresh=true" : ""}`).catch(() => null),
     fetchAllVms(),
     api("/orphans").catch(() => []),
   ]);
@@ -1627,6 +1627,8 @@ async function renderStorage() {
 
   main.innerHTML = `
     <div class="toolbar"><h1 style="margin:0">Storage</h1><span class="spacer"></span>
+      ${volume?.vms_as_of ? `<span class="muted small" style="margin-right:12px">per-VM as of ${fmtTime(volume.vms_as_of)}</span>` : ""}
+      <button id="storage-refresh-btn">Refresh</button>
       <button id="cleanup-btn">Retention cleanup…</button></div>
     <div class="cards">
       <div class="card">
@@ -1666,6 +1668,11 @@ async function renderStorage() {
           </tr>`).join("")}</tbody></table>` : `<div class="empty">no VMs configured</div>`}
     </div>`;
   $("#cleanup-btn").addEventListener("click", cleanupDialog);
+  $("#storage-refresh-btn").addEventListener("click", (e) => {
+    e.target.disabled = true;
+    e.target.textContent = "Refreshing…";
+    renderStorage({ refresh: true });
+  });
 }
 
 /* Retention cleanup: show the dry run first, delete only on confirmation. */

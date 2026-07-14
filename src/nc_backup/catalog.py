@@ -88,6 +88,45 @@ def _scandir_files(path: str | os.PathLike[str]) -> list[tuple[str, int]]:
     return files
 
 
+ChainEntry = dict[str, Any]
+_ChainKey = tuple[str, str, str]  # (uuid, rotation, chain)
+
+
+class ChainSizeCache:
+    """mtime-keyed cache of per-chain listings, to skip re-stat'ing on refresh.
+
+    A chain's `.data` files are immutable once written, so a chain whose
+    directory mtime is unchanged since the last walk has the same size / points
+    / restore points — no need to re-`stat()` every file. On a high-latency
+    backup volume (NFS) that turns each `list_chains` after the first into a
+    cheap dir-mtime check per chain instead of an O(files) stat storm.
+
+    Cycle-scoped: `begin()` rotates the current generation to the previous one
+    and starts an empty current, so entries for deleted chains fall out after a
+    refresh (no unbounded growth). Purely in-memory and always rebuildable — it
+    never persists, keeping the catalog filesystem-derived and DB-independent.
+    """
+
+    def __init__(self) -> None:
+        self._cur: dict[_ChainKey, tuple[float, ChainEntry]] = {}
+        self._prev: dict[_ChainKey, tuple[float, ChainEntry]] = {}
+
+    def begin(self) -> None:
+        """Start a new refresh generation (call once per full walk)."""
+        self._prev, self._cur = self._cur, {}
+
+    def get(self, key: _ChainKey, mtime: float) -> ChainEntry | None:
+        """Cached entry for `key` if its dir mtime is unchanged, else None."""
+        hit = self._prev.get(key)
+        if hit is not None and hit[0] == mtime:
+            self._cur[key] = hit  # carry it into this generation
+            return hit[1]
+        return None
+
+    def put(self, key: _ChainKey, mtime: float, entry: ChainEntry) -> None:
+        self._cur[key] = (mtime, entry)
+
+
 def chain_path(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> pathlib.Path:
     return pathlib.Path(backup_dir) / uuid / rotation / chain
 
@@ -144,12 +183,18 @@ def restore_points(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: st
     return _restore_points(f.name for f in cdir.iterdir() if f.is_file())
 
 
-def list_chains(backup_dir: pathlib.Path, uuid: str) -> list[dict[str, Any]]:
+def list_chains(
+    backup_dir: pathlib.Path,
+    uuid: str,
+    *,
+    size_cache: ChainSizeCache | None = None,
+) -> list[dict[str, Any]]:
     """All chains for a VM, newest first.
 
     Filesystem-derived (no external tools), but it stats every file of every
     chain to sum sizes — O(files) syscalls, so callers on an event loop must
-    offload it.
+    offload it. Pass a `size_cache` to reuse an unchanged chain's listing (keyed
+    on its dir mtime) and skip that stat storm on a repeat walk.
     """
     root = pathlib.Path(backup_dir) / uuid
     chains: list[dict[str, Any]] = []
@@ -159,19 +204,25 @@ def list_chains(backup_dir: pathlib.Path, uuid: str) -> list[dict[str, Any]]:
         if period.name in _RESERVED:
             continue
         for chain in _subdirs(period.path):
+            mtime = chain.stat().st_mtime
+            key = (uuid, period.name, chain.name)
+            if size_cache is not None and (hit := size_cache.get(key, mtime)) is not None:
+                chains.append(hit)
+                continue
             files = _scandir_files(chain.path)  # [(name, size)] — one stat each
             names = [name for name, _ in files]
-            chains.append(
-                {
-                    "rotation": period.name,
-                    "chain": chain.name,
-                    "size_bytes": sum(size for _, size in files),
-                    "points": sum(1 for name in names if name.endswith(".data")),
-                    "restore_points": _restore_points(names),
-                    "disks": _chain_disks(names),
-                    "modified": _iso(chain.stat().st_mtime),
-                }
-            )
+            entry = {
+                "rotation": period.name,
+                "chain": chain.name,
+                "size_bytes": sum(size for _, size in files),
+                "points": sum(1 for name in names if name.endswith(".data")),
+                "restore_points": _restore_points(names),
+                "disks": _chain_disks(names),
+                "modified": _iso(mtime),
+            }
+            if size_cache is not None:
+                size_cache.put(key, mtime, entry)
+            chains.append(entry)
     chains.sort(key=lambda c: (c["rotation"], c["chain"]), reverse=True)
     return chains
 
@@ -226,15 +277,21 @@ def delete_chain(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str)
     return True
 
 
-def vm_report(backup_dir: pathlib.Path, uuid: str) -> dict[str, Any]:
+def vm_report(
+    backup_dir: pathlib.Path,
+    uuid: str,
+    *,
+    size_cache: ChainSizeCache | None = None,
+) -> dict[str, Any]:
     """Storage summary for one VM in a single tree walk.
 
     Chain count / restore points / newest timestamp plus total used bytes
     (the chains, plus the `checkpoints/`/`logs/` overhead and `meta.json`).
     Feeds the storage view, which needs all of this per VM — computing it
-    here avoids a second full stat-walk per VM (`storage.vm_usage`).
+    here avoids a second full stat-walk per VM (`storage.vm_usage`). Pass a
+    `size_cache` to reuse unchanged chains' listings across refreshes.
     """
-    chains = list_chains(backup_dir, uuid)
+    chains = list_chains(backup_dir, uuid, size_cache=size_cache)
     root = pathlib.Path(backup_dir) / uuid
     used = sum(c["size_bytes"] for c in chains)
     for name in _RESERVED:

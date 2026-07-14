@@ -583,9 +583,27 @@ def test_storage_endpoints(tmp_path):
     app = _catalog_app(tmp_path)
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
     c = TestClient(app)
-    assert c.get("/api/v1/storage").json()["total_bytes"] > 0
+    # Volume total/used/free is computed on-demand (no ?vms).
+    vol = c.get("/api/v1/storage").json()
+    assert vol["total_bytes"] > 0 and "vms" not in vol
     vm = c.get("/api/v1/vms/u-1/storage").json()
     assert vm["uuid"] == "u-1" and vm["used_bytes"] > 0
+
+
+def test_storage_vms_served_from_cache(tmp_path):
+    app = _catalog_app(tmp_path)
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    c = TestClient(app)
+    # ?vms=true carries the per-VM breakdown plus the snapshot timestamp.
+    body = c.get("/api/v1/storage?vms=true").json()
+    assert body["vms_as_of"]  # snapshot stamped
+    assert body["vms"][0]["uuid"] == "u-1" and body["vms"][0]["used_bytes"] > 0
+    # A second read is served from the cached snapshot: same timestamp, no rewalk.
+    again = c.get("/api/v1/storage?vms=true").json()
+    assert again["vms_as_of"] == body["vms_as_of"]
+    # ?refresh=true forces a recompute -> a newer snapshot timestamp.
+    forced = c.get("/api/v1/storage?vms=true&refresh=true").json()
+    assert forced["vms_as_of"] >= body["vms_as_of"]
 
 
 def test_restore_runs(tmp_path):

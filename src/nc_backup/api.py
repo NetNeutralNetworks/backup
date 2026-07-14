@@ -25,6 +25,7 @@ from .jobs import JobConflict, JobManager
 from .routers import ALL_ROUTERS
 from .scheduler import BackupScheduler
 from .security import require_client
+from .storage_cache import StorageCache
 
 
 def create_api_app(
@@ -39,9 +40,13 @@ def create_api_app(
             scheduler = BackupScheduler(app.state.jobs, lambda: app.state.config)
             scheduler.start()
             app.state.scheduler = scheduler
+        # Background-refresh the Storage view off the request path (needs the
+        # running loop for its tasks).
+        app.state.storage_cache.start()
         try:
             yield
         finally:
+            await app.state.storage_cache.stop()
             if app.state.scheduler is not None:
                 app.state.scheduler.shutdown()
 
@@ -64,6 +69,7 @@ def create_api_app(
     app.state.tls = tls if tls is not None else TlsConfig()
     app.state.jobs = JobManager(lambda: app.state.config)
     app.state.scheduler = None  # set by lifespan when enabled
+    app.state.storage_cache = StorageCache(lambda: app.state.config, app.state.jobs)
 
     @app.exception_handler(JobConflict)
     async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:

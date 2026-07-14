@@ -266,6 +266,11 @@ class SystemConfig(_Model):
     # Max simultaneous backups per hypervisor; excess backups queue (they are
     # not skipped). A per-hypervisor override wins (Hypervisor.max_concurrent_backups).
     max_concurrent_backups_per_hypervisor: int = Field(default=2, ge=1)
+    # How often (seconds) the per-VM storage breakdown is recomputed in the
+    # background. The Storage view serves the last snapshot instantly instead of
+    # walking the whole backup volume on every open; a walk is also triggered
+    # (debounced) whenever a backup finishes. Default 15 min.
+    storage_refresh_seconds: int = Field(default=900, ge=10)
 
 
 class BackupConfig(_Model):

@@ -17,6 +17,10 @@ backup_server:
     # Cap simultaneous backups per hypervisor; excess backups queue (default 2).
     # A hypervisor entry can override this with its own max_concurrent_backups.
     max_concurrent_backups_per_hypervisor: 2
+    # How often (seconds) the Storage view's per-VM breakdown is recomputed in
+    # the background (default 900 = 15 min). It's also refreshed when a backup
+    # finishes, so the view stays current without walking the volume on open.
+    # storage_refresh_seconds: 900
   backup:
     dir: /var/lib/nc-backup          # adjust to your backup volume
     retention: { count: 2, unit: months }   # the default; null = keep forever

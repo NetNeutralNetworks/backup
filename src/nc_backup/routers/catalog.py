@@ -6,9 +6,9 @@ the job DB — so browsing/restore/delete keep working if `jobs.db` is lost.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -147,40 +147,25 @@ def prune_vm_backups(request: Request, uuid: str, force: bool = False) -> None:
 
 
 @router.get("/storage")
-def storage_usage(request: Request, vms: bool = False) -> Any:
+async def storage_usage(
+    request: Request, vms: bool = False, refresh: bool = False
+) -> Any:
     """Backup volume total/used/free bytes.
 
     With `?vms=true`, adds a per-configured-VM breakdown (used bytes, chains,
-    points, newest) computed in one tree walk per VM. The walks run
-    concurrently: on a high-latency backup volume (NFS/spinning disks) they are
-    stat-bound, so overlapping them keeps the whole view from taking the serial
-    sum of every VM's walk. This endpoint is sync (runs in the threadpool), so
-    the blocking walks never touch the event loop.
+    points, newest). That breakdown is served from a background-refreshed
+    snapshot (see `StorageCache`) rather than walked in-band — walking the whole
+    volume on every open is slow on NFS and starves the event loop and running
+    backups. `data["vms_as_of"]` carries the snapshot time; `?refresh=true`
+    forces a fresh walk before returning.
     """
     state = request.app.state
     backup_dir = backup_dir_or_400(state)
-    data: dict[str, Any] = storage.volume_usage(backup_dir)
+    data: dict[str, Any] = await asyncio.to_thread(storage.volume_usage, backup_dir)
     if vms:
-        configured = [
-            (cluster.name, vm)
-            for cluster in state.config.clusters
-            for vm in cluster.vms
-        ]
-
-        def report(item: Any) -> dict[str, Any]:
-            cluster_name, vm = item
-            return {
-                "uuid": vm.uuid,
-                "name": vm.name,
-                "cluster": cluster_name,
-                **catalog.vm_report(backup_dir, vm.uuid),
-            }
-
-        if configured:
-            with ThreadPoolExecutor(max_workers=min(8, len(configured))) as pool:
-                data["vms"] = list(pool.map(report, configured))
-        else:
-            data["vms"] = []
+        snapshot = await state.storage_cache.get(refresh=refresh)
+        data["vms"] = snapshot["vms"]
+        data["vms_as_of"] = snapshot["as_of"]
     return data
 
 
