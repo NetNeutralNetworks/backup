@@ -263,7 +263,7 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()
     (ssh / "id_ed25519").write_text("k")
-    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"ssh_dir": str(ssh)})
+    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"qemu_ssh": str(ssh)})
     jm = JobManager(lambda: cfg)
     # ssh URI → the discovered key; non-ssh URIs get nothing.
     assert jm._ssh_private_key("qemu+ssh://root@h/system") == str(ssh / "id_ed25519")
@@ -271,21 +271,10 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
     assert jm._ssh_private_key("qemu+tcp://h/system") is None
 
 
-def test_ssh_private_key_explicit_override_wins(tmp_path):
-    cfg = AppConfig(
-        backup={"dir": str(tmp_path / "b")},
-        runner={"ssh_private_key": "/custom/key"},
-    )
-    jm = JobManager(lambda: cfg)
-    # explicit override applies regardless of transport, without touching ssh_dir
-    assert jm._ssh_private_key("qemu+ssh://root@h/system") == "/custom/key"
-    assert jm._ssh_private_key("qemu:///system") == "/custom/key"
-
-
-def test_ssh_private_key_none_when_no_key_in_ssh_dir(tmp_path):
+def test_ssh_private_key_none_when_no_key_in_qemu_ssh(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()  # empty — no id_* key
-    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"ssh_dir": str(ssh)})
+    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"qemu_ssh": str(ssh)})
     jm = JobManager(lambda: cfg)
     assert jm._ssh_private_key("qemu+ssh://root@h/system") is None
 

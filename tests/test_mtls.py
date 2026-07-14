@@ -9,6 +9,7 @@ only the admin cert (from loopback) may mint new client certs.
 
 from __future__ import annotations
 
+import pathlib
 import socket
 import ssl
 import threading
@@ -49,14 +50,18 @@ class _ServerThread:
 
 def _app(allowed=None, *, issuing_certs=None):
     tls = TlsConfig()
+    system: dict = {}
     if issuing_certs is not None:
         tls = TlsConfig(
             cert=issuing_certs["server.crt"],
             key=issuing_certs["server.key"],
-            ca=issuing_certs["ca.crt"],
-            ca_key=issuing_certs["ca.key"],
+            cacert=issuing_certs["ca.crt"],
         )
+        # Issuance reads the CA (cacert.pem + cacert.key) from system.pki; the
+        # certs fixture writes those alongside its other PEMs.
+        system = {"pki": str(pathlib.Path(issuing_certs["cacert.pem"]).parent)}
     cfg = AppConfig(
+        system=system,
         api=ApiConfig(allowed_clients=allowed or []),
         scheduler=SchedulerConfig(enabled=False),
     )
@@ -85,7 +90,9 @@ def _serve_https(app, certs):
         "127.0.0.1",
         port,
         TlsConfig(
-            cert=certs["server.crt"], key=certs["server.key"], ca=certs["ca.crt"]
+            cert=certs["server.crt"],
+            key=certs["server.key"],
+            cacert=certs["ca.crt"],
         ),
         log_level="warning",
     )

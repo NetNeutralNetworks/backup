@@ -2,7 +2,7 @@
 
 Hypervisors are reached over ``qemu+ssh://`` (discovery, backups, recovery),
 so ssh must be able to verify each host's key. This module owns that trust
-store — ``{system.ssh_dir}/known_hosts`` — end to end:
+store — ``{system.qemu_ssh}/known_hosts`` — end to end:
 
 * ``scan`` probes hypervisors with ``ssh-keyscan`` and classifies each offered
   key against known_hosts: already **trusted**, **new**, or **changed** (same

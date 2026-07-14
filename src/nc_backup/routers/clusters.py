@@ -115,7 +115,7 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     try:
         result = hostkeys.scan(
             [hv],
-            cfg.system.ssh_dir,
+            cfg.system.qemu_ssh,
             keyscan_command=cfg.runner.keyscan_command,
             timeout=cfg.runner.discovery_timeout,
             now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
@@ -236,7 +236,7 @@ async def list_cluster_domains(request: Request, cluster: str) -> Any:
         c.hypervisors,
         runner_cfg.virsh_command,
         timeout=runner_cfg.discovery_timeout,
-        ssh_dir=state.config.system.ssh_dir,
+        ssh_dir=state.config.system.qemu_ssh,
     )
     configured = all_vm_uuids(state.config.clusters)
     return {

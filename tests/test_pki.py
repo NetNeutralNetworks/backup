@@ -70,3 +70,18 @@ def test_bootstrap_is_idempotent(tmp_path):
     assert r2.ca_cert.read_bytes() == ca_before
     assert r2.admin_cert.read_bytes() == admin_before
     assert r2.ui_user_cert.read_bytes() == ui_before
+
+
+def test_bootstrap_splits_server_tls_from_pki(tmp_path):
+    """Server-facing material lands in tls_dir; the CA key + client bundles land
+    in pki_dir."""
+    tls_dir = tmp_path / "tls"
+    pki_dir = tmp_path / "pki"
+    r = bootstrap(tls_dir, admin_cn="admin", pki_dir=pki_dir)
+
+    # server-facing: ca.crt, server cert/key under tls_dir
+    for f in (r.ca_cert, r.server_cert, r.server_key):
+        assert f.parent == tls_dir and f.is_file()
+    # private PKI: CA key + admin/ui-user bundles under pki_dir
+    for f in (r.ca_key, r.admin_cert, r.admin_key, r.ui_user_cert, r.ui_user_key):
+        assert f.parent == pki_dir and f.is_file()

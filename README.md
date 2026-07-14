@@ -56,11 +56,15 @@ truth for configuration.
 
 The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 
-- **First boot** generates a PKI (CA, server certificate, and an **admin**
-  client certificate) under `tls.dir` (default `/etc/ncubed/backup/tls`) if
-  you haven't supplied your own. The admin bundle to keep safe is `admin.crt`
-  + `admin.key` + `ca.crt` (private keys are `0600`). To use your own PKI,
-  set `tls.cert`, `key` and `ca` (add `ca_key` to allow issuance).
+- **First boot** generates a PKI (CA, server certificate, and **admin** +
+  **ui-user** client certificates) if you haven't supplied your own. The CA
+  (`cacert.pem` + `cacert.key`) and the `admin`/`ui-user` client bundles
+  (`.pem`/`.key`) go under `system.pki` (default `/etc/ncubed/backup/api/pki`);
+  the server cert (`server.pem`/`server.key`) plus a copy of `cacert.pem` go
+  under a fixed `/etc/ncubed/backup/tls`. The admin bundle to keep safe is
+  `api/pki/admin.pem` + `api/pki/admin.key` + `api/pki/cacert.pem` (private keys
+  are `0600`). To supply your own server TLS, set `tls.cert`, `key` and `cacert`;
+  put the CA key at `{system.pki}/cacert.key` to allow issuance.
 - **Every client must present a certificate** signed by the CA; connections
   without one are rejected at the TLS handshake. `api.allowed_clients`
   optionally restricts which CNs/SANs may connect (empty = any CA-signed
@@ -69,7 +73,7 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
   auto-loads the admin bundle from the default TLS dir and connects to
   `https://localhost:8443`.
 - **Remote clients** connect with
-  `nc-backup client --url https://host:8443 --cert client.crt --key client.key --cacert ca.crt`.
+  `nc-backup client --url https://host:8443 --cert client.pem --key client.key --cacert cacert.pem`.
 - **Issuing client certificates** is restricted to the admin certificate from
   localhost:
 
@@ -84,7 +88,7 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 
 Hypervisors are reached over `qemu+ssh://`, and every connection (discovery,
 backups, restores, recovery) verifies the host against
-`{system.ssh_dir}/known_hosts` — the service appends libvirt's
+`{system.qemu_ssh}/known_hosts` — the service appends libvirt's
 `known_hosts=`/`keyfile=` ssh parameters to the URI, so the trust store is
 exactly the one you manage here (an explicit param or `no_verify` in your own
 `uri` template still wins). Trust is **review-then-confirm**, never automatic:
@@ -103,16 +107,16 @@ nc-backup client hostkeys list         # what known_hosts currently trusts
 - `confirm`/`reject` require the **admin certificate** (from anywhere — not
   localhost-only like cert issuance).
 
-**Client key for authentication.** The private key in `{system.ssh_dir}`
+**Client key for authentication.** The private key in `{system.qemu_ssh}`
 (`id_ed25519`, else `id_ecdsa`/`id_rsa`) authenticates every ssh connection.
 libvirt/virsh pick it up from the URI's `keyfile=`, but `virtnbdbackup`'s own
 ssh session (the data copy) ignores that and must be told explicitly — so
 nc-backup passes it as `--ssh-private-key` on backups and restores (needs
-virtnbdbackup >= 2.47). Override the key with `runner.ssh_private_key`.
+virtnbdbackup >= 2.47), auto-resolved from `system.qemu_ssh`.
 - A key that *differs* from the trusted one is flagged `changed` (possible
   MITM) and shows the old fingerprint; confirming it replaces the stale key.
-- Existing deployments: with the default `ssh_dir` (`/etc/ncubed/backup/ssh`) nothing
-  changes — already-trusted hosts stay trusted. If you point `ssh_dir`
+- Existing deployments: with the default `qemu_ssh` (`/etc/ncubed/backup/api/qemu-ssh`)
+  nothing changes — already-trusted hosts stay trusted. If you point `qemu_ssh`
   elsewhere, seed it by copying your known_hosts or scan + confirm each host
   once.
 
@@ -163,12 +167,12 @@ docker template as the runner (placeholders `{backup_dir}`, `{ssh_dir}`,
 runner:
   backup_command: >-
     docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/ssh
+    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/api/qemu-ssh
     --hostname {hostname} --network host --name nc-backup-{uuid}
     ghcr.io/abbbi/virtnbdbackup virtnbdbackup
   restore_command: >-
     docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/ssh
+    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/api/qemu-ssh
     --hostname {hostname} --network host --name nc-backup-{uuid}
     ghcr.io/abbbi/virtnbdbackup virtnbdrestore
 ```

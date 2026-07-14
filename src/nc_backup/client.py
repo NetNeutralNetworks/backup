@@ -37,13 +37,16 @@ import yaml
 
 from .config import (  # from config (not pki) → no cryptography import
     DEFAULT_CONFIG_PATH,
+    DEFAULT_PKI_DIR,
     DEFAULT_TLS_DIR,
 )
 
 DEFAULT_URL = "https://localhost:8443"
-_ADMIN_CERT = DEFAULT_TLS_DIR / "admin.crt"
-_ADMIN_KEY = DEFAULT_TLS_DIR / "admin.key"
-_ADMIN_CA = DEFAULT_TLS_DIR / "ca.crt"
+# The admin bundle: cert/key live in the private PKI dir; the CA cert is the
+# public one in the server-facing tls dir.
+_ADMIN_CERT = DEFAULT_PKI_DIR / "admin.pem"
+_ADMIN_KEY = DEFAULT_PKI_DIR / "admin.key"
+_ADMIN_CA = DEFAULT_TLS_DIR / "cacert.pem"
 
 
 def _target(args: argparse.Namespace) -> Any:
@@ -246,7 +249,7 @@ def _cmd_clients_create(args: argparse.Namespace) -> int:
     if args.out_dir:
         out = pathlib.Path(args.out_dir)
         out.mkdir(parents=True, exist_ok=True)
-        crt, key, cacrt = out / f"{args.cn}.crt", out / f"{args.cn}.key", out / "ca.crt"
+        crt, key, cacrt = out / f"{args.cn}.pem", out / f"{args.cn}.key", out / "cacert.pem"
         crt.write_text(data["cert"])
         key.write_text(data["key"])
         key.chmod(0o600)  # the private key must not be world-readable
@@ -659,7 +662,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     clients = subparsers.add_parser("clients", help="issue client certificates (local only)")
     clients_sub = clients.add_subparsers(dest="clients_command", required=True)
     clients_create = clients_sub.add_parser(
-        "create", help="generate + sign a client cert (server must have api.tls.ca_key)"
+        "create", help="generate + sign a client cert (server must have the CA key in system.pki)"
     )
     clients_create.add_argument("--cn", required=True, help="common name / client identity")
     clients_create.add_argument(
@@ -671,7 +674,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="also add the CN to api.allowed_clients (persisted)",
     )
     clients_create.add_argument(
-        "--out-dir", help="write <cn>.crt, <cn>.key, ca.crt here (key chmod 0600)"
+        "--out-dir", help="write <cn>.pem, <cn>.key, cacert.pem here (key chmod 0600)"
     )
     clients_create.set_defaults(func=_cmd_clients_create)
 

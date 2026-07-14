@@ -77,6 +77,9 @@ def certs(tmp_path_factory) -> dict[str, str]:
     pems = {
         "ca.crt": ca_cert,
         "ca.key": ca_key,
+        # The PKI names the API bootstraps / issuance reads (cacert.pem + cacert.key).
+        "cacert.pem": ca_cert,
+        "cacert.key": ca_key,
         "server.crt": server_cert,
         "server.key": server_key,
         "client.crt": client_cert,

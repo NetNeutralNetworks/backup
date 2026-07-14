@@ -44,9 +44,9 @@ services:
       # --url/--cert/--cacert keep it independent of config's management.servers.
       test: ["CMD", "nc-backup-client",
               "--url", "https://localhost:8443",
-              "--cert", "/etc/ncubed/backup/tls/admin.crt",
-              "--key", "/etc/ncubed/backup/tls/admin.key",
-              "--cacert", "/etc/ncubed/backup/tls/ca.crt",
+              "--cert", "/etc/ncubed/backup/api/pki/admin.pem",
+              "--key", "/etc/ncubed/backup/api/pki/admin.key",
+              "--cacert", "/etc/ncubed/backup/tls/cacert.pem",
               "status"]
       interval: 15s
       timeout: 10s

@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from . import pki
 from .api import create_api_app
 from .config import (
+    DEFAULT_PKI_DIR,
     DEFAULT_TLS_DIR,
     ManagementConfig,
     TlsConfig,
@@ -145,7 +146,7 @@ def https_config(
         log_level=log_level,
         ssl_certfile=str(tls.cert),
         ssl_keyfile=str(tls.key),
-        ssl_ca_certs=str(tls.ca),
+        ssl_ca_certs=str(tls.cacert),
         ssl_cert_reqs=ssl.CERT_REQUIRED,  # reject any client without a CA-signed cert
         http=ClientCertProtocol,  # lift the peer cert into the ASGI scope
         # Open SSE streams would otherwise make a Ctrl+C/SIGTERM wait forever.
@@ -153,33 +154,44 @@ def https_config(
     )
 
 
-def _ensure_tls(tls: TlsConfig, admin_cn: str, config_path: pathlib.Path) -> bool:
+def _ensure_tls(
+    tls: TlsConfig,
+    admin_cn: str,
+    config_path: pathlib.Path,
+    pki_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
+) -> bool:
     """Ensure the shared TLS material exists, bootstrapping a PKI if needed.
 
-    Sets the resolved paths on `tls` and persists them under the top-level
-    `tls` section (preserving backup_server/management). Returns True if a
-    bootstrap happened, False if the operator supplied their own TLS.
+    The CA + client certs land in `pki_dir` (`system.pki`); server certs (plus a
+    copy of the CA cert) land in `tls_dir` (fixed at DEFAULT_TLS_DIR — there is no
+    configurable `tls.dir`; the param exists for tests). Sets the resolved paths
+    on `tls` and persists them under the top-level `tls` section (preserving
+    backup_server/management). Returns True if a bootstrap happened, False if the
+    operator supplied their own TLS.
     """
-    if tls.complete:
-        return False  # operator supplied their own cert/key/ca — respect it
+    if tls.files_present():
+        return False  # cert/key/cacert already on disk (own or prior bootstrap)
 
-    tls_dir = tls.dir or DEFAULT_TLS_DIR
+    tls_dir = tls_dir or DEFAULT_TLS_DIR
+    pki_dir = pki_dir or DEFAULT_PKI_DIR
     resolved = pki.bootstrap(
         tls_dir,
         admin_cn=admin_cn,
         server_names=tls.server_names,
         hostname=socket.gethostname(),
+        pki_dir=pki_dir,
     )
     tls.cert = resolved.server_cert
     tls.key = resolved.server_key
-    tls.ca = resolved.ca_cert
-    tls.ca_key = resolved.ca_key
+    tls.cacert = resolved.ca_cert
     logger.info(
-        "PKI ready in %s; admin bundle: %s , %s , %s",
+        "PKI ready (tls=%s, pki=%s); admin bundle: %s , %s , %s",
         resolved.tls_dir,
+        resolved.pki_dir,
         resolved.admin_cert,
         resolved.admin_key,
-        resolved.ca_cert,
+        resolved.pki_ca_cert,
     )
     try:
         save_service_section(config_path, "tls", tls.model_dump(mode="json"))
@@ -194,9 +206,9 @@ def _require_config_dir(config_path: pathlib.Path) -> None:
     """Ensure the config directory exists and is readable + writable, else exit.
 
     The service must read the config file and write to its directory (persist the
-    bootstrapped TLS paths, config edits, and the PKI when `tls.dir` defaults
-    under it). A permission problem there is fatal and unrecoverable, so fail
-    fast with a clear message rather than crashing mid-request later.
+    bootstrapped TLS paths and config edits). A permission problem there is fatal
+    and unrecoverable, so fail fast with a clear message rather than crashing
+    mid-request later.
     """
     cfg_dir = config_path.parent
     try:
@@ -237,7 +249,7 @@ def serve_api(
         return
 
     try:
-        _ensure_tls(service.tls, config.api.admin_cn, path)
+        _ensure_tls(service.tls, config.api.admin_cn, path, config.system.pki)
     except OSError as exc:
         logger.error("could not bootstrap TLS material: %s", exc)
         raise SystemExit(1)
@@ -250,7 +262,7 @@ def serve_api(
         "listening on https://%s:%s (mTLS required, CA=%s)",
         bind_host,
         bind_port,
-        service.tls.ca,
+        service.tls.cacert,
     )
     server = uvicorn.Server(
         https_config(app, bind_host, bind_port, service.tls, log_level)
@@ -296,14 +308,18 @@ def serve_management(
     scheme = "http"
     if mgmt.https:
         tls = service.tls
-        if not (tls.cert and tls.key):
+        if not (pathlib.Path(tls.cert).exists() and pathlib.Path(tls.key).exists()):
             logger.error(
-                "management.https is true but no server certificate is set. "
-                "Start the backup service to bootstrap TLS, supply tls.cert/key, "
-                "or set management.https: false."
+                "management.https is true but the server cert/key are missing "
+                "(%s). Start the backup service to bootstrap TLS, point "
+                "tls.cert/key at existing files, or set management.https: false.",
+                tls.cert,
             )
             raise SystemExit(1)
-        ssl_kwargs = {"ssl_certfile": str(tls.cert), "ssl_keyfile": str(tls.key)}
+        ssl_kwargs = {
+            "ssl_certfile": str(tls.cert),
+            "ssl_keyfile": str(tls.key),
+        }
         scheme = "https"
 
     logger.info("management UI on %s://%s:%s", scheme, bind_host, bind_port)

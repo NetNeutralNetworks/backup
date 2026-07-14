@@ -428,7 +428,7 @@ class JobManager:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
                 timeout=cfg.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.system.ssh_dir,
+                ssh_dir=cfg.system.qemu_ssh,
             )
             # "Back up only these disks" → exclude the complement (virtnbdbackup
             # --include is single-disk; --exclude takes a list).
@@ -441,7 +441,7 @@ class JobManager:
                     cfg.runner.virsh_command,
                     timeout=cfg.runner.discovery_timeout,
                     record=probes.append,
-                    ssh_dir=cfg.system.ssh_dir,
+                    ssh_dir=cfg.system.qemu_ssh,
                 )
                 wanted = set(vm.disks)
                 exclude_disks = [d for d in all_disks if d not in wanted]
@@ -594,7 +594,7 @@ class JobManager:
             if define:
                 base = vm.name or vm.uuid
                 name = base if redefine else f"{base}-restored"  # isolated by default
-            uri = discovery.resolve_uri(hv, cfg.system.ssh_dir)
+            uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh)
             rspec = RestoreSpec(
                 command_template=cfg.runner.restore_command,
                 uri=uri,
@@ -608,7 +608,7 @@ class JobManager:
                 name=name,
                 raw=vm.raw,
                 backup_dir=cfg.backup.dir,
-                ssh_dir=cfg.system.ssh_dir,
+                ssh_dir=cfg.system.qemu_ssh,
                 hostname=platform.node(),
                 uuid=vm.uuid,
                 ssh_private_key=self._ssh_private_key(uri),
@@ -676,7 +676,7 @@ class JobManager:
                 cfg.runner.restore_command,
                 catalog.chain_path(cfg.backup.dir, vm.uuid, rot, ch),
                 backup_dir=cfg.backup.dir,
-                ssh_dir=cfg.system.ssh_dir,
+                ssh_dir=cfg.system.qemu_ssh,
                 uuid=vm.uuid,
             )
         except BaseException:
@@ -718,7 +718,7 @@ class JobManager:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
                 timeout=cfg.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.system.ssh_dir,
+                ssh_dir=cfg.system.qemu_ssh,
             )
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
@@ -795,7 +795,7 @@ class JobManager:
         backup_dir = cfg.backup.dir
         if backup_dir is None:  # _resolve_chain already checked
             raise ValueError("backup.dir is not configured")
-        uri = discovery.resolve_uri(hv, cfg.system.ssh_dir)
+        uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh)
         return BackupSpec(
             command_template=cfg.runner.backup_command,
             uri=uri,
@@ -820,7 +820,7 @@ class JobManager:
             start_domain=cfg.runner.start_domain,
             scratch_dir=cfg.runner.scratch_dir,
             backup_dir=backup_dir,
-            ssh_dir=cfg.system.ssh_dir,
+            ssh_dir=cfg.system.qemu_ssh,
             hostname=platform.node(),
             uuid=vm.uuid,
             raw=vm.raw,
@@ -832,17 +832,14 @@ class JobManager:
     def _ssh_private_key(self, uri: str) -> str | None:
         """The key to pass as --ssh-private-key for this URI, or None.
 
-        Explicit `runner.ssh_private_key` wins; otherwise auto-resolve the
-        standard key from `system.ssh_dir` for `*+ssh` URIs only (matching the
-        `keyfile=` that `discovery.resolve_uri` pins on the same URIs). virtnbd's
-        own paramiko session ignores the URI keyfile, so it must be told here.
+        Auto-resolves the standard key from `system.qemu_ssh` for `*+ssh` URIs
+        only (matching the `keyfile=` that `discovery.resolve_uri` pins on the
+        same URIs). virtnbd's own paramiko session ignores the URI keyfile, so
+        it must be told here.
         """
-        cfg = self._config()
-        if cfg.runner.ssh_private_key is not None:
-            return str(cfg.runner.ssh_private_key)
         if not urlsplit(uri).scheme.endswith("+ssh"):
             return None
-        key = hostkeys.private_key(cfg.system.ssh_dir)
+        key = hostkeys.private_key(self._config().system.qemu_ssh)
         return str(key) if key is not None else None
 
     # ---- recovery & notifications -----------------------------------------
@@ -899,7 +896,7 @@ class JobManager:
                 checkpoints=checkpoints,
                 record=probes.append,
                 timeout=cfg.runner.discovery_timeout,
-                ssh_dir=cfg.system.ssh_dir,
+                ssh_dir=cfg.system.qemu_ssh,
             )
         except Exception:  # recovery is best-effort; never mask the real outcome
             logger.exception("job %s: recovery failed", job.id)
@@ -1013,7 +1010,7 @@ class JobManager:
             sizes = discovery.disk_sizes(
                 hv, uuid, cfg.runner.virsh_command,
                 record=probes.append, timeout=cfg.runner.discovery_timeout,
-                ssh_dir=cfg.system.ssh_dir,
+                ssh_dir=cfg.system.qemu_ssh,
             )
         except Exception as exc:  # best-effort: never block a backup on estimation
             logger.warning("disk size estimate for %s failed: %s", uuid, exc)
@@ -1198,7 +1195,7 @@ class JobManager:
             cfg.runner.restore_command,
             chain_dir,
             backup_dir=cfg.backup.dir or pathlib.Path("/"),
-            ssh_dir=cfg.system.ssh_dir,
+            ssh_dir=cfg.system.qemu_ssh,
             uuid=job.uuid,
         )
         # The "verify" command event marks the phase boundary in the stream/UI;

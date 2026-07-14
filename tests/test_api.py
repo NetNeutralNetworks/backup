@@ -1039,9 +1039,9 @@ def test_enabled_is_not_settable_over_the_api(tmp_path):
 
 
 def _hostkeys_client(tmp_path, clusters=None):
-    """API client whose ssh_dir is a tmp dir (never /etc/ncubed/backup/ssh)."""
+    """API client whose qemu_ssh is a tmp dir (never the real default)."""
     cfg = AppConfig(
-        system={"ssh_dir": str(tmp_path / "ssh")},
+        system={"qemu_ssh": str(tmp_path / "ssh")},
         clusters=clusters or [],
     )
     client = TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml"))

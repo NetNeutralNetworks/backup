@@ -34,10 +34,23 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = pathlib.Path("/etc/ncubed/backup/config.yaml")
 
-# Where the shared PKI (CA, server cert, admin client cert) is bootstrapped if
-# not operator-supplied. Lives here (not pki.py) so the CLI can reference it
-# without importing the cryptography-backed pki/ca modules.
+# Server-facing TLS presented by both listeners: server cert/key + the public CA
+# cert (server_cert/server_key/ca_cert). Bootstrapped here if not operator-supplied.
+# Lives here (not pki.py) so the CLI can reference it without importing the
+# cryptography-backed pki/ca modules.
 DEFAULT_TLS_DIR = pathlib.Path("/etc/ncubed/backup/tls")
+# The API's private PKI: the CA *key* (issuance) plus the minted client
+# identities (admin + ui-user). Kept apart from the server-facing tls dir so the
+# issuance key and client bundles aren't distributed with the server cert.
+DEFAULT_PKI_DIR = pathlib.Path("/etc/ncubed/backup/api/pki")
+# SSH identity + pinned known_hosts for qemu+ssh:// connections.
+DEFAULT_QEMU_SSH_DIR = pathlib.Path("/etc/ncubed/backup/api/qemu-ssh")
+# Client certs (clientcert.pem/clientkey.pem/cacert.pem) for qemu+tls://
+# connections; passed to libvirt as `?pkipath=<dir>` when a qemu+tls URI is used.
+DEFAULT_QEMU_TLS_DIR = pathlib.Path("/etc/ncubed/backup/api/qemu-tls")
+# Where the management UI's client-cert bundle (to reach the API over mTLS)
+# defaults to.
+DEFAULT_MGMT_MTLS_DIR = pathlib.Path("/etc/ncubed/backup/management/mtls")
 
 # The API is served over a single transport: HTTPS with **mandatory** mTLS.
 # The PKI (CA, server cert, admin client cert) is generated on first boot if
@@ -175,41 +188,23 @@ class Cluster(_Model):
 
 
 class TlsConfig(_Model):
-    # Explicit paths override the auto-generated PKI; leave unset to let first
-    # boot bootstrap them under `dir` (see pki.py).
-    dir: pathlib.Path | None = (
-        None  # where to bootstrap the PKI (default pki.DEFAULT_TLS_DIR)
-    )
+    # The server-facing TLS the listeners present. The paths default to the
+    # bootstrap output under DEFAULT_TLS_DIR; first boot generates the files there
+    # if they don't exist (see serve._ensure_tls), placing the CA
+    # (cacert.pem + cacert.key) + client certs under `system.pki`. Point cert/key/
+    # cacert elsewhere (to existing files) to supply your own server TLS.
     server_names: list[str] = Field(
         default_factory=list
     )  # extra SANs for the server cert
-    cert: pathlib.Path | None = None  # server cert
-    key: pathlib.Path | None = None  # server key
-    ca: pathlib.Path | None = None  # CA that signs server + client certs
-    ca_key: pathlib.Path | None = (
-        None  # CA private key; enables server-side cert issuance
-    )
+    cert: pathlib.Path = Field(default_factory=lambda: DEFAULT_TLS_DIR / "server.pem")
+    key: pathlib.Path = Field(default_factory=lambda: DEFAULT_TLS_DIR / "server.key")
+    cacert: pathlib.Path = Field(default_factory=lambda: DEFAULT_TLS_DIR / "cacert.pem")
 
-    @property
-    def complete(self) -> bool:
-        """True when cert+key+ca are all set (server can serve HTTPS with these)."""
-        return self.cert is not None and self.key is not None and self.ca is not None
-
-    @property
-    def can_issue(self) -> bool:
-        """True when the CA cert *and* key are present — required to sign client certs."""
-        return self.ca is not None and self.ca_key is not None
-
-    @model_validator(mode="after")
-    def _all_or_nothing(self) -> TlsConfig:
-        present = [f for f in ("cert", "key", "ca") if getattr(self, f) is not None]
-        if present and len(present) != 3:
-            missing = [f for f in ("cert", "key", "ca") if getattr(self, f) is None]
-            raise ValueError(
-                "tls needs cert, key and ca together (mandatory mTLS); "
-                f"missing: {', '.join(missing)}"
-            )
-        return self
+    def files_present(self) -> bool:
+        """True when the cert, key and CA cert all exist on disk."""
+        return all(
+            pathlib.Path(p).exists() for p in (self.cert, self.key, self.cacert)
+        )
 
 
 class ApiConfig(_Model):
@@ -261,7 +256,15 @@ class NotificationsConfig(_Model):
 class SystemConfig(_Model):
     """How the backup server runs and connects to hypervisors."""
 
-    ssh_dir: pathlib.Path = pathlib.Path("/etc/ncubed/backup/ssh/")
+    # The API's private PKI dir: the CA key (issuance) + the minted admin/ui-user
+    # client certs are bootstrapped here (see pki.py).
+    pki: pathlib.Path = DEFAULT_PKI_DIR
+    # SSH identity + pinned known_hosts for qemu+ssh:// connections.
+    qemu_ssh: pathlib.Path = DEFAULT_QEMU_SSH_DIR
+    # Client certs for qemu+tls:// connections; passed as `?pkipath=<dir>` on a
+    # qemu+tls URI. Populate with clientcert.pem/clientkey.pem/cacert.pem (e.g.
+    # from `cmk issueCertificate`). Not otherwise wired yet.
+    qemu_tls: pathlib.Path = DEFAULT_QEMU_TLS_DIR
     max_workers: int | None = None  # max simultaneous backups (default: CPU count)
     # Max simultaneous backups per hypervisor; excess backups queue (they are
     # not skipped). A per-hypervisor override wins (Hypervisor.max_concurrent_backups).
@@ -300,12 +303,6 @@ class RunnerConfig(_Model):
     )
     start_domain: bool = True
     scratch_dir: pathlib.Path = pathlib.Path("/var/tmp")
-    # SSH private key virtnbdbackup/virtnbdrestore authenticate with for the
-    # qemu+ssh data path (passed as --ssh-private-key; their paramiko session
-    # ignores the URI's keyfile=). Unset (default) → auto-resolve the standard
-    # key from system.ssh_dir for ssh URIs. Set a path to force one; requires
-    # virtnbdbackup >= 2.47 (the release that added --ssh-private-key).
-    ssh_private_key: pathlib.Path | None = None
     # Per-virsh-call timeout (seconds) for discovery/recovery probes; bounds
     # how long an unreachable hypervisor can stall a backup submission.
     discovery_timeout: float = Field(default=30, gt=0)
@@ -395,9 +392,17 @@ class ManagedServer(_Model):
     id: str  # used in /s/{id}/... URLs and `client --server <id>`
     label: str  # shown in the UI picker
     url: str  # backend base URL, e.g. https://host:8443
-    cert: pathlib.Path  # client certificate (mTLS)
-    key: pathlib.Path
-    cacert: pathlib.Path  # CA that signed the server cert
+    # Client bundle the UI/CLI present over mTLS; defaults to the ui-user bundle
+    # under DEFAULT_MGMT_MTLS_DIR (the entrypoint stages it there from the PKI).
+    cert: pathlib.Path = Field(
+        default_factory=lambda: DEFAULT_MGMT_MTLS_DIR / "ui-user.pem"
+    )
+    key: pathlib.Path = Field(
+        default_factory=lambda: DEFAULT_MGMT_MTLS_DIR / "ui-user.key"
+    )
+    cacert: pathlib.Path = Field(  # CA that signed the server cert
+        default_factory=lambda: DEFAULT_MGMT_MTLS_DIR / "cacert.pem"
+    )
     default: bool = False  # the CLI's default target when --server is omitted
 
 

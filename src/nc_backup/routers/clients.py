@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import ca
-from ..config import AppConfig, TlsConfig
+from ..config import AppConfig
 from ..security import require_admin_local
 from .common import persist_config
 
@@ -57,12 +57,19 @@ def create_client_cert(request: Request, body: ClientCertRequest) -> dict[str, A
         raise HTTPException(
             400, "SAN(s) would grant an existing identity: " + ", ".join(smuggled)
         )
-    tls: TlsConfig = state.tls
-    if not tls.can_issue:
-        raise HTTPException(400, "certificate issuance requires tls.ca and tls.ca_key")
+    # The CA (cert + key) that signs client certs lives in system.pki.
+    pki_dir = pathlib.Path(config.system.pki)
+    ca_cert_path = pki_dir / "cacert.pem"
+    ca_key_path = pki_dir / "cacert.key"
+    if not (ca_cert_path.exists() and ca_key_path.exists()):
+        raise HTTPException(
+            400,
+            "certificate issuance requires the CA (cacert.pem + cacert.key) in "
+            f"system.pki ({pki_dir})",
+        )
     try:
-        ca_cert_pem = pathlib.Path(tls.ca).read_bytes()
-        ca_key_pem = pathlib.Path(tls.ca_key).read_bytes()
+        ca_cert_pem = ca_cert_path.read_bytes()
+        ca_key_pem = ca_key_path.read_bytes()
     except OSError as exc:
         raise HTTPException(500, f"cannot read CA material: {exc}")
     try:

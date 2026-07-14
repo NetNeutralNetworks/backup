@@ -70,7 +70,7 @@ CONFIG_SRC="${CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-config.yaml}"   # copied → 
 # Backup storage (matches backup.dir in hypervisor-config.yaml). Wiped by teardown.
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
 URI="qemu:///system"              # this script's own virsh calls (local root)
-SSH_DIR="${SSH_DIR:-/etc/ncubed/backup/ssh}"   # nc-backup's client key / known_hosts / authorized_keys
+SSH_DIR="${SSH_DIR:-/etc/ncubed/backup/api/qemu-ssh}"   # nc-backup's client key / known_hosts / authorized_keys (system.qemu_ssh)
 SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/10-nc-backup.conf}"
 IMAGES_DIR="/var/lib/libvirt/images"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
@@ -467,7 +467,7 @@ authorize_key() {
 # logs you in — no separate key to manage. The private key must be a file (an
 # agent-only/forwarded key can't be exported, and the root runner can't reach a
 # user's agent), so an agent-only session falls back to a generated key.
-# Copies the key into ${SSH_DIR} (root-owned) so nc-backup's ssh_dir stays
+# Copies the key into ${SSH_DIR} (root-owned) so nc-backup's qemu_ssh dir stays
 # self-contained. Sets NCB_KEY to the resolved private-key path.
 NCB_KEY="${SSH_DIR}/id_ed25519"
 reuse_session_key() {
@@ -572,6 +572,18 @@ else
   log "Installing nc-backup config ${CONFIG_SRC} → ${CONFIG_OUT}"
   install -m 644 "$CONFIG_SRC" "$CONFIG_OUT"
 fi
+
+# Stage the management UI's mTLS bundle. serve-api bootstraps the ui-user client
+# cert into its private PKI (api/pki) and the public CA into the tls dir on first
+# start, but management.servers in the config point at management/mtls. Symlink
+# them across (the links resolve once serve-api has bootstrapped) so the UI and
+# the local CLI can authenticate to the API.
+MTLS_DIR="/etc/ncubed/backup/management/mtls"
+log "Staging management mTLS bundle in ${MTLS_DIR}"
+install -d -m 755 "$MTLS_DIR"
+ln -sfn /etc/ncubed/backup/api/pki/ui-user.pem "$MTLS_DIR/ui-user.pem"
+ln -sfn /etc/ncubed/backup/api/pki/ui-user.key "$MTLS_DIR/ui-user.key"
+ln -sfn /etc/ncubed/backup/tls/cacert.pem      "$MTLS_DIR/cacert.pem"
 
 cat <<EOF
 

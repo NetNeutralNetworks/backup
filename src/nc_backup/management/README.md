@@ -46,8 +46,9 @@ management:
     local: { username: admin, password: "changeme" }   # plaintext or a pbkdf2_sha256$… hash
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes }
   servers:
-    - { id: local, label: "Local", url: "https://localhost:8443", default: true,
-        cert: /etc/ncubed/backup/tls/admin.crt, key: …/admin.key, cacert: …/ca.crt }
+    # cert/key/cacert default to the ui-user bundle under
+    # /etc/ncubed/backup/management/mtls — set them only to override.
+    - { id: local, label: "Local", url: "https://localhost:8443", default: true }
 ```
 
 - **`mode: none`** disables the login entirely (dev; bind to localhost only).

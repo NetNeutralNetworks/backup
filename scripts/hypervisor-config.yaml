@@ -5,15 +5,20 @@
 # match the script's defaults (ssh_dir, guest UUIDs/names); if you override those
 # via the script's env vars, edit the copied config to match.
 
-tls:
-  dir:                               # bootstrapped under /etc/ncubed/backup/tls on first 'serve-api'
+# Server TLS is bootstrapped on first 'serve-api' (server.pem/server.key/cacert.pem
+# under /etc/ncubed/backup/tls; CA under backup_server.system.pki) — set tls.cert/
+# key/cacert only to supply your own.
 
 backup_server:
   enabled: true
   system:
+    # CA key + admin/ui-user client certs, bootstrapped here on first 'serve-api'.
+    pki: /etc/ncubed/backup/api/pki
     # Client key + known_hosts used for the qemu+ssh connection below; both
     # were prepared by setup-hypervisor.sh (localhost is already trusted).
-    ssh_dir: /etc/ncubed/backup/ssh
+    qemu_ssh: /etc/ncubed/backup/api/qemu-ssh
+    # Client certs for qemu+tls:// connections (referenced as ?pkipath=<dir>).
+    qemu_tls: /etc/ncubed/backup/api/qemu-tls
     # Cap simultaneous backups per hypervisor; excess backups queue (default 2).
     # A hypervisor entry can override this with its own max_concurrent_backups.
     max_concurrent_backups_per_hypervisor: 2
@@ -37,7 +42,7 @@ backup_server:
     - name: lab
       hypervisors:
         # libvirt is reached over ssh as root@localhost — the same transport a
-        # remote hypervisor would use (key: the private key in system.ssh_dir).
+        # remote hypervisor would use (key: the private key in system.qemu_ssh).
         - name: localhost
           fqdn: localhost
           nbd_ip: 127.0.0.1
@@ -64,7 +69,7 @@ backup_server:
     - name: lab-local
       hypervisors:
         # libvirt is reached over ssh as root@localhost — the same transport a
-        # remote hypervisor would use (key: the private key in system.ssh_dir).
+        # remote hypervisor would use (key: the private key in system.qemu_ssh).
         - name: localhost
           fqdn: ""
           nbd_ip:
@@ -91,10 +96,13 @@ management:
     mode: local
     local: { username: admin, password: "changeme" }   # hashed on first 'serve-ui'
   servers:
+    # The ui-user client bundle under management/mtls (setup-hypervisor.sh
+    # symlinks it to the API's first-boot PKI: ui-user cert/key from api/pki,
+    # the public CA cert from tls).
     - id: local
       label: "lab"
       url: "https://localhost:8443"
-      cert: /etc/ncubed/backup/tls/admin.crt
-      key: /etc/ncubed/backup/tls/admin.key
-      cacert: /etc/ncubed/backup/tls/ca.crt
+      cert: /etc/ncubed/backup/management/mtls/ui-user.pem
+      key: /etc/ncubed/backup/management/mtls/ui-user.key
+      cacert: /etc/ncubed/backup/management/mtls/cacert.pem
       default: true                  # the CLI's default target

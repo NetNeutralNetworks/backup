@@ -63,12 +63,12 @@ def test_require_config_dir_exits_when_not_writable(tmp_path):
 
 def test_ensure_tls_creates_missing_config(tmp_path):
     # First boot with no config: bootstrap creates it with the resolved TLS paths.
-    tls = cfgmod.TlsConfig(dir=tmp_path / "tls")
+    tls = cfgmod.TlsConfig()
     config_path = tmp_path / "config.yaml"
-    _ensure_tls(tls, "nc-backup-admin", config_path)
+    _ensure_tls(tls, "nc-backup-admin", config_path, tmp_path / "pki", tmp_path / "tls")
     assert config_path.exists()
-    assert tls.complete
-    assert cfgmod.load_service_config(config_path).tls.ca is not None
+    assert tls.files_present()  # bootstrap wrote the cert/key/cacert
+    assert cfgmod.load_service_config(config_path).tls.cacert is not None
 
 
 def test_ensure_tls_persists_and_preserves_other_sections(tmp_path):
@@ -76,8 +76,8 @@ def test_ensure_tls_persists_and_preserves_other_sections(tmp_path):
     # gains the shared TLS paths.
     config_path = tmp_path / "config.yaml"
     service = cfgmod.ServiceConfig(
-        tls={"dir": str(tmp_path / "tls")},
         backup_server={
+            "system": {"pki": str(tmp_path / "pki")},
             "backup": {"dir": "/var/lib/nc-backup"},
             "clusters": [{"name": "lab", "vms": [{"uuid": "u-1", "type": "auto"}]}],
         },
@@ -85,11 +85,17 @@ def test_ensure_tls_persists_and_preserves_other_sections(tmp_path):
     )
     config_path.write_text(_dump_service(service))
     reloaded_service = cfgmod.load_service_config(config_path)
-    _ensure_tls(reloaded_service.tls, "nc-backup-admin", config_path)
+    _ensure_tls(
+        reloaded_service.tls,
+        "nc-backup-admin",
+        config_path,
+        reloaded_service.backup_server.system.pki,
+        tmp_path / "tls",
+    )
     reloaded = cfgmod.load_service_config(config_path)
     assert len(reloaded.backup_server.clusters[0].vms) == 1  # backup_server preserved
     assert reloaded.management.session_secret == "keep-me"  # management preserved
-    assert reloaded.tls.ca is not None  # TLS paths persisted
+    assert reloaded.tls.cacert is not None  # TLS paths persisted
 
 
 def _dump_service(service) -> str:
@@ -148,10 +154,13 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     from nc_backup.config import ServiceConfig
     from nc_backup.serve import serve_management
 
-    # a service with the shared tls cert set + management https on
+    # a service with the shared tls cert set (files must exist) + management https on
+    cert = tmp_path / "server.pem"; cert.write_text("x")
+    key = tmp_path / "server.key"; key.write_text("x")
+    cacert = tmp_path / "cacert.pem"; cacert.write_text("x")
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
-        "tls": {"cert": "/tls/server.crt", "key": "/tls/server.key", "ca": "/tls/ca.crt"},
+        "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
         "management": {"enabled": True, "https": True,
                       "servers": [{"id": "s", "label": "S", "url": "https://x",
                                    "cert": "/c", "key": "/k", "cacert": "/ca"}]},
@@ -162,8 +171,8 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     from nc_backup.management import app as mgmtapp
     monkeypatch.setattr(mgmtapp, "_ssl_context", lambda *a, **k: None)
     serve_management(p)
-    assert captured["config"].ssl_certfile == "/tls/server.crt"
-    assert captured["config"].ssl_keyfile == "/tls/server.key"
+    assert captured["config"].ssl_certfile == str(cert)
+    assert captured["config"].ssl_keyfile == str(key)
     assert captured["sockets"] == []  # bound via _listen_sockets, not host
 
 
@@ -203,7 +212,7 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
 
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
-        "tls": {"dir": "/keep-tls"},
+        "tls": {"server_names": ["keep.example"]},
         "backup_server": {"backup": {"dir": "/keep-backup"}},
         "management": {"enabled": True, "https": False,
                       "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}},
@@ -212,7 +221,7 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     _stub_ui_server(monkeypatch)
     serve_management(p)
     got = load_service_config(p)
-    assert str(got.tls.dir) == "/keep-tls"                 # other sections preserved
+    assert got.tls.server_names == ["keep.example"]        # other sections preserved
     assert str(got.backup_server.backup.dir) == "/keep-backup"
 
 

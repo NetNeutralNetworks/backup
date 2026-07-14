@@ -267,7 +267,7 @@ def test_service_config_roundtrip(tmp_path):
     p = tmp_path / "config.yaml"
     service = ServiceConfig.model_validate(
         {
-            "tls": {"dir": "/tls"},
+            "tls": {"server_names": ["s.example"]},
             "backup_server": {"enabled": True, "backup": {"dir": "/b"},
                               "api": {"port": 9443}},
             "management": {"enabled": True, "https": True,
@@ -280,7 +280,7 @@ def test_service_config_roundtrip(tmp_path):
     got = load_service_config(p)
     assert got.backup_server.api.port == 9443
     assert not hasattr(got.backup_server.api, "tls")  # tls promoted to top level
-    assert got.tls.dir.name == "tls"
+    assert got.tls.server_names == ["s.example"]
     assert got.management.default_server().id == "local"
 
 
@@ -292,12 +292,12 @@ def test_legacy_flat_config_autowraps(tmp_path):
     # A pre-unification flat AppConfig file with api.tls.
     p.write_text(yaml.safe_dump({
         "backup": {"dir": "/b"},
-        "api": {"port": 7443, "tls": {"dir": "/legacy-tls"}},
+        "api": {"port": 7443, "tls": {"server_names": ["legacy.example"]}},
         "clusters": [],
     }))
     service = load_service_config(p)
     assert service.backup_server.api.port == 7443
-    assert str(service.tls.dir) == "/legacy-tls"  # api.tls lifted to shared tls
+    assert service.tls.server_names == ["legacy.example"]  # api.tls lifted to shared tls
 
 
 def test_save_service_section_preserves_others(tmp_path):
@@ -308,7 +308,7 @@ def test_save_service_section_preserves_others(tmp_path):
 
     p = tmp_path / "config.yaml"
     p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
-        "tls": {"dir": "/tls"},
+        "tls": {"server_names": ["s.example"]},
         "backup_server": {"backup": {"dir": "/old"}},
         "management": {"enabled": True, "session_secret": "SECRET",
                       "servers": [{"id": "s", "label": "S", "url": "https://x",
@@ -321,7 +321,7 @@ def test_save_service_section_preserves_others(tmp_path):
     assert str(got.backup_server.backup.dir) == "/new"
     assert got.management.session_secret == "SECRET"
     assert got.management.servers[0].id == "s"
-    assert str(got.tls.dir) == "/tls"
+    assert got.tls.server_names == ["s.example"]
 
 
 def test_load_service_config_initialize_writes_default(tmp_path):

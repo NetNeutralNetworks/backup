@@ -9,15 +9,17 @@
 # ---- shared server TLS ------------------------------------------------------
 # Presented by BOTH listeners with the SAME certificate (the API adds mandatory
 # mTLS; the UI is server-cert only). The backup service bootstraps a self-signed
-# PKI here on first boot if cert/key/ca are unset.
+# PKI on first boot if cert/key/cacert are unset: server.pem/server.key/cacert.pem
+# under /etc/ncubed/backup/tls, and the CA (cacert.pem + cacert.key) under
+# backup_server.system.pki.
 tls:
-  dir:                # where to bootstrap the PKI (default /etc/ncubed/backup/tls)
   server_names: []    # extra SANs for the auto-generated cert (add the hostname browsers use)
-  # Set all of cert+key+ca to supply your own PKI instead; add ca_key to allow issuance.
-  cert:
-  key:
-  ca:
-  ca_key:
+  # cert/key/cacert default to {tls}/server.pem, server.key, cacert.pem and are
+  # generated on first boot if absent. Uncomment + point at existing files to
+  # supply your own server TLS.
+  # cert: /etc/ncubed/backup/tls/server.pem
+  # key: /etc/ncubed/backup/tls/server.key
+  # cacert: /etc/ncubed/backup/tls/cacert.pem
 
 # ---- the backup control-plane API service -----------------------------------
 backup_server:
@@ -25,11 +27,19 @@ backup_server:
 
   # How the backup server runs and connects to hypervisors.
   system:
+    # The API's private PKI dir: CA key + admin/ui-user client certs are
+    # bootstrapped here on first 'serve-api' (default /etc/ncubed/backup/api/pki).
+    pki: /etc/ncubed/backup/api/pki
     # SSH identity + trust store for qemu+ssh:// connections (default
-    # /etc/ncubed/backup/ssh). Connections are pinned to {ssh_dir}/known_hosts — populate
-    # it via the hostkeys API/CLI: scan a hypervisor's keys, review the
-    # fingerprints, confirm. Unconfirmed hosts are refused.
-    ssh_dir: /opt/ncubed/nc-backup/ssh/
+    # /etc/ncubed/backup/api/qemu-ssh). Connections are pinned to
+    # {qemu_ssh}/known_hosts — populate it via the hostkeys API/CLI: scan a
+    # hypervisor's keys, review the fingerprints, confirm. Unconfirmed hosts are refused.
+    qemu_ssh: /etc/ncubed/backup/api/qemu-ssh
+    # Client certs for qemu+tls:// connections (default /etc/ncubed/backup/api/qemu-tls).
+    # Drop clientcert.pem/clientkey.pem/cacert.pem here (e.g. from
+    # `cmk issueCertificate provider=root domain=$(hostname -f)`); referenced as
+    # qemu+tls://server/system?pkipath=/etc/ncubed/backup/api/qemu-tls
+    qemu_tls: /etc/ncubed/backup/api/qemu-tls
     max_workers: 4                               # max simultaneous backups (default: CPU count)
 
   # What/where to back up. Storage is keyed by VM UUID: {dir}/{uuid}/...
@@ -53,10 +63,6 @@ backup_server:
     keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
     start_domain: true            # append --start-domain to backups (default)
     scratch_dir: /var/tmp         # --scratchdir (fleecing data)
-    # SSH key virtnbdbackup/virtnbdrestore use for the qemu+ssh data path
-    # (--ssh-private-key; needs virtnbdbackup >= 2.47). Unset → auto-resolve the
-    # standard key from system.ssh_dir for ssh URIs. Set a path to force one.
-    ssh_private_key:
     discovery_timeout: 30         # seconds per virsh probe (unreachable-host bound)
     job_timeout:                  # optional wall-clock ceiling (s) per backup/restore run
 
@@ -127,11 +133,14 @@ management:
 
   # Backup servers the UI (and CLI) reach over mTLS. `id` is used in URLs and
   # `client --server <id>`; the certs are client bundles on the proxy host.
+  # cert/key/cacert default to the ui-user bundle under
+  # /etc/ncubed/backup/management/mtls (staged there from the API's PKI) — set
+  # them only to point at a different bundle.
   servers:
     - id: local
       label: "local backup server"
       url: "https://localhost:8443"
-      cert: /etc/ncubed/backup/tls/admin.crt
-      key: /etc/ncubed/backup/tls/admin.key
-      cacert: /etc/ncubed/backup/tls/ca.crt
+      cert: /etc/ncubed/backup/management/mtls/ui-user.pem
+      key: /etc/ncubed/backup/management/mtls/ui-user.key
+      cacert: /etc/ncubed/backup/management/mtls/cacert.pem
       default: true               # the CLI's default target when --server is omitted
