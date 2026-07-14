@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from . import hostkeys
 from .config import Hypervisor
@@ -85,10 +86,39 @@ class HostKeyUnverified(Exception):
         self.hosts = hosts
 
 
-def resolve_uri(hv: Hypervisor, ssh_dir: pathlib.Path | None = None) -> str:
-    """The hypervisor's connection URI; with `ssh_dir`, ssh transports are
-    pinned to its known_hosts (see `hostkeys.augment_uri`)."""
-    return hostkeys.augment_uri(hv.uri.format(fqdn=hv.fqdn or ""), ssh_dir)
+def _augment_tls_uri(uri: str, tls_dir: pathlib.Path | None) -> str:
+    """Pin a `*+tls` libvirt URI to the client-cert dir via `?pkipath=`.
+
+    libvirt (and virtnbdbackup, which connects through it) reads the client
+    key/cert + CA from `pkipath` for TLS transports. We always point it at
+    `tls_dir` (`system.qemu_tls`), preserving any query params already present —
+    an explicit operator `pkipath` wins, and `no_verify` is never overridden.
+    Non-tls URIs pass through untouched.
+    """
+    if tls_dir is None:
+        return uri
+    parts = urlsplit(uri)
+    if not parts.scheme.endswith("+tls"):
+        return uri
+    params = dict(parse_qsl(parts.query, keep_blank_values=True))
+    if "no_verify" in params or "pkipath" in params:
+        return uri  # operator explicitly configured verification/paths
+    params["pkipath"] = str(tls_dir)
+    query = urlencode(params, safe="/", quote_via=quote)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
+def resolve_uri(
+    hv: Hypervisor,
+    ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
+) -> str:
+    """The hypervisor's connection URI, with transport verification pinned:
+    `*+ssh` to `{ssh_dir}/known_hosts` (see `hostkeys.augment_uri`) and `*+tls`
+    to `{tls_dir}` via `?pkipath=` (see `_augment_tls_uri`)."""
+    uri = hv.uri.format(fqdn=hv.fqdn or "")
+    uri = hostkeys.augment_uri(uri, ssh_dir)
+    return _augment_tls_uri(uri, tls_dir)
 
 
 def _make_runner(timeout: float) -> Runner:
@@ -150,6 +180,7 @@ def locate(
     record: Recorder | None = None,
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
 ) -> DomainLocation:
     """Return where `uuid` is defined, or raise DomainNotFound / DomainAmbiguous.
 
@@ -162,7 +193,7 @@ def locate(
     hostkey_failures: list[str] = []
 
     def probe(hv: Hypervisor) -> DomainLocation | None:
-        uri = resolve_uri(hv, ssh_dir)
+        uri = resolve_uri(hv, ssh_dir, tls_dir)
         try:
             result = _virsh(virsh_command, uri, "domname", uuid, run, record)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -210,6 +241,7 @@ def list_domains(
     record: Recorder | None = None,
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
 ) -> tuple[list[DomainInfo], list[str]]:
     """All domains defined across the given hypervisors (config-time discovery).
 
@@ -221,7 +253,7 @@ def list_domains(
     run = _resolve_runner(runner, timeout)
 
     def probe(hv: Hypervisor) -> tuple[list[DomainInfo], str | None]:
-        uri = resolve_uri(hv, ssh_dir)
+        uri = resolve_uri(hv, ssh_dir, tls_dir)
         argv = shlex.split(virsh_command) + [
             "-c",
             uri,
@@ -279,11 +311,12 @@ def list_disks(
     record: Recorder | None = None,
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
 ) -> list[str]:
     """Target dev names of a domain's `device='disk'` disks (via dumpxml)."""
     run = _resolve_runner(runner, timeout)
     result = _virsh(
-        virsh_command, resolve_uri(hv, ssh_dir), "dumpxml", uuid, run, record
+        virsh_command, resolve_uri(hv, ssh_dir, tls_dir), "dumpxml", uuid, run, record
     )
     if result.returncode != 0:
         raise DomainNotFound(uuid)
@@ -323,6 +356,7 @@ def disk_sizes(
     record: Recorder | None = None,
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
 ) -> dict[str, int]:
     """Per-disk on-disk size in bytes (via `virsh domblkinfo`), keyed by dev.
 
@@ -330,9 +364,10 @@ def disk_sizes(
     conservative footprint estimate for a full/copy backup's free-space guard.
     """
     run = _resolve_runner(runner, timeout)
-    uri = resolve_uri(hv, ssh_dir)
+    uri = resolve_uri(hv, ssh_dir, tls_dir)
     devs = list_disks(
-        hv, uuid, virsh_command, runner=run, record=record, ssh_dir=ssh_dir
+        hv, uuid, virsh_command, runner=run, record=record,
+        ssh_dir=ssh_dir, tls_dir=tls_dir,
     )
     prefix = shlex.split(virsh_command)
     sizes: dict[str, int] = {}

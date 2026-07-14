@@ -104,6 +104,7 @@ def recover(
     record: Recorder | None = None,
     timeout: float | None = None,
     ssh_dir: Path | None = None,
+    tls_dir: Path | None = None,
 ) -> RecoveryResult:
     """Clear leftover backup state for `uuid`. Never raises for expected misses.
 
@@ -127,7 +128,7 @@ def recover(
     try:
         location = discovery.locate(
             hypervisors, uuid, virsh_command, runner=runner, record=record,
-            ssh_dir=ssh_dir,
+            ssh_dir=ssh_dir, tls_dir=tls_dir,
         )
     except (DomainNotFound, DomainAmbiguous, HostKeyUnverified) as exc:
         result.steps.append(f"skipped host cleanup: {exc}")
@@ -138,7 +139,7 @@ def recover(
     if location is not None:
         result.domain = location.name
         result.hypervisor = location.hypervisor.name
-        uri = discovery.resolve_uri(location.hypervisor, ssh_dir)
+        uri = discovery.resolve_uri(location.hypervisor, ssh_dir, tls_dir)
         domain = location.name
         try:
             _abort_job(virsh_command, uri, domain, runner, record, result)

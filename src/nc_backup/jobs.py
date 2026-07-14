@@ -428,7 +428,7 @@ class JobManager:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
                 timeout=cfg.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.system.qemu_ssh,
+                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
             )
             # "Back up only these disks" → exclude the complement (virtnbdbackup
             # --include is single-disk; --exclude takes a list).
@@ -442,6 +442,7 @@ class JobManager:
                     timeout=cfg.runner.discovery_timeout,
                     record=probes.append,
                     ssh_dir=cfg.system.qemu_ssh,
+                    tls_dir=cfg.system.qemu_tls,
                 )
                 wanted = set(vm.disks)
                 exclude_disks = [d for d in all_disks if d not in wanted]
@@ -594,7 +595,7 @@ class JobManager:
             if define:
                 base = vm.name or vm.uuid
                 name = base if redefine else f"{base}-restored"  # isolated by default
-            uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh)
+            uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh, cfg.system.qemu_tls)
             rspec = RestoreSpec(
                 command_template=cfg.runner.restore_command,
                 uri=uri,
@@ -718,7 +719,7 @@ class JobManager:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
                 timeout=cfg.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.system.qemu_ssh,
+                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
             )
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
@@ -897,6 +898,7 @@ class JobManager:
                 record=probes.append,
                 timeout=cfg.runner.discovery_timeout,
                 ssh_dir=cfg.system.qemu_ssh,
+                tls_dir=cfg.system.qemu_tls,
             )
         except Exception:  # recovery is best-effort; never mask the real outcome
             logger.exception("job %s: recovery failed", job.id)
@@ -1010,7 +1012,7 @@ class JobManager:
             sizes = discovery.disk_sizes(
                 hv, uuid, cfg.runner.virsh_command,
                 record=probes.append, timeout=cfg.runner.discovery_timeout,
-                ssh_dir=cfg.system.qemu_ssh,
+                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
             )
         except Exception as exc:  # best-effort: never block a backup on estimation
             logger.warning("disk size estimate for %s failed: %s", uuid, exc)

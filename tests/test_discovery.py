@@ -177,6 +177,27 @@ def test_resolve_uri_pins_known_hosts(tmp_path):
     assert discovery.resolve_uri(hv) == "qemu+ssh://root@a.example.com/system"
 
 
+def test_resolve_uri_pins_pkipath_for_tls(tmp_path):
+    hv = Hypervisor(name="a", fqdn="a.example.com", uri="qemu+tls://{fqdn}/system")
+    # a qemu+tls URI always gets ?pkipath=<tls_dir>
+    uri = discovery.resolve_uri(hv, tmp_path, tmp_path / "qemu-tls")
+    assert uri == f"qemu+tls://a.example.com/system?pkipath={tmp_path / 'qemu-tls'}"
+    # no tls_dir → untouched; ssh_dir doesn't add pkipath to a tls URI
+    assert discovery.resolve_uri(hv, tmp_path) == "qemu+tls://a.example.com/system"
+    # an ssh URI is unaffected by tls_dir
+    ssh = Hypervisor(name="b", fqdn="b.example.com")
+    assert "pkipath" not in discovery.resolve_uri(ssh, None, tmp_path / "qemu-tls")
+
+
+def test_resolve_uri_tls_respects_operator_params(tmp_path):
+    tls = tmp_path / "qemu-tls"
+    # an explicit pkipath is kept; no_verify disables augmentation entirely
+    hv = Hypervisor(name="a", fqdn="h", uri="qemu+tls://h/system?pkipath=/custom")
+    assert discovery.resolve_uri(hv, None, tls).endswith("pkipath=/custom")
+    hv2 = Hypervisor(name="a", fqdn="h", uri="qemu+tls://h/system?no_verify=1")
+    assert "pkipath" not in discovery.resolve_uri(hv2, None, tls)
+
+
 def _hostkey_failure(argv):
     return subprocess.CompletedProcess(
         argv, 255, stdout="", stderr="Host key verification failed.\r\n"

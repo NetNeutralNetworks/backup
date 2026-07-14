@@ -81,6 +81,7 @@ async def vm_location(request: Request, uuid: str) -> Any:
             runner_cfg.virsh_command,
             timeout=runner_cfg.discovery_timeout,
             ssh_dir=state.config.system.qemu_ssh,
+            tls_dir=state.config.system.qemu_tls,
         )
     except DomainNotFound as exc:
         raise HTTPException(404, str(exc))

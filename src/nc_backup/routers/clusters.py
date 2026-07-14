@@ -237,6 +237,7 @@ async def list_cluster_domains(request: Request, cluster: str) -> Any:
         runner_cfg.virsh_command,
         timeout=runner_cfg.discovery_timeout,
         ssh_dir=state.config.system.qemu_ssh,
+        tls_dir=state.config.system.qemu_tls,
     )
     configured = all_vm_uuids(state.config.clusters)
     return {

@@ -37,8 +37,9 @@ backup_server:
     qemu_ssh: /etc/ncubed/backup/api/qemu-ssh
     # Client certs for qemu+tls:// connections (default /etc/ncubed/backup/api/qemu-tls).
     # Drop clientcert.pem/clientkey.pem/cacert.pem here (e.g. from
-    # `cmk issueCertificate provider=root domain=$(hostname -f)`); referenced as
-    # qemu+tls://server/system?pkipath=/etc/ncubed/backup/api/qemu-tls
+    # `cmk issueCertificate provider=root domain=$(hostname -f)`). Every qemu+tls
+    # URI is automatically given ?pkipath=<this dir>, so virsh and virtnbdbackup
+    # read the certs from here — no need to add pkipath to the uri yourself.
     qemu_tls: /etc/ncubed/backup/api/qemu-tls
     max_workers: 4                               # max simultaneous backups (default: CPU count)
 
