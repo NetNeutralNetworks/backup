@@ -27,11 +27,11 @@ logger = logging.getLogger(__name__)
 
 _TIMEOUT = 10.0
 
-# JSM Operations reuses the OpsGenie alert API surface; the region selects the
-# endpoint (matching the legacy OpsGenie base URLs).
+# JSM Operations reuses the OpsGenie alert API surface (same /v2/alerts path and
+# GenieKey auth); the region selects the JSM host.
 _JSM_BASE_URL: dict[JsmRegion, str] = {
-    JsmRegion.US: "https://api.opsgenie.com",
-    JsmRegion.EU: "https://api.eu.opsgenie.com",
+    JsmRegion.US: "https://api.atlassian.com",
+    JsmRegion.EU: "https://api.eu.atlassian.com",
 }
 
 

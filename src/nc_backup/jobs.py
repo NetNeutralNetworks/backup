@@ -252,6 +252,7 @@ class Job:
     cluster: str
     kind: str  # "backup" | "restore" | "verify"
     level: str
+    name: str | None = None  # last-known VM display name (informational)
     hypervisor: str | None = None
     status: str = "queued"
     created_at: str = field(default_factory=_now)
@@ -285,7 +286,7 @@ class Job:
 
     def summary(self) -> dict[str, Any]:
         keys = (
-            "id", "uuid", "cluster", "hypervisor", "kind", "level", "status",
+            "id", "uuid", "name", "cluster", "hypervisor", "kind", "level", "status",
             "created_at", "started_at", "ended_at", "exit_code", "error",
         )
         data = {k: getattr(self, k) for k in keys}
@@ -473,6 +474,7 @@ class JobManager:
         job = Job(
             id=uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
+            name=vm.name,
             cluster=cluster.name,
             kind="backup",
             level=eff_level,
@@ -510,6 +512,7 @@ class JobManager:
         job = Job(
             id=uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
+            name=vm.name,
             cluster=cluster.name,
             kind="backup",
             level=str(vm.type),
@@ -541,6 +544,7 @@ class JobManager:
         job = Job(
             id=uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
+            name=vm.name,
             cluster=cluster.name,
             kind="backup",
             level=str(vm.type),
@@ -630,6 +634,7 @@ class JobManager:
         job = Job(
             id=uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
+            name=vm.name,
             cluster=cluster.name,
             kind="restore",
             level=mode,
@@ -687,6 +692,7 @@ class JobManager:
         job = Job(
             id=uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
+            name=vm.name,
             cluster=cluster.name,
             kind="verify",
             level=f"{rot}/{ch}",  # which chain, for display
@@ -911,7 +917,8 @@ class JobManager:
         return result
 
     async def _notify_failure(self, job: Job) -> None:
-        message = f"nc-backup: backup failed for VM {job.uuid}"
+        vm_label = f"{job.name} ({job.uuid})" if job.name else job.uuid
+        message = f"nc-backup: backup failed for VM {vm_label}"
         description = (
             f"cluster={job.cluster} hypervisor={job.hypervisor} level={job.level} "
             f"job={job.id} error={job.error or 'unknown'}"
