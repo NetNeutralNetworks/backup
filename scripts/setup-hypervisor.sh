@@ -65,7 +65,7 @@ MAN_DISK_SIZE="${MAN_DISK_SIZE:-2G}"           # guest-manual's data disk
 DATA_FILL="${DATA_FILL:-}"
 CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
-CONFIG_OUT="${CONFIG_OUT:-/etc/ncubed/backup/config.yaml}"   # nc-backup's default config path
+CONFIG_OUT="${CONFIG_OUT:-/etc/ncubed/backup/config/config.yaml}"   # nc-backup's default config path
 CONFIG_SRC="${CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-config.yaml}"   # copied → CONFIG_OUT
 # Backup storage (matches backup.dir in hypervisor-config.yaml). Wiped by teardown.
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
@@ -573,17 +573,9 @@ else
   install -m 644 "$CONFIG_SRC" "$CONFIG_OUT"
 fi
 
-# Stage the management UI's mTLS bundle. serve-api bootstraps the ui-user client
-# cert into its private PKI (api/pki) and the public CA into the tls dir on first
-# start, but management.servers in the config point at management/mtls. Symlink
-# them across (the links resolve once serve-api has bootstrapped) so the UI and
-# the local CLI can authenticate to the API.
-MTLS_DIR="/etc/ncubed/backup/management/mtls"
-log "Staging management mTLS bundle in ${MTLS_DIR}"
-install -d -m 755 "$MTLS_DIR"
-ln -sfn /etc/ncubed/backup/api/pki/ui-user.pem "$MTLS_DIR/ui-user.pem"
-ln -sfn /etc/ncubed/backup/api/pki/ui-user.key "$MTLS_DIR/ui-user.key"
-ln -sfn /etc/ncubed/backup/tls/cacert.pem      "$MTLS_DIR/cacert.pem"
+# The management UI's mTLS bundle (management/mtls/{ui-user.pem,ui-user.key,
+# cacert.pem}) is staged automatically by serve-api on first start — it copies
+# the ui-user bundle + CA cert out of its private PKI so the UI never reads it.
 
 cat <<EOF
 

@@ -19,6 +19,7 @@ import ipaddress
 import logging
 import os
 import pathlib
+import shutil
 import socket
 import ssl
 import tempfile
@@ -29,6 +30,7 @@ from pydantic import ValidationError
 from . import pki
 from .api import create_api_app
 from .config import (
+    DEFAULT_MGMT_MTLS_DIR,
     DEFAULT_PKI_DIR,
     DEFAULT_TLS_DIR,
     ManagementConfig,
@@ -202,6 +204,39 @@ def _ensure_tls(
     return True
 
 
+def _stage_management_mtls(pki_dir: pathlib.Path, cacert: pathlib.Path) -> None:
+    """Provision the management UI's mTLS client bundle from the API's PKI.
+
+    The UI must authenticate to the API with the non-admin ``ui-user`` client
+    cert, but it must **not** see the API's private PKI (the admin cert and the
+    CA key). The API — which owns the CA — copies just the ui-user bundle + the
+    CA cert into ``DEFAULT_MGMT_MTLS_DIR`` (the management volume), so the UI
+    reads only what it needs. Best-effort: skipped if the sources are absent
+    (e.g. operator-supplied server TLS with no minted ui-user) or the target
+    isn't writable. Custom ``management.servers`` paths are provisioned by hand.
+    """
+    sources = {
+        "ui-user.pem": pki_dir / "ui-user.pem",
+        "ui-user.key": pki_dir / "ui-user.key",
+        "cacert.pem": pathlib.Path(cacert),
+    }
+    if not all(src.exists() for src in sources.values()):
+        return
+    try:
+        DEFAULT_MGMT_MTLS_DIR.mkdir(parents=True, exist_ok=True)
+        for name, src in sources.items():
+            dst = DEFAULT_MGMT_MTLS_DIR / name
+            shutil.copyfile(src, dst)
+            dst.chmod(0o600 if name.endswith(".key") else 0o644)
+    except OSError as exc:
+        logger.warning(
+            "could not stage management mTLS bundle in %s: %s",
+            DEFAULT_MGMT_MTLS_DIR, exc,
+        )
+        return
+    logger.info("staged management mTLS bundle (ui-user) in %s", DEFAULT_MGMT_MTLS_DIR)
+
+
 def _require_config_dir(config_path: pathlib.Path) -> None:
     """Ensure the config directory exists and is readable + writable, else exit.
 
@@ -253,6 +288,10 @@ def serve_api(
     except OSError as exc:
         logger.error("could not bootstrap TLS material: %s", exc)
         raise SystemExit(1)
+
+    # Hand the UI just its client bundle (never the API's private PKI).
+    if service.management.enabled:
+        _stage_management_mtls(config.system.pki, service.tls.cacert)
 
     app = create_api_app(config=config, config_path=path, tls=service.tls)
 

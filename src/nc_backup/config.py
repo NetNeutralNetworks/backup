@@ -32,7 +32,7 @@ from .passwords import hash_password, is_hashed
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_PATH = pathlib.Path("/etc/ncubed/backup/config.yaml")
+DEFAULT_CONFIG_PATH = pathlib.Path("/etc/ncubed/backup/config/config.yaml")
 
 # Server-facing TLS presented by both listeners: server cert/key + the public CA
 # cert (server_cert/server_key/ca_cert). Bootstrapped here if not operator-supplied.

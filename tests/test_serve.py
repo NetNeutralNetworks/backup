@@ -98,6 +98,46 @@ def test_ensure_tls_persists_and_preserves_other_sections(tmp_path):
     assert reloaded.tls.cacert is not None  # TLS paths persisted
 
 
+def test_stage_management_mtls_copies_only_ui_bundle(tmp_path, monkeypatch):
+    """The API stages just the ui-user bundle + CA cert into the management dir;
+    the admin cert and CA key never leave the private PKI."""
+    import stat as stat_mod
+
+    from nc_backup import serve as serve_mod
+
+    pki = tmp_path / "pki"
+    pki.mkdir()
+    (pki / "ui-user.pem").write_text("UICERT")
+    (pki / "ui-user.key").write_text("UIKEY")
+    (pki / "admin.pem").write_text("ADMIN")   # must not be copied
+    (pki / "cacert.key").write_text("CAKEY")   # must not be copied
+    cacert = tmp_path / "tls" / "cacert.pem"
+    cacert.parent.mkdir()
+    cacert.write_text("CA")
+    mtls = tmp_path / "management" / "mtls"
+    monkeypatch.setattr(serve_mod, "DEFAULT_MGMT_MTLS_DIR", mtls)
+
+    serve_mod._stage_management_mtls(pki, cacert)
+
+    assert (mtls / "ui-user.pem").read_text() == "UICERT"
+    assert (mtls / "ui-user.key").read_text() == "UIKEY"
+    assert (mtls / "cacert.pem").read_text() == "CA"
+    # the admin identity and CA key are never exposed to the UI's volume
+    assert not (mtls / "admin.pem").exists()
+    assert not (mtls / "cacert.key").exists()
+    assert stat_mod.S_IMODE((mtls / "ui-user.key").stat().st_mode) == 0o600
+
+
+def test_stage_management_mtls_skips_when_sources_absent(tmp_path, monkeypatch):
+    """Operator-supplied server TLS (no minted ui-user) → nothing to stage."""
+    from nc_backup import serve as serve_mod
+
+    mtls = tmp_path / "mtls"
+    monkeypatch.setattr(serve_mod, "DEFAULT_MGMT_MTLS_DIR", mtls)
+    serve_mod._stage_management_mtls(tmp_path / "empty-pki", tmp_path / "nope.pem")
+    assert not mtls.exists()
+
+
 def _dump_service(service) -> str:
     import yaml
 

@@ -23,7 +23,7 @@ Installed with the package (`pip install -e .`) — no separate extra.
 ## Run
 
 ```sh
-nc-backup serve-ui --config-file /etc/ncubed/backup/config.yaml
+nc-backup serve-ui --config-file /etc/ncubed/backup/config/config.yaml
 ```
 
 Started separately from `nc-backup serve-api` (the backup API). With

@@ -36,15 +36,15 @@ truth for configuration.
    `qemu+ssh://root@{fqdn}/system`). Host keys are managed by the service —
    see **SSH host keys** below.
 
-3. Copy `config.example.yaml` to `/etc/ncubed/backup/config.yaml` and fill in
+3. Copy `config.example.yaml` to `/etc/ncubed/backup/config/config.yaml` and fill in
    at least `backup_server.backup.dir` and one cluster.
 
 4. Run the service — directly, or via the systemd units in `deploy/`:
 
    ```bash
-   nc-backup serve-api --config-file /etc/ncubed/backup/config.yaml
+   nc-backup serve-api --config-file /etc/ncubed/backup/config/config.yaml
    # optional web UI (separate process, same config file):
-   nc-backup serve-ui  --config-file /etc/ncubed/backup/config.yaml
+   nc-backup serve-ui  --config-file /etc/ncubed/backup/config/config.yaml
    ```
 
    ```bash
