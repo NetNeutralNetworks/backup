@@ -4,7 +4,7 @@ import ssl
 import httpx2 as httpx
 import pytest
 
-from nc_backup import client
+from nc_backup.cli import client
 
 
 def _args(**overrides):
@@ -387,3 +387,71 @@ def test_normalize_sizes_converts_threshold_string():
     assert client._normalize_sizes({"threshold": None}) == {"threshold": None}
     assert client._normalize_sizes({"uuid": "u"}) == {"uuid": "u"}
     assert client._normalize_sizes([{"threshold": "1MB"}]) == [{"threshold": "1MB"}]  # list body: skipped
+
+
+# ---- local PKI commands (pki init / pki issue) ------------------------------
+
+
+def _pki_cfg(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        f"tls:\n"
+        f"  cert: {tmp_path}/tls/server.pem\n"
+        f"  key: {tmp_path}/tls/server.key\n"
+        f"  cacert: {tmp_path}/tls/cacert.pem\n"
+        f"backup_server:\n"
+        f"  system:\n"
+        f"    pki: {tmp_path}/pki\n"
+        f"  api:\n"
+        f"    admin_cn: nc-backup-admin\n"
+    )
+    return cfg
+
+
+def _pki_args(cfg, **kw):
+    import argparse
+
+    base = dict(config=str(cfg), raw=False, cn=None, san=None, days=365,
+                authorize=False, out_dir=None)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
+    cfg = _pki_cfg(tmp_path)
+    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
+
+    assert client._cmd_pki_init(_pki_args(cfg)) == 0
+    for f in ("cacert.pem", "cacert.key", "admin.pem", "ui-user.pem"):
+        assert (tmp_path / "pki" / f).is_file()
+    for f in ("server.pem", "server.key", "cacert.pem"):
+        assert (tmp_path / "tls" / f).is_file()
+    assert (tmp_path / "mgmt" / "ui-user.pem").is_file()
+
+    ca_before = (tmp_path / "pki" / "cacert.pem").read_bytes()
+    assert client._cmd_pki_init(_pki_args(cfg)) == 0  # re-run
+    assert (tmp_path / "pki" / "cacert.pem").read_bytes() == ca_before  # no overwrite
+
+
+def test_pki_issue_writes_bundle_and_authorizes(tmp_path, monkeypatch):
+    import yaml
+
+    cfg = _pki_cfg(tmp_path)
+    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
+    client._cmd_pki_init(_pki_args(cfg))
+
+    rc = client._cmd_pki_issue(
+        _pki_args(cfg, cn="dash.internal", authorize=True, out_dir=str(tmp_path / "out"))
+    )
+    assert rc == 0
+    assert (tmp_path / "out" / "dash.internal.pem").is_file()
+    assert (tmp_path / "out" / "dash.internal.key").is_file()
+    allowed = yaml.safe_load(cfg.read_text())["backup_server"]["api"]["allowed_clients"]
+    assert allowed == ["dash.internal"]
+
+
+def test_pki_issue_refuses_admin_cn(tmp_path, monkeypatch):
+    cfg = _pki_cfg(tmp_path)
+    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
+    client._cmd_pki_init(_pki_args(cfg))
+    assert client._cmd_pki_issue(_pki_args(cfg, cn="nc-backup-admin")) == 2

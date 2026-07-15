@@ -13,9 +13,7 @@ from nc_backup.routers.common import authorize_config_change
 from nc_backup.security import (
     _TLS_CERT_EXT,
     is_admin,
-    peer_is_loopback,
     require_admin,
-    require_admin_local,
     require_client,
 )
 
@@ -49,13 +47,6 @@ def _req(peer_cn=None, client=("127.0.0.1", 5000), *, admin_cn=ADMIN, allowed=No
     return Request(scope)
 
 
-def test_peer_is_loopback():
-    assert peer_is_loopback(_req(client=("127.0.0.1", 1))) is True
-    assert peer_is_loopback(_req(client=("::1", 1))) is True
-    assert peer_is_loopback(_req(client=("10.0.0.5", 1))) is False
-    assert peer_is_loopback(_req(client=None)) is False
-
-
 def test_require_client_variants():
     # no cert (in-process TestClient) → allowed
     assert require_client(_req(peer_cn=None)) is None
@@ -71,30 +62,10 @@ def test_require_client_variants():
     assert e.value.status_code == 403
 
 
-def test_require_admin_local():
-    # admin from loopback → ok
-    assert require_admin_local(_req(peer_cn=ADMIN, client=("127.0.0.1", 1))) == ADMIN
-    # admin from a non-loopback address → 403
-    with pytest.raises(HTTPException) as e:
-        require_admin_local(_req(peer_cn=ADMIN, client=("10.0.0.5", 1)))
-    assert e.value.status_code == 403
-    assert "localhost" in e.value.detail
-    # non-admin from loopback → 403
-    with pytest.raises(HTTPException) as e:
-        require_admin_local(_req(peer_cn="dash", client=("127.0.0.1", 1)))
-    assert e.value.status_code == 403
-    assert "admin certificate" in e.value.detail
-    # no cert at all → 403
-    with pytest.raises(HTTPException):
-        require_admin_local(_req(peer_cn=None, client=("127.0.0.1", 1)))
-
-
 def test_require_admin():
-    from nc_backup.security import require_admin
-
     # no cert (in-process TestClient) → allowed
     assert require_admin(_req(peer_cn=None)) is None
-    # the admin cert works from anywhere (unlike require_admin_local)
+    # the admin cert works from anywhere
     assert require_admin(_req(peer_cn=ADMIN, client=("10.0.0.5", 1))) == ADMIN
     # any other authorized client is still not an admin
     with pytest.raises(HTTPException) as e:

@@ -5,10 +5,11 @@
 #   docker run <image> api                      → API only
 #   docker run <image> ui                       → UI only
 #   docker run <image> api --log-level debug    → extra args pass through
-#   docker run <image> nc-backup client status  → anything else is exec'd as-is
+#   docker run <image> nbctl status   → anything else is exec'd as-is
 #
 # The config file defaults to /etc/ncubed/backup/config/config.yaml; override
-# with NC_BACKUP_CONFIG.
+# with NC_BACKUP_CONFIG. Set NC_BACKUP_INIT_CERTS=1 to generate the PKI (via
+# `nbctl pki init`) before serving (api/both modes).
 set -euo pipefail
 
 config_file="${NC_BACKUP_CONFIG:-/etc/ncubed/backup/config/config.yaml}"
@@ -43,6 +44,20 @@ PY
 }
 link_known_hosts
 
+# The server no longer generates any PKI — it only consumes it. When
+# NC_BACKUP_INIT_CERTS is set (1/true), generate the CA + server/admin/ui-user
+# certs via the client CLI before serving. Idempotent: existing certs are never
+# overwritten, and it also stages the UI's client bundle. Leave it unset to
+# supply your own PKI (or run `nbctl pki init` yourself).
+init_certs() {
+    case "${NC_BACKUP_INIT_CERTS:-}" in
+    1 | true | TRUE | yes)
+        echo "docker-entrypoint: generating certificates (NC_BACKUP_INIT_CERTS set)" >&2
+        nbctl --config "$config_file" pki init
+        ;;
+    esac
+}
+
 mode="${1:-both}"
 if [ "$#" -gt 0 ]; then
     shift
@@ -50,18 +65,14 @@ fi
 
 case "$mode" in
 api)
-    # serve-api bootstraps the PKI on first start (idempotent): the CA
-    # (cacert.pem + cacert.key) + admin/ui-user client certs into the private PKI
-    # dir (/etc/ncubed/backup/api/pki); server cert + a cacert.pem copy into the
-    # tls dir. It then copies just the ui-user bundle + cacert.pem into the
-    # management volume (/etc/ncubed/backup/management/mtls) for the UI, so the UI
-    # never needs to read the API's private PKI.
+    init_certs
     exec nc-backup serve-api --config-file "$config_file" "$@"
     ;;
 ui)
     exec nc-backup serve-ui --config-file "$config_file" "$@"
     ;;
 both)
+    init_certs
     # Both servers handle SIGTERM/SIGINT themselves (graceful shutdown with an
     # SSE-stream ceiling); this shell only has to forward the signal and
     # collect both. If either server dies on its own, take the other down too

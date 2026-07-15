@@ -1,4 +1,4 @@
-"""Unit tests for client-cert issuance (nc_backup.ca)."""
+"""Unit tests for client-cert issuance (nc_backup.cli.ca)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from nc_backup.ca import (
+from nc_backup.cli.ca import (
     CertIssueError,
     generate_ca,
     issue_client_cert,

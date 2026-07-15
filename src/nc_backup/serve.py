@@ -18,7 +18,6 @@ import ipaddress
 import logging
 import os
 import pathlib
-import shutil
 import socket
 import ssl
 import tempfile
@@ -26,16 +25,11 @@ import tempfile
 import uvicorn
 from pydantic import ValidationError
 
-from . import pki
 from .api import create_api_app
 from .config import (
-    DEFAULT_MGMT_MTLS_DIR,
-    DEFAULT_PKI_DIR,
-    DEFAULT_TLS_DIR,
     ManagementConfig,
     TlsConfig,
     load_service_config,
-    save_service_section,
 )
 from .security import ClientCertProtocol
 
@@ -162,85 +156,21 @@ def https_config(
     )
 
 
-def _ensure_tls(
-    tls: TlsConfig,
-    admin_cn: str,
-    config_path: pathlib.Path,
-    pki_dir: pathlib.Path | None = None,
-    tls_dir: pathlib.Path | None = None,
-) -> bool:
-    """Ensure the shared TLS material exists, bootstrapping a PKI if needed.
+def _require_tls_present(tls: TlsConfig) -> None:
+    """Fail fast if the server's TLS material is missing.
 
-    The CA + client certs land in `pki_dir` (`system.pki`); server certs (plus a
-    copy of the CA cert) land in `tls_dir` (fixed at DEFAULT_TLS_DIR — there is no
-    configurable `tls.dir`; the param exists for tests). Sets the resolved paths
-    on `tls` and persists them under the top-level `tls` section (preserving
-    backup_server/management). Returns True if a bootstrap happened, False if the
-    operator supplied their own TLS.
+    The server no longer generates any PKI — it only consumes it. The CA +
+    server/admin/ui-user certs are generated (idempotently) by the CLI:
+    `nc-backup client pki init` (or set NC_BACKUP_INIT_CERTS=1 in the container),
+    which also stages the UI's client bundle. Refuse to start otherwise.
     """
-    if tls.files_present():
-        return False  # cert/key/cacert already on disk (own or prior bootstrap)
-
-    tls_dir = tls_dir or DEFAULT_TLS_DIR
-    pki_dir = pki_dir or DEFAULT_PKI_DIR
-    resolved = pki.bootstrap(
-        tls_dir,
-        admin_cn=admin_cn,
-        server_names=tls.server_names,
-        hostname=socket.gethostname(),
-        pki_dir=pki_dir,
-    )
-    tls.cert = resolved.server_cert
-    tls.key = resolved.server_key
-    tls.cacert = resolved.ca_cert
-    logger.info(
-        "PKI ready (tls=%s, pki=%s); admin bundle: %s , %s , %s",
-        resolved.tls_dir,
-        resolved.pki_dir,
-        resolved.admin_cert,
-        resolved.admin_key,
-        resolved.pki_ca_cert,
-    )
-    try:
-        save_service_section(config_path, "tls", tls.model_dump(mode="json"))
-    except OSError as exc:
-        logger.warning(
-            "could not persist bootstrapped TLS paths to %s: %s", config_path, exc
+    if not tls.files_present():
+        logger.error(
+            "TLS material missing (need cert=%s, key=%s, cacert=%s). "
+            "Generate it first with `nc-backup client pki init`.",
+            tls.cert, tls.key, tls.cacert,
         )
-    return True
-
-
-def _stage_management_mtls(pki_dir: pathlib.Path, cacert: pathlib.Path) -> None:
-    """Provision the management UI's mTLS client bundle from the API's PKI.
-
-    The UI must authenticate to the API with the non-admin ``ui-user`` client
-    cert, but it must **not** see the API's private PKI (the admin cert and the
-    CA key). The API — which owns the CA — copies just the ui-user bundle + the
-    CA cert into ``DEFAULT_MGMT_MTLS_DIR`` (the management volume), so the UI
-    reads only what it needs. Best-effort: skipped if the sources are absent
-    (e.g. operator-supplied server TLS with no minted ui-user) or the target
-    isn't writable. Custom ``management.servers`` paths are provisioned by hand.
-    """
-    sources = {
-        "ui-user.pem": pki_dir / "ui-user.pem",
-        "ui-user.key": pki_dir / "ui-user.key",
-        "cacert.pem": pathlib.Path(cacert),
-    }
-    if not all(src.exists() for src in sources.values()):
-        return
-    try:
-        DEFAULT_MGMT_MTLS_DIR.mkdir(parents=True, exist_ok=True)
-        for name, src in sources.items():
-            dst = DEFAULT_MGMT_MTLS_DIR / name
-            shutil.copyfile(src, dst)
-            dst.chmod(0o600 if name.endswith(".key") else 0o644)
-    except OSError as exc:
-        logger.warning(
-            "could not stage management mTLS bundle in %s: %s",
-            DEFAULT_MGMT_MTLS_DIR, exc,
-        )
-        return
-    logger.info("staged management mTLS bundle (ui-user) in %s", DEFAULT_MGMT_MTLS_DIR)
+        raise SystemExit(1)
 
 
 def _require_config_dir(config_path: pathlib.Path) -> None:
@@ -289,15 +219,7 @@ def serve_api(
         logger.warning("backup_server.enabled is false; nothing to serve.")
         return
 
-    try:
-        _ensure_tls(service.tls, config.api.admin_cn, path, config.system.pki)
-    except OSError as exc:
-        logger.error("could not bootstrap TLS material: %s", exc)
-        raise SystemExit(1)
-
-    # Hand the UI just its client bundle (never the API's private PKI).
-    if service.management.enabled:
-        _stage_management_mtls(config.system.pki, service.tls.cacert)
+    _require_tls_present(service.tls)
 
     app = create_api_app(config=config, config_path=path, tls=service.tls)
 

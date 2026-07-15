@@ -161,10 +161,13 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
 - `notifications.py` — provider-based failure alerts (Jira Service Management
   first), driven by config; no-op when disabled.
 - `security.py` — mTLS peer-cert extraction + the authorization dependencies
-  (`require_client`, `require_admin`, `require_admin_local`, `is_admin`).
-- `ca.py` / `pki.py` — CA + leaf issuance and the self-bootstrapping PKI.
+  (`require_client`, `require_admin`, `is_admin`). The server holds no CA key and
+  issues nothing; it only *verifies* client certs against the CA cert.
 - `api.py` + `routers/` — the FastAPI app and feature routers.
-- `client.py` — the API client CLI (`client …`), built in lockstep with the API.
+- `cli/` — the standalone client + local PKI tooling (`nbctl`):
+  `cli/client.py` (the API client CLI + `pki init`/`pki issue`), `cli/ca.py`
+  (in-process CA/leaf primitives), `cli/pki.py` (idempotent bootstrap, management
+  staging, local issuance). This is the **only** place that generates certificates.
 - `management/` — the Starlette web UI gateway: serves the static SPA and
   reverse-proxies to backup servers over mTLS behind its own auth. See
   [SPEC §5 “Web UI authentication”](SPEC.md).
@@ -180,11 +183,19 @@ shape:
 2. *First revision:* a two-transport model — a local Unix socket (no cert) for
    local admin, plus an HTTPS+mTLS listener for the network.
 3. *Final (as built):* a **single transport — HTTPS with mandatory mTLS** — plus
-   a **self-bootstrapping PKI** and an **admin role**. The Unix socket was
-   removed: "local" is now expressed as *the admin certificate + a loopback peer
-   address*, which a certless socket cannot represent. Collapsing to one
-   transport removed a whole class of "which listener am I on" ambiguity from
-   the authorization logic.
+   an **admin role**. The Unix socket was removed: "local" is now expressed as
+   *the admin certificate + a loopback peer address*, which a certless socket
+   cannot represent. Collapsing to one transport removed a whole class of "which
+   listener am I on" ambiguity from the authorization logic.
+
+The PKI itself is **CLI-owned, not self-bootstrapping** (a later change): the
+server generates nothing. `nbctl pki init` creates the CA +
+server/admin/ui-user certs into the default locations (idempotent, never
+overwriting) and stages the UI's client bundle; the server refuses to start if
+the material is absent. Additional client certs are minted locally with
+`nbctl pki issue`, replacing the former server-side issuance endpoint.
+This keeps the CA key off the server's request path entirely — the server holds
+only what it needs to *verify* peers.
 
 Consequences that are easy to trip over (kept here because they're the *reasons*
 behind non-obvious code):
@@ -197,7 +208,7 @@ behind non-obvious code):
 - The httpx client must build a single `ssl.SSLContext` (it can't mix
   `verify=<cafile>` with `cert=`).
 
-The resulting authorization roles and cert-issuance flow are specified in
+The resulting authorization roles and the CLI PKI commands are specified in
 [SPEC §5](SPEC.md).
 
 **Known cost.** `ClientCertProtocol` is the one place coupled to a uvicorn

@@ -7,8 +7,9 @@ module adds *identity* and *authorization*:
 
 * ``require_client`` — every route: the caller's cert identity must be the admin
   (``api.admin_cn``), or in ``api.allowed_clients`` (empty = any CA-signed cert).
-* ``require_admin_local`` — the cert-issuance route only: the caller must be the
-  admin **and** connecting from a loopback address.
+* ``require_admin`` — host-key trust decisions: the caller must present the admin
+  cert. Certificate issuance is no longer a server action — the CLI mints certs
+  from the local CA (``nc-backup client pki issue``).
 
 uvicorn doesn't expose the peer cert in the ASGI scope by default. We capture it
 in a tiny ``H11Protocol`` subclass at ``connection_made`` and inject it into the
@@ -20,7 +21,6 @@ network listener can produce them.
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 from typing import Any
 
@@ -122,17 +122,6 @@ def _came_through_listener(request: Request) -> bool:
     return _TLS_CERT_EXT in request.scope.get("extensions", {})
 
 
-def peer_is_loopback(request: Request) -> bool:
-    """True when the request came from a loopback address (127.0.0.0/8, ::1)."""
-    client = request.scope.get("client")
-    if not client:
-        return False
-    try:
-        return ipaddress.ip_address(client[0]).is_loopback
-    except ValueError:
-        return False
-
-
 def require_client(request: Request) -> str | None:
     """Authorize the caller; return its identity label (None = in-process test).
 
@@ -206,36 +195,5 @@ def require_admin(request: Request) -> str | None:
         raise HTTPException(
             status_code=403,
             detail="only the admin certificate may perform this action",
-        )
-    return admin_cn
-
-
-def require_admin_local(request: Request) -> str:
-    """Authorize an admin-only, localhost-only action (client-cert issuance).
-
-    Requires BOTH: the peer cert is the admin identity (`api.admin_cn`), and the
-    connection is from a loopback address. Any other cert — or the admin cert
-    used from a non-loopback address — is rejected with 403.
-    """
-    admin_cn = request.app.state.config.api.admin_cn
-    identities = cert_identities(peer_cert_from_scope(request))
-    client = request.scope.get("client")
-    if admin_cn not in identities:
-        logger.warning(
-            "refused certificate issuance: caller %s from %s is not the admin",
-            identities or "(no CN/SAN)", client,
-        )
-        raise HTTPException(
-            status_code=403,
-            detail="only the admin certificate may issue client certificates",
-        )
-    if not peer_is_loopback(request):
-        logger.warning(
-            "refused certificate issuance: admin cert used from non-loopback %s",
-            client,
-        )
-        raise HTTPException(
-            status_code=403,
-            detail="certificate issuance is only permitted from localhost",
         )
     return admin_cn

@@ -56,29 +56,34 @@ truth for configuration.
 
 The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 
-- **First boot** generates a PKI (CA, server certificate, and **admin** +
-  **ui-user** client certificates) if you haven't supplied your own. The CA
-  (`cacert.pem` + `cacert.key`) and the `admin`/`ui-user` client bundles
-  (`.pem`/`.key`) go under `system.pki` (default `/etc/ncubed/backup/api/pki`);
-  the server cert (`server.pem`/`server.key`) plus a copy of `cacert.pem` go
-  under a fixed `/etc/ncubed/backup/tls`. The admin bundle to keep safe is
-  `api/pki/admin.pem` + `api/pki/admin.key` + `api/pki/cacert.pem` (private keys
-  are `0600`). To supply your own server TLS, set `tls.cert`, `key` and `cacert`;
-  put the CA key at `{system.pki}/cacert.key` to allow issuance.
+- **Generate the PKI with the client** (the server never generates certs):
+
+  ```bash
+  nbctl pki init      # idempotent — never overwrites existing certs
+  ```
+
+  It creates a CA, server certificate, and **admin** + **ui-user** client certs,
+  and stages the ui-user bundle for the web UI. The CA (`cacert.pem` +
+  `cacert.key`) and the `admin`/`ui-user` bundles go under `system.pki` (default
+  `/etc/ncubed/backup/api/pki`); the server cert (`server.pem`/`server.key`) plus
+  a copy of `cacert.pem` go under `/etc/ncubed/backup/tls`. Keep the admin bundle
+  (`api/pki/admin.pem` + `.key` + `api/pki/cacert.pem`) safe (keys are `0600`). In
+  Docker, set `NC_BACKUP_INIT_CERTS=1` to run this from the entrypoint on first
+  boot. The server **refuses to start** if the material is absent. To supply your
+  own PKI, drop the files in place instead of running `pki init`.
 - **Every client must present a certificate** signed by the CA; connections
   without one are rejected at the TLS handshake. `api.allowed_clients`
   optionally restricts which CNs/SANs may connect (empty = any CA-signed
   cert); the admin certificate is always allowed.
-- **The local CLI just works** on the server host: `nc-backup client status`
-  auto-loads the admin bundle from the default TLS dir and connects to
+- **The local CLI just works** on the server host: `nbctl status`
+  auto-loads the admin bundle from the default PKI dir and connects to
   `https://localhost:8443`.
 - **Remote clients** connect with
-  `nc-backup client --url https://host:8443 --cert client.pem --key client.key --cacert cacert.pem`.
-- **Issuing client certificates** is restricted to the admin certificate from
-  localhost:
+  `nbctl --url https://host:8443 --cert client.pem --key client.key --cacert cacert.pem`.
+- **Issuing more client certificates** is a local operation on the CA host:
 
   ```bash
-  nc-backup client clients create --cn dashboard.example --out-dir ./certs --authorize
+  nbctl pki issue --cn dashboard.example --out-dir ./certs --authorize
   ```
 
   `--authorize` also adds the CN to `api.allowed_clients` (removing it later
@@ -94,11 +99,11 @@ exactly the one you manage here (an explicit param or `no_verify` in your own
 `uri` template still wins). Trust is **review-then-confirm**, never automatic:
 
 ```bash
-nc-backup client hostkeys scan [--cluster C [--hypervisor H]]  # collect keys (trusts nothing)
-nc-backup client hostkeys pending      # fingerprints awaiting review
-nc-backup client hostkeys confirm SHA256:...   # trust, after out-of-band verification
-nc-backup client hostkeys reject --host hv1.example.com       # or drop them
-nc-backup client hostkeys list         # what known_hosts currently trusts
+nbctl hostkeys scan [--cluster C [--hypervisor H]]  # collect keys (trusts nothing)
+nbctl hostkeys pending      # fingerprints awaiting review
+nbctl hostkeys confirm SHA256:...   # trust, after out-of-band verification
+nbctl hostkeys reject --host hv1.example.com       # or drop them
+nbctl hostkeys list         # what known_hosts currently trusts
 ```
 
 - Adding a hypervisor (API/UI) scans it automatically; the response and the
@@ -122,28 +127,28 @@ virtnbdbackup >= 2.47), auto-resolved from `system.qemu_ssh`.
 
 ## Everyday use (CLI)
 
-Every API endpoint has a matching `nc-backup client` command. `-v` prints the
+Every API endpoint has a matching `nbctl` command. `-v` prints the
 underlying API call, `--raw` the raw response body.
 
 ```bash
-nc-backup client status                      # service + scheduler summary
-nc-backup client config get [section]        # read config (secrets redacted)
-nc-backup client clusters add --json '{"name": "cluster-a"}'
-nc-backup client hypervisors add cluster-a --json '{"name": "hv1", "fqdn": "hv1.example.com"}'
-nc-backup client domains cluster-a           # discover libvirt domains to add
-nc-backup client vms add cluster-a --json '{"uuid": "...", "schedule": "0 1 * * *"}'
+nbctl status                      # service + scheduler summary
+nbctl config get [section]        # read config (secrets redacted)
+nbctl clusters add --json '{"name": "cluster-a"}'
+nbctl hypervisors add cluster-a --json '{"name": "hv1", "fqdn": "hv1.example.com"}'
+nbctl domains cluster-a           # discover libvirt domains to add
+nbctl vms add cluster-a --json '{"uuid": "...", "schedule": "0 1 * * *"}'
 
-nc-backup client backup <uuid> [--level full|inc|copy|auto]   # manual run
-nc-backup client jobs                        # history (newest first)
-nc-backup client stream <job-id>             # live output (SSE)
-nc-backup client cancel <job-id>
+nbctl backup <uuid> [--level full|inc|copy|auto]   # manual run
+nbctl jobs                        # history (newest first)
+nbctl stream <job-id>             # live output (SSE)
+nbctl cancel <job-id>
 
-nc-backup client backups list <uuid>         # browse chains
-nc-backup client backups get <uuid> <rotation> <chain>
-nc-backup client restore <uuid> --output-path /var/lib/libvirt/images/restore [...]
-nc-backup client storage                     # volume + per-VM usage
-nc-backup client cleanup [--delete]          # retention dry-run / apply
-nc-backup client orphans list                # backups whose VM left the config
+nbctl backups list <uuid>         # browse chains
+nbctl backups get <uuid> <rotation> <chain>
+nbctl restore <uuid> --output-path /var/lib/libvirt/images/restore [...]
+nbctl storage                     # volume + per-VM usage
+nbctl cleanup [--delete]          # retention dry-run / apply
+nbctl orphans list                # backups whose VM left the config
 ```
 
 Scheduling is built in (APScheduler cron triggers per VM with misfire

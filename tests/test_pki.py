@@ -1,4 +1,4 @@
-"""First-boot PKI bootstrap tests (nc_backup.pki)."""
+"""First-boot PKI bootstrap tests (nc_backup.cli.pki)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import stat
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
-from nc_backup.pki import bootstrap
+from nc_backup.cli.pki import bootstrap, issue_client, stage_management_bundle
 
 
 def test_bootstrap_creates_pki_with_locked_down_keys(tmp_path):
@@ -85,3 +85,50 @@ def test_bootstrap_splits_server_tls_from_pki(tmp_path):
     # private PKI: CA key + admin/ui-user bundles under pki_dir
     for f in (r.ca_key, r.admin_cert, r.admin_key, r.ui_user_cert, r.ui_user_key):
         assert f.parent == pki_dir and f.is_file()
+
+
+def test_stage_management_bundle_copies_only_ui_bundle(tmp_path):
+    """Only the ui-user bundle + CA cert are staged; the admin cert and CA key
+    never leave the private PKI."""
+    pki = tmp_path / "pki"
+    pki.mkdir()
+    (pki / "ui-user.pem").write_text("UICERT")
+    (pki / "ui-user.key").write_text("UIKEY")
+    (pki / "admin.pem").write_text("ADMIN")   # must not be copied
+    (pki / "cacert.key").write_text("CAKEY")  # must not be copied
+    cacert = tmp_path / "tls" / "cacert.pem"
+    cacert.parent.mkdir()
+    cacert.write_text("CA")
+    mtls = tmp_path / "management" / "mtls"
+
+    assert stage_management_bundle(pki, cacert, mtls) is True
+    assert (mtls / "ui-user.pem").read_text() == "UICERT"
+    assert (mtls / "ui-user.key").read_text() == "UIKEY"
+    assert (mtls / "cacert.pem").read_text() == "CA"
+    assert not (mtls / "admin.pem").exists()
+    assert not (mtls / "cacert.key").exists()
+    assert stat.S_IMODE((mtls / "ui-user.key").stat().st_mode) == 0o600
+
+
+def test_stage_management_bundle_skips_when_sources_absent(tmp_path):
+    mtls = tmp_path / "mtls"
+    assert stage_management_bundle(tmp_path / "empty", tmp_path / "nope.pem", mtls) is False
+    assert not mtls.exists()
+
+
+def test_issue_client_signs_from_local_ca(tmp_path):
+    pki_dir = tmp_path / "pki"
+    bootstrap(tmp_path / "tls", admin_cn="admin", pki_dir=pki_dir)
+    cert_pem, key_pem, ca_pem = issue_client(pki_dir, "dash.internal", days=30)
+    cert = x509.load_pem_x509_certificate(cert_pem.encode())
+    ca = x509.load_pem_x509_certificate(ca_pem.encode())
+    assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "dash.internal"
+    assert cert.issuer == ca.subject  # signed by the local CA
+    assert "BEGIN PRIVATE KEY" in key_pem
+
+
+def test_issue_client_without_ca_raises(tmp_path):
+    import pytest
+
+    with pytest.raises(FileNotFoundError):
+        issue_client(tmp_path / "no-pki", "dash")

@@ -1,4 +1,9 @@
-"""Package entrypoint: `python -m nc_backup <serve|client> ...`."""
+"""Package entrypoint for the server: `python -m nc_backup <serve-api|serve-ui> ...`.
+
+The client CLI is a standalone tool — `nbctl` (or `python -m
+nc_backup.cli`) — and is deliberately not dispatched from here, so the server
+entrypoint never imports httpx/the client and vice versa.
+"""
 
 from __future__ import annotations
 
@@ -30,17 +35,8 @@ def cmd_serve_ui(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
 
-    # `client` passes all of its own arguments through to the API client CLI.
-    # Dispatch it before argparse so client flags (`--url`/`-v`/`--raw`) aren't
-    # (mis)interpreted here. `python -m nc_backup -h` still lists `client`.
-    if argv and argv[0] == "client":
-        # Imported lazily so httpx isn't loaded for the serve commands.
-        from .client import main as client_main
-
-        return client_main(argv[1:])
-
     parser = argparse.ArgumentParser(
-        prog="nc-backup", description="nc-backup control-plane service and API client."
+        prog="nc-backup", description="nc-backup control-plane service."
     )
     subparsers = parser.add_subparsers(dest="command")
 
@@ -82,19 +78,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser_ui.set_defaults(func=cmd_serve_ui)
 
-    # Registered for `-h` visibility; actual dispatch is the short-circuit above.
-    subparsers.add_parser(
-        "client", help="Talk to the API (run 'client -h' for commands).", add_help=False
-    )
-
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
         return 1
     # Logging is configured once, here at the entrypoint; every module logs
-    # through `logging.getLogger(__name__)` and inherits this setup. (The
-    # `client` command is dispatched above and never reaches this — it is a
-    # user-facing terminal tool that prints to stderr instead of logging.)
+    # through `logging.getLogger(__name__)` and inherits this setup.
     configure_logging(args.log_level.upper())
     args.func(args)
     return 0

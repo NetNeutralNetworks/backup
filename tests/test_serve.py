@@ -4,7 +4,7 @@ import os
 import pytest
 
 from nc_backup import config as cfgmod
-from nc_backup.serve import _ensure_tls, _require_config_dir, serve_api
+from nc_backup.serve import _require_config_dir, serve_api
 
 
 def _stub_ui_server(monkeypatch):
@@ -61,87 +61,24 @@ def test_require_config_dir_exits_when_not_writable(tmp_path):
         d.chmod(0o700)  # let pytest clean up
 
 
-def test_ensure_tls_creates_missing_config(tmp_path):
-    # First boot with no config: bootstrap creates it with the resolved TLS paths.
-    tls = cfgmod.TlsConfig()
-    config_path = tmp_path / "config.yaml"
-    _ensure_tls(tls, "nc-backup-admin", config_path, tmp_path / "pki", tmp_path / "tls")
-    assert config_path.exists()
-    assert tls.files_present()  # bootstrap wrote the cert/key/cacert
-    assert cfgmod.load_service_config(config_path).tls.cacert is not None
-
-
-def test_ensure_tls_persists_and_preserves_other_sections(tmp_path):
-    # An existing config keeps its backup_server (clusters/VMs) + management and
-    # gains the shared TLS paths.
+def test_serve_api_exits_when_tls_material_missing(tmp_path):
+    # The server no longer generates PKI; it must fail fast (with the pki-init
+    # hint) when the cert/key/cacert aren't present.
     config_path = tmp_path / "config.yaml"
     service = cfgmod.ServiceConfig(
-        backup_server={
-            "system": {"pki": str(tmp_path / "pki")},
-            "backup": {"dir": "/var/lib/nc-backup"},
-            "clusters": [{"name": "lab", "vms": [{"uuid": "u-1", "type": "auto"}]}],
+        backup_server={"system": {"pki": str(tmp_path / "pki")}},
+        tls={
+            "cert": str(tmp_path / "tls" / "server.pem"),
+            "key": str(tmp_path / "tls" / "server.key"),
+            "cacert": str(tmp_path / "tls" / "cacert.pem"),
         },
-        management={"enabled": True, "session_secret": "keep-me"},
     )
-    config_path.write_text(_dump_service(service))
-    reloaded_service = cfgmod.load_service_config(config_path)
-    _ensure_tls(
-        reloaded_service.tls,
-        "nc-backup-admin",
-        config_path,
-        reloaded_service.backup_server.system.pki,
-        tmp_path / "tls",
-    )
-    reloaded = cfgmod.load_service_config(config_path)
-    assert len(reloaded.backup_server.clusters[0].vms) == 1  # backup_server preserved
-    assert reloaded.management.session_secret == "keep-me"  # management preserved
-    assert reloaded.tls.cacert is not None  # TLS paths persisted
-
-
-def test_stage_management_mtls_copies_only_ui_bundle(tmp_path, monkeypatch):
-    """The API stages just the ui-user bundle + CA cert into the management dir;
-    the admin cert and CA key never leave the private PKI."""
-    import stat as stat_mod
-
-    from nc_backup import serve as serve_mod
-
-    pki = tmp_path / "pki"
-    pki.mkdir()
-    (pki / "ui-user.pem").write_text("UICERT")
-    (pki / "ui-user.key").write_text("UIKEY")
-    (pki / "admin.pem").write_text("ADMIN")   # must not be copied
-    (pki / "cacert.key").write_text("CAKEY")   # must not be copied
-    cacert = tmp_path / "tls" / "cacert.pem"
-    cacert.parent.mkdir()
-    cacert.write_text("CA")
-    mtls = tmp_path / "management" / "mtls"
-    monkeypatch.setattr(serve_mod, "DEFAULT_MGMT_MTLS_DIR", mtls)
-
-    serve_mod._stage_management_mtls(pki, cacert)
-
-    assert (mtls / "ui-user.pem").read_text() == "UICERT"
-    assert (mtls / "ui-user.key").read_text() == "UIKEY"
-    assert (mtls / "cacert.pem").read_text() == "CA"
-    # the admin identity and CA key are never exposed to the UI's volume
-    assert not (mtls / "admin.pem").exists()
-    assert not (mtls / "cacert.key").exists()
-    assert stat_mod.S_IMODE((mtls / "ui-user.key").stat().st_mode) == 0o600
-
-
-def test_stage_management_mtls_skips_when_sources_absent(tmp_path, monkeypatch):
-    """Operator-supplied server TLS (no minted ui-user) → nothing to stage."""
-    from nc_backup import serve as serve_mod
-
-    mtls = tmp_path / "mtls"
-    monkeypatch.setattr(serve_mod, "DEFAULT_MGMT_MTLS_DIR", mtls)
-    serve_mod._stage_management_mtls(tmp_path / "empty-pki", tmp_path / "nope.pem")
-    assert not mtls.exists()
-
-
-def _dump_service(service) -> str:
     import yaml
 
-    return yaml.safe_dump(service.model_dump(mode="json"))
+    config_path.write_text(yaml.safe_dump(service.model_dump(mode="json")))
+    with pytest.raises(SystemExit) as excinfo:
+        serve_api(config_path)
+    assert excinfo.value.code == 1
 
 
 # ---- management (serve-ui) selection ----------------------------------------

@@ -37,9 +37,8 @@ dev = [
 ]
 
 [project.scripts]
-nc-backup = "nc_backup.__main__:main"
-# The API client CLI as its own command (equivalent to `nc-backup client …`).
-nc-backup-client = "nc_backup.client:main"
+nc-backup = "nc_backup.__main__:main"        # the server (serve-api / serve-ui)
+nbctl = "nc_backup.cli:main"                 # the standalone API client + PKI CLI
 
 [tool.setuptools.packages.find]
 where = ["src"]

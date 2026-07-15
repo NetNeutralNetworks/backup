@@ -54,24 +54,12 @@ class _ServerThread:
         self._thread.join(timeout=10)
 
 
-def _app(allowed=None, *, issuing_certs=None):
-    tls = TlsConfig()
-    system: dict = {}
-    if issuing_certs is not None:
-        tls = TlsConfig(
-            cert=issuing_certs["server.crt"],
-            key=issuing_certs["server.key"],
-            cacert=issuing_certs["ca.crt"],
-        )
-        # Issuance reads the CA (cacert.pem + cacert.key) from system.pki; the
-        # certs fixture writes those alongside its other PEMs.
-        system = {"pki": str(pathlib.Path(issuing_certs["cacert.pem"]).parent)}
+def _app(allowed=None):
     cfg = AppConfig(
-        system=system,
         api=ApiConfig(allowed_clients=allowed or []),
         scheduler=SchedulerConfig(enabled=False),
     )
-    return create_api_app(config=cfg, tls=tls)
+    return create_api_app(config=cfg, tls=TlsConfig())
 
 
 def _tcp_socket() -> tuple[socket.socket, int]:
@@ -147,53 +135,6 @@ def test_admin_cert_always_allowed_even_with_allowlist(certs):
         with httpx.Client(verify=_ctx(certs, "admin")) as c:
             r = c.get(f"https://127.0.0.1:{port}/health")
     assert r.status_code == 200
-
-
-# ---- admin-only, localhost-only issuance -------------------------------------
-
-
-def test_admin_issues_over_loopback_then_authenticate(certs, tmp_path):
-    server, port = _serve_https(_app(issuing_certs=certs), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "admin")) as c:
-            r = c.post(
-                f"https://127.0.0.1:{port}/api/v1/clients",
-                json={"cn": "minted.example", "days": 5},
-            )
-    assert r.status_code == 201
-    data = r.json()
-    assert "BEGIN CERTIFICATE" in data["cert"] and "PRIVATE KEY" in data["key"]
-
-    (tmp_path / "m.crt").write_text(data["cert"])
-    (tmp_path / "m.key").write_text(data["key"])
-    mctx = ssl.create_default_context(cafile=certs["ca.crt"])
-    mctx.load_cert_chain(
-        certfile=str(tmp_path / "m.crt"), keyfile=str(tmp_path / "m.key")
-    )
-
-    server2, port2 = _serve_https(_app(issuing_certs=certs), certs)
-    with server2:
-        with httpx.Client(verify=mctx) as c:
-            r = c.get(f"https://127.0.0.1:{port2}/health")
-    assert r.status_code == 200
-
-
-def test_non_admin_cannot_issue(certs):
-    server, port = _serve_https(_app(issuing_certs=certs), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
-            r = c.post(f"https://127.0.0.1:{port}/api/v1/clients", json={"cn": "x"})
-    assert r.status_code == 403
-
-
-def test_cannot_mint_another_admin(certs):
-    server, port = _serve_https(_app(issuing_certs=certs), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "admin")) as c:
-            r = c.post(
-                f"https://127.0.0.1:{port}/api/v1/clients", json={"cn": ADMIN_CN}
-            )
-    assert r.status_code == 400
 
 
 # ---- admin-only config editing (over real mTLS) ------------------------------

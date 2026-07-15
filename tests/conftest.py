@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 
 from nc_backup import discovery, hostkeys
-from nc_backup.ca import generate_ca, issue_client_cert, issue_server_cert
+from nc_backup.cli.ca import generate_ca, issue_client_cert, issue_server_cert
 from nc_backup.discovery import DomainLocation
 
 ADMIN_CN = "nc-backup-admin"  # matches ApiConfig.admin_cn default

@@ -1,9 +1,10 @@
-"""First-boot PKI bootstrap.
+"""Local PKI bootstrap + client-cert issuance for the CLI.
 
-On startup the service ensures it has a CA, a server certificate, and the admin
-+ ui-user client certificates — generating any that are missing (idempotent;
-existing material is never overwritten). This lets the service run with mandatory
-mTLS out of the box without an operator hand-running ``openssl``.
+`nc-backup client pki init` ensures a CA, a server certificate, and the admin +
+ui-user client certificates exist — generating any that are missing (idempotent;
+existing material is never overwritten) — and stages the UI's client bundle. The
+backup **server** never generates anything; it only consumes the resulting files.
+This lets the service run with mandatory mTLS without hand-running ``openssl``.
 
 The material is split across two directories so the issuance key and client
 bundles aren't distributed alongside the server-facing cert:
@@ -31,6 +32,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import pathlib
+import shutil
 
 from . import ca
 
@@ -133,3 +135,59 @@ def bootstrap(
         _write(r.ui_user_key, key, 0o600)
 
     return r
+
+
+def stage_management_bundle(
+    pki_dir: pathlib.Path | str,
+    cacert: pathlib.Path | str,
+    mgmt_dir: pathlib.Path | str,
+) -> bool:
+    """Copy the non-admin ui-user bundle + CA cert into the management dir.
+
+    The management UI authenticates to the API with the ui-user client cert but
+    must never see the CA key or the admin cert, so only ui-user.pem/.key +
+    cacert.pem are copied into `mgmt_dir` (keys 0600). These are managed mirrors
+    of the PKI, so they are refreshed to match it. Returns False if any source is
+    missing (e.g. operator-supplied server TLS with no minted ui-user).
+    """
+    pki_dir = pathlib.Path(pki_dir)
+    mgmt_dir = pathlib.Path(mgmt_dir)
+    sources = {
+        "ui-user.pem": pki_dir / "ui-user.pem",
+        "ui-user.key": pki_dir / "ui-user.key",
+        "cacert.pem": pathlib.Path(cacert),
+    }
+    if not all(src.exists() for src in sources.values()):
+        return False
+    mgmt_dir.mkdir(parents=True, exist_ok=True)
+    for name, src in sources.items():
+        dst = mgmt_dir / name
+        shutil.copyfile(src, dst)
+        dst.chmod(0o600 if name.endswith(".key") else 0o644)
+    logger.info("staged management mTLS bundle (ui-user) in %s", mgmt_dir)
+    return True
+
+
+def issue_client(
+    pki_dir: pathlib.Path | str,
+    cn: str,
+    sans: list[str] | None = None,
+    days: int = 365,
+) -> tuple[str, str, str]:
+    """Mint a client cert from the local CA in `pki_dir`.
+
+    Returns ``(cert_pem, key_pem, ca_cert_pem)``. Raises ``FileNotFoundError`` if
+    the CA material is absent (run ``pki init`` first). Callers enforce policy
+    (e.g. refusing the admin CN) before calling this.
+    """
+    pki_dir = pathlib.Path(pki_dir)
+    ca_cert = pki_dir / "cacert.pem"
+    ca_key = pki_dir / "cacert.key"
+    if not (ca_cert.exists() and ca_key.exists()):
+        raise FileNotFoundError(
+            f"no CA in {pki_dir} (expected cacert.pem + cacert.key); "
+            "run `nc-backup client pki init` first"
+        )
+    ca_cert_pem = ca_cert.read_bytes()
+    cert, key = ca.issue_client_cert(ca_cert_pem, ca_key.read_bytes(), cn, sans or [], days)
+    return cert, key, ca_cert_pem.decode()

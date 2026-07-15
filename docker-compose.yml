@@ -28,9 +28,10 @@
 #         name to the server cert's SANs, or the UI's hostname check fails
 #   - management.servers[].url: "https://nc-backup-api:8443"   # reach the API by
 #         its compose service name (cert/key/cacert default to management/mtls)
-# The API bootstraps the PKI and the UI hashes its password / writes a session
-# secret on first start. The UI `depends_on` the API's healthcheck, so it won't
-# start until the API is up, serving mTLS, and the PKI exists.
+# The API entrypoint generates the PKI on first start (NC_BACKUP_INIT_CERTS, via
+# `nbctl pki init`) and the UI hashes its password / writes a session
+# secret. The UI `depends_on` the API's healthcheck, so it won't start until the
+# API is up, serving mTLS, and the PKI exists.
 
 services:
   nc-backup-api:
@@ -40,6 +41,12 @@ services:
     network_mode: "host"
     command: api
     restart: unless-stopped
+    environment:
+      # The server no longer self-bootstraps its PKI. This tells the entrypoint
+      # to run `nbctl pki init` (idempotent — never overwrites) before
+      # serving, so the container generates its CA + server/admin/ui-user certs
+      # and stages the UI bundle on first boot. Unset it to supply your own PKI.
+      NC_BACKUP_INIT_CERTS: "1"
     #ports:
     #  - "8443:8443"              # control-plane API (mTLS HTTPS)
     # Read-only file-restore mounts (Browse files): virtnbdmap maps a chain to an
@@ -75,7 +82,7 @@ services:
       # bootstrapped admin bundle (no curl/openssl needed). A pass means the API
       # is up AND serving mTLS; the UI's `depends_on` waits for it. Explicit
       # --url/--cert/--cacert keep it independent of config's management.servers.
-      test: ["CMD", "nc-backup-client",
+      test: ["CMD", "nbctl",
               "--url", "https://localhost:8443",
               "--cert", "/etc/ncubed/backup/api/pki/admin.pem",
               "--key", "/etc/ncubed/backup/api/pki/admin.key",
@@ -84,7 +91,7 @@ services:
       interval: 15s
       timeout: 10s
       retries: 5
-      start_period: 30s          # first boot bootstraps the PKI before serving
+      start_period: 30s          # first boot generates the PKI before serving
     stop_grace_period: 30s
     # If a hypervisor is the Docker host itself (local qemu:///system lab), the
     # API needs the host's libvirt socket + host networking:

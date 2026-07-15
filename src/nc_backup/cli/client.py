@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import pathlib
 import re
 import ssl
@@ -35,8 +34,9 @@ from typing import Any
 import httpx2 as httpx
 import yaml
 
-from .config import (  # from config (not pki) → no cryptography import
+from ..config import (  # from config (not pki) → no cryptography import
     DEFAULT_CONFIG_PATH,
+    DEFAULT_MGMT_MTLS_DIR,
     DEFAULT_PKI_DIR,
     DEFAULT_TLS_DIR,
 )
@@ -65,7 +65,7 @@ def _target(args: argparse.Namespace) -> Any:
     path = pathlib.Path(getattr(args, "config", None) or DEFAULT_CONFIG_PATH)
     mgmt = None
     try:
-        from .config import load_service_config
+        from ..config import load_service_config
 
         mgmt = load_service_config(path).management if path.exists() else None
     except Exception:
@@ -234,31 +234,114 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return _emit(args, response)
 
 
-def _cmd_clients_create(args: argparse.Namespace) -> int:
-    """Ask the server to mint a client cert (local socket only)."""
-    body = {
-        "cn": args.cn,
-        "sans": args.san or [],
-        "days": args.days,
-        "authorize": args.authorize,
-    }
-    response = _api_request(args, "POST", "/api/v1/clients", json=body)
-    if not response.is_success or args.raw:
-        return _emit(args, response)
-    data = response.json()
+def _load_service_for_pki(args: argparse.Namespace):
+    """Load the service config for a local pki command; defaults if it's absent."""
+    from ..config import ServiceConfig, load_service_config
+
+    cfg_path = pathlib.Path(args.config)
+    if cfg_path.exists():
+        return cfg_path, load_service_config(cfg_path)
+    return cfg_path, ServiceConfig()
+
+
+def _cmd_pki_init(args: argparse.Namespace) -> int:
+    """Generate the CA + server/admin/ui-user certs locally (idempotent)."""
+    import socket
+
+    from . import pki  # lazy: pulls in cryptography only for pki commands
+
+    _, service = _load_service_for_pki(args)
+    api = service.backup_server.api
+    system = service.backup_server.system
+    # Server certs land beside the configured server cert (default DEFAULT_TLS_DIR);
+    # the CA + client bundles live in system.pki. Both honor config overrides.
+    resolved = pki.bootstrap(
+        service.tls.cert.parent,
+        admin_cn=api.admin_cn,
+        server_names=service.tls.server_names,
+        hostname=socket.gethostname(),
+        pki_dir=system.pki,
+    )
+    staged = pki.stage_management_bundle(
+        system.pki, resolved.ca_cert, DEFAULT_MGMT_MTLS_DIR
+    )
+    print(f"CA + admin + ui-user certs under {resolved.pki_dir}")
+    print(f"server cert + CA copy under {resolved.tls_dir}")
+    print(
+        f"admin bundle: {resolved.admin_cert} , {resolved.admin_key} , "
+        f"{resolved.pki_ca_cert}"
+    )
+    if staged:
+        print(f"staged UI client bundle in {DEFAULT_MGMT_MTLS_DIR}")
+    print("(existing certificates were left untouched)")
+    return 0
+
+
+def _cmd_pki_issue(args: argparse.Namespace) -> int:
+    """Mint a client cert from the local CA (replaces the old server endpoint)."""
+    from . import pki  # lazy: pulls in cryptography only for pki commands
+    from ..config import save_service_section
+
+    cfg_path, service = _load_service_for_pki(args)
+    api = service.backup_server.api
+    system = service.backup_server.system
+    cn, sans = args.cn, (args.san or [])
+
+    if cn == api.admin_cn:
+        print(f"Error: refusing to mint the admin CN '{cn}'.", file=sys.stderr)
+        return 2
+    reserved = {api.admin_cn, *api.allowed_clients}
+    clash = sorted(s for s in sans if s in reserved)
+    if clash:
+        print(
+            f"Error: SAN(s) {clash} collide with the admin/allowed identities.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        cert, key, cacrt = pki.issue_client(system.pki, cn, sans, args.days)
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:  # CertIssueError etc.
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    authorized = False
+    if args.authorize:
+        if not cfg_path.exists():
+            print(
+                f"Error: --authorize needs an existing config at {cfg_path}.",
+                file=sys.stderr,
+            )
+            return 2
+        if cn not in api.allowed_clients:
+            api.allowed_clients.append(cn)
+            save_service_section(
+                cfg_path, "backup_server", service.backup_server.model_dump(mode="json")
+            )
+        authorized = True
+
     if args.out_dir:
         out = pathlib.Path(args.out_dir)
         out.mkdir(parents=True, exist_ok=True)
-        crt, key, cacrt = out / f"{args.cn}.pem", out / f"{args.cn}.key", out / "cacert.pem"
-        crt.write_text(data["cert"])
-        key.write_text(data["key"])
-        key.chmod(0o600)  # the private key must not be world-readable
-        cacrt.write_text(data["ca"])
-        authorized = " (added to allowed_clients)" if data.get("authorized") else ""
-        print(f"wrote {crt}, {key}, {cacrt}{authorized}")
+        crt_p, key_p, ca_p = out / f"{cn}.pem", out / f"{cn}.key", out / "cacert.pem"
+        crt_p.write_text(cert)
+        key_p.write_text(key)
+        key_p.chmod(0o600)  # the private key must not be world-readable
+        ca_p.write_text(cacrt)
+        note = " (added to allowed_clients)" if authorized else ""
+        print(f"wrote {crt_p}, {key_p}, {ca_p}{note}")
         return 0
     # No out-dir: print the bundle (key included — mind your shell history).
-    print(json.dumps(data, indent=2, sort_keys=True))
+    print(
+        json.dumps(
+            {"cn": cn, "cert": cert, "key": key, "ca": cacrt, "authorized": authorized},
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return 0
 
 
@@ -659,24 +742,32 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     config_set.set_defaults(func=_cmd_config_set)
 
-    clients = subparsers.add_parser("clients", help="issue client certificates (local only)")
-    clients_sub = clients.add_subparsers(dest="clients_command", required=True)
-    clients_create = clients_sub.add_parser(
-        "create", help="generate + sign a client cert (server must have the CA key in system.pki)"
+    pki_p = subparsers.add_parser(
+        "pki", help="local CA/PKI: generate the CA + certs, mint client certs"
     )
-    clients_create.add_argument("--cn", required=True, help="common name / client identity")
-    clients_create.add_argument(
+    pki_sub = pki_p.add_subparsers(dest="pki_command", required=True)
+    pki_init = pki_sub.add_parser(
+        "init",
+        help="generate the CA + server/admin/ui-user certs into the default "
+        "locations (idempotent; never overwrites existing certs)",
+    )
+    pki_init.set_defaults(func=_cmd_pki_init)
+    pki_issue = pki_sub.add_parser(
+        "issue", help="mint a client cert signed by the local CA (in system.pki)"
+    )
+    pki_issue.add_argument("--cn", required=True, help="common name / client identity")
+    pki_issue.add_argument(
         "--san", action="append", help="extra DNS/IP SAN (repeatable)"
     )
-    clients_create.add_argument("--days", type=int, default=365, help="validity in days")
-    clients_create.add_argument(
+    pki_issue.add_argument("--days", type=int, default=365, help="validity in days")
+    pki_issue.add_argument(
         "--authorize", action="store_true",
-        help="also add the CN to api.allowed_clients (persisted)",
+        help="also add the CN to api.allowed_clients (persisted to the config)",
     )
-    clients_create.add_argument(
+    pki_issue.add_argument(
         "--out-dir", help="write <cn>.pem, <cn>.key, cacert.pem here (key chmod 0600)"
     )
-    clients_create.set_defaults(func=_cmd_clients_create)
+    pki_issue.set_defaults(func=_cmd_pki_issue)
 
     _add_crud_group(
         subparsers,
@@ -923,11 +1014,9 @@ def _add_crud_group(
 
 
 def main(argv: list[str] | None = None) -> int:
-    # When launched via the `nc-backup-client` console script, show that name in
-    # help/usage; otherwise default to "nc-backup client" (the subcommand form).
-    invoked = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else ""
-    prog = "nc-backup-client" if invoked == "nc-backup-client" else None
-    parser = build_parser(prog=prog)
+    # Standalone tool — the `nbctl` console script or
+    # `python -m nc_backup.cli`; always shown as `nbctl` in help/usage.
+    parser = build_parser(prog="nbctl")
     args = parser.parse_args(argv)
     try:
         return args.func(args)
@@ -942,7 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         print(
-            "Is the server running? Start it with: python -m nc_backup serve",
+            "Is the server running? Start it with: nc-backup serve-api",
             file=sys.stderr,
         )
         return 2
