@@ -319,6 +319,24 @@ def list_chains(
     return chains
 
 
+def list_chains_all(
+    repos: "Iterable[tuple[str, pathlib.Path]]",
+    uuid: str,
+    *,
+    size_cache: ChainSizeCache | None = None,
+) -> list[dict[str, Any]]:
+    """All chains for a VM across repositories, newest-first, each tagged with
+    its `repository`. `repos` is an iterable of (name, dir). The same rotation/
+    chain name can exist in more than one repository, so `repository` is part of
+    a chain's identity here."""
+    chains: list[dict[str, Any]] = []
+    for name, backup_dir in repos:
+        for entry in list_chains(backup_dir, uuid, size_cache=size_cache):
+            chains.append({**entry, "repository": name})
+    chains.sort(key=lambda c: (c["rotation"], c["chain"]), reverse=True)
+    return chains
+
+
 def chain_detail(
     backup_dir: pathlib.Path,
     uuid: str,

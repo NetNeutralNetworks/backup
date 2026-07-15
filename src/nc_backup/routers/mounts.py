@@ -19,7 +19,7 @@ from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
 from ..mount import MountNotFound, tar_gz_stream
-from .common import backup_dir_or_400, find_vm
+from .common import find_vm, resolve_chain_repo
 
 router = APIRouter(prefix="/api/v1")
 
@@ -29,6 +29,7 @@ class MountRequest(BaseModel):
     chain: str  # the chain folder
     point: str | None = None  # restore-point checkpoint; default = latest state
     disk: str | None = None  # target dev to map; default = the chain's first disk
+    repository: str | None = None  # disambiguates a chain present in several repos
 
 
 def _vm_or_404(request: Request, uuid: str) -> None:
@@ -48,7 +49,9 @@ async def open_mount(request: Request, uuid: str, body: MountRequest) -> Any:
     """Map a chain read-only and mount its filesystems; returns the mount summary."""
     state = request.app.state
     _vm_or_404(request, uuid)
-    backup_dir = backup_dir_or_400(state)
+    _, backup_dir = resolve_chain_repo(
+        state, uuid, body.rotation, body.chain, body.repository
+    )
     return await state.mounts.open(
         backup_dir, uuid, body.rotation, body.chain,
         point=body.point, disk=body.disk,

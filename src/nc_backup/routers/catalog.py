@@ -16,7 +16,13 @@ from fastapi import APIRouter, HTTPException, Request
 from .. import catalog, storage
 from ..config import AppConfig
 from ..security import is_admin
-from .common import all_vm_uuids, backup_dir_or_400, find_vm
+from .common import (
+    all_vm_uuids,
+    backup_dir_or_400,
+    find_vm,
+    repositories_for_uuid,
+    resolve_chain_repo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,43 +31,58 @@ router = APIRouter(prefix="/api/v1")
 
 @router.get("/vms/{uuid}/backups")
 def list_backups(request: Request, uuid: str) -> list[Any]:
-    """List a VM's backup chains (filesystem-derived; works without the DB)."""
-    return catalog.list_chains(backup_dir_or_400(request.app.state), uuid)
+    """List a VM's backup chains across all repositories (filesystem-derived;
+    works without the DB). Each entry carries its `repository`."""
+    state = request.app.state
+    return catalog.list_chains_all(repositories_for_uuid(state, uuid), uuid)
 
 
 @router.get("/vms/{uuid}/backups/{rotation}/{chain}")
-def backup_detail(request: Request, uuid: str, rotation: str, chain: str) -> Any:
-    """Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent."""
+def backup_detail(
+    request: Request, uuid: str, rotation: str, chain: str, repository: str | None = None
+) -> Any:
+    """Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent.
+
+    `?repository=` disambiguates when the same rotation/chain exists in more than
+    one repository (409 without it)."""
     state = request.app.state
+    repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
     detail = catalog.chain_detail(
-        backup_dir_or_400(state),
-        uuid,
-        rotation,
-        chain,
-        state.config.runner.restore_command,
+        backup_dir, uuid, rotation, chain, state.config.runner.restore_command
     )
-    if detail is None:
+    if detail is None:  # resolve_chain_repo confirmed it exists; race → 404
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
-    return detail
+    return {**detail, "repository": repo_name}
 
 
 @router.delete("/vms/{uuid}/backups/{rotation}/{chain}", status_code=204)
 def delete_backup(
-    request: Request, uuid: str, rotation: str, chain: str, force: bool = False
+    request: Request,
+    uuid: str,
+    rotation: str,
+    chain: str,
+    force: bool = False,
+    repository: str | None = None,
 ) -> None:
-    """Delete a whole chain. Requires `?force=true`; 409 if a job is running for the VM."""
+    """Delete a whole chain. Requires `?force=true`; 409 if a job is running for
+    the VM. `?repository=` disambiguates a chain present in several repositories."""
     state = request.app.state
     if not force:
         raise HTTPException(409, "deleting a backup requires ?force=true")
     if state.jobs.is_active(uuid):
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
-    backup_dir = backup_dir_or_400(state)
-    # A non-admin must not leave a VM with zero backups.
-    if not is_admin(request) and len(catalog.list_chains(backup_dir, uuid)) <= 1:
-        raise HTTPException(403, "only the admin may delete a VM's last backup")
+    repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
+    # A non-admin must not leave a VM with zero backups — counted across repos.
+    if not is_admin(request):
+        total = len(catalog.list_chains_all(repositories_for_uuid(state, uuid), uuid))
+        if total <= 1:
+            raise HTTPException(403, "only the admin may delete a VM's last backup")
     if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
-    logger.info("deleted backup chain %s/%s of VM %s (forced)", rotation, chain, uuid)
+    logger.info(
+        "deleted backup chain %s/%s of VM %s in repository %s (forced)",
+        rotation, chain, uuid, repo_name,
+    )
 
 
 @router.post("/cleanup")

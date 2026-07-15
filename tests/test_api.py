@@ -666,6 +666,35 @@ def test_backups_list_and_detail(tmp_path):
     assert c.get("/api/v1/vms/u-1/backups/x/y").status_code == 404
 
 
+def test_backups_aggregate_across_repositories(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _seed_chain(a, "u-1", "r", "c")        # same rotation/chain in BOTH repos
+    _seed_chain(b, "u-1", "r", "c")
+    _seed_chain(b, "u-1", "r2", "c2")      # unique to the archive repo
+    cfg = AppConfig(
+        backup={"repositories": [
+            {"name": "primary", "dir": str(a), "default": True},
+            {"name": "archive", "dir": str(b)},
+        ]},
+        runner={"restore_command": "true"},
+        clusters=[{"name": "c1", "vms": [{"uuid": "u-1", "type": "copy"}]}],
+    )
+    c = TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
+    rows = c.get("/api/v1/vms/u-1/backups").json()
+    assert sorted((x["repository"], x["rotation"], x["chain"]) for x in rows) == [
+        ("archive", "r", "c"), ("archive", "r2", "c2"), ("primary", "r", "c"),
+    ]
+    # r/c is in both repos → detail is ambiguous without ?repository
+    assert c.get("/api/v1/vms/u-1/backups/r/c").status_code == 409
+    assert c.get("/api/v1/vms/u-1/backups/r/c?repository=archive").status_code == 200
+    # a chain unique to one repo resolves without disambiguation
+    assert c.get("/api/v1/vms/u-1/backups/r2/c2").json()["repository"] == "archive"
+    # a non-admin may delete r/c (VM keeps others), targeting a specific repo
+    resp = c.delete("/api/v1/vms/u-1/backups/r/c?force=true&repository=primary")
+    assert resp.status_code == 204
+    assert not (a / "u-1" / "r" / "c").exists() and (b / "u-1" / "r" / "c").exists()
+
+
 def test_backup_delete_requires_force_and_no_running_job(tmp_path, monkeypatch):
     app = _catalog_app(tmp_path)
     _seed_chain(tmp_path / "b", "u-1", "r", "c")

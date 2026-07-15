@@ -133,10 +133,83 @@ def find_vm(config: AppConfig, uuid: str) -> tuple[Cluster, Vm] | None:
 
 
 def backup_dir_or_400(state: State) -> pathlib.Path:
+    # Back-compat: the DEFAULT repository's dir. Prefer the repository-aware
+    # resolvers below; this stays for endpoints not yet made multi-repo.
     backup_dir = state.config.backup.dir
     if backup_dir is None:
-        raise HTTPException(400, "backup.dir is not configured")
+        raise HTTPException(400, "no backup repository is configured")
     return backup_dir
+
+
+def _repositories_or_400(state: State) -> list:
+    repos = state.config.backup.repositories
+    if not repos:
+        raise HTTPException(400, "no backup repository is configured")
+    return repos
+
+
+def repository_dir_or_400(state: State, vm: Vm) -> pathlib.Path:
+    """The dir a VM's NEW backups write to (its repository, else the default)."""
+    _repositories_or_400(state)
+    d = state.config.repository_dir(vm)
+    if d is None:  # no default repository (shouldn't happen once configured)
+        raise HTTPException(400, "no default backup repository is configured")
+    return d
+
+
+def repositories_for_uuid(state: State, uuid: str) -> list[tuple[str, pathlib.Path]]:
+    """(name, dir) for every configured repository that holds a `{uuid}` dir.
+
+    The aggregate view of a VM's backups: chains for a uuid may be spread across
+    repositories (a VM's repository can change over time). Empty if the uuid has
+    no chains anywhere; raises 400 if no repositories are configured at all.
+    """
+    repos = _repositories_or_400(state)
+    if not catalog._components_safe(uuid):
+        return []
+    return [(r.name, r.dir) for r in repos if (r.dir / uuid).is_dir()]
+
+
+def resolve_chain_repo(
+    state: State,
+    uuid: str,
+    rotation: str,
+    chain: str,
+    repository: str | None = None,
+) -> tuple[str, pathlib.Path]:
+    """The single repository (name, dir) holding a specific chain.
+
+    With `repository`, use it (404 if unknown or the chain isn't there). Else
+    find the unique repository that has the chain: 404 if none, 409 if more than
+    one (the caller must disambiguate with `?repository=`).
+    """
+    repos = _repositories_or_400(state)
+    if not catalog._components_safe(uuid, rotation, chain):
+        raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+    if repository is not None:
+        r = state.config.backup.repository_by_name(repository)
+        if r is None:
+            raise HTTPException(404, f"unknown repository '{repository}'")
+        if not catalog.chain_path(r.dir, uuid, rotation, chain).is_dir():
+            raise HTTPException(
+                404, f"no such backup chain {rotation}/{chain} in repository '{repository}'"
+            )
+        return r.name, r.dir
+    matches = [
+        (r.name, r.dir)
+        for r in repos
+        if catalog.chain_path(r.dir, uuid, rotation, chain).is_dir()
+    ]
+    if not matches:
+        raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+    if len(matches) > 1:
+        names = ", ".join(n for n, _ in matches)
+        raise HTTPException(
+            409,
+            f"chain {rotation}/{chain} exists in multiple repositories ({names}); "
+            "specify ?repository=",
+        )
+    return matches[0]
 
 
 def validated_config(state: State, data: dict[str, Any]) -> AppConfig:
