@@ -337,6 +337,72 @@ def test_hostkeys_cli_warns_on_changed_keys(monkeypatch, capsys):
     assert "CHANGED" in err and "SHA256:old" in err and "MITM" in err
 
 
+class _FakeResponse:
+    def __init__(self, lines, status_code=200):
+        self.status_code = status_code
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_lines(self):
+        return iter(self._lines)
+
+    def read(self):
+        return b""
+
+
+class _FakeClient:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def stream(self, method, url):
+        return _FakeResponse(self._lines)
+
+
+def _run_stream(monkeypatch, terminal_status, *, reflect_status):
+    lines = [
+        'data: {"type": "line", "data": "working"}',
+        f'data: {{"type": "status", "data": "{terminal_status}"}}',
+    ]
+    monkeypatch.setattr(client, "_transport", lambda args: ("https://x", {}))
+    monkeypatch.setattr(client.httpx, "Client", lambda **kw: _FakeClient(lines))
+    return client._stream_sse(
+        _args(), "/api/v1/jobs/j1/stream", reflect_status=reflect_status
+    )
+
+
+def test_stream_reflects_failed_status_as_nonzero(monkeypatch):
+    assert _run_stream(monkeypatch, "failed", reflect_status=True) == 1
+
+
+def test_stream_reflects_cancelled_status_as_nonzero(monkeypatch):
+    assert _run_stream(monkeypatch, "cancelled", reflect_status=True) == 1
+
+
+def test_stream_succeeded_status_is_zero(monkeypatch):
+    assert _run_stream(monkeypatch, "succeeded", reflect_status=True) == 0
+
+
+def test_stream_skipped_status_is_zero(monkeypatch):
+    # A below-threshold skip is not a failure.
+    assert _run_stream(monkeypatch, "skipped", reflect_status=True) == 0
+
+
+def test_stream_without_reflect_ignores_status(monkeypatch):
+    # The global events stream must not map a job status to the exit code.
+    assert _run_stream(monkeypatch, "failed", reflect_status=False) == 0
+
+
 def test_backup_follow_streams_the_started_job(monkeypatch):
     # `backup --follow` triggers the job, then streams that job's id — no
     # fragile shell id-extraction needed.
@@ -344,14 +410,16 @@ def test_backup_follow_streams_the_started_job(monkeypatch):
     monkeypatch.setattr(client, "_api_request", lambda *a, **k: resp)
     streamed = {}
 
-    def fake_stream(args, path):
+    def fake_stream(args, path, *, reflect_status=False):
         streamed["path"] = path
+        streamed["reflect_status"] = reflect_status
         return 0
 
     monkeypatch.setattr(client, "_stream_sse", fake_stream)
     rc = client._cmd_backup(_args(uuid="u-4", level="full", follow=True))
     assert rc == 0
     assert streamed["path"] == "/api/v1/jobs/abc123/stream"
+    assert streamed["reflect_status"] is True  # followed job's status sets exit code
 
 
 def test_backup_without_follow_does_not_stream(monkeypatch):

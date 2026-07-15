@@ -82,11 +82,65 @@ def test_copy_uses_isolated_checkpoint_dir(tmp_path):
     out = tmp_path / "b" / "u1" / "20240716_100000" / "20240716_100000"
     shared = tmp_path / "b" / "u1" / "checkpoints"
 
-    copy_spec = jm._build_spec(hv, Vm(uuid="u1", type="copy"), "dom", out, "copy")
+    copy_spec = jm._build_spec(hv, Vm(uuid="u1", type="copy"), "dom", out, "copy", 20000)
     assert copy_spec.checkpoint_dir == out / "checkpoints"  # isolated, per-backup
 
-    full_spec = jm._build_spec(hv, Vm(uuid="u1", type="auto"), "dom", out, "full")
+    full_spec = jm._build_spec(hv, Vm(uuid="u1", type="auto"), "dom", out, "full", 20001)
     assert full_spec.checkpoint_dir == shared  # chained VMs share the store
+
+
+def _cluster_cfg(tmp_path):
+    return AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "hv1.example"}],
+                "vms": [{"uuid": "u1", "type": "copy"}],
+            }
+        ],
+    )
+
+
+def test_submit_backup_releases_nbd_port_on_failure(tmp_path, monkeypatch):
+    """A submission that fails after the nbd port is allocated (here, size
+    estimation) must release the port and the uuid reservation — otherwise the
+    port leaks for the process lifetime and the VM wedges as busy."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    cfg = _cluster_cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+
+    async def boom(*a, **k):
+        raise RuntimeError("estimation failed")
+
+    monkeypatch.setattr(jm, "_estimate_backup_size", boom)
+
+    async def scenario():
+        cluster = cfg.clusters[0]
+        with pytest.raises(RuntimeError):
+            await jm.submit_backup(cluster, cluster.vms[0], "copy")
+
+    asyncio.run(scenario())
+    assert jm._used_ports == set()  # allocated port released
+    assert jm._active == {}  # uuid reservation freed
+
+
+def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):
+    """A cancel landing after the worker slot is acquired but before the phase
+    launches must prevent the process from starting at all."""
+    from nc_backup.jobs import Job
+
+    jm = _mgr(tmp_path)
+    job = Job(id="j1", uuid="u1", cluster="c1", kind="backup", level="copy")
+    job.status = "cancelling"
+
+    async def scenario():
+        return await jm._exec_phase(job, ["/bin/true"], "backup", None)
+
+    rc, timed_out = asyncio.run(scenario())
+    assert (rc, timed_out) == (-1, False)
+    assert job.proc is None  # never launched
+    assert job.commands == []  # and not even recorded as a run command
 
 
 def test_global_events_lifecycle(tmp_path, monkeypatch):

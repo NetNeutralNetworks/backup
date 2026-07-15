@@ -452,6 +452,7 @@ class JobManager:
         # for the same VM is rejected rather than racing.
         self._active[vm.uuid] = "pending"
         probes: list[list[str]] = []
+        allocated_port: int | None = None
         try:
             location = await asyncio.to_thread(
                 discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
@@ -484,9 +485,10 @@ class JobManager:
             output_dir, eff_level = await asyncio.to_thread(
                 self._resolve_chain, vm, level, now, preflight
             )
+            allocated_port = self._alloc_port()
             spec = self._build_spec(
                 location.hypervisor, vm, location.name, output_dir, eff_level,
-                exclude_disks,
+                allocated_port, exclude_disks,
             )
             # Estimate now (not at start) so this job's reservation is counted
             # for backups queued behind it too — see the free-space guard.
@@ -495,8 +497,11 @@ class JobManager:
             )
         except BaseException:
             # BaseException on purpose: even a cancellation must release the
-            # uuid reservation before propagating, or the VM wedges as "busy".
+            # uuid reservation (and any allocated nbd port) before propagating,
+            # or the VM wedges as "busy" / the port leaks for the process life.
             self._active.pop(vm.uuid, None)
+            if allocated_port is not None:
+                self._used_ports.discard(allocated_port)
             raise
         job = Job(
             id=uuidlib.uuid4().hex[:12],
@@ -614,6 +619,7 @@ class JobManager:
             raise ValueError("backup.dir is not configured")
         self._active[vm.uuid] = "pending"
         probes: list[list[str]] = []
+        allocated_port: int | None = None
         try:
             hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, probes)
             # Off the loop: stats every file of every chain to pick the latest.
@@ -627,13 +633,14 @@ class JobManager:
                 base = vm.name or vm.uuid
                 name = base if redefine else f"{base}-restored"  # isolated by default
             uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh, cfg.system.qemu_tls)
+            allocated_port = self._alloc_port()
             rspec = RestoreSpec(
                 command_template=cfg.runner.restore_command,
                 uri=uri,
                 input_dir=catalog.chain_path(cfg.backup.dir, vm.uuid, rot, ch),
                 output_dir=output_dir,
                 nbd_ip=hv.nbd_ip or hv.fqdn,
-                nbd_port=self._alloc_port(),
+                nbd_port=allocated_port,
                 nbd_tls=hv.nbd_tls,
                 until=until,
                 define=define,
@@ -655,8 +662,11 @@ class JobManager:
             else:
                 argvs = [build_restore_argv(rspec)]
         except BaseException:
-            # See submit_backup: release the reservation even on cancellation.
+            # See submit_backup: release the reservation (and nbd port) even on
+            # cancellation.
             self._active.pop(vm.uuid, None)
+            if allocated_port is not None:
+                self._used_ports.discard(allocated_port)
             raise
         job = Job(
             id=uuidlib.uuid4().hex[:12],
@@ -823,8 +833,11 @@ class JobManager:
         domain: str,
         output_dir: pathlib.Path,
         level: str,
+        nbd_port: int,
         exclude_disks: list[str] | None = None,
     ) -> BackupSpec:
+        # nbd_port is allocated by the caller (inside its try) so a failure
+        # anywhere in this build releases it — see submit_backup.
         cfg = self._config()
         backup_dir = cfg.backup.dir
         if backup_dir is None:  # _resolve_chain already checked
@@ -836,7 +849,7 @@ class JobManager:
             domain=domain,
             level=level,
             nbd_ip=hv.nbd_ip or hv.fqdn,
-            nbd_port=self._alloc_port(),
+            nbd_port=nbd_port,
             nbd_tls=hv.nbd_tls,
             output_dir=output_dir,
             # A copy is a standalone full with NO checkpoints/bitmaps (the only
@@ -1097,6 +1110,12 @@ class JobManager:
         run more than one phase (e.g. backup then verify) under one worker slot,
         lock, and log. Raises JobError if the process can't even be launched.
         """
+        # A cancel may land after the worker slot is acquired but before this
+        # phase launches (during the awaited persist/recovery between them). The
+        # process isn't running yet, so cancel() can't signal it; gate here so
+        # we never start work for an already-cancelled job.
+        if job.status == "cancelling":
+            return -1, False
         self._add_command(job, phase, argv)
         logger.info("job %s: running %s", job.id, " ".join(argv))
         try:
@@ -1109,6 +1128,12 @@ class JobManager:
         except OSError as exc:
             raise JobError(f"failed to launch {argv[0]}: {exc}") from exc
         job.proc = proc
+        if job.status == "cancelling" and job.kill_task is None:
+            # A cancel that raced the launch — it ran after the gate above but
+            # before job.proc was set, so cancel() saw no process to signal.
+            # Tear the just-launched process down now.
+            self._signal(proc, signal.SIGTERM)
+            job.kill_task = asyncio.create_task(self._kill_after_grace(job))
 
         async def consume() -> int:
             assert proc.stdout is not None

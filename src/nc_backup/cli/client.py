@@ -433,7 +433,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     if getattr(args, "follow", False) and response.is_success:
         job_id = response.json()["id"]
         print(f"== backup {job_id} started; following live output ==")
-        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream")
+        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream", reflect_status=True)
     return _emit(args, response)
 
 
@@ -571,7 +571,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if getattr(args, "follow", False) and response.is_success:
         job_id = response.json()["id"]
         print(f"== verify {job_id} started; following live output ==")
-        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream")
+        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream", reflect_status=True)
     return _emit(args, response)
 
 
@@ -610,9 +610,19 @@ def _cmd_jobs_cancel(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "POST", f"/api/v1/jobs/{args.id}/cancel"))
 
 
-def _stream_sse(args: argparse.Namespace, path: str) -> int:
+# Terminal job states that mean the job did not succeed; a followed stream
+# exits non-zero on these so cron/scripts can gate on the exit code.
+_FAILURE_STATES = {"failed", "cancelled"}
+
+
+def _stream_sse(
+    args: argparse.Namespace, path: str, *, reflect_status: bool = False
+) -> int:
+    """Stream an SSE endpoint. With `reflect_status`, the terminal job status
+    sets the exit code (non-zero if the job failed or was cancelled)."""
     base, client_kwargs = _transport(args)
     url = base + path
+    final_status: str | None = None
     with httpx.Client(timeout=None, **client_kwargs) as client:
         with client.stream("GET", url) as response:
             if response.status_code != 200:
@@ -662,18 +672,21 @@ def _stream_sse(args: argparse.Namespace, path: str) -> int:
                 elif etype == "status":  # job reached a terminal state
                     erase_bar()
                     bar = ""  # retire the bar; the status line ends the output
-                    print(f"== {event['data']} ==")
+                    final_status = event["data"]
+                    print(f"== {final_status} ==")
                 elif "data" in event:  # per-job line: {type, data: str}
                     log(event["data"])
                 else:  # global events: {type, job}
                     log(json.dumps(event))
             if tty and bar:
                 print()  # terminate a still-running bar (stream ended early)
+    if reflect_status and final_status in _FAILURE_STATES:
+        return 1
     return 0
 
 
 def _cmd_jobs_stream(args: argparse.Namespace) -> int:
-    return _stream_sse(args, f"/api/v1/jobs/{args.id}/stream")
+    return _stream_sse(args, f"/api/v1/jobs/{args.id}/stream", reflect_status=True)
 
 
 def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
