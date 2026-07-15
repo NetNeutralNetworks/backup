@@ -28,6 +28,7 @@ import ssl
 import sys
 import time
 from typing import Any
+from urllib.parse import quote
 
 # httpx v2, published on PyPI as the `httpx2` package (same API); Starlette's
 # TestClient uses it too, which clears its httpx-1 deprecation warning.
@@ -572,8 +573,13 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     # (the valid `--pool` values) and exit.
     if getattr(args, "list_pools", False):
         path = f"/api/v1/vms/{args.uuid}/restore-pools"
+        params = []
+        if args.target_cluster:
+            params.append(f"target_cluster={quote(args.target_cluster, safe='')}")
         if args.target:
-            path += f"?target_hypervisor={args.target}"
+            params.append(f"target_hypervisor={quote(args.target, safe='')}")
+        if params:
+            path += "?" + "&".join(params)
         return _emit(args, _api_request(args, "GET", path))
     if not args.pool:
         print("Error: --pool is required (or use --list-pools).", file=sys.stderr)
@@ -588,6 +594,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         ("chain", args.chain),
         ("repository", getattr(args, "repository", None)),
         ("until", args.until),
+        ("target_cluster", args.target_cluster),
         ("target_hypervisor", args.target),
     ):
         if value is not None:
@@ -1005,6 +1012,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     restore.add_argument("--chain")
     restore.add_argument("--repository", help="source repository (disambiguates a chain in several)")
     restore.add_argument("--until", help="restore up to this checkpoint")
+    restore.add_argument(
+        "--target-cluster", help="target cluster (default: the VM's own cluster)"
+    )
     restore.add_argument("--target", help="target hypervisor (default: current owner)")
     restore.add_argument("--mode", choices=["files_only", "define"], default="define")
     restore.add_argument("--redefine", action="store_true", help="overwrite the original domain")

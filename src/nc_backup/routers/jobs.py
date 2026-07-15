@@ -16,7 +16,7 @@ from .. import catalog, discovery
 from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..config import Cluster, Vm
-from .common import find_vm, repositories_for_uuid
+from .common import find_vm, index_by, repositories_for_uuid
 
 router = APIRouter(prefix="/api/v1")
 
@@ -36,6 +36,7 @@ class RestoreRequest(BaseModel):
     chain: str | None = None
     repository: str | None = None  # disambiguates a chain present in several repos
     until: str | None = None  # point-in-time: restore up to this checkpoint
+    target_cluster: str | None = None  # default: the VM's own cluster
     target_hypervisor: str | None = (
         None  # default: current owner, else first in cluster
     )
@@ -97,23 +98,54 @@ async def vm_location(request: Request, uuid: str) -> Any:
     }
 
 
-def _restore_target_vm(
-    state: Any, uuid: str, target_hypervisor: str | None
-) -> tuple[Cluster, Vm]:
-    """Resolve (cluster, vm) for a restore or pool listing of `uuid`.
-
-    A configured VM resolves directly. An orphan (backups on disk, gone from
-    config) has no cluster, so it requires an explicit, unambiguous
-    `target_hypervisor` to borrow one. Raises HTTPException per the API contract.
-    """
-    found = find_vm(state.config, uuid)
-    if found is not None:
-        return found
+def _orphan_vm(state: Any, uuid: str) -> Vm:
+    """Build a Vm from an orphan's backup metadata (backups on disk, gone from
+    config). Raises 404 if the uuid has no backups anywhere."""
     repos = repositories_for_uuid(state, uuid)  # every repo holding the orphan
     if not repos:
         raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
+    meta = catalog.read_meta(repos[0][1], uuid) or {}  # first repo's meta.json
+    last_name = meta.get("name")
+    return Vm(
+        uuid=uuid,
+        name=last_name if isinstance(last_name, str) else None,
+        raw=bool(meta.get("raw", False)),
+    )
+
+
+def _restore_target_vm(
+    state: Any,
+    uuid: str,
+    target_cluster: str | None,
+    target_hypervisor: str | None,
+) -> tuple[Cluster, Vm]:
+    """Resolve (target cluster, vm) for a restore or pool listing of `uuid`.
+
+    An explicit `target_cluster` picks where the restore lands, so a VM can be
+    restored onto a cluster other than its own; the vm's identity (name/raw)
+    still comes from its config entry or, for an orphan, its backup metadata.
+
+    Without `target_cluster`: a configured VM uses its own cluster; an orphan
+    (gone from config) borrows one via an unambiguous `target_hypervisor`.
+    Raises HTTPException per the API contract.
+    """
+    found = find_vm(state.config, uuid)
+    home, vm = found if found is not None else (None, _orphan_vm(state, uuid))
+
+    if target_cluster is not None:
+        idx = index_by(state.config.clusters, "name", target_cluster)
+        if idx < 0:
+            raise HTTPException(400, f"unknown cluster '{target_cluster}'")
+        return state.config.clusters[idx], vm
+    if home is not None:
+        return home, vm
+
+    # Orphan without an explicit cluster: borrow one via the target hypervisor.
     if not target_hypervisor:
-        raise HTTPException(400, "restoring an orphaned VM requires 'target_hypervisor'")
+        raise HTTPException(
+            400,
+            "restoring an orphaned VM requires 'target_cluster' or 'target_hypervisor'",
+        )
     matches = [
         (c, h)
         for c in state.config.clusters
@@ -128,28 +160,26 @@ def _restore_target_vm(
             f"hypervisor name '{target_hypervisor}' exists in multiple clusters: "
             f"{', '.join(c.name for c, _ in matches)}",
         )
-    meta = catalog.read_meta(repos[0][1], uuid) or {}  # first repo's meta.json
-    last_name = meta.get("name")
-    vm = Vm(
-        uuid=uuid,
-        name=last_name if isinstance(last_name, str) else None,
-        raw=bool(meta.get("raw", False)),
-    )
     return matches[0][0], vm
 
 
 @router.get("/vms/{uuid}/restore-pools")
 async def list_restore_pools(
-    request: Request, uuid: str, target_hypervisor: str | None = None
+    request: Request,
+    uuid: str,
+    target_cluster: str | None = None,
+    target_hypervisor: str | None = None,
 ) -> list[Any]:
     """Filesystem storage pools on the VM's restore-target hypervisor.
 
     These are the valid choices for a restore's `pool`: only dir/fs/netfs pools
-    (those with a writable target path) are returned. `?target_hypervisor=` picks
-    the host (required for an orphan; otherwise defaults to the restore target).
+    (those with a writable target path) are returned. `?target_cluster=` picks
+    the cluster (default: the VM's own) and `?target_hypervisor=` the host within
+    it (required for an orphan without a cluster; else defaults to the restore
+    target).
     """
     state = request.app.state
-    cluster, vm = _restore_target_vm(state, uuid, target_hypervisor)
+    cluster, vm = _restore_target_vm(state, uuid, target_cluster, target_hypervisor)
     try:
         pools = await state.jobs.list_restore_pools(cluster, vm, target_hypervisor)
     except discovery.PoolQueryError as exc:
@@ -165,12 +195,16 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
 
     Images are reconstructed under `<pool target path>/<uuid>` on the target
     hypervisor — never an arbitrary caller-supplied path. `pool` must be one of
-    `GET /vms/{uuid}/restore-pools`. Also restores *orphans* (backups on disk
-    whose VM was deleted from config), which require an explicit
-    `target_hypervisor`. The restored domain is isolated by default.
+    `GET /vms/{uuid}/restore-pools`. `target_cluster` restores onto a cluster
+    other than the VM's own (default: its own). Also restores *orphans* (backups
+    on disk whose VM was deleted from config), which require an explicit
+    `target_cluster` or `target_hypervisor`. The restored domain is isolated by
+    default.
     """
     state = request.app.state
-    cluster, vm = _restore_target_vm(state, uuid, body.target_hypervisor)
+    cluster, vm = _restore_target_vm(
+        state, uuid, body.target_cluster, body.target_hypervisor
+    )
     try:
         job = await state.jobs.submit_restore(
             cluster,

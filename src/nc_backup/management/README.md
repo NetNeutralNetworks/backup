@@ -87,7 +87,7 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
   are always trimmed to the newest chain, kept on disk as an *orphan*.
   An **Orphaned backups** section lists backups of deleted VMs/clusters
   (`GET /orphans`, meta.json-enriched) — still restorable (explicit
-  hypervisor pick required) and prunable (typed confirmation deletes
+  cluster + hypervisor pick required) and prunable (typed confirmation deletes
   everything). Cluster deletion (typed confirmation) orphans all its VMs the
   same way. The edit dialog's schedule/rotation fields are a
   live **cron editor**: plain-English description, next fire times (UTC +

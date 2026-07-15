@@ -1386,13 +1386,11 @@ async function renderVms() {
 
 /* Restore/Prune buttons on orphan rows (VMs + Storage pages). */
 function wireOrphanButtons(orphans, clusters, root = main) {
-  const allHypervisors = clusters.flatMap((c) =>
-    (c.hypervisors || []).map((hv) => ({ name: hv.name, cluster: c.name })));
   root.querySelectorAll("[data-restore-orphan]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const uuid = btn.dataset.restoreOrphan;
       const chains = await api(`/vms/${encodeURIComponent(uuid)}/backups`).catch(() => []);
-      restoreDialog(uuid, null, chains, { orphan: true, hypervisors: allHypervisors });
+      restoreDialog(uuid, chains, { orphan: true, clusters });
     });
   });
   root.querySelectorAll("[data-prune]").forEach((btn) => {
@@ -1488,11 +1486,9 @@ async function renderVmDetail(uuid) {
   });
   $("#restore-btn")?.addEventListener("click", () => {
     if (orphan) {
-      const allHypervisors = clusters.flatMap((c) =>
-        (c.hypervisors || []).map((hv) => ({ name: hv.name, cluster: c.name })));
-      restoreDialog(uuid, null, chains, { orphan: true, hypervisors: allHypervisors });
+      restoreDialog(uuid, chains, { orphan: true, clusters });
     } else {
-      restoreDialog(uuid, cluster, chains);
+      restoreDialog(uuid, chains, { clusters, defaultCluster: vm.cluster });
     }
   });
   $("#prune-btn")?.addEventListener("click", () => pruneOrphanDialog(uuid, orphan?.name));
@@ -2050,19 +2046,33 @@ function clusterRemoveDialog(cluster) {
   };
 }
 
-/* opts.orphan: the VM is not in config — the target hypervisor is mandatory
- * and picked from opts.hypervisors ([{name, cluster}], all clusters). */
-function restoreDialog(uuid, cluster, chains, opts = {}) {
-  const targetOptions = opts.orphan
-    ? `<option value="">— choose a hypervisor —</option>
-       ${(opts.hypervisors || []).map((hv) =>
-         `<option value="${esc(hv.name)}">${esc(hv.name)} (${esc(hv.cluster)})</option>`).join("")}`
-    : `<option value="">auto (current owner)</option>
-       ${(cluster?.hypervisors || []).map((hv) =>
-         `<option value="${esc(hv.name)}">${esc(hv.name)}</option>`).join("")}`;
+/* opts: { clusters (all clusters, for the target selectors), defaultCluster
+ * (preselected cluster name), orphan (VM not in config → a cluster must be
+ * chosen explicitly) }. */
+function restoreDialog(uuid, chains, opts = {}) {
+  // Cluster + hypervisor are both selectable so a VM can be restored onto a
+  // different cluster than its own. Default = the VM's current cluster (a
+  // placeholder for orphans, which have none). "auto" (resolve the current
+  // owner via discovery) is only offered on the VM's own cluster; on any other
+  // cluster the VM isn't defined, so a hypervisor must be picked explicitly.
+  const clusters = opts.clusters || [];
+  const hypervisorsOf = (name) =>
+    clusters.find((c) => c.name === name)?.hypervisors || [];
+  const autoAllowed = (name) => Boolean(name) && name === opts.defaultCluster;
+  const clusterOptions = (opts.orphan
+    ? `<option value="">— choose a cluster —</option>` : "")
+    + clusters.map((c) =>
+        `<option value="${esc(c.name)}"${c.name === opts.defaultCluster ? " selected" : ""}>${esc(c.name)}</option>`
+      ).join("");
+  const targetOptionsFor = (clusterName) =>
+    (autoAllowed(clusterName)
+      ? `<option value="">auto (current owner)</option>`
+      : `<option value="">— choose a hypervisor —</option>`)
+    + hypervisorsOf(clusterName).map((hv) =>
+        `<option value="${esc(hv.name)}">${esc(hv.name)}</option>`).join("");
   const backdrop = openModal(opts.orphan ? "Restore orphaned VM" : "Restore VM", `
     ${opts.orphan ? `<p class="muted small">This VM is no longer in the config; pick the
-      hypervisor to restore onto explicitly.</p>` : ""}
+      cluster and hypervisor to restore onto explicitly.</p>` : ""}
     <label class="field"><span>Restore from</span>
       <select id="r-chain">
         <option value="">latest chain</option>
@@ -2072,8 +2082,11 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
     <label class="field" id="r-until-field"><span>Restore up to (point in time)</span>
       <select id="r-until"></select>
     </label>
-    <label class="field"><span>Target hypervisor${opts.orphan ? " (required)" : ""}</span>
-      <select id="r-target">${targetOptions}</select>
+    <label class="field"><span>Target cluster${opts.orphan ? " (required)" : ""}</span>
+      <select id="r-cluster">${clusterOptions}</select>
+    </label>
+    <label class="field"><span>Target hypervisor</span>
+      <select id="r-target">${targetOptionsFor(opts.orphan ? "" : opts.defaultCluster)}</select>
     </label>
     <label class="field"><span>Storage pool (images restore into &lt;pool&gt;/${esc(uuid.slice(0, 8))}…)</span>
       <select id="r-pool"><option value="">loading pools…</option></select>
@@ -2122,20 +2135,33 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
   populateDisks();
   $("#r-mode", backdrop).addEventListener("change", populateDisks);
   $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); });
+  // Rebuild the hypervisor list from the chosen cluster whenever it changes.
+  const clusterSel = $("#r-cluster", backdrop);
+  const targetSel = $("#r-target", backdrop);
+  clusterSel.addEventListener("change", () => {
+    targetSel.innerHTML = targetOptionsFor(clusterSel.value);
+    loadPools();
+  });
   // Storage pools live on the target hypervisor, so (re)load them whenever the
-  // target changes. Only the pools the API returns (filesystem-backed) are
-  // valid restore targets — arbitrary paths are no longer accepted.
+  // cluster or hypervisor changes. Only the pools the API returns (filesystem-
+  // backed) are valid restore targets — arbitrary paths are no longer accepted.
   const poolSel = $("#r-pool", backdrop);
   const loadPools = async () => {
-    const target = $("#r-target", backdrop).value;
-    if (opts.orphan && !target) {
+    const clusterName = clusterSel.value;
+    const target = targetSel.value;
+    if (!clusterName) {
+      poolSel.innerHTML = `<option value="">— choose a cluster first —</option>`;
+      return;
+    }
+    if (!autoAllowed(clusterName) && !target) {
       poolSel.innerHTML = `<option value="">— choose a hypervisor first —</option>`;
       return;
     }
     poolSel.innerHTML = `<option value="">loading pools…</option>`;
     try {
-      const q = target ? `?target_hypervisor=${encodeURIComponent(target)}` : "";
-      const pools = await api(`/vms/${encodeURIComponent(uuid)}/restore-pools${q}`);
+      const params = new URLSearchParams({ target_cluster: clusterName });
+      if (target) params.set("target_hypervisor", target);
+      const pools = await api(`/vms/${encodeURIComponent(uuid)}/restore-pools?${params}`);
       if (!pools.length) {
         poolSel.innerHTML = `<option value="">no eligible pools on this hypervisor</option>`;
         return;
@@ -2150,10 +2176,15 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
     }
   };
   loadPools();
-  $("#r-target", backdrop).addEventListener("change", loadPools);
+  targetSel.addEventListener("change", loadPools);
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
-    if (opts.orphan && !$("#r-target", backdrop).value) {
+    const clusterName = clusterSel.value;
+    if (!clusterName) {
+      toast("pick a target cluster", "error");
+      return;
+    }
+    if (!autoAllowed(clusterName) && !targetSel.value) {
       toast("pick a target hypervisor", "error");
       return;
     }
@@ -2178,7 +2209,8 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
       // A strict subset → send it; all (or none available) → omit = all disks.
       if (checked.length && checked.length < boxes.length) body.disks = checked;
     }
-    const target = $("#r-target", backdrop).value;
+    body.target_cluster = clusterName;
+    const target = targetSel.value;
     if (target) body.target_hypervisor = target;
     try {
       const job = await api(`/vms/${encodeURIComponent(uuid)}/restore`, { method: "POST", body });

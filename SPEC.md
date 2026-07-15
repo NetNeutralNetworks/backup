@@ -647,7 +647,7 @@ token/secret/key-ish flags) are scrubbed before storing/streaming. Exposed in
   affected VMs' backups to the newest functional chain and writes `meta.json`
   (name/cluster/raw/deleted_at). **409** while any affected VM has a running job.
 - Orphans are **listable** (`GET /orphans`), **restorable** (require an explicit
-  `target_hypervisor`; `meta.json` supplies name + raw), and **prunable**
+  `target_cluster` or `target_hypervisor`; `meta.json` supplies name + raw), and **prunable**
   (`DELETE /vms/{uuid}/backups?force=true`). Retention never touches them.
 
 ---
@@ -661,15 +661,18 @@ token/secret/key-ish flags) are scrubbed before storing/streaming. Exposed in
 - **Verify (on demand):** `POST /vms/{uuid}/verify {rotation?, chain?}` — a
   standalone `kind="verify"` job running `virtnbdrestore -o verify` on the chosen
   (default newest) chain, under the per-VM lock. Works for orphans too. 202.
-- **Restore:** `POST /vms/{uuid}/restore` — body: `output_path` (required, never
-  the live VM's storage), `rotation`+`chain` (default latest), `until`
-  (point-in-time checkpoint token, e.g. `virtnbdbackup.2`), `target_hypervisor`
-  (default: current owner via discovery, else the cluster's first), `mode`
+- **Restore:** `POST /vms/{uuid}/restore` — body: `pool` (required; a libvirt
+  storage pool from `GET /vms/{uuid}/restore-pools`, images land in
+  `<pool>/<uuid>`, never an arbitrary path), `rotation`+`chain` (default latest),
+  `repository` (disambiguates a chain in several), `until` (point-in-time
+  checkpoint token, e.g. `virtnbdbackup.2`), `target_cluster` (default: the VM's
+  own cluster; restores onto another cluster), `target_hypervisor` (default:
+  current owner via discovery, else the cluster's first), `mode`
   (`files_only` | `define`, default `define` = `-c -D`, not started), `redefine`
   (default false → isolated `{name}-restored`), `disks` (files-only: target devs
   to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
   subset runs it once per disk as sequential phases in the one job. Also restores
-  orphans (explicit `target_hypervisor` required).
+  orphans (explicit `target_cluster` or `target_hypervisor` required).
 - **Catalog** (filesystem-derived, works without the DB): list chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a whole chain (always requires
   `?force=true`; 409 if a job runs). Both listings expose a chain's

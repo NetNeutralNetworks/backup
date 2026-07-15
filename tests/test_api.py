@@ -806,6 +806,45 @@ def test_restore_runs(tmp_path, monkeypatch):
         assert cmd["argv"][cmd["argv"].index("-o") + 1] == str(pool_path / "u-1")
 
 
+def test_restore_onto_different_cluster(tmp_path, monkeypatch):
+    # A configured VM (home cluster c1) can be restored onto another cluster c2.
+    import nc_backup.discovery as discovery
+
+    monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool")
+    stub = _stub(tmp_path, "echo restoring\nexit 0\n")
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"restore_command": stub},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h1"}],
+                "vms": [{"uuid": "u-1", "type": "copy"}],
+            },
+            {"name": "c2", "hypervisors": [{"name": "hv2", "fqdn": "h2"}]},
+        ],
+    )
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        # unknown cluster → 400
+        assert c.post(
+            "/api/v1/vms/u-1/restore",
+            json={"pool": "default", "rotation": "r", "chain": "c",
+                  "target_cluster": "nope"},
+        ).status_code == 400
+        resp = c.post(
+            "/api/v1/vms/u-1/restore",
+            json={"pool": "default", "rotation": "r", "chain": "c",
+                  "target_cluster": "c2", "target_hypervisor": "hv2"},
+        )
+        assert resp.status_code == 202
+        job = resp.json()
+        assert job["cluster"] == "c2" and job["hypervisor"] == "hv2"
+        assert _wait(c, job["id"]) == "succeeded"
+
+
 def test_restore_per_disk_files_only(tmp_path, monkeypatch):
     # A files-only restore of a disk subset runs virtnbdrestore once per disk
     # (its -d takes a single dev), all in one job.

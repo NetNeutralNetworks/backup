@@ -196,8 +196,9 @@ def test_parser_wires_backups_restore_storage():
 
 
 def _restore_args(**kw):
-    base = dict(uuid="u-1", pool=None, list_pools=False, target=None, rotation=None,
-                chain=None, until=None, mode="define", redefine=False, disks=None)
+    base = dict(uuid="u-1", pool=None, list_pools=False, target=None,
+                target_cluster=None, rotation=None, chain=None, until=None,
+                mode="define", redefine=False, disks=None)
     base.update(kw)
     return _args(**base)
 
@@ -214,6 +215,32 @@ def test_restore_list_pools_hits_endpoint(monkeypatch):
     assert rc == 0
     assert captured["method"] == "GET"
     assert captured["path"] == "/api/v1/vms/u-1/restore-pools?target_hypervisor=hv1"
+
+
+def test_restore_list_pools_with_cluster(monkeypatch):
+    captured = {}
+
+    def fake_req(args, method, path, **kw):
+        captured.update(path=path)
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    client._cmd_restore(_restore_args(list_pools=True, target_cluster="c2", target="hv1"))
+    assert captured["path"] == (
+        "/api/v1/vms/u-1/restore-pools?target_cluster=c2&target_hypervisor=hv1"
+    )
+
+
+def test_restore_sends_target_cluster(monkeypatch):
+    captured = {}
+
+    def fake_req(args, method, path, **kw):
+        captured.update(json=kw.get("json"))
+        return httpx.Response(202, json={"id": "abc123"})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    client._cmd_restore(_restore_args(pool="default", target_cluster="c2"))
+    assert captured["json"]["target_cluster"] == "c2"
 
 
 def test_restore_requires_pool(monkeypatch):
