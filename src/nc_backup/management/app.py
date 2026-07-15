@@ -43,7 +43,15 @@ STATIC_DIR = pathlib.Path(__file__).parent / "static"
 
 # End-to-end hop-by-hop headers we must not blindly copy through.
 _SKIP_REQUEST_HEADERS = {"host", "connection", "keep-alive", "transfer-encoding"}
-_SKIP_RESPONSE_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length"}
+# Hop-by-hop headers only. Content-Length is END-TO-END and must be forwarded:
+# dropping it forced every proxied response (including file downloads) into
+# chunked framing with no definite length, which some browsers mishandle on
+# reused connections. `transfer-encoding` is dropped because we re-stream the
+# body ourselves (Starlette re-adds chunked when there's no Content-Length).
+_SKIP_RESPONSE_HEADERS = {"connection", "keep-alive", "transfer-encoding"}
+# Methods with no request body, safe to transparently retry once when a pooled
+# upstream connection was closed by the backend and fails on reuse.
+_RETRIABLE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 def _ssl_context(cert: str, key: str, cacert: str) -> ssl.SSLContext:
@@ -120,25 +128,39 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         headers = {
             k: v for k, v in request.headers.items() if k.lower() not in _SKIP_REQUEST_HEADERS
         }
-        upstream_request = client.build_request(
-            request.method,
-            upstream_path,
-            params=request.url.query,
-            headers=headers,
-            content=request.stream(),
-        )
-        try:
-            upstream_response = await client.send(upstream_request, stream=True)
-        except httpx.HTTPError as exc:
-            # The browser gets the 502; leave a server-side trace too so
-            # backend connectivity problems show up in the UI's own log.
-            logger.warning(
-                "proxy: upstream %s unreachable (%s %s): %s",
-                client.base_url, request.method, upstream_path, exc,
+        # A body-less request can be rebuilt and retried; one carrying a body
+        # streams it straight through (consumed once) and is not retried.
+        retriable = request.method in _RETRIABLE_METHODS
+        content = None if retriable else request.stream()
+        # Retry once on a connection-level error: httpx pools keepalive
+        # connections to the backend, and one the backend has since closed only
+        # fails when it's reused — before any bytes are sent. Without this, that
+        # stale connection surfaces as a spurious 502 (e.g. a download that
+        # errors right after a previous one), clearing only on the next request.
+        attempts = 2 if retriable else 1
+        upstream_response = None
+        for attempt in range(attempts):
+            upstream_request = client.build_request(
+                request.method,
+                upstream_path,
+                params=request.url.query,
+                headers=headers,
+                content=content,
             )
-            return Response(
-                f"upstream backup API unreachable: {exc}", status_code=502, media_type="text/plain"
-            )
+            try:
+                upstream_response = await client.send(upstream_request, stream=True)
+                break
+            except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                if attempt + 1 < attempts:
+                    logger.info(
+                        "proxy: retrying %s %s after a stale upstream connection: %s",
+                        request.method, upstream_path, exc,
+                    )
+                    continue
+                return _bad_gateway(client, request, upstream_path, exc)
+            except httpx.HTTPError as exc:
+                return _bad_gateway(client, request, upstream_path, exc)
+        assert upstream_response is not None
         return StreamingResponse(
             upstream_response.aiter_raw(),
             status_code=upstream_response.status_code,
@@ -148,6 +170,19 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 if k.lower() not in _SKIP_RESPONSE_HEADERS
             },
             background=BackgroundTask(upstream_response.aclose),
+        )
+
+    def _bad_gateway(
+        client: httpx.AsyncClient, request: Request, upstream_path: str, exc: Exception
+    ) -> Response:
+        # The browser gets the 502; leave a server-side trace too so backend
+        # connectivity problems show up in the UI's own log.
+        logger.warning(
+            "proxy: upstream %s unreachable (%s %s): %s",
+            client.base_url, request.method, upstream_path, exc,
+        )
+        return Response(
+            f"upstream backup API unreachable: {exc}", status_code=502, media_type="text/plain"
         )
 
     async def proxy(request: Request) -> Response:

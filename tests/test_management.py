@@ -117,6 +117,81 @@ def test_unknown_server_404(app):
         assert client.get("/s/nope/api/v1/status").status_code == 404
 
 
+def test_proxy_forwards_content_length_and_disposition(app):
+    """A file download must keep its Content-Length + Content-Disposition so the
+    browser gets a definite-length, correctly-named download (regression: these
+    were stripped, forcing chunked framing that broke repeated downloads)."""
+    body = b"file-body-contents"
+
+    def make(server_id, base_url):
+        def handler(request):
+            return httpx.Response(
+                200,
+                stream=_ByteStream(body),
+                headers={
+                    "content-type": "application/octet-stream",
+                    "content-length": str(len(body)),
+                    "content-disposition": 'attachment; filename="report.bin"',
+                },
+            )
+        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+
+    for server_id, client in list(app.state.clients.items()):
+        app.state.clients[server_id] = make(server_id, client.base_url)
+    with TestClient(app) as tc:
+        _login(tc)
+        r = tc.get("/s/a/api/v1/vms/x/mounts/m/download?path=report.bin")
+        assert r.status_code == 200
+        assert r.content == body
+        assert r.headers["content-length"] == str(len(body))
+        assert r.headers["content-disposition"] == 'attachment; filename="report.bin"'
+
+
+def test_proxy_retries_idempotent_request_on_stale_connection(app):
+    """A pooled upstream connection the backend already closed fails on reuse
+    before any bytes are sent; a body-less request must transparently retry once
+    on a fresh connection instead of surfacing a spurious 502."""
+    calls: list[int] = []
+
+    def make(base_url):
+        def handler(request):
+            calls.append(1)
+            if len(calls) == 1:  # first (reused) connection is dead
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return httpx.Response(
+                200, stream=_ByteStream(b'{"ok": 1}'),
+                headers={"content-type": "application/json"},
+            )
+        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+
+    app.state.clients["a"] = make(app.state.clients["a"].base_url)
+    with TestClient(app) as tc:
+        _login(tc)
+        r = tc.get("/s/a/api/v1/status")
+        assert r.status_code == 200
+        assert r.json()["ok"] == 1
+        assert len(calls) == 2  # failed once, retried, succeeded
+
+
+def test_proxy_does_not_retry_request_with_body(app):
+    """A request carrying a body streams it straight through (consumed once), so
+    it must NOT be retried — the stale-connection error surfaces as a 502."""
+    calls: list[int] = []
+
+    def make(base_url):
+        def handler(request):
+            calls.append(1)
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+
+    app.state.clients["a"] = make(app.state.clients["a"].base_url)
+    with TestClient(app) as tc:
+        _login(tc)
+        r = tc.post("/s/a/api/v1/vms/x/backup", json={"level": "full"})
+        assert r.status_code == 502
+        assert len(calls) == 1  # no retry for a body-carrying request
+
+
 def test_mode_none_needs_no_login(monkeypatch):
     monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg(mode="none")
