@@ -1535,7 +1535,7 @@ async function renderMountView(uuid, mountId) {
     const segs = path ? path.split("/") : [];
     $("#mount-crumbs").innerHTML =
       `<a href="#" data-go="">/</a>` +
-      segs.map((s, i) => ` ${esc(s)} <a href="#" data-go="${esc(segs.slice(0, i + 1).join("/"))}">›</a>`).join("");
+      segs.map((s, i) => ` › <a href="#" data-go="${esc(segs.slice(0, i + 1).join("/"))}">${esc(s)}</a>`).join("");
     $("#mount-crumbs").querySelectorAll("[data-go]").forEach((a) =>
       a.addEventListener("click", (e) => { e.preventDefault(); loadDir(a.dataset.go); }));
     let data;
@@ -1949,61 +1949,47 @@ function jobsTable(jobs) {
   return `<table>
     <thead><tr><th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
-      <tr class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'">
+      <tr class="clickable" onclick="location.hash='${job.href || `#/jobs/${esc(job.id)}`}'">
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
         <td>${esc(job.level || "—")}</td>
         <td>${vmCell(vmNames[job.uuid], job.uuid)}</td>
         <td>${pill(job.status)}</td>
         <td class="small">${fmtTime(job.started_at || job.created_at)}</td>
-        <td class="small">${fmtDuration(job.started_at, job.ended_at)}</td>
+        <td class="small">${job.ended_at || job.started_at ? fmtDuration(job.started_at, job.ended_at) : "—"}</td>
       </tr>`).join("")}</tbody></table>`;
 }
 
-/* Active file-restore mounts, shown on the Jobs page. Mounts aren't JobManager
- * jobs (they're long-lived sessions), but they belong next to jobs for
- * visibility; each row links to the mount page, which shows its commands +
- * output log (like a backup/restore job's detail) and the file explorer. */
-function mountsTable(mounts) {
-  return `<table>
-    <thead><tr><th>Mount</th><th>Status</th><th>VM</th><th>Chain</th><th>Disk / point</th><th>Device</th><th>Opened</th></tr></thead>
-    <tbody>${mounts.map((m) => `
-      <tr class="clickable" onclick="location.hash='#/mounts/${esc(m.uuid)}/${esc(m.id)}'">
-        <td class="mono small">${esc(m.id.slice(0, 8))}</td>
-        <td>${m.status === "failed" ? `<span style="color:var(--err)">failed</span>` : esc(m.status)}</td>
-        <td>${vmCell(vmNames[m.uuid], m.uuid)}</td>
-        <td class="mono small">${esc(m.rotation)}/${esc(m.chain)}</td>
-        <td class="small">${esc(m.disk)} · ${esc(m.point || "latest")}</td>
-        <td class="mono small">${esc(m.device)}</td>
-        <td class="small">${fmtTime(m.created_at)}</td>
-      </tr>`).join("")}</tbody></table>`;
+/* Normalize a mount session into a job-like row so it lists in the same table
+ * as backups/restores (kind "mount"); its row links to the mount page. */
+function mountAsJobRow(m) {
+  return {
+    id: m.id,
+    uuid: m.uuid,
+    kind: "mount",
+    level: `${m.disk} · ${m.point || "latest"}`,
+    status: m.status,
+    created_at: m.created_at,
+    started_at: m.created_at,
+    ended_at: null,
+    href: `#/mounts/${encodeURIComponent(m.uuid)}/${encodeURIComponent(m.id)}`,
+  };
 }
 
 async function renderJobs() {
   main.innerHTML = `<h1>Jobs</h1>
-    <div id="mounts-section"></div>
     <div class="toolbar">
       <select id="f-status">
         <option value="">all statuses</option>
-        ${["queued", "running", "succeeded", "skipped", "failed", "cancelled", "interrupted"].map((s) => `<option>${s}</option>`).join("")}
+        ${["queued", "running", "succeeded", "skipped", "failed", "cancelled", "interrupted", "ready", "mapping", "closed"].map((s) => `<option>${s}</option>`).join("")}
       </select>
       <select id="f-type">
-        <option value="">all kinds</option><option>backup</option><option>restore</option>
+        <option value="">all kinds</option><option>backup</option><option>restore</option><option>mount</option>
       </select>
       <span class="spacer"></span>
       <span class="muted small" id="jobs-count"></span>
     </div>
     <div class="panel" id="jobs-panel"></div>`;
-
-  async function refreshMounts() {
-    const mounts = await api("/mounts").catch(() => []);
-    const sec = $("#mounts-section");
-    if (!sec) return;
-    sec.innerHTML = mounts.length
-      ? `<h2 style="margin-top:0">Mounts <span class="muted small">— file-restore browse sessions (active + recent)</span></h2>
-         <div class="panel">${mountsTable(mounts)}</div>`
-      : "";
-  }
 
   async function refresh() {
     const params = new URLSearchParams({ limit: "100" });
@@ -2011,20 +1997,29 @@ async function renderJobs() {
     const type = $("#f-type").value;
     if (status) params.set("status", status);
     if (type) params.set("type", type);
-    const jobs = await api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; });
+    // Jobs are filtered server-side; mounts (a separate resource) are fetched
+    // whole and folded in, then filtered client-side by the same controls.
+    const jobsPromise = type === "mount"
+      ? Promise.resolve([])  // filtering to mounts only — skip the job query
+      : api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; });
+    const [jobs, mounts] = await Promise.all([jobsPromise, api("/mounts").catch(() => [])]);
+    let mountRows = mounts.map(mountAsJobRow);
+    if (status) mountRows = mountRows.filter((m) => m.status === status);
+    const rows = [...jobs, ...mountRows].sort((a, b) =>
+      (b.started_at || b.created_at || "").localeCompare(a.started_at || a.created_at || ""));
     const panel = $("#jobs-panel");
     if (panel) {
-      panel.innerHTML = jobsTable(jobs);
-      $("#jobs-count").textContent = `${jobs.length} job${jobs.length === 1 ? "" : "s"}`;
+      panel.innerHTML = jobsTable(rows);
+      $("#jobs-count").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"}`;
     }
   }
   $("#f-status").onchange = refresh;
   $("#f-type").onchange = refresh;
-  const listener = () => { refresh(); refreshMounts(); };
+  const listener = () => refresh();
   liveListeners.add(listener);
   onCleanup(() => liveListeners.delete(listener));
   await loadVmNames();
-  await Promise.all([refresh(), refreshMounts()]);
+  await refresh();
 }
 
 /* ---------------- job detail ---------------- */
