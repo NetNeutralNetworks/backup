@@ -460,7 +460,7 @@ SPA maps that to the login screen.
 (PBKDF2-HMAC-SHA256, 200 000 iterations, 16-byte salt). A plaintext `password`
 in the config is accepted and **hashed in place on first `serve-ui` startup**
 (when management is enabled). Verification is constant-time and accepts either a
-hash or (legacy) plaintext.
+hash or plaintext.
 
 **Endpoints** (served by the UI process, not the backup API):
 

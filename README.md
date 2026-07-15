@@ -161,8 +161,8 @@ See [config.example.yaml](config.example.yaml) — one file with the shared
 `tls` section, the `backup_server` section (system/backup/runner/
 notifications/api/scheduler/clusters) and the `management` UI section. The
 API writes config changes back to this file atomically; comments in the
-example describe every field. A legacy flat config file (top-level `hosts:`
-layout) is auto-migrated into the `backup_server` section on first load.
+example describe every field. A flat top-level `hosts:` config is normalized
+into the `backup_server` section on load.
 
 To run virtnbdbackup from its container instead of a native install, set a
 docker template as the runner (placeholders `{backup_dir}`, `{ssh_dir}`,
@@ -218,4 +218,4 @@ python -m venv .venv && .venv/bin/pip install -e .[dev]
 ```
 
 Tests stub `virtnbdbackup`/`virtnbdrestore` and libvirt discovery — no
-hypervisor is needed. `PLAN.md` documents the architecture and its history.
+hypervisor is needed. `ARCHITECTURE.md` documents the design decisions and rationale.

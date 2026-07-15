@@ -12,22 +12,23 @@ surface. Where this document would restate behaviour, it points to SPEC instead.
 
 ## 1. Context & motivation
 
-`nc-backup` began as a stateless, cron-driven CLI. Three properties of that
-model were rejected outright in the rewrite, and each maps to a decision in §2:
+`nc-backup` is a **long-lived service**: it owns scheduling, is driven by an HTTP
+API, and keeps YAML as the source of truth. A stateless, cron-driven CLI is the
+obvious simpler shape; three of its properties are unworkable here, and each maps
+to a decision in §2:
 
 - **Host-pinned, name-based identity** (backup paths keyed by `host + name`)
-  loses a VM's history the moment it migrates between hypervisors — replaced by
-  **UUID identity**.
+  loses a VM's history the moment it migrates between hypervisors. Identity is
+  the **libvirt domain UUID** instead.
 - **Cron as the scheduler** can't recover windows missed while the machine was
-  down, and a per-invocation script freezes time at import — replaced by an
-  **internal, long-lived scheduler**.
-- **A fire-and-forget script** has no memory of past runs and offers no
-  on-demand runs, browsing, cancellation, storage reporting, or dashboard —
-  replaced by an **HTTP-driven service with persisted history**.
+  down, and a per-invocation script freezes time at import. The scheduler is
+  **internal and long-lived** instead.
+- **A fire-and-forget script** has no memory of past runs and offers no on-demand
+  runs, browsing, cancellation, storage reporting, or dashboard. The system is an
+  **HTTP-driven service with persisted history** instead.
 
-So `nc-backup` is a **long-lived service** that owns scheduling, is driven by an
-HTTP API, and keeps YAML as the source of truth. The domain model is described
-in [SPEC §2](SPEC.md); the decisions that shaped the rewrite follow.
+The domain model is described in [SPEC §2](SPEC.md); the load-bearing decisions
+follow.
 
 ---
 
@@ -64,8 +65,7 @@ one is a large change, not a tweak.
 
 - **Single transport: HTTPS with mandatory mTLS.** No plain HTTP, no Unix
   socket. "Local" is expressed as *the admin certificate from a loopback peer
-  address*, not as a socket that carries no identity. See §5 for how this
-  decision evolved.
+  address*, not as a socket that carries no identity. See §5.
 
 - **Strict one-job-per-VM.** A backup, a manual full/inc, and a restore for the
   same UUID are mutually exclusive; contention is **rejected with 409**, never
@@ -174,26 +174,25 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
 
 ---
 
-## 5. Transport & mTLS design evolution
+## 5. Transport & mTLS design
 
-The transport model was **revised twice**, and the history explains the final
-shape:
+The transport is a **single HTTPS listener with mandatory mTLS** — no plain HTTP,
+no Unix socket — plus an **admin role**. Two simpler alternatives are deliberately
+not used:
 
-1. *Original:* optional TLS over plain HTTP.
-2. *First revision:* a two-transport model — a local Unix socket (no cert) for
-   local admin, plus an HTTPS+mTLS listener for the network.
-3. *Final (as built):* a **single transport — HTTPS with mandatory mTLS** — plus
-   an **admin role**. The Unix socket was removed: "local" is now expressed as
-   *the admin certificate + a loopback peer address*, which a certless socket
-   cannot represent. Collapsing to one transport removed a whole class of "which
-   listener am I on" ambiguity from the authorization logic.
+- *Optional TLS over plain HTTP* carries no client identity and leaves an
+  unauthenticated plaintext surface.
+- *A two-transport model* — a certless local Unix socket for admin plus an
+  HTTPS+mTLS network listener — can't carry identity on the socket side. "Local"
+  is instead the admin certificate from a loopback peer address, so one transport
+  keeps a whole class of "which listener am I on" ambiguity out of the
+  authorization logic.
 
-The PKI itself is **CLI-owned, not self-bootstrapping** (a later change): the
-server generates nothing. `nbctl pki init` creates the CA +
-server/admin/ui-user certs into the default locations (idempotent, never
-overwriting) and stages the UI's client bundle; the server refuses to start if
-the material is absent. Additional client certs are minted locally with
-`nbctl pki issue`, replacing the former server-side issuance endpoint.
+The PKI is **CLI-owned, not self-bootstrapping**: the server generates nothing.
+`nbctl pki init` creates the CA + server/admin/ui-user certs into the default
+locations (idempotent, never overwriting) and stages the UI's client bundle; the
+server refuses to start if the material is absent. Additional client certs are
+minted locally with `nbctl pki issue`; there is no server-side issuance endpoint.
 This keeps the CA key off the server's request path entirely — the server holds
 only what it needs to *verify* peers.
 
