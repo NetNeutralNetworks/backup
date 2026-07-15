@@ -9,9 +9,15 @@ truth for configuration.
 - VMs belong to a **cluster** (a set of hypervisors), not to a single host,
   and are identified by their **libvirt domain UUID** — backup history and
   checkpoints survive a VM moving between hypervisors.
-- Backups are stored as self-contained **chains** (a full + its incrementals)
-  under `{backup.dir}/{uuid}/{rotation}/{chain}/`, browsable, restorable and
-  deletable per chain — directly from the filesystem, no database required.
+- Backups are written to a **repository** (a named directory); multiple
+  repositories are supported, one is the default, each has a max-concurrent-backups
+  cap, and each VM writes to its assigned repository (else the default). A VM's
+  backups may span repositories over time; browse/restore/retention aggregate
+  across them.
+- Within a repository, backups are self-contained **chains** (a full + its
+  incrementals) under `{repository.dir}/{uuid}/{rotation}/{chain}/`, browsable,
+  restorable and deletable per chain — directly from the filesystem, no database
+  required.
 - Retention (count- or age-based) runs automatically after each successful
   backup and never deletes the newest restorable chain.
 - Failed/cancelled runs are cleaned up on the hypervisor (leftover state-change
@@ -37,7 +43,8 @@ truth for configuration.
    see **SSH host keys** below.
 
 3. Copy `config.example.yaml` to `/etc/ncubed/backup/config/config.yaml` and fill in
-   at least `backup_server.backup.dir` and one cluster.
+   at least one `backup_server.backup.repositories` entry (a legacy single
+   `backup.dir` is still accepted and auto-migrated) and one cluster.
 
 4. Run the service — directly, or via the systemd units in `deploy/`:
 
@@ -143,11 +150,12 @@ nbctl jobs                        # history (newest first)
 nbctl stream <job-id>             # live output (SSE)
 nbctl cancel <job-id>
 
-nbctl backups list <uuid>         # browse chains
-nbctl backups get <uuid> <rotation> <chain>
-nbctl restore <uuid> --list-pools    # eligible storage pools on the target
-nbctl restore <uuid> --pool <pool>   # restore into <pool>/<uuid> [...]
-nbctl storage                     # volume + per-VM usage
+nbctl repositories                # configured backup repositories
+nbctl backups list <uuid>         # browse chains (across repositories)
+nbctl backups get <uuid> <rotation> <chain> [--repository <name>]
+nbctl restore <uuid> --list-pools    # eligible libvirt storage pools on the target
+nbctl restore <uuid> --pool <pool>   # restore into <pool>/<uuid> [--repository <src>]
+nbctl storage                     # per-repository volume + per-VM usage
 nbctl cleanup [--delete]          # retention dry-run / apply
 nbctl orphans list                # backups whose VM left the config
 ```

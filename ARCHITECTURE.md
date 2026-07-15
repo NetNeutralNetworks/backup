@@ -226,12 +226,14 @@ internals is a deliberate, test-gated upgrade rather than a silent break.
 ## 6. Durability invariant (DB loss is survivable)
 
 A deliberate architectural invariant: **the SQLite DB is only operational job
-history — never the source of truth for what backups exist.** Catalog, restore,
-delete, and storage are all filesystem-derived (reading `{backup_dir}/{uuid}/…`
-plus `virtnbdrestore -o dump` and the YAML config), so deleting or corrupting
-`jobs.db` costs only run history and live replay of past jobs — you can still
-browse, restore, and delete backups. Backups for a UUID missing from config
-still list, as **orphans**. See [SPEC §14](SPEC.md) for the full guarantees.
+history — never the source of truth for what backups exist.** The DB lives under
+`system.state_dir` (off the backup volumes); catalog, restore, delete, and
+storage are all filesystem-derived (reading `{repository.dir}/{uuid}/…` across
+every configured repository, plus `virtnbdrestore -o dump` and the YAML config),
+so deleting or corrupting `jobs.db` costs only run history and live replay of
+past jobs — you can still browse, restore, and delete backups. Backups for a
+UUID missing from config still list, as **orphans**. See [SPEC §14](SPEC.md) for
+the full guarantees.
 
 ---
 
