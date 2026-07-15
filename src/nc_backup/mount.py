@@ -25,9 +25,11 @@ import contextlib
 import datetime
 import json
 import logging
+import os
 import pathlib
 import re
 import shutil
+import signal
 import time
 import uuid as uuidlib
 from collections.abc import Callable
@@ -47,6 +49,10 @@ _DEVICE_POLL_INTERVAL = 0.25
 _MAP_DONE_RE = re.compile(r"mapping backup image to \[([^\]]+)\]")
 # Cap the retained per-session log so a chatty/looping mapper can't grow it unbounded.
 _LOG_MAX = 1000
+# nbdkit's TCP port base. Each mount uses _MAP_PORT_BASE + its device index, so
+# concurrent mounts never collide on a port — and we skip the standard NBD port
+# 10809 that virtnbdmap defaults to (a stray nbdkit there won't block new mounts).
+_MAP_PORT_BASE = 10900
 # Filesystems we never try to mount: no data to browse, or need extra tooling
 # (LVM/LUKS) that the plan explicitly scopes out for now.
 _UNMOUNTABLE_FSTYPES = frozenset(
@@ -217,7 +223,22 @@ class MountManager:
     def ls(self, mount_id: str, rel: str) -> dict[str, Any]:
         session = self._session_or_404(mount_id)
         session.last_used = time.monotonic()
+        rel = rel.strip("/")
         root = session.mount_root.resolve()
+        if not rel:
+            # The mount root's entries ARE the mounted filesystems (one dir per
+            # partition). List them from the session so browsing always starts
+            # from a known-good set of roots — a single mounted whole-disk fs, an
+            # empty set (failed/partial mount), or several partitions — instead of
+            # depending on a stat of the (possibly odd) mount-root directory.
+            return {
+                "path": "",
+                "entries": [
+                    {"name": fs.name, "type": "dir", "size": None,
+                     "modified": None, "fstype": fs.fstype}
+                    for fs in session.filesystems
+                ],
+            }
         target = self._resolve_within(session, rel)
         if not target.is_dir():
             raise MountNotFound(f"not a directory: {rel!r}")
@@ -348,6 +369,7 @@ class MountManager:
             self._config().runner.map_command,
             data_files,
             str(requested),
+            listen_port=_MAP_PORT_BASE + session.device_index,
             backup_dir=backup_dir,
             uuid=session.uuid,
         )
@@ -355,10 +377,14 @@ class MountManager:
         # virtnbdmap stays running for the mount's lifetime (it holds the nbdkit
         # server backing the device); we keep the handle and kill it on close. A
         # drain task streams its output into the session log for visibility.
+        # start_new_session puts virtnbdmap AND the nbdkit child it spawns in their
+        # own process group, so teardown can kill the group and never orphan nbdkit
+        # (an orphan would keep holding its port + the /dev/nbd binding).
         session.proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
         session.drain_task = asyncio.create_task(
             self._drain(session), name=f"mount-drain-{session.id}"
@@ -458,6 +484,12 @@ class MountManager:
             await self._teardown(session)
             logger.info("mount %s: closed", mount_id)
 
+    @staticmethod
+    def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
+        """Signal the process's whole group (virtnbdmap + nbdkit); best-effort."""
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(os.getpgid(proc.pid), sig)
+
     async def _teardown(self, session: MountSession) -> None:
         """Best-effort, idempotent release of a session's resources. Never raises.
 
@@ -470,14 +502,14 @@ class MountManager:
             if rc != 0:
                 logger.warning("mount %s: umount %s failed: %s",
                                session.id, fs.mountpoint, out.strip())
-        # Killing virtnbdmap releases its nbdkit server and the /dev/nbdN binding.
+        # Kill virtnbdmap AND its nbdkit child (same process group, see open) so no
+        # nbdkit is orphaned holding a port or the /dev/nbdN binding.
         if session.proc is not None and session.proc.returncode is None:
-            session.proc.terminate()
+            self._signal_group(session.proc, signal.SIGTERM)
             try:
                 await asyncio.wait_for(session.proc.wait(), timeout=10)
-            except (asyncio.TimeoutError, ProcessLookupError):
-                with contextlib.suppress(ProcessLookupError):
-                    session.proc.kill()
+            except asyncio.TimeoutError:
+                self._signal_group(session.proc, signal.SIGKILL)
         if session.drain_task is not None:
             session.drain_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

@@ -164,6 +164,7 @@ def build_map_argv(
     data_files: list[Path],
     device: str,
     *,
+    listen_port: int | None = None,
     backup_dir: Path = Path("/"),
     uuid: str = "",
 ) -> list[str]:
@@ -177,6 +178,10 @@ def build_map_argv(
     virtnbdmap defaults to /dev/nbd0). Point-in-time = pass fewer increments; the
     whole chain = pass them all.
 
+    `listen_port` sets the nbdkit TCP port (`-p`). Each mount MUST get a distinct
+    one: virtnbdmap's nbdkit defaults to the standard NBD port 10809, so two mounts
+    (or a retry after a leftover nbdkit) would fail with "Address already in use".
+
     Purely local — no hypervisor URI, NBD endpoint, or SSH key (like verify). We do
     NOT pass --readonly: the COW overlay already protects the backup, and a
     writable overlay lets journaled filesystems mount without `-o norecovery`.
@@ -184,10 +189,13 @@ def build_map_argv(
     prefix = command_template.format(
         backup_dir=backup_dir, ssh_dir=Path("/"), hostname="", uuid=uuid
     )
-    return shlex.split(prefix) + [
+    argv = shlex.split(prefix) + [
         "-f", ",".join(str(f) for f in data_files),
         "-d", device,
     ]
+    if listen_port is not None:
+        argv += ["-p", str(listen_port)]
+    return argv
 
 
 def rotation_dir_name(vm: Vm, now: datetime.datetime) -> str:

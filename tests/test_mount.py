@@ -180,22 +180,43 @@ async def _noop():
 
 # ---- browse / download -------------------------------------------------------
 
-def test_ls_and_download(tmp_path):
+def _with_fs(session, name="p1"):
+    """Give the session one mounted-filesystem dir under its mount root."""
+    mp = session.mount_root / name
+    mp.mkdir(parents=True, exist_ok=True)
+    session.filesystems.append(
+        _Filesystem(device=f"/dev/nbd8{name}", fstype="ext4", mountpoint=mp, name=name)
+    )
+    return mp
+
+
+def test_ls_root_lists_filesystems_then_descends(tmp_path):
     mgr = make_manager(tmp_path)
     session = make_session(tmp_path)
-    (session.mount_root / "dir").mkdir()
-    (session.mount_root / "file.txt").write_text("hello")
+    mp = _with_fs(session)
+    (mp / "dir").mkdir()
+    (mp / "file.txt").write_text("hello")
     mgr._sessions[session.id] = session
 
-    listing = mgr.ls(session.id, "")
-    names = {e["name"]: e["type"] for e in listing["entries"]}
+    # The mount root lists the mounted filesystem(s), regardless of the mount-root
+    # dir's own state (this is what the "not a directory: ''" bug got wrong).
+    assert {e["name"] for e in mgr.ls(session.id, "")["entries"]} == {"p1"}
+    # Descending into a filesystem lists its contents.
+    names = {e["name"]: e["type"] for e in mgr.ls(session.id, "p1")["entries"]}
     assert names == {"dir": "dir", "file.txt": "file"}
 
-    assert mgr.file_for_download(session.id, "file.txt").read_text() == "hello"
+    assert mgr.file_for_download(session.id, "p1/file.txt").read_text() == "hello"
     with pytest.raises(MountNotFound):
-        mgr.file_for_download(session.id, "dir")  # a directory is not downloadable
+        mgr.file_for_download(session.id, "p1/dir")  # a directory is not downloadable
     with pytest.raises(MountError):
         mgr.file_for_download(session.id, "../escape")
+
+
+def test_ls_root_empty_when_no_filesystems(tmp_path):
+    mgr = make_manager(tmp_path)
+    session = make_session(tmp_path)  # no mounted filesystems (e.g. a failed mount)
+    mgr._sessions[session.id] = session
+    assert mgr.ls(session.id, "")["entries"] == []
 
 
 def test_ls_unknown_mount_404(tmp_path):
@@ -209,18 +230,19 @@ def test_ls_does_not_follow_escaping_symlink(tmp_path):
     never stat-followed (no host metadata leak) and not navigable/downloadable."""
     mgr = make_manager(tmp_path)
     session = make_session(tmp_path)
+    mp = _with_fs(session)
     mgr._sessions[session.id] = session
     outside = tmp_path / "host-secret"
     outside.mkdir()
     (outside / "shadow").write_text("root:x:0:0")
-    (session.mount_root / "escape").symlink_to(outside)
+    (mp / "escape").symlink_to(outside)
 
-    entry = next(e for e in mgr.ls(session.id, "")["entries"] if e["name"] == "escape")
+    entry = next(e for e in mgr.ls(session.id, "p1")["entries"] if e["name"] == "escape")
     assert entry["type"] == "other" and entry["size"] is None
     with pytest.raises(MountError):  # and it cannot be traversed into
-        mgr.ls(session.id, "escape")
+        mgr.ls(session.id, "p1/escape")
     with pytest.raises(MountError):
-        mgr.file_for_download(session.id, "escape/shadow")
+        mgr.file_for_download(session.id, "p1/escape/shadow")
 
 
 # ---- teardown ----------------------------------------------------------------
