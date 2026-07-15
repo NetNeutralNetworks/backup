@@ -152,6 +152,25 @@ class MountSession:
         """Summary plus the executed commands and captured output (mount page)."""
         return {**self.summary(), "commands": list(self.commands), "log": list(self.log)}
 
+    def job_row(self) -> dict[str, Any]:
+        """A JobStore row for this mount (kind='mount'), so finished mounts persist
+        in the `/jobs` history. Written at terminal state (failed/closed)."""
+        return {
+            "id": self.id,
+            "uuid": self.uuid,
+            "cluster": "",
+            "hypervisor": None,
+            "kind": "mount",
+            "level": f"{self.disk} · {self.point or 'latest'}",
+            "status": self.status,  # 'failed' | 'closed'
+            "created_at": self.created_at,
+            "started_at": self.created_at,
+            "ended_at": _now(),
+            "exit_code": None,
+            "error": self.error,
+            "commands": list(self.commands),
+        }
+
 
 def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
@@ -251,6 +270,12 @@ class MountManager:
         session.log.append(line)
         if len(session.log) > _LOG_MAX:
             del session.log[: len(session.log) - _LOG_MAX]
+
+    async def _persist(self, session: MountSession) -> None:
+        """Record a finished mount in the JobStore (best-effort). Kept off the
+        mount's critical path — a persistence hiccup must never fail a mount."""
+        with contextlib.suppress(Exception):
+            await self._jobs.persist_row(session.job_row)
 
     # ---- live event pub/sub (mirrors JobManager's output stream) ------------
 
@@ -489,6 +514,7 @@ class MountManager:
             await self._teardown(session)  # free the device/proc, keep the record
             logger.warning("mount %s: open failed: %s", session.id, exc)
             self._publish(session, "status", "failed")
+            await self._persist(session)  # durable history in /jobs
 
     async def _map_and_mount(
         self,
@@ -681,6 +707,7 @@ class MountManager:
         session.status = "failed" if session.error else "closed"
         self._history.appendleft(session)
         self._publish(session, "status", session.status)  # end any live stream
+        await self._persist(session)  # durable history in /jobs
         logger.info("mount %s: %s", mount_id, session.status)
 
     @staticmethod

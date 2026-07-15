@@ -29,9 +29,13 @@ from nc_backup.mount import (
 class FakeJobs:
     def __init__(self, active: bool = False) -> None:
         self._active = active
+        self.rows: list[dict] = []  # persisted history rows
 
     def is_active(self, uuid: str) -> bool:
         return self._active
+
+    async def persist_row(self, snapshot) -> None:
+        self.rows.append(snapshot())
 
 
 def make_manager(tmp_path, jobs=None, **system):
@@ -169,6 +173,34 @@ def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatc
     assert detail["commands"]
     # The device was released, so the pool can hand it back out.
     assert mgr._alloc_device() == mgr._config().system.mount_nbd_first
+    # A finished mount is persisted to the job history as kind "mount".
+    row = next(r for r in mgr._jobs.rows if r["id"] == summary["id"])
+    assert row["kind"] == "mount" and row["status"] == "failed"
+
+
+def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
+    _chain(tmp_path, "vda")
+    mgr = make_manager(tmp_path)
+
+    async def no_map(session, backup_dir, data_files):
+        session.filesystems.append(
+            _Filesystem(device="/dev/nbd8p1", fstype="ext4",
+                        mountpoint=session.mount_root, name="nbd8p1")
+        )
+
+    async def ok_run(argv):
+        return 0, ""
+
+    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
+    monkeypatch.setattr(mount, "_run", ok_run)
+    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
+
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
+    assert summary["status"] == "ready"
+    asyncio.run(mgr.close(summary["id"]))
+    row = next(r for r in mgr._jobs.rows if r["id"] == summary["id"])
+    assert row["kind"] == "mount" and row["status"] == "closed"
+    assert row["id"] not in mgr._sessions  # moved to history
 
 
 def test_open_rejects_unknown_disk(tmp_path, monkeypatch):

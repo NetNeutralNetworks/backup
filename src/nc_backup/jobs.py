@@ -406,6 +406,21 @@ class JobManager:
 
         await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
 
+    async def persist_row(self, snapshot: Callable[[], dict[str, Any]]) -> None:
+        """Persist an arbitrary history row (e.g. a mount) via the same single
+        writer + store as jobs, so it lands in `/jobs` history and survives a
+        restart. `snapshot` is called inside the writer thread for a fresh view."""
+
+        def write() -> None:
+            store = self._job_store()
+            if store is None:
+                return
+            row = snapshot()
+            row["commands"] = json.dumps(row.get("commands") or [])
+            store.upsert(row)
+
+        await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
+
     def _add_command(self, job: Job, phase: str, argv: list[str]) -> None:
         """Record + broadcast an executed command (kept separate from output)."""
         self._publish(job, "command", {"phase": phase, "argv": redact_argv(argv)})
