@@ -385,6 +385,8 @@ button.help:hover, button.help[aria-expanded="true"] { color: var(--accent); bor
   margin: 6px 0 4px; padding: 8px 10px; background: var(--bg-hover); border-radius: 8px;
 }
 .cron-builder .cb-inline { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-dim); font-size: 13px; }
+/* the display rule above outranks the UA [hidden] rule, so restore hiding */
+.cron-builder .cb-inline[hidden] { display: none; }
 .cron-builder select, .cron-builder input[type=time] { width: auto; }
 .cron-builder .cb-day { display: inline-flex; align-items: center; gap: 3px; color: var(--text); font-size: 12px; }
 .cron-builder .cb-day input { margin: 0; }
