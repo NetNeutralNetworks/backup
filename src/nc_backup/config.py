@@ -435,6 +435,12 @@ class ManagementConfig(_Model):
     port: int = DEFAULT_UI_PORT
     https: bool = True  # serve over the shared TLS cert (else plain HTTP)
     session_secret: str | None = None  # signs the session cookie; random if unset
+    # Idle-session timeout: a logged-in session with no requests for this many
+    # minutes is expired and must re-authenticate. Sliding — each request resets
+    # the clock. 0 disables it. Applies to `local` and `oauth` sessions (`none`
+    # has no session); an `oauth` session is additionally capped by the IdP access
+    # token's own expiry, whichever comes first.
+    session_idle_timeout_minutes: int = Field(default=30, ge=0)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     servers: list[ManagedServer] = Field(default_factory=list)
 

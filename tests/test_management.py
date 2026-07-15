@@ -124,6 +124,36 @@ def test_mode_none_needs_no_login(monkeypatch):
         assert client.get("/auth/me").status_code == 200
 
 
+def test_local_session_expires_after_idle_timeout(monkeypatch):
+    """A local session times out after `session_idle_timeout_minutes` of
+    inactivity, but activity slides the clock forward."""
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.session_idle_timeout_minutes = 30
+    clock = {"now": 1_000_000}
+    monkeypatch.setattr(mgmt.time, "time", lambda: clock["now"])
+    with TestClient(mgmt.create_app(cfg)) as client:
+        assert _login(client).status_code == 200
+        clock["now"] += 20 * 60  # active before the window closes
+        assert client.get("/auth/me").status_code == 200  # slides last_seen forward
+        clock["now"] += 20 * 60  # 20 min since that request: still inside 30 min
+        assert client.get("/auth/me").status_code == 200
+        clock["now"] += 31 * 60  # now idle past the timeout
+        assert client.get("/auth/me").status_code == 401
+
+
+def test_local_timeout_zero_disables_expiry(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.session_idle_timeout_minutes = 0  # disabled
+    clock = {"now": 1_000_000}
+    monkeypatch.setattr(mgmt.time, "time", lambda: clock["now"])
+    with TestClient(mgmt.create_app(cfg)) as client:
+        assert _login(client).status_code == 200
+        clock["now"] += 100 * 3600  # days later
+        assert client.get("/auth/me").status_code == 200
+
+
 def test_login_works_against_a_hashed_stored_password(monkeypatch):
     from nc_backup.passwords import hash_password
 

@@ -117,6 +117,11 @@ management:
   # Signs the session cookie. Leave unset and one is generated + written back on
   # first start (so sessions survive restarts).
   session_secret:
+  # Idle-session timeout (minutes): a login with no activity for this long must
+  # re-authenticate; sliding, so each request resets it. 0 = never. Applies to
+  # `local` and `oauth` (`none` has no session); `oauth` is also capped by the
+  # IdP access token's expiry, whichever comes first.
+  session_idle_timeout_minutes: 30
 
   auth:
     mode: local                   # none | local | oauth

@@ -16,6 +16,7 @@ import logging
 import pathlib
 import secrets
 import ssl
+import time
 from collections.abc import AsyncIterator
 
 import httpx2 as httpx
@@ -85,8 +86,35 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         )
         oauth_client = oauth.oidc
 
+    # Idle-session timeout (seconds) for local auth; 0 disables it.
+    idle_timeout = mgmt.session_idle_timeout_minutes * 60
+
     def _authed(request: Request) -> bool:
-        return mode == AuthMode.NONE or bool(request.session.get("user"))
+        """Whether the request carries a still-valid session.
+
+        `none` is always authed (no session). Both `local` and `oauth` sessions
+        expire after `idle_timeout` seconds of inactivity (sliding — reset on each
+        request); `oauth` is additionally capped by the IdP access token's expiry,
+        whichever comes first.
+        """
+        if mode == AuthMode.NONE:
+            return True
+        if not request.session.get("user"):
+            return False
+        now = int(time.time())
+        if mode == AuthMode.OAUTH:
+            exp = request.session.get("token_expires_at")
+            if exp is not None and now >= int(exp):
+                request.session.clear()  # access token expired → re-authenticate
+                return False
+        # Sliding idle timeout (both local and oauth).
+        if idle_timeout > 0:
+            last = request.session.get("last_seen", now)
+            if now - last > idle_timeout:
+                request.session.clear()
+                return False
+            request.session["last_seen"] = now
+        return True
 
     async def proxy_to(client: httpx.AsyncClient, upstream_path: str, request: Request) -> Response:
         headers = {
@@ -166,6 +194,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 )
                 return JSONResponse({"detail": "invalid credentials"}, status_code=401)
             request.session["user"] = cfg.username
+            request.session["last_seen"] = int(time.time())  # start the idle clock
             return JSONResponse({"user": cfg.username})
         if mode == AuthMode.OAUTH:
             redirect_uri = mgmt.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
@@ -178,6 +207,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         token = await oauth_client.authorize_access_token(request)
         claims = token.get("userinfo") or {}
         request.session["user"] = claims.get("email") or claims.get("sub") or "user"
+        # Bound the session by the access token's lifetime (absolute epoch, if the
+        # IdP provided one); _authed expires the session when it passes.
+        request.session["token_expires_at"] = token.get("expires_at")
+        request.session["last_seen"] = int(time.time())  # start the idle clock too
         return RedirectResponse("/", status_code=302)
 
     async def auth_logout(request: Request) -> Response:
