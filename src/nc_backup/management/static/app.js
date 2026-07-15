@@ -12,6 +12,7 @@ const main = $("#main");
 /* The backend the UI is currently pointed at, and the servers available to the
  * signed-in user. `currentServer` is threaded into every data-plane URL. */
 let currentServer = localStorage.getItem("nc-server") || null;
+let clusterView = localStorage.getItem("nc-cluster-view") || "simple";  // simple | advanced
 let availableServers = [];
 let authMode = "none";
 
@@ -256,6 +257,46 @@ function describeCron(c) {
   return `${time}, ${days.length ? days.join(", ") : "every day"}`;
 }
 
+function ordinal(n) {
+  const s = ["th", "st", "nd", "rd"], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase(); }
+
+/* Short, human, best-effort cron label for the simple cluster view; falls back
+ * to the raw expression for anything it can't summarize. e.g. "daily",
+ * "every Mon, Fri", "every 4th Mon", "monthly (1st)". */
+function cronShort(expr) {
+  if (!expr) return "manual";
+  const fields = expr.trim().split(/\s+/);
+  if (fields.length === 5) {
+    // nth-weekday extension (mon#4 / 1#4) — parseCron can't, so match it here.
+    const m = fields[4].match(/^([a-z]{3}|[0-7])#([1-5])$/i);
+    if (m && fields[2] === "*") {
+      const dow = /^\d$/.test(m[1]) ? CRON_DOWS[+m[1] % 7] : cap(m[1]);
+      return `every ${ordinal(+m[2])} ${dow}`;
+    }
+  }
+  let c;
+  try { c = parseCron(expr); } catch { return expr; }
+  const dows = [...c.dow].sort((a, b) => a - b);
+  const doms = [...c.dom].sort((a, b) => a - b);
+  const months = () => [...c.month].sort((a, b) => a - b).map((mo) => CRON_MONTHS[mo]).join(", ");
+  if (!c.domStar && c.dowStar) {  // day-of-month → monthly
+    const which = doms.map(ordinal).join(", ");
+    return c.monthStar ? `monthly (${which})` : `${which} of ${months()}`;
+  }
+  if (c.domStar && !c.dowStar) {  // day-of-week → weekly
+    const set = new Set(dows);
+    if (dows.length === 7) return "daily";
+    if (dows.length === 5 && [1, 2, 3, 4, 5].every((d) => set.has(d))) return "weekdays";
+    if (dows.length === 2 && set.has(0) && set.has(6)) return "weekends";
+    return `every ${dows.map((d) => CRON_DOWS[d]).join(", ")}`;
+  }
+  if (c.domStar && c.dowStar) return c.monthStar ? "daily" : `daily in ${months()}`;
+  return expr;
+}
+
 function fmtFire(t) {
   const opts = { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
   const utc = t.toLocaleString(undefined, { ...opts, timeZone: "UTC" });
@@ -297,26 +338,100 @@ function cronPreviewHtml(expr, mode) {
 }
 
 function cronFieldHtml(id, label, value, placeholder, helpHtml) {
+  const days = CRON_DOWS.map((d, i) =>
+    `<label class="cb-day"><input type="checkbox" value="${i}">${d}</label>`).join("");
+  const doms = Array.from({ length: 31 }, (_, i) => `<option>${i + 1}</option>`).join("");
   return `
     <label class="field"><span>${esc(label)}
-      <button type="button" class="help" data-help="${esc(id)}" aria-expanded="false" title="field help">?</button></span>
+      <button type="button" class="help" data-help="${esc(id)}" aria-expanded="false" title="field help">?</button>
+      <a href="#" class="cron-toggle" data-cron-toggle="${esc(id)}">simple editor</a></span>
       <input type="text" id="${esc(id)}" class="mono" value="${esc(value)}" placeholder="${esc(placeholder)}"
              autocomplete="off" spellcheck="false"></label>
+    <div class="cron-builder" id="${esc(id)}-builder" hidden>
+      <span class="cb-inline">Every
+        <select id="${esc(id)}-freq"><option value="day">day</option><option value="week">week</option><option value="month">month</option></select>
+      </span>
+      <span class="cb-inline" id="${esc(id)}-days-wrap" hidden>on ${days}</span>
+      <span class="cb-inline" id="${esc(id)}-dom-wrap" hidden>on day <select id="${esc(id)}-dom">${doms}</select></span>
+      <span class="cb-inline">at <input type="time" id="${esc(id)}-time" value="02:00"></span>
+    </div>
     <div class="help-pop" id="${esc(id)}-help" hidden>${helpHtml}</div>
     <div class="cron-preview" id="${esc(id)}-preview"></div>`;
 }
 
 function wireCronField(backdrop, id, mode) {
-  const input = $(`#${id}`, backdrop);
-  const preview = $(`#${id}-preview`, backdrop);
+  const q = (sel) => $(sel, backdrop);
+  const input = q(`#${id}`);
+  const preview = q(`#${id}-preview`);
   const update = () => { preview.innerHTML = cronPreviewHtml(input.value.trim(), mode); };
   input.addEventListener("input", update);
+
+  // Click builder ⇄ raw cron. The builder writes into the same text input, which
+  // stays the single source of truth the dialog reads on submit.
+  const builder = q(`#${id}-builder`);
+  const freq = q(`#${id}-freq`);
+  const time = q(`#${id}-time`);
+  const daysWrap = q(`#${id}-days-wrap`);
+  const domWrap = q(`#${id}-dom-wrap`);
+  const dom = q(`#${id}-dom`);
+  const toggle = q(`[data-cron-toggle="${id}"]`);
+
+  const syncRows = () => {
+    daysWrap.hidden = freq.value !== "week";
+    domWrap.hidden = freq.value !== "month";
+  };
+  const buildCron = () => {
+    const [h, m] = (time.value || "02:00").split(":");
+    const hh = +h || 0, mm = +m || 0;
+    if (freq.value === "week") {
+      const picked = [...daysWrap.querySelectorAll("input:checked")]
+        .map((c) => CRON_DOWS[+c.value].toLowerCase());
+      return `${mm} ${hh} * * ${picked.length ? picked.join(",") : "*"}`;
+    }
+    if (freq.value === "month") return `${mm} ${hh} ${dom.value} * *`;
+    return `${mm} ${hh} * * *`;
+  };
+  const fromBuilder = () => { input.value = buildCron(); update(); };
+  const loadBuilder = () => {
+    let c = null;
+    try { c = parseCron(input.value.trim()); } catch { /* leave defaults */ }
+    if (c) {
+      const h = [...c.hour].sort((a, b) => a - b)[0] ?? 2;
+      const mi = [...c.minute].sort((a, b) => a - b)[0] ?? 0;
+      time.value = `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}`;
+      if (!c.domStar && c.dowStar) {
+        freq.value = "month";
+        dom.value = String([...c.dom].sort((a, b) => a - b)[0] || 1);
+      } else if (c.domStar && !c.dowStar) {
+        freq.value = "week";
+        daysWrap.querySelectorAll("input").forEach((cb) => { cb.checked = c.dow.has(+cb.value); });
+      } else {
+        freq.value = "day";
+      }
+    }
+    syncRows();
+  };
+
+  let simple = false;
+  const setMode = (s) => {
+    simple = s;
+    builder.hidden = !s;
+    input.style.display = s ? "none" : "";
+    toggle.textContent = s ? "edit as cron" : "simple editor";
+    if (s) { loadBuilder(); fromBuilder(); }
+  };
+  toggle.addEventListener("click", (e) => { e.preventDefault(); setMode(!simple); });
+  freq.addEventListener("change", () => { syncRows(); fromBuilder(); });
+  time.addEventListener("input", fromBuilder);
+  dom.addEventListener("change", fromBuilder);
+  daysWrap.addEventListener("change", fromBuilder);
+
   update();
-  const toggle = $(`[data-help="${id}"]`, backdrop);
-  const pop = $(`#${id}-help`, backdrop);
-  toggle.addEventListener("click", () => {
+  const help = q(`[data-help="${id}"]`);
+  const pop = q(`#${id}-help`);
+  help.addEventListener("click", () => {
     pop.hidden = !pop.hidden;
-    toggle.setAttribute("aria-expanded", String(!pop.hidden));
+    help.setAttribute("aria-expanded", String(!pop.hidden));
   });
 }
 
@@ -668,8 +783,38 @@ function wireHostkeyButtons() {
 async function renderClusters() {
   const clusters = await api("/clusters");
   const pendingKeys = await api("/hostkeys/pending").catch(() => []);
+  const simple = clusterView === "simple";
+  const hvTable = (cluster) => simple
+    ? `<table class="fixed-cols"><colgroup><col><col style="width:140px"></colgroup>
+        <thead><tr><th>Name</th><th></th></tr></thead>
+        <tbody>${cluster.hypervisors.map((hv) => `<tr>
+          <td>${esc(hv.name)}</td>
+          <td class="row-actions"><div class="actions">
+            <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
+            <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
+          </div></td>
+        </tr>`).join("")}</tbody></table>`
+    : `<table class="fixed-cols">
+        <colgroup><col style="width:150px"><col style="width:190px"><col><col style="width:180px"><col style="width:140px"></colgroup>
+        <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
+        <tbody>${cluster.hypervisors.map((hv) => `<tr>
+          <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn || "")}</td>
+          <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
+          <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
+          <td class="row-actions">
+            <div class="actions">
+              <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
+              <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
+            </div>
+          </td>
+        </tr>`).join("")}</tbody></table>`;
+
   main.innerHTML = `
     <div class="toolbar"><h1 style="margin:0">Clusters</h1><span class="spacer"></span>
+      <div class="segmented" id="cluster-view">
+        <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
+        <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
+      </div>
       ${clusters.length ? `<button class="slim" id="expand-all">Expand all</button>
       <button class="slim" id="collapse-all">Collapse all</button>` : ""}
       <button class="primary" id="add-cluster">Add cluster…</button></div>
@@ -686,20 +831,7 @@ async function renderClusters() {
         <button class="slim danger" data-rm-cluster="${esc(cluster.name)}">Delete cluster…</button>
       </summary>
       <h2 class="muted small">Hypervisors</h2>
-      ${cluster.hypervisors?.length ? `<table class="fixed-cols">
-        <colgroup><col style="width:150px"><col style="width:190px"><col><col style="width:180px"><col style="width:140px"></colgroup>
-        <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
-        <tbody>${cluster.hypervisors.map((hv) => `<tr>
-          <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn || "")}</td>
-          <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
-          <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
-          <td class="row-actions">
-            <div class="actions">
-              <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
-              <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
-            </div>
-          </td>
-        </tr>`).join("")}</tbody></table>` : `<div class="empty">no hypervisors</div>`}
+      ${cluster.hypervisors?.length ? hvTable(cluster) : `<div class="empty">no hypervisors</div>`}
       <h2 class="muted small">VMs</h2>
       ${vmTable(cluster.vms || [], cluster.name)}
     </details>`).join("") : `<div class="panel empty">no clusters configured</div>`);
@@ -717,6 +849,14 @@ async function renderClusters() {
     });
   });
   $("#add-cluster").addEventListener("click", clusterAddDialog);
+  main.querySelectorAll("#cluster-view [data-view-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.viewMode === clusterView) return;
+      clusterView = btn.dataset.viewMode;
+      localStorage.setItem("nc-cluster-view", clusterView);
+      renderClusters();
+    });
+  });
   const setAllFolds = (open) =>
     main.querySelectorAll("details.cluster").forEach((d) => { d.open = open; });
   $("#expand-all")?.addEventListener("click", () => setAllFolds(true));
@@ -747,6 +887,25 @@ async function renderClusters() {
 
 function vmTable(vms, clusterName) {
   if (!vms.length) return `<div class="empty">no VMs</div>`;
+  const actions = (vm) => `<td class="row-actions" onclick="event.stopPropagation()">
+    <div class="actions">
+      <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
+      <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+      <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+    </div></td>`;
+  if (clusterView === "simple") {
+    // Name (no uuid), type and a human-readable schedule; no uuid/rotation.
+    return `<table class="fixed-cols">
+      <colgroup><col><col style="width:80px"><col><col style="width:220px"></colgroup>
+      <thead><tr><th>VM</th><th>Type</th><th>Schedule</th><th></th></tr></thead>
+      <tbody>${vms.map((vm) => `
+        <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
+          <td>${esc(vm.name || vm.uuid)}</td>
+          <td>${esc(vm.type)}</td>
+          <td title="${esc(vm.schedule || "manual")}">${esc(cronShort(vm.schedule))}</td>
+          ${actions(vm)}
+        </tr>`).join("")}</tbody></table>`;
+  }
   return `<table class="fixed-cols">
     <colgroup><col><col style="width:80px"><col style="width:150px"><col style="width:130px"><col style="width:220px"></colgroup>
     <thead><tr><th>VM</th><th>Type</th><th>Schedule</th><th>Rotation</th><th></th></tr></thead>
@@ -756,13 +915,7 @@ function vmTable(vms, clusterName) {
         <td>${esc(vm.type)}</td>
         <td class="mono small">${esc(vm.schedule || "manual")}</td>
         <td class="mono small">${esc(vm.rotation || "—")}</td>
-        <td class="row-actions" onclick="event.stopPropagation()">
-          <div class="actions">
-            <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
-            <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-            <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
-          </div>
-        </td>
+        ${actions(vm)}
       </tr>`).join("")}</tbody></table>`;
 }
 

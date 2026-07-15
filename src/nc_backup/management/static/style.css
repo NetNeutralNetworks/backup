@@ -378,6 +378,22 @@ button.help:hover, button.help[aria-expanded="true"] { color: var(--accent); bor
 .cron-preview .cp-warn { color: var(--warn); }
 .cron-preview .cp-err { color: var(--err); }
 
+/* cron click-builder */
+.cron-toggle { float: right; font-weight: 400; font-size: 12px; }
+.cron-builder {
+  display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
+  margin: 6px 0 4px; padding: 8px 10px; background: var(--bg-hover); border-radius: 8px;
+}
+.cron-builder .cb-inline { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-dim); font-size: 13px; }
+.cron-builder select, .cron-builder input[type=time] { width: auto; }
+.cron-builder .cb-day { display: inline-flex; align-items: center; gap: 3px; color: var(--text); font-size: 12px; }
+.cron-builder .cb-day input { margin: 0; }
+
+/* segmented toggle (Simple / Advanced) */
+.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.segmented button { border: none; border-radius: 0; padding: 4px 12px; font-size: 13px; background: transparent; }
+.segmented button.active { background: var(--accent); color: #fff; }
+
 /* inline usage bar in tables */
 .usage-cell { display: flex; align-items: center; gap: 10px; }
 .usage-cell .bar { width: 120px; margin: 0; flex-shrink: 0; }
