@@ -6,7 +6,7 @@ import asyncio
 import enum
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
@@ -200,7 +200,7 @@ def list_jobs(
     uuid: str | None = None,
     since: str | None = None,
     until: str | None = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
     cursor: str | None = None,
 ) -> list[Any]:
     """Global job history, newest first; filter + keyset-paginate via query params."""
@@ -221,7 +221,7 @@ def list_vm_jobs(
     uuid: str,
     status: str | None = None,
     type: str | None = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
     cursor: str | None = None,
 ) -> list[Any]:
     """Job history for one VM (same filters/pagination as /jobs)."""

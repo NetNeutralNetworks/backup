@@ -261,6 +261,9 @@ class Job:
     # the job is `failed` + alerted, but the (fully written) chain is kept and
     # no hypervisor recovery runs — the tool exited cleanly, nothing to undo.
     verify_failed: bool = False
+    # Set once hypervisor recovery has run for this job (e.g. by the SIGKILL
+    # escalation), so the post-run handler doesn't run it a second time.
+    recovered: bool = False
     # Estimated bytes this backup will write; held as a reservation against the
     # backup volume (see JobManager._reservations) so concurrent backups can't
     # collectively overrun the free-space floor.
@@ -1444,7 +1447,8 @@ class JobManager:
                     # hypervisor recovery — the tool exited cleanly. Just alert.
                     await self._notify_failure(job)
                 elif job.status == "failed" and job.kind == "backup":
-                    await self._run_recovery(job, output_dir=job.cleanup_output)
+                    if not job.recovered:  # not already done by a SIGKILL escalation
+                        await self._run_recovery(job, output_dir=job.cleanup_output)
                     await self._notify_failure(job)
                 elif job.status == "failed":
                     self._remove_partial(job)
@@ -1534,6 +1538,7 @@ class JobManager:
         self._signal(proc, signal.SIGKILL)
         await self._docker_kill(job)
         await self._run_recovery(job, output_dir=job.cleanup_output)
+        job.recovered = True  # the post-run handler must not recover again
 
     async def _docker_kill(self, job: Job) -> None:
         """Best-effort `docker kill nc-backup-{uuid}` for a docker-runner job."""

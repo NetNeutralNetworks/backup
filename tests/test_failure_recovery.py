@@ -400,6 +400,43 @@ def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
     assert len(recover.calls) == 1  # SIGKILL escalation triggered hypervisor cleanup
 
 
+def test_timeout_escalation_recovers_only_once(tmp_path, monkeypatch):
+    """A job that times out and escalates to SIGKILL recovers once — the kill
+    path owns recovery, so the post-run handler must not run it again."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    monkeypatch.setattr(jobs, "_CANCEL_GRACE_SECONDS", 0.3)
+    stub = tmp_path / "vnb-stubborn"
+    stub.write_text(
+        "#!/bin/bash\ntrap 'echo trapped' TERM\necho running\n"
+        "while true; do sleep 0.1; done\n"
+    )
+    stub.chmod(0o755)
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"backup_command": str(stub), "job_timeout": 0.3},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
+                "vms": [{"uuid": "u-1", "type": "auto"}],
+            }
+        ],
+    )
+    recover, notifier = FakeRecover(), FakeNotifier()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert len(recover.calls) == 1  # not double-recovered
+    assert len(notifier.alerts) == 1
+
+
 def _verify_cfg(tmp_path, backup_body, verify_body):
     """Config whose backup + verify (restore_command) are separate stub scripts."""
     backup = tmp_path / "vnb"
