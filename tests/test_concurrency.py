@@ -146,3 +146,48 @@ def test_per_hypervisor_override_is_honored(tmp_path, monkeypatch):
         await _cancel_all(jm, jobs)
 
     asyncio.run(scenario())
+
+
+# ---- per-repository concurrent-backup cap -----------------------------------
+
+
+def _cfg_repos(tmp_path):
+    return AppConfig(
+        runner={"backup_command": str(_slow_stub(tmp_path))},
+        system={"max_workers": 10, "max_concurrent_backups_per_hypervisor": 10},
+        backup={"min_free_percent": 0, "repositories": [
+            {"name": "A", "dir": str(tmp_path / "A"), "default": True, "max_concurrent": 1},
+            {"name": "B", "dir": str(tmp_path / "B"), "max_concurrent": 1},
+        ]},
+        clusters=[{"name": "c1", "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
+                   "vms": [
+                       {"uuid": "u-1", "type": "copy", "repository": "A"},
+                       {"uuid": "u-2", "type": "copy", "repository": "A"},
+                       {"uuid": "u-3", "type": "copy", "repository": "B"},
+                   ]}],
+    )
+
+
+def test_repository_cap_queues_within_repo_not_across(tmp_path, monkeypatch):
+    """A repository's max_concurrent caps backups writing to it; a backup queued
+    on a full repository does NOT block a backup to a different repository."""
+    monkeypatch.setattr(
+        discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h", "u-3": "h"})
+    )
+    cfg = _cfg_repos(tmp_path)
+
+    async def scenario():
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+        jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
+        by = {j.uuid: j for j in jobs}
+        # repo A (cap 1): exactly one of u-1/u-2 runs, the other queues.
+        # repo B (cap 1): u-3 runs concurrently — a different repo isn't blocked.
+        assert await _wait_until(
+            lambda: sum(by[u].status == "running" for u in ("u-1", "u-2")) == 1
+            and sum(by[u].status == "queued" for u in ("u-1", "u-2")) == 1
+            and by["u-3"].status == "running"
+        ), [(j.uuid, j.status) for j in jobs]
+        await _cancel_all(jm, jobs)
+
+    asyncio.run(scenario())

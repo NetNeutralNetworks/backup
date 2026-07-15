@@ -327,3 +327,30 @@ def test_reads_reject_unsafe_components(tmp_path):
     assert catalog.chain_detail(backup_dir, "..", "r", "c") is None
     assert catalog.restore_points(backup_dir, "u1", "..", "c") == []
     assert catalog.chain_data_files(backup_dir, "u1", "r", "..", "vda") == []
+
+
+# ---- cross-repository aggregation + retention -------------------------------
+
+
+def test_list_chains_all_tags_repository_and_sorts(tmp_path):
+    a, b = tmp_path / "A", tmp_path / "B"
+    _seed(a, "u1", "r", "20240101_000000")
+    _seed(b, "u1", "r", "20240201_000000")
+    chains = catalog.list_chains_all([("A", a), ("B", b)], "u1")
+    # newest-first across repos, each tagged with its repository
+    assert [(c["repository"], c["chain"]) for c in chains] == [
+        ("B", "20240201_000000"), ("A", "20240101_000000"),
+    ]
+
+
+def test_apply_retention_all_keeps_overall_newest_functional(tmp_path):
+    a, b = tmp_path / "A", tmp_path / "B"
+    _seed(a, "u1", "r", "20240101_000000")  # older, in A
+    _seed(b, "u1", "r", "20240201_000000")  # newest functional, in B
+    repos = [("A", a), ("B", b)]
+    victims = catalog.apply_retention_all(repos, "u1", 1, "rotations")  # keep newest 1
+    assert {(v["repository"], v["chain"]) for v in victims} == {
+        ("A", "20240101_000000")
+    }
+    assert not (a / "u1" / "r" / "20240101_000000").exists()  # older pruned across repos
+    assert (b / "u1" / "r" / "20240201_000000").exists()      # newest functional kept

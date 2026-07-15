@@ -34,6 +34,7 @@ class RestoreRequest(BaseModel):
     pool: str  # a listed libvirt storage pool; images land in <pool>/<uuid>
     rotation: str | None = None  # chain to restore from; default = latest
     chain: str | None = None
+    repository: str | None = None  # disambiguates a chain present in several repos
     until: str | None = None  # point-in-time: restore up to this checkpoint
     target_hypervisor: str | None = (
         None  # default: current owner, else first in cluster
@@ -177,6 +178,7 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
             pool=body.pool,
             rotation=body.rotation,
             chain=body.chain,
+            repository=body.repository,
             until=body.until,
             target_hypervisor=body.target_hypervisor,
             mode=body.mode.value,
@@ -197,6 +199,7 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
 class VerifyRequest(BaseModel):
     rotation: str | None = None  # chain to verify; default = latest
     chain: str | None = None
+    repository: str | None = None  # disambiguates a chain present in several repos
 
 
 @router.post("/vms/{uuid}/verify", status_code=202)
@@ -222,7 +225,8 @@ async def trigger_verify(
         vm = Vm(uuid=uuid, name=last_name if isinstance(last_name, str) else None)
     try:
         job = await state.jobs.submit_verify(
-            cluster, vm, rotation=body.rotation, chain=body.chain
+            cluster, vm, rotation=body.rotation, chain=body.chain,
+            repository=body.repository,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))

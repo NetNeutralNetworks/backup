@@ -631,6 +631,35 @@ def test_job_log_endpoint(tmp_path, monkeypatch):
 # ---- catalog / storage / restore (step 7) ---------------------------------
 
 
+def test_backup_writes_to_assigned_repository(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    verify = tmp_path / "vnbrestore"
+    verify.write_text("#!/bin/bash\nexit 0\n")
+    verify.chmod(0o755)
+    primary, archive = tmp_path / "primary", tmp_path / "archive"
+    cfg = AppConfig(
+        backup={"repositories": [
+            {"name": "primary", "dir": str(primary), "default": True},
+            {"name": "archive", "dir": str(archive)},
+        ]},
+        runner={"backup_command": _stub(tmp_path, "echo ok\nexit 0\n"),
+                "restore_command": str(verify)},
+        clusters=[{"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                   "vms": [{"uuid": "u-1", "type": "copy", "repository": "archive"}]}],
+    )
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        job_id = c.post("/api/v1/vms/u-1/backup").json()["id"]
+        assert _wait(c, job_id) == "succeeded"
+        assert (archive / "u-1").is_dir()      # landed in the assigned repository
+        assert not (primary / "u-1").exists()  # not the default
+        rows = c.get("/api/v1/vms/u-1/backups").json()
+        assert rows and all(r["repository"] == "archive" for r in rows)
+
+
 def _seed_chain(backup_dir, uuid, rotation, chain):
     d = pathlib.Path(backup_dir) / uuid / rotation / chain
     d.mkdir(parents=True)

@@ -426,9 +426,14 @@ def vm_report(
 # ---- retention --------------------------------------------------------------
 
 
-def _chain_key(chain: dict[str, Any] | None) -> tuple[str, str] | None:
-    """Stable identity of a chain listing entry (its path components)."""
-    return (chain["rotation"], chain["chain"]) if chain is not None else None
+def _chain_key(chain: dict[str, Any] | None) -> tuple[str | None, str, str] | None:
+    """Stable identity of a chain listing entry (repository + path components).
+
+    Includes `repository` (present on cross-repository listings, else None) so
+    the same rotation/chain name in two repositories are distinct chains."""
+    if chain is None:
+        return None
+    return (chain.get("repository"), chain["rotation"], chain["chain"])
 
 
 def _chain_start(chain: dict[str, Any]) -> datetime.datetime:
@@ -483,6 +488,27 @@ def apply_retention(
     return victims
 
 
+def _select_victims(
+    chains: list[dict[str, Any]], count: int, unit: str, now: datetime.datetime | None
+) -> list[dict[str, Any]]:
+    """Victims from a newest-first chains list, never the newest functional one.
+
+    Works on a single repo's chains or a cross-repository union (chains tagged
+    with `repository`); the newest-functional safety invariant holds over
+    whichever set is passed."""
+    if unit == "rotations":
+        victims = chains[count:]
+    else:
+        cutoff = _age_cutoff(
+            now if now is not None else datetime.datetime.now(datetime.UTC), count, unit
+        )
+        victims = [c for c in chains if _chain_start(c) < cutoff]
+    # Match on the stable key, not object identity, so the safety invariant holds
+    # even if the victim dicts are ever re-materialized.
+    newest_functional = _chain_key(next((c for c in chains if c["points"] > 0), None))
+    return [c for c in victims if _chain_key(c) != newest_functional]
+
+
 def select_retention_victims(
     backup_dir: pathlib.Path,
     uuid: str,
@@ -492,20 +518,34 @@ def select_retention_victims(
     now: datetime.datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Pure victim selection for `apply_retention` (deletes nothing)."""
-    chains = list_chains(backup_dir, uuid)  # newest first
-    if unit == "rotations":
-        victims = chains[count:]
-    else:
-        cutoff = _age_cutoff(
-            now if now is not None else datetime.datetime.now(datetime.UTC),
-            count,
-            unit,
-        )
-        victims = [c for c in chains if _chain_start(c) < cutoff]
-    # Match on the stable (rotation, chain) key, not object identity, so the
-    # safety invariant holds even if the victim dicts are ever re-materialized.
-    newest_functional = _chain_key(next((c for c in chains if c["points"] > 0), None))
-    return [c for c in victims if _chain_key(c) != newest_functional]
+    return _select_victims(list_chains(backup_dir, uuid), count, unit, now)
+
+
+def apply_retention_all(
+    repos: "Iterable[tuple[str, pathlib.Path]]",
+    uuid: str,
+    count: int,
+    unit: str,
+    *,
+    now: datetime.datetime | None = None,
+    delete: bool = True,
+) -> list[dict[str, Any]]:
+    """Apply retention to the UNION of a VM's chains across repositories.
+
+    A VM's chains may span repositories (its repository can change over time);
+    the policy applies to all of them together, keeping the overall newest
+    functional chain. Returns victims, each tagged with its `repository`.
+    """
+    repos = list(repos)
+    chains = list_chains_all(repos, uuid)  # newest-first across repos, tagged
+    victims = _select_victims(chains, count, unit, now)
+    if delete:
+        dir_by_name = {name: d for name, d in repos}
+        for chain in victims:
+            backup_dir = dir_by_name.get(chain.get("repository"))
+            if backup_dir is not None:
+                delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
+    return victims
 
 
 # ---- orphaned VMs (on disk but not in config) -------------------------------

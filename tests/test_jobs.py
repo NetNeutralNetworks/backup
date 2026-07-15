@@ -63,7 +63,7 @@ def test_resolve_chain_new_period_starts_full(tmp_path):
     jm = _mgr(tmp_path)
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=_UTC)
-    output, level = jm._resolve_chain(vm, None, now, last_broken=False)
+    output, level = jm._resolve_chain(vm, None, now, last_broken=False, backup_dir=tmp_path / "b")
     assert level == "full"
     assert output == tmp_path / "b" / "u1" / "20240701_000000" / "20240715_120000"
 
@@ -74,7 +74,8 @@ def test_resolve_chain_continues_healthy_chain(tmp_path):
     chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
     chain.mkdir(parents=True)  # an existing chain in the period
     output, level = jm._resolve_chain(
-        vm, None, datetime.datetime(2024, 7, 16, 0, 0, tzinfo=_UTC), last_broken=False
+        vm, None, datetime.datetime(2024, 7, 16, 0, 0, tzinfo=_UTC), last_broken=False,
+        backup_dir=tmp_path / "b",
     )
     assert level == "inc"
     assert output == chain
@@ -85,7 +86,7 @@ def test_resolve_chain_new_full_when_last_broken(tmp_path, monkeypatch):
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
     (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
     now = datetime.datetime(2024, 7, 16, 8, 0, tzinfo=_UTC)
-    output, level = jm._resolve_chain(vm, None, now, last_broken=True)
+    output, level = jm._resolve_chain(vm, None, now, last_broken=True, backup_dir=tmp_path / "b")
     assert level == "full"
     assert output == tmp_path / "b" / "u1" / "20240701_000000" / "20240716_080000"
 
@@ -95,7 +96,8 @@ def test_resolve_chain_manual_full_starts_new_chain(tmp_path):
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
     (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
     output, level = jm._resolve_chain(
-        vm, "full", datetime.datetime(2024, 7, 16, 9, 0, tzinfo=_UTC), last_broken=False
+        vm, "full", datetime.datetime(2024, 7, 16, 9, 0, tzinfo=_UTC), last_broken=False,
+        backup_dir=tmp_path / "b",
     )
     assert level == "full"
     assert output.name == "20240716_090000"
@@ -106,7 +108,8 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
     vm = Vm(uuid="u1", type="copy")  # copy has no rotation
     (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
     output, level = jm._resolve_chain(
-        vm, None, datetime.datetime(2024, 7, 16, 10, 0, tzinfo=_UTC), last_broken=False
+        vm, None, datetime.datetime(2024, 7, 16, 10, 0, tzinfo=_UTC), last_broken=False,
+        backup_dir=tmp_path / "b",
     )
     assert level == "copy"
     assert output.name == "20240716_100000"
@@ -124,10 +127,11 @@ def test_copy_uses_isolated_checkpoint_dir(tmp_path):
     out = tmp_path / "b" / "u1" / "20240716_100000" / "20240716_100000"
     shared = tmp_path / "b" / "u1" / "checkpoints"
 
-    copy_spec = jm._build_spec(hv, Vm(uuid="u1", type="copy"), "dom", out, "copy", 20000)
+    bdir = tmp_path / "b"
+    copy_spec = jm._build_spec(hv, Vm(uuid="u1", type="copy"), "dom", out, "copy", 20000, bdir)
     assert copy_spec.checkpoint_dir == out / "checkpoints"  # isolated, per-backup
 
-    full_spec = jm._build_spec(hv, Vm(uuid="u1", type="auto"), "dom", out, "full", 20001)
+    full_spec = jm._build_spec(hv, Vm(uuid="u1", type="auto"), "dom", out, "full", 20001, bdir)
     assert full_spec.checkpoint_dir == shared  # chained VMs share the store
 
 
@@ -236,11 +240,28 @@ def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monke
         jobs_mod.storage, "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
     )
-    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full")
-    # 250 B reserved (this job + one other) vs a 100 B floor; 200-250 < 100.
-    jm._reservations = {"j1": 100, "other": 150}
+    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full",
+              repository="r", repository_dir=tmp_path / "b")
+    # 250 B reserved (this job + one other, same repo) vs a 100 B floor.
+    jm._reservations = {"j1": ("r", 100), "other": ("r", 150)}
     with pytest.raises(JobError, match="insufficient free space"):
         jm._check_free_space(job)
+
+
+def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
+    import nc_backup.jobs as jobs_mod
+    from nc_backup.jobs import Job
+
+    jm = _mgr(tmp_path)
+    monkeypatch.setattr(
+        jobs_mod.storage, "volume_usage",
+        lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
+    )
+    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full",
+              repository="r", repository_dir=tmp_path / "b")
+    # A huge reservation on a DIFFERENT repo must not count against this one.
+    jm._reservations = {"j1": ("r", 50), "other": ("archive", 10 ** 12)}
+    jm._check_free_space(job)  # 200 - 50 = 150 >= 100 → no raise
 
 
 def test_check_free_space_allows_within_floor(tmp_path, monkeypatch):
@@ -252,8 +273,9 @@ def test_check_free_space_allows_within_floor(tmp_path, monkeypatch):
         jobs_mod.storage, "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 100, "free_bytes": 900},
     )
-    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full")
-    jm._reservations = {"j1": 50}
+    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full",
+              repository="r", repository_dir=tmp_path / "b")
+    jm._reservations = {"j1": ("r", 50)}
     jm._check_free_space(job)  # 900 - 50 = 850 >= 100 → no raise
 
 
@@ -268,8 +290,9 @@ def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
         raise AssertionError("volume_usage should not be called")
 
     monkeypatch.setattr(jobs_mod.storage, "volume_usage", boom)
-    jm._reservations = {"x": 10 ** 12}
-    jm._check_free_space(Job(id="j", uuid="u", cluster="c", kind="backup", level="full"))
+    jm._reservations = {"x": ("r", 10 ** 12)}
+    jm._check_free_space(Job(id="j", uuid="u", cluster="c", kind="backup", level="full",
+                             repository="r", repository_dir=tmp_path / "b"))
 
 
 def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
@@ -282,9 +305,9 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", fake_locate)
 
     backup_dir = tmp_path / "b"
-    backup_dir.mkdir()  # writable, so the job store initialises fine
-    # …but the VM's own subtree can't be created (r-x, no write), so preparing
-    # the per-job log dir raises PermissionError.
+    backup_dir.mkdir()
+    # The VM's own subtree can't be created (r-x, no write), so writing the
+    # backup output dir under it raises PermissionError.
     vm_dir = backup_dir / "u-1"
     vm_dir.mkdir()
     vm_dir.chmod(0o500)
@@ -311,7 +334,6 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
     try:
         job, jm = asyncio.run(scenario())
         assert job.status == "failed"
-        assert job.started_at is None  # it never actually started
         assert job.error and "Permission denied" in job.error  # says why
         assert "u-1" in job.error  # and where
         assert not jm.is_active("u-1")  # per-VM lock was released

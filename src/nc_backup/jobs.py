@@ -30,7 +30,7 @@ from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 from . import catalog, discovery, hostkeys, recovery, storage
-from .config import AppConfig, BackupType, Cluster, Hypervisor, Vm
+from .config import AppConfig, BackupRepository, BackupType, Cluster, Hypervisor, Vm
 from .engine import (
     BackupSpec,
     RestoreSpec,
@@ -248,6 +248,12 @@ class Job:
     level: str
     name: str | None = None  # last-known VM display name (informational)
     hypervisor: str | None = None
+    # The backup repository this job reads from / writes to (name + resolved
+    # dir). For a backup: the VM's write destination; for restore/verify: the
+    # repository that holds the targeted chain. Keys the per-repository gate and
+    # locates all of this job's on-disk paths (chain, checkpoints, logs).
+    repository: str | None = None
+    repository_dir: pathlib.Path | None = None
     status: str = "queued"
     created_at: str = field(default_factory=_now)
     started_at: str | None = None
@@ -302,10 +308,11 @@ class JobManager:
         self._config = config_getter
         self._jobs: dict[str, Job] = {}  # live jobs (this process)
         self._active: dict[str, str] = {}  # uuid -> job_id
-        # Estimated bytes reserved by non-terminal backups (job_id -> bytes),
-        # summed by the free-space guard so concurrent/queued backups reserve
-        # collectively. Released when the job reaches a terminal state.
-        self._reservations: dict[str, int] = {}
+        # Estimated bytes reserved by non-terminal backups
+        # (job_id -> (repository_name, bytes)), summed PER REPOSITORY by the
+        # free-space guard so concurrent/queued backups to the same repository
+        # reserve collectively. Released when the job reaches a terminal state.
+        self._reservations: dict[str, tuple[str | None, int]] = {}
         self._used_ports: set[int] = set()
         self._events: set[asyncio.Queue[dict[str, Any]]] = set()  # global lifecycle stream
         # Failure alerts and conservative hypervisor cleanup. Both are
@@ -318,6 +325,9 @@ class JobManager:
         # name, created lazily at that hv's effective limit and fixed for the
         # process lifetime (like max_workers — a limit change needs a restart).
         self._hv_sems: dict[str, asyncio.Semaphore] = {}
+        # Per-repository concurrent-backup cap. One semaphore per repository name
+        # at its configured max_concurrent (default 4), fixed for the process.
+        self._repo_sems: dict[str, asyncio.Semaphore] = {}
         # Durable history — created lazily on first use (once a backup dir exists),
         # so merely constructing the app never touches the filesystem.
         self._store: JobStore | None = None
@@ -426,10 +436,10 @@ class JobManager:
         return summaries
 
     def _log_path(self, uuid: str, job_id: str) -> pathlib.Path | None:
-        backup_dir = self._config().backup.dir
-        if backup_dir is None:
-            return None
-        return backup_dir / uuid / "logs" / f"{job_id}.log"
+        # Logs are operational artifacts kept under state_dir (like the job DB),
+        # so a historical read locates them by uuid+job_id without knowing which
+        # repository the job wrote to.
+        return self._config().system.state_dir / "logs" / uuid / f"{job_id}.log"
 
     async def _persist_job(self, job: Job) -> None:
         """Write the job's current state to the store, off the event loop.
@@ -530,14 +540,18 @@ class JobManager:
             # recovery and the new-chain decision. Off the loop: it's a
             # SQLite read, and _resolve_chain scans the chain folders.
             preflight = await asyncio.to_thread(self._last_job_broken, vm.uuid)
+            # The VM's backups go to its repository (else the default).
+            repo = cfg.repository_for(vm)
+            if repo is None:
+                raise ValueError("no backup repository is configured")
             # Pick the chain folder + effective level (new full vs continue chain).
             output_dir, eff_level = await asyncio.to_thread(
-                self._resolve_chain, vm, level, now, preflight
+                self._resolve_chain, vm, level, now, preflight, repo.dir
             )
             allocated_port = self._alloc_port()
             spec = self._build_spec(
                 location.hypervisor, vm, location.name, output_dir, eff_level,
-                allocated_port, exclude_disks,
+                allocated_port, repo.dir, exclude_disks,
             )
             # Estimate now (not at start) so this job's reservation is counted
             # for backups queued behind it too — see the free-space guard.
@@ -560,12 +574,14 @@ class JobManager:
             kind="backup",
             level=eff_level,
             hypervisor=location.hypervisor.name,
+            repository=repo.name,
+            repository_dir=repo.dir,
             nbd_port=spec.nbd_port,
             reserved_bytes=reserved,
         )
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
-        self._reservations[job.id] = reserved
+        self._reservations[job.id] = (repo.name, reserved)
         for argv in probes:
             self._add_command(job, "discovery", argv)
         await self._persist_job(job)
@@ -655,6 +671,7 @@ class JobManager:
         pool: str,
         rotation: str | None = None,
         chain: str | None = None,
+        repository: str | None = None,
         until: str | None = None,
         target_hypervisor: str | None = None,
         mode: str = "define",
@@ -664,16 +681,14 @@ class JobManager:
         if vm.uuid in self._active:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
         cfg = self._config()
-        if cfg.backup.dir is None:
-            raise ValueError("backup.dir is not configured")
         self._active[vm.uuid] = "pending"
         probes: list[list[str]] = []
         allocated_port: int | None = None
         try:
             hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, probes)
-            # Off the loop: stats every file of every chain to pick the latest.
-            rot, ch = await asyncio.to_thread(
-                self._resolve_restore_chain, cfg.backup.dir, vm.uuid, rotation, chain
+            # Locate the chain across repositories (off the loop — it stats dirs).
+            src_repo, rot, ch = await asyncio.to_thread(
+                self._resolve_restore_target, vm.uuid, rotation, chain, repository
             )
             # Restore only ever writes inside a real, active libvirt storage pool
             # on the target hypervisor — never an arbitrary caller-supplied path.
@@ -699,7 +714,7 @@ class JobManager:
             rspec = RestoreSpec(
                 command_template=cfg.runner.restore_command,
                 uri=uri,
-                input_dir=catalog.chain_path(cfg.backup.dir, vm.uuid, rot, ch),
+                input_dir=catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
                 output_dir=output_dir,
                 nbd_ip=hv.nbd_ip or hv.fqdn,
                 nbd_port=allocated_port,
@@ -708,7 +723,7 @@ class JobManager:
                 define=define,
                 name=name,
                 raw=vm.raw,
-                backup_dir=cfg.backup.dir,
+                backup_dir=src_repo.dir,
                 ssh_dir=cfg.system.qemu_ssh,
                 hostname=platform.node(),
                 uuid=vm.uuid,
@@ -738,6 +753,8 @@ class JobManager:
             kind="restore",
             level=mode,
             hypervisor=hv.name,
+            repository=src_repo.name,
+            repository_dir=src_repo.dir,
             nbd_port=rspec.nbd_port,
         )
         self._jobs[job.id] = job
@@ -760,27 +777,26 @@ class JobManager:
         *,
         rotation: str | None = None,
         chain: str | None = None,
+        repository: str | None = None,
     ) -> Job:
         """Verify a backup chain on demand (`virtnbdrestore -o verify`).
 
         Runs read-only against the local backup files — no hypervisor, NBD port,
         or output dir. Takes the per-VM lock so it never verifies a chain that a
-        backup is still writing; defaults to the newest chain.
+        backup is still writing; defaults to the newest chain across repositories.
         """
         if vm.uuid in self._active:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
         cfg = self._config()
-        if cfg.backup.dir is None:
-            raise ValueError("backup.dir is not configured")
         self._active[vm.uuid] = "pending"
         try:
-            rot, ch = await asyncio.to_thread(
-                self._resolve_restore_chain, cfg.backup.dir, vm.uuid, rotation, chain
+            src_repo, rot, ch = await asyncio.to_thread(
+                self._resolve_restore_target, vm.uuid, rotation, chain, repository
             )
             argv = build_verify_argv(
                 cfg.runner.restore_command,
-                catalog.chain_path(cfg.backup.dir, vm.uuid, rot, ch),
-                backup_dir=cfg.backup.dir,
+                catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
+                backup_dir=src_repo.dir,
                 ssh_dir=cfg.system.qemu_ssh,
                 uuid=vm.uuid,
             )
@@ -794,6 +810,8 @@ class JobManager:
             name=vm.name,
             cluster=cluster.name,
             kind="verify",
+            repository=src_repo.name,
+            repository_dir=src_repo.dir,
             level=f"{rot}/{ch}",  # which chain, for display
         )
         self._jobs[job.id] = job
@@ -862,6 +880,56 @@ class JobManager:
             raise ValueError(f"no backups found for VM '{uuid}'")
         return chains[0]["rotation"], chains[0]["chain"]
 
+    def _resolve_restore_target(
+        self,
+        uuid: str,
+        rotation: str | None,
+        chain: str | None,
+        repository: str | None,
+    ) -> tuple["BackupRepository", str, str]:
+        """Locate a restore/verify chain across repositories: (repo, rot, ch).
+
+        rotation/chain given → the repository holding that chain (honoring an
+        explicit `repository`; error if ambiguous across repos or absent).
+        Omitted → the newest chain across ALL repositories.
+        """
+        cfg = self._config()
+        repos = cfg.backup.repositories
+        if not repos:
+            raise ValueError("no backup repository is configured")
+        if rotation and chain:
+            if repository is not None:
+                repo = cfg.backup.repository_by_name(repository)
+                if repo is None:
+                    raise ValueError(f"unknown repository '{repository}'")
+                if not catalog.chain_path(repo.dir, uuid, rotation, chain).is_dir():
+                    raise ValueError(
+                        f"no such backup chain {rotation}/{chain} in repository "
+                        f"'{repository}'"
+                    )
+                return repo, rotation, chain
+            matches = [
+                r for r in repos
+                if catalog.chain_path(r.dir, uuid, rotation, chain).is_dir()
+            ]
+            if not matches:
+                raise ValueError(f"no such backup chain {rotation}/{chain} for VM '{uuid}'")
+            if len(matches) > 1:
+                names = ", ".join(r.name for r in matches)
+                raise ValueError(
+                    f"chain {rotation}/{chain} exists in multiple repositories "
+                    f"({names}); specify a repository"
+                )
+            return matches[0], rotation, chain
+        if rotation or chain:
+            raise ValueError("specify both 'rotation' and 'chain', or neither (latest)")
+        chains = catalog.list_chains_all([(r.name, r.dir) for r in repos], uuid)
+        if not chains:
+            raise ValueError(f"no backups found for VM '{uuid}'")
+        top = chains[0]  # newest across all repos
+        repo = cfg.backup.repository_by_name(top["repository"])
+        return repo, top["rotation"], top["chain"]
+
     def _last_job_broken(self, uuid: str) -> bool:
         """True if the VM's most recent job didn't complete cleanly (chain suspect)."""
         store = self._job_store()
@@ -873,19 +941,22 @@ class JobManager:
         )
 
     def _resolve_chain(
-        self, vm: Vm, level_req: str | None, now: datetime.datetime, last_broken: bool
+        self,
+        vm: Vm,
+        level_req: str | None,
+        now: datetime.datetime,
+        last_broken: bool,
+        backup_dir: pathlib.Path,
     ) -> tuple[pathlib.Path, str]:
-        """Choose the chain folder + effective level.
+        """Choose the chain folder (under `backup_dir`, the VM's repository) +
+        effective level.
 
         A new full (its own chain folder) is started when full/copy is requested,
         for `copy` VMs, when the rotation period has no chain yet, or when the
         VM's last job was broken (`last_broken`, from `_last_job_broken`).
         Otherwise the latest chain is continued (inc).
         """
-        cfg = self._config()
-        if cfg.backup.dir is None:
-            raise ValueError("backup.dir is not configured")
-        period = cfg.backup.dir / vm.uuid / rotation_dir_name(vm, now)
+        period = backup_dir / vm.uuid / rotation_dir_name(vm, now)
         requested = level_req or vm.type.value
         chains = sorted(p for p in period.glob("*") if p.is_dir()) if period.exists() else []
         latest = chains[-1] if chains else None
@@ -914,14 +985,13 @@ class JobManager:
         output_dir: pathlib.Path,
         level: str,
         nbd_port: int,
+        backup_dir: pathlib.Path,
         exclude_disks: list[str] | None = None,
     ) -> BackupSpec:
         # nbd_port is allocated by the caller (inside its try) so a failure
-        # anywhere in this build releases it — see submit_backup.
+        # anywhere in this build releases it — see submit_backup. backup_dir is
+        # the VM's repository dir (checkpoints/backup_dir template derive from it).
         cfg = self._config()
-        backup_dir = cfg.backup.dir
-        if backup_dir is None:  # _resolve_chain already checked
-            raise ValueError("backup.dir is not configured")
         uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh, cfg.system.qemu_tls)
         return BackupSpec(
             command_template=cfg.runner.backup_command,
@@ -1005,11 +1075,11 @@ class JobManager:
         # touch the backup chain — so only pass it for chained backup jobs.
         checkpoint_dir = None
         if (
-            cfg.backup.dir is not None
+            job.repository_dir is not None
             and job.kind == "backup"
             and job.level != "copy"
         ):
-            checkpoint_dir = cfg.backup.dir / job.uuid / "checkpoints"
+            checkpoint_dir = job.repository_dir / job.uuid / "checkpoints"
         probes: list[list[str]] = []
         try:
             result = await asyncio.to_thread(
@@ -1058,13 +1128,14 @@ class JobManager:
     def _apply_retention(self, job: Job) -> None:
         """Apply the VM's effective retention after a successful backup.
 
-        No-op when retention resolves to None (keep forever) or the VM/backup
-        dir is gone from config. `catalog.apply_retention` never deletes the
-        newest functional chain, so the backup that just succeeded is safe.
+        No-op when retention resolves to None (keep forever) or the VM is gone
+        from config. Applies across ALL repositories the VM has chains in (its
+        backups may span repositories); `catalog.apply_retention_all` never
+        deletes the overall newest functional chain, so the just-succeeded
+        backup is safe.
         """
         cfg = self._config()
-        backup_dir = cfg.backup.dir
-        if backup_dir is None:
+        if not cfg.backup.repositories:
             return
         vm = next(
             (v for c in cfg.clusters for v in c.vms if v.uuid == job.uuid), None
@@ -1074,13 +1145,15 @@ class JobManager:
         policy = cfg.retention_for(vm)
         if policy is None:
             return
-        removed = catalog.apply_retention(
-            backup_dir, job.uuid, policy.count, str(policy.unit)
+        repos = [(r.name, r.dir) for r in cfg.backup.repositories]
+        removed = catalog.apply_retention_all(
+            repos, job.uuid, policy.count, str(policy.unit)
         )
         for chain in removed:
             logger.info(
-                "job %s: retention (%s %s) removed chain %s/%s",
-                job.id, policy.count, policy.unit, chain["rotation"], chain["chain"],
+                "job %s: retention (%s %s) removed chain %s/%s in repository %s",
+                job.id, policy.count, policy.unit,
+                chain["rotation"], chain["chain"], chain.get("repository"),
             )
 
     # ---- free-space guard --------------------------------------------------
@@ -1148,14 +1221,15 @@ class JobManager:
         return sum(size for dev, size in sizes.items() if dev not in excluded)
 
     def _check_free_space(self, job: Job) -> None:
-        """Refuse a backup that would breach the backup volume's free-space floor.
+        """Refuse a backup that would breach its repository volume's free-space floor.
 
-        Reserves space for this job *and* every other running/queued backup, so
-        as they all complete the volume still keeps `min_free_percent` free.
-        Raises JobError (→ the job fails with the reason) when it wouldn't.
+        Reserves space for this job *and* every other running/queued backup
+        WRITING TO THE SAME REPOSITORY, so as they all complete that volume still
+        keeps `min_free_percent` free. Raises JobError (→ the job fails with the
+        reason) when it wouldn't.
         """
         cfg = self._config()
-        backup_dir = cfg.backup.dir
+        backup_dir = job.repository_dir
         min_pct = cfg.backup.min_free_percent
         if backup_dir is None or min_pct <= 0:
             return
@@ -1165,13 +1239,16 @@ class JobManager:
             logger.warning("job %s: could not stat backup volume: %s", job.id, exc)
             return
         total, free = usage["total_bytes"], usage["free_bytes"]
-        reserved = sum(self._reservations.values())  # includes this job's own
+        # Only reservations for the same repository compete for this volume.
+        reserved = sum(
+            b for repo, b in self._reservations.values() if repo == job.repository
+        )
         floor = total * min_pct / 100.0
         if free - reserved < floor:
             raise JobError(
-                f"insufficient free space on {backup_dir}: {free:,} B free, "
-                f"{reserved:,} B reserved for running/queued backups, must keep "
-                f"{min_pct:g}% ({floor:,.0f} B) free"
+                f"insufficient free space in repository '{job.repository}' "
+                f"({backup_dir}): {free:,} B free, {reserved:,} B reserved for "
+                f"running/queued backups, must keep {min_pct:g}% ({floor:,.0f} B) free"
             )
 
     # ---- execution ---------------------------------------------------------
@@ -1342,7 +1419,7 @@ class JobManager:
         argv = build_verify_argv(
             cfg.runner.restore_command,
             chain_dir,
-            backup_dir=cfg.backup.dir or pathlib.Path("/"),
+            backup_dir=job.repository_dir or pathlib.Path("/"),
             ssh_dir=cfg.system.qemu_ssh,
             uuid=job.uuid,
         )
@@ -1391,9 +1468,11 @@ class JobManager:
             output_target = mkdirs[0] if mkdirs else None
             if output_target is not None and not output_target.exists():
                 job.cleanup_output = output_target
-            # Per-hypervisor cap first (backups only), so a job queued on a full
-            # hypervisor doesn't hold a global worker slot while it waits.
-            async with self._hv_gate(job), self._sem:
+            # Blocking gates (per-hypervisor, then per-repository) BEFORE the
+            # global worker semaphore, so a backup queued on a full hypervisor or
+            # a busy repository never holds a worker slot. All backup tasks
+            # acquire in this same total order (hv → repo → sem) → no deadlock.
+            async with self._hv_gate(job), self._repo_gate(job), self._sem:
                 if job.status == "cancelling":
                     # Cancelled while still queued (waiting for a slot): don't
                     # start the process at all.
@@ -1779,4 +1858,23 @@ class JobManager:
         if sem is None:
             sem = asyncio.Semaphore(self._max_per_hypervisor(job.hypervisor))
             self._hv_sems[job.hypervisor] = sem
+        return sem
+
+    def _repo_gate(self, job: Job) -> "contextlib.AbstractAsyncContextManager[Any]":
+        """Per-repository concurrent-backup gate (a no-op for non-backups).
+
+        Caps simultaneous backups WRITING to one repository at its
+        `max_concurrent` (default 4); excess queue. Acquired before the global
+        worker semaphore (same rationale as `_hv_gate`) so a backup waiting on a
+        busy repository never holds a worker slot. Created once per repository
+        name at its configured limit (fixed for the process; a limit change
+        needs a restart).
+        """
+        if job.kind != "backup" or job.repository is None:
+            return contextlib.nullcontext()
+        sem = self._repo_sems.get(job.repository)
+        if sem is None:
+            repo = self._config().backup.repository_by_name(job.repository)
+            sem = asyncio.Semaphore(repo.max_concurrent if repo is not None else 4)
+            self._repo_sems[job.repository] = sem
         return sem
