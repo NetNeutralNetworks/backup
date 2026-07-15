@@ -1960,8 +1960,26 @@ function jobsTable(jobs) {
       </tr>`).join("")}</tbody></table>`;
 }
 
-/* Normalize a mount session into a job-like row so it lists in the same table
- * as backups/restores (kind "mount"); its row links to the mount page. */
+/* Active (mapping/ready) mounts, shown up top in their own panel so a live
+ * browse session is obvious; each row links to its mount page. Finished
+ * (failed/closed) mounts move into the jobs table below instead. */
+function mountsTable(mounts) {
+  return `<table>
+    <thead><tr><th>Mount</th><th>Status</th><th>VM</th><th>Chain</th><th>Disk / point</th><th>Device</th><th>Opened</th></tr></thead>
+    <tbody>${mounts.map((m) => `
+      <tr class="clickable" onclick="location.hash='#/mounts/${esc(m.uuid)}/${esc(m.id)}'">
+        <td class="mono small">${esc(m.id.slice(0, 8))}</td>
+        <td>${esc(m.status)}</td>
+        <td>${vmCell(vmNames[m.uuid], m.uuid)}</td>
+        <td class="mono small">${esc(m.rotation)}/${esc(m.chain)}</td>
+        <td class="small">${esc(m.disk)} · ${esc(m.point || "latest")}</td>
+        <td class="mono small">${esc(m.device)}</td>
+        <td class="small">${fmtTime(m.created_at)}</td>
+      </tr>`).join("")}</tbody></table>`;
+}
+
+/* Normalize a finished mount session into a job-like row so it lists in the
+ * same table as backups/restores (kind "mount"); its row links to the mount page. */
 function mountAsJobRow(m) {
   return {
     id: m.id,
@@ -1978,10 +1996,11 @@ function mountAsJobRow(m) {
 
 async function renderJobs() {
   main.innerHTML = `<h1>Jobs</h1>
+    <div id="mounts-section"></div>
     <div class="toolbar">
       <select id="f-status">
         <option value="">all statuses</option>
-        ${["queued", "running", "succeeded", "skipped", "failed", "cancelled", "interrupted", "ready", "mapping", "closed"].map((s) => `<option>${s}</option>`).join("")}
+        ${["queued", "running", "succeeded", "skipped", "failed", "cancelled", "interrupted", "closed"].map((s) => `<option>${s}</option>`).join("")}
       </select>
       <select id="f-type">
         <option value="">all kinds</option><option>backup</option><option>restore</option><option>mount</option>
@@ -1998,14 +2017,29 @@ async function renderJobs() {
     if (status) params.set("status", status);
     if (type) params.set("type", type);
     // Jobs are filtered server-side; mounts (a separate resource) are fetched
-    // whole and folded in, then filtered client-side by the same controls.
+    // whole, split by state, and folded in.
     const jobsPromise = type === "mount"
       ? Promise.resolve([])  // filtering to mounts only — skip the job query
       : api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; });
     const [jobs, mounts] = await Promise.all([jobsPromise, api("/mounts").catch(() => [])]);
-    let mountRows = mounts.map(mountAsJobRow);
-    if (status) mountRows = mountRows.filter((m) => m.status === status);
-    const rows = [...jobs, ...mountRows].sort((a, b) =>
+
+    // Active (mapping/ready) mounts stay up top in their own panel, always shown;
+    // finished (failed/closed) ones become job rows in the table below.
+    const active = mounts.filter((m) => m.status === "mapping" || m.status === "ready");
+    const sec = $("#mounts-section");
+    if (sec) {
+      sec.innerHTML = active.length
+        ? `<h2 style="margin-top:0">Active mounts <span class="muted small">— file-restore browse sessions</span></h2>
+           <div class="panel">${mountsTable(active)}</div>`
+        : "";
+    }
+
+    let terminal = mounts
+      .filter((m) => m.status === "failed" || m.status === "closed")
+      .map(mountAsJobRow);
+    if (type && type !== "mount") terminal = [];
+    if (status) terminal = terminal.filter((m) => m.status === status);
+    const rows = [...jobs, ...terminal].sort((a, b) =>
       (b.started_at || b.created_at || "").localeCompare(a.started_at || a.created_at || ""));
     const panel = $("#jobs-panel");
     if (panel) {
