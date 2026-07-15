@@ -1545,22 +1545,28 @@ async function renderMountView(uuid, mountId) {
       listing.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
       return;
     }
+    const dlHref = (p) => `${dlBase}?path=${encodeURIComponent(p)}`;
     const rows = data.entries.map((e) => {
       const full = path ? `${path}/${e.name}` : e.name;
       if (e.type === "dir")
-        return `<tr class="clickable" data-dir="${esc(full)}"><td>📁 ${esc(e.name)}</td><td></td><td class="muted small">${esc(e.modified || "")}</td></tr>`;
+        // Name navigates in; the ⬇ downloads the folder as a .tar.gz.
+        return `<tr>
+          <td>📁 <a href="#" class="dir-link" data-dir="${esc(full)}">${esc(e.name)}</a></td>
+          <td class="small"><a href="${dlHref(full)}" download="${esc(e.name)}.tar.gz" title="Download folder as .tar.gz">⬇ .tar.gz</a></td>
+          <td class="muted small">${esc(e.modified || "")}</td></tr>`;
       const dl = e.type === "file"
-        ? `<a href="${dlBase}?path=${encodeURIComponent(full)}" download>${esc(e.name)}</a>`
+        ? `<a href="${dlHref(full)}" download>${esc(e.name)}</a>`
         : `<span class="muted">${esc(e.name)}</span>`;
       return `<tr><td>${dl}</td><td class="small">${e.size == null ? "" : fmtBytes(e.size)}</td><td class="muted small">${esc(e.modified || "")}</td></tr>`;
     }).join("");
-    listing.innerHTML = data.entries.length
+    listing.innerHTML = data.entries.length || path
       ? `<table class="small"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>
-          ${path ? `<tr class="clickable" data-dir="${esc(path.split("/").slice(0, -1).join("/"))}"><td>📁 ..</td><td></td><td></td></tr>` : ""}
+          ${path ? `<tr><td>📁 <a href="#" class="dir-link" data-dir="${esc(path.split("/").slice(0, -1).join("/"))}">..</a></td>
+            <td class="small"><a href="${dlHref(path)}" download="${esc(path.split("/").pop() || "folder")}.tar.gz" title="Download this folder as .tar.gz">⬇ .tar.gz</a></td><td></td></tr>` : ""}
           ${rows}</tbody></table>`
       : `<div class="empty">empty directory</div>`;
-    listing.querySelectorAll("[data-dir]").forEach((tr) =>
-      tr.addEventListener("click", () => loadDir(tr.dataset.dir)));
+    listing.querySelectorAll(".dir-link").forEach((a) =>
+      a.addEventListener("click", (ev) => { ev.preventDefault(); loadDir(a.dataset.dir); }));
   }
 }
 

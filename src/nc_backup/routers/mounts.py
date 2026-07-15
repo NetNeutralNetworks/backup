@@ -16,7 +16,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from ..mount import MountNotFound
+from ..mount import MountNotFound, tar_gz_stream
 from .common import backup_dir_or_400, find_vm
 
 router = APIRouter(prefix="/api/v1")
@@ -94,12 +94,17 @@ def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
 
 
 @router.get("/vms/{uuid}/mounts/{mount_id}/download")
-def download_from_mount(
-    request: Request, uuid: str, mount_id: str, path: str
-) -> FileResponse:
-    """Stream a single file out of the mount as an attachment."""
+def download_from_mount(request: Request, uuid: str, mount_id: str, path: str) -> Any:
+    """Stream a file as-is, or a directory as a .tar.gz attachment."""
     _owned_mount_or_404(request, uuid, mount_id)
-    target = request.app.state.mounts.file_for_download(mount_id, path)
+    target = request.app.state.mounts.path_for_download(mount_id, path)
+    if target.is_dir():
+        name = (target.name or "mount") + ".tar.gz"
+        return StreamingResponse(
+            tar_gz_stream(target),
+            media_type="application/gzip",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
     return FileResponse(
         target, filename=target.name, media_type="application/octet-stream"
     )

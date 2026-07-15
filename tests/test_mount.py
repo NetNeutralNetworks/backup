@@ -225,6 +225,25 @@ def test_ls_root_lists_filesystems_then_descends(tmp_path):
         mgr.file_for_download(session.id, "../escape")
 
 
+def test_path_for_download_file_dir_and_guard(tmp_path):
+    mgr = make_manager(tmp_path)
+    session = make_session(tmp_path)
+    mp = _with_fs(session)
+    (mp / "sub").mkdir()
+    (mp / "sub" / "f.txt").write_text("hi")
+    mgr._sessions[session.id] = session
+
+    # A directory resolves (router streams it as .tar.gz) …
+    d = mgr.path_for_download(session.id, "p1/sub")
+    assert d.is_dir() and d.name == "sub"
+    # … and a file resolves as-is.
+    assert mgr.path_for_download(session.id, "p1/sub/f.txt").read_text() == "hi"
+    with pytest.raises(MountError):
+        mgr.path_for_download(session.id, "../escape")
+    with pytest.raises(MountNotFound):
+        mgr.path_for_download(session.id, "p1/nope")
+
+
 def test_ls_root_empty_when_no_filesystems(tmp_path):
     mgr = make_manager(tmp_path)
     session = make_session(tmp_path)  # no mounted filesystems (e.g. a failed mount)

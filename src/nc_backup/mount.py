@@ -168,6 +168,30 @@ async def _run(argv: list[str]) -> tuple[int, str]:
     return proc.returncode or 0, out.decode(errors="replace")
 
 
+async def tar_gz_stream(directory: pathlib.Path) -> AsyncIterator[bytes]:
+    """Stream a gzip'd tar of `directory` (paths relative to it) for folder
+    downloads. Uses `tar` so it streams without buffering the whole archive, and
+    stores symlinks as links (never follows them out of the read-only mount)."""
+    proc = await asyncio.create_subprocess_exec(
+        "tar", "-czf", "-", "-C", str(directory.parent), directory.name,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+
+
 class MountManager:
     """Opens, tracks, browses and closes read-only backup mounts."""
 
@@ -361,6 +385,16 @@ class MountManager:
         target = self._resolve_within(session, rel)
         if not target.is_file():
             raise MountNotFound(f"not a file: {rel!r}")
+        return target
+
+    def path_for_download(self, mount_id: str, rel: str) -> pathlib.Path:
+        """The contained path to download — a file (streamed as-is) or a directory
+        (streamed as a .tar.gz, see `tar_gz_stream`). Raises if it escapes/absent."""
+        session = self._session_or_404(mount_id)
+        session.last_used = time.monotonic()
+        target = self._resolve_within(session, rel)
+        if not target.exists():
+            raise MountNotFound(f"no such path: {rel!r}")
         return target
 
     # ---- open --------------------------------------------------------------
