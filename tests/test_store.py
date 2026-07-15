@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from nc_backup import store as store_mod
 from nc_backup.store import JobStore
 
@@ -120,3 +122,34 @@ def test_new_migration_is_applied_incrementally(tmp_path, monkeypatch):
     assert _user_version(path) == base + 1
     cols = [r[1] for r in store._conn.execute("PRAGMA table_info(jobs)").fetchall()]
     assert "bytes_total" in cols
+
+
+def test_migration_and_reopen_is_idempotent(tmp_path):
+    db = tmp_path / "db.sqlite"
+    s = JobStore(db)
+    n = len(store_mod._MIGRATIONS)
+    assert s._conn.execute("PRAGMA user_version").fetchone()[0] == n
+    # Reopening runs no migration again (the non-idempotent ALTER would raise).
+    s2 = JobStore(db)
+    assert s2._conn.execute("PRAGMA user_version").fetchone()[0] == n
+
+
+def test_failed_migration_rolls_back_atomically(tmp_path, monkeypatch):
+    """A migration + its user_version bump are one transaction: a failure part
+    way rolls both back, so the version isn't advanced over a half-applied
+    schema (which would wedge startup on the next non-idempotent re-run)."""
+    db = tmp_path / "db.sqlite"
+    JobStore(db)  # apply the real migrations
+    n = len(store_mod._MIGRATIONS)
+    # Append a migration that creates a table then hits a hard error.
+    bad = "CREATE TABLE probe (x); SELECT bad_fn()"
+    monkeypatch.setattr(store_mod, "_MIGRATIONS", store_mod._MIGRATIONS + (bad,))
+    with pytest.raises(sqlite3.Error):
+        JobStore(db)
+    monkeypatch.undo()
+    s = JobStore(db)
+    assert s._conn.execute("PRAGMA user_version").fetchone()[0] == n  # not bumped
+    tables = [
+        r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    ]
+    assert "probe" not in tables  # the partial DDL was rolled back

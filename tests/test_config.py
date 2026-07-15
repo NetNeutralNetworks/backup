@@ -161,6 +161,23 @@ def test_invalid_cron_rejected():
         )
 
 
+def test_schedule_rejects_both_dom_and_dow_six_field():
+    # 6-field expr (trailing seconds): day-of-month/day-of-week are still fields
+    # 2 and 4, so the ambiguity guard must catch this (not read month/seconds).
+    with pytest.raises(ValidationError):
+        AppConfig(
+            clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "0 0 1 * MON 30"}]}]
+        )
+
+
+def test_schedule_six_field_month_and_seconds_ok():
+    # dom and dow are both '*' → not ambiguous; must not be rejected by reading
+    # the month/seconds fields instead.
+    AppConfig(
+        clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "0 0 * 6 * 30"}]}]
+    )
+
+
 def test_scheduler_config_defaults():
     assert AppConfig().scheduler.misfire_grace_time == 3600
 

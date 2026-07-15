@@ -13,6 +13,13 @@ def test_verify_plaintext_and_pbkdf2():
     assert not passwords.verify_password("wrong", stored)
 
 
+def test_verify_non_ascii_plaintext_does_not_crash():
+    # A non-ASCII supplied password must yield a clean False (not a TypeError
+    # from comparing str with hmac.compare_digest) on the plaintext fallback.
+    assert not passwords.verify_password("naïve", "pw")
+    assert passwords.verify_password("naïve", "naïve")
+
+
 def test_hash_roundtrip():
     h = passwords.hash_password("s3cret")
     assert passwords.is_hashed(h) and not passwords.is_hashed("s3cret")

@@ -254,3 +254,44 @@ def test_fqdn_optional_local_uri():
     # An empty fqdn on an ssh template substitutes to empty, never "None".
     hv2 = Hypervisor(name="h", fqdn="", uri="qemu+ssh://root@{fqdn}/system")
     assert "None" not in resolve_uri(hv2)
+
+
+def test_locate_survives_domstate_error():
+    """A domstate query that times out must not abort discovery — the found
+    domain is returned with state 'unknown' instead of raising."""
+    hvs = _hvs()
+
+    def run(argv):
+        uri = argv[argv.index("-c") + 1]
+        sub = argv[argv.index("-c") + 2]
+        if sub == "domname":
+            return _cp(0, "domB\n") if uri == resolve_uri(hvs[1]) else _cp(1)
+        if sub == "domstate":
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=1)
+        return _cp(1)
+
+    loc = locate(hvs, "u-1", runner=run)
+    assert loc.hypervisor.name == "b" and loc.name == "domB"
+    assert loc.state == "unknown"
+
+
+def test_list_domains_survives_domstate_error():
+    """One flaky per-domain query degrades that field to 'unknown'; it must not
+    fail the whole host listing."""
+    hvs = _hvs()
+
+    def run(argv):
+        uri = argv[argv.index("-c") + 1]
+        sub = argv[argv.index("-c") + 2]
+        if sub == "list":
+            return _cp(0, "u-1\n") if uri == resolve_uri(hvs[0]) else _cp(0, "")
+        if sub == "domname":
+            return _cp(0, "domA\n")
+        if sub == "domstate":
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=1)
+        return _cp(1)
+
+    domains, errors = discovery.list_domains(hvs, runner=run)
+    assert [d.uuid for d in domains] == ["u-1"]
+    assert domains[0].name == "domA" and domains[0].state == "unknown"
+    assert errors == []

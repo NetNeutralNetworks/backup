@@ -156,6 +156,31 @@ def _virsh(
     return runner(argv)
 
 
+def _safe_field(
+    virsh_command: str,
+    uri: str,
+    subcommand: str,
+    uuid: str,
+    runner: Runner,
+    record: Recorder | None = None,
+) -> str:
+    """A single-value virsh query (domname/domstate), 'unknown' on any error.
+
+    Per-domain queries run inside a concurrent sweep; a launch error or timeout
+    on one must not propagate out of the probe and abort the whole listing, so
+    it degrades to 'unknown' (matching a nonzero exit) instead of raising.
+    """
+    try:
+        result = _virsh(virsh_command, uri, subcommand, uuid, runner, record)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "discovery: virsh %s for %s on '%s' failed: %s",
+            subcommand, uuid, uri, exc,
+        )
+        return "unknown"
+    return result.stdout.strip() if result.returncode == 0 else "unknown"
+
+
 def _probe_map(
     hypervisors: Sequence[Hypervisor], probe: Callable[[Hypervisor], Any]
 ) -> list[Any]:
@@ -208,11 +233,10 @@ def locate(
         if result.returncode != 0 or not result.stdout.strip():
             return None
         name = result.stdout.strip()
-        state = _virsh(virsh_command, uri, "domstate", uuid, run, record)
         return DomainLocation(
             hypervisor=hv,
             name=name,
-            state=state.stdout.strip() if state.returncode == 0 else "unknown",
+            state=_safe_field(virsh_command, uri, "domstate", uuid, run, record),
         )
 
     matches = [m for m in _probe_map(hypervisors, probe) if m is not None]
@@ -279,14 +303,12 @@ def list_domains(
             return [], f"{hv.name}: {reason}"
         found: list[DomainInfo] = []
         for uuid in result.stdout.split():
-            name = _virsh(virsh_command, uri, "domname", uuid, run, record)
-            state = _virsh(virsh_command, uri, "domstate", uuid, run, record)
             found.append(
                 DomainInfo(
                     hypervisor=hv.name,
                     uuid=uuid,
-                    name=name.stdout.strip() if name.returncode == 0 else "unknown",
-                    state=state.stdout.strip() if state.returncode == 0 else "unknown",
+                    name=_safe_field(virsh_command, uri, "domname", uuid, run, record),
+                    state=_safe_field(virsh_command, uri, "domstate", uuid, run, record),
                 )
             )
         return found, None

@@ -68,8 +68,11 @@ REDACTED = "***"
 def _validate_cron(expr: str, field: str) -> None:
     if not croniter.is_valid(expr):
         raise ValueError(f"{field}: invalid cron expression '{expr}'")
+    # day-of-month is field 2, day-of-week field 4 (0-based) in both the 5-field
+    # form and the 6-field form (croniter's optional seconds field is appended
+    # last), so index from the start — not the end, which would read seconds.
     fields = expr.split()
-    if len(fields) >= 5 and fields[-3] != "*" and fields[-1] != "*":
+    if len(fields) >= 5 and fields[2] != "*" and fields[4] != "*":
         raise ValueError(
             f"{field}: '{expr}' sets both day-of-month and day-of-week — ambiguous "
             "across the scheduler (ANDs fields) and rotation (ORs them); restrict only one"

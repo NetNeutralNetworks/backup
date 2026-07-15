@@ -37,4 +37,6 @@ def verify_password(supplied: str, stored: str) -> bool:
         except (ValueError, TypeError):
             return False
         return hmac.compare_digest(dk.hex(), want_hex)
-    return hmac.compare_digest(supplied, stored)
+    # Compare as bytes: hmac.compare_digest raises TypeError on a non-ASCII str,
+    # which would turn a failed login into a crash for the plaintext fallback.
+    return hmac.compare_digest(supplied.encode(), stored.encode())

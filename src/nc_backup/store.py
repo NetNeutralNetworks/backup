@@ -73,13 +73,24 @@ class JobStore:
         self._migrate()
 
     def _migrate(self) -> None:
-        """Apply any migrations beyond the DB's current `user_version`."""
+        """Apply any migrations beyond the DB's current `user_version`.
+
+        Each migration and its `user_version` bump run in one explicit
+        transaction (SQLite DDL is transactional), so a crash mid-migration
+        rolls both back — never leaving a bumped version with a half-applied
+        schema, nor a re-run of a non-idempotent ALTER that would wedge startup.
+        """
         with self._lock:
             applied = self._conn.execute("PRAGMA user_version").fetchone()[0]
             for version in range(applied, len(_MIGRATIONS)):
-                self._conn.executescript(_MIGRATIONS[version])
-                self._conn.execute(f"PRAGMA user_version = {version + 1}")
-            self._conn.commit()
+                # executescript commits any open tx first and ignores
+                # isolation_level, so drive the transaction explicitly here.
+                self._conn.executescript(
+                    "BEGIN;\n"
+                    f"{_MIGRATIONS[version]};\n"
+                    f"PRAGMA user_version = {version + 1};\n"
+                    "COMMIT;"
+                )
 
     def upsert(self, row: dict[str, Any]) -> None:
         values = [row.get(c) for c in _COLUMNS]
