@@ -1127,6 +1127,15 @@ def _two_repo_app(tmp_path, clusters=None):
     return create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
 
 
+def test_repositories_endpoint_lists_them(tmp_path):
+    c = TestClient(_two_repo_app(tmp_path))
+    repos = c.get("/api/v1/repositories").json()
+    assert [r["name"] for r in repos] == ["primary", "archive"]
+    primary = next(r for r in repos if r["name"] == "primary")
+    assert primary["default"] is True and primary["max_concurrent"] == 4
+    assert primary["dir"] == str(tmp_path / "a")
+
+
 def test_orphans_across_repositories(tmp_path):
     _seed_chain(tmp_path / "a", "orph", "r", "c")
     _seed_chain(tmp_path / "b", "orph", "r", "c")  # same orphan in both repos

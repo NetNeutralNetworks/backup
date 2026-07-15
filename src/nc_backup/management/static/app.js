@@ -1057,10 +1057,16 @@ function wireVmEditButtons(vms, root = main) {
 }
 
 async function vmEditDialog(vm) {
-  const [backupCfg, units] = await Promise.all([
+  const [backupCfg, units, repositories] = await Promise.all([
     api("/config/backup").catch(() => null),
     retentionUnits(),
+    api("/repositories").catch(() => []),
   ]);
+  const repoOptions =
+    `<option value="">(default repository)</option>` +
+    repositories.map((r) =>
+      `<option value="${esc(r.name)}" ${vm.repository === r.name ? "selected" : ""}>` +
+      `${esc(r.name)}${r.default ? " · default" : ""}</option>`).join("");
   const backdrop = openModal(`Edit VM ${vm.name || vm.uuid.slice(0, 8)}`, `
     <label class="field"><span>UUID (fixed)</span><span class="mono">${esc(vm.uuid)}</span></label>
     <label class="field"><span>Name</span>
@@ -1070,6 +1076,8 @@ async function vmEditDialog(vm) {
         <option value="auto" ${vm.type === "auto" ? "selected" : ""}>auto (full + incremental chain)</option>
         <option value="copy" ${vm.type === "copy" ? "selected" : ""}>copy (standalone full)</option>
       </select></label>
+    <label class="field"><span>Backup repository (where new backups are written)</span>
+      <select id="e-repository">${repoOptions}</select></label>
     ${cronFieldHtml("e-schedule", "Schedule", vm.schedule || "", "0 2 * * *", SCHEDULE_HELP, "schedule")}
     <div id="e-rotation-row">${cronFieldHtml("e-rotation", "Rotation", vm.rotation || "", "0 0 1 * *", ROTATION_HELP, "rotation")}</div>
     <label class="field"><span>Disks (comma-separated target devs, empty = all)</span>
@@ -1098,6 +1106,7 @@ async function vmEditDialog(vm) {
     body.retention = collectRetention(backdrop, "e");
     body.name = $("#e-name", backdrop).value.trim() || null;
     body.type = $("#e-type", backdrop).value;
+    body.repository = $("#e-repository", backdrop).value || null;  // null → default
     body.schedule = $("#e-schedule", backdrop).value.trim() || null;
     // copy VMs have no rotation; auto VMs send their cron (blank → server default)
     body.rotation = body.type === "copy" ? null : ($("#e-rotation", backdrop).value.trim() || null);
@@ -2185,88 +2194,56 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
 /* ---------------- storage ---------------- */
 
 async function renderStorage(opts = {}) {
-  const [volume, { vms }, orphans] = await Promise.all([
-    api(`/storage?vms=true${opts.refresh ? "&refresh=true" : ""}`).catch(() => null),
-    fetchAllVms(),
-    api("/orphans").catch(() => []),
-  ]);
-  // Per-VM usage comes embedded in /storage?vms=true (one request, one
-  // server-side walk per VM) instead of two requests per VM.
-  const usageByUuid = new Map((volume?.vms || []).map((v) => [v.uuid, v]));
-  const rows = vms.map((vm) => {
-    const usage = usageByUuid.get(vm.uuid);
-    return {
-      ...vm,
-      used: usage?.used_bytes ?? 0,
-      chains: usage?.chains ?? 0,
-      points: usage?.points ?? 0,
-      newest: usage?.newest || null,
-    };
-  });
-  for (const o of orphans) {
-    rows.push({
-      uuid: o.uuid,
-      name: o.name,
-      cluster: `orphan${o.cluster ? ` · was ${o.cluster}` : ""}`,
-      orphan: true,
-      used: o.size_bytes,
-      chains: o.chains,
-      points: o.points,
-      newest: o.newest,
-    });
-  }
-  rows.sort((a, b) => b.used - a.used);
+  const data = await api(
+    `/storage?vms=true${opts.refresh ? "&refresh=true" : ""}`
+  ).catch(() => null);
+  const repos = data?.repositories || [];
+  const asOf = data?.vms_as_of;
 
-  const backupsTotal = rows.reduce((sum, r) => sum + r.used, 0);
-  const usedPct = volume ? Math.round((volume.used_bytes / volume.total_bytes) * 100) : null;
-  const barClass = usedPct > 90 ? "err" : usedPct > 75 ? "warn" : "";
-  // per-VM bars scaled to the largest consumer, so differences stay readable
-  const maxUsed = Math.max(1, ...rows.map((r) => r.used));
+  const repoCard = (r) => {
+    const pct = r.total_bytes ? Math.round((r.used_bytes / r.total_bytes) * 100) : 0;
+    const cls = pct > 90 ? "err" : pct > 75 ? "warn" : "";
+    return `<div class="card">
+      <div class="card-label">${esc(r.name)}${r.default ? " · default" : ""}</div>
+      <div class="card-value">${fmtBytes(r.total_bytes)}</div>
+      <div class="bar" style="width:200px"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
+      <div class="card-sub">${fmtBytes(r.used_bytes)} used (${pct}%) · ${fmtBytes(r.free_bytes)} free</div>
+      <div class="card-sub mono small">${esc(r.dir)}</div>
+    </div>`;
+  };
+
+  // One VM table per repository; a VM appears under each repo it has data in.
+  const repoSection = (r) => {
+    const rows = [...(r.vms || [])].sort((a, b) => (b.used_bytes || 0) - (a.used_bytes || 0));
+    const maxUsed = Math.max(1, ...rows.map((v) => v.used_bytes || 0));
+    const clusterCell = (v) =>
+      v.orphan ? `orphan${v.cluster ? ` · was ${v.cluster}` : ""}` : (v.cluster || "");
+    return `<h2>${esc(r.name)}${r.default ? " (default)" : ""}</h2>
+    <div class="panel">${rows.length ? `<table>
+      <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
+      <tbody>${rows.map((v) => `
+        <tr class="clickable" onclick="location.hash='#/vms/${esc(v.uuid)}'">
+          <td>${vmCell(v.name, v.uuid)}</td>
+          <td>${esc(clusterCell(v))}</td>
+          <td>${v.chains}</td>
+          <td>${v.points}</td>
+          <td class="small">${fmtTime(v.newest)}</td>
+          <td><div class="usage-cell">
+            <div class="bar"><div class="bar-fill" style="width:${Math.round(((v.used_bytes || 0) / maxUsed) * 100)}%"></div></div>
+            <span>${fmtBytes(v.used_bytes || 0)}</span>
+          </div></td>
+        </tr>`).join("")}</tbody></table>` : `<div class="empty">no backups in this repository</div>`}</div>`;
+  };
 
   main.innerHTML = `
     <div class="toolbar"><h1 style="margin:0">Storage</h1><span class="spacer"></span>
-      ${volume?.vms_as_of ? `<span class="muted small" style="margin-right:12px">per-VM as of ${fmtTime(volume.vms_as_of)}</span>` : ""}
+      ${asOf ? `<span class="muted small" style="margin-right:12px">per-VM as of ${fmtTime(asOf)}</span>` : ""}
       <button id="storage-refresh-btn">Refresh</button>
       <button id="cleanup-btn">Retention cleanup…</button></div>
-    <div class="cards">
-      <div class="card">
-        <div class="card-label">Backup volume</div>
-        <div class="card-value">${volume ? fmtBytes(volume.total_bytes) : "—"}</div>
-        ${volume ? `<div class="bar" style="width:200px"><div class="bar-fill ${barClass}" style="width:${usedPct}%"></div></div>
-        <div class="card-sub">${fmtBytes(volume.used_bytes)} used (${usedPct}%) · ${fmtBytes(volume.free_bytes)} free</div>`
-        : `<div class="card-sub">backup dir not configured</div>`}
-      </div>
-      <div class="card">
-        <div class="card-label">Backups</div>
-        <div class="card-value">${fmtBytes(backupsTotal)}</div>
-        <div class="card-sub">across ${rows.length} VM${rows.length === 1 ? "" : "s"}${volume ? ` · ${Math.round((backupsTotal / volume.total_bytes) * 100)}% of volume` : ""}</div>
-      </div>
-      <div class="card">
-        <div class="card-label">Chains</div>
-        <div class="card-value">${rows.reduce((sum, r) => sum + r.chains, 0)}</div>
-        <div class="card-sub">${rows.reduce((sum, r) => sum + r.points, 0)} restore points</div>
-      </div>
-    </div>
-
-    <h2>Per VM</h2>
-    <div class="panel">
-      ${rows.length ? `<table>
-        <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
-        <tbody>${rows.map((r) => `
-          <tr class="clickable" onclick="location.hash='#/vms/${esc(r.uuid)}'">
-            <td>${vmCell(r.name, r.uuid)}</td>
-            <td>${esc(r.cluster)}</td>
-            <td>${r.chains}</td>
-            <td>${r.points}</td>
-            <td class="small">${fmtTime(r.newest)}</td>
-            <td><div class="usage-cell">
-              <div class="bar"><div class="bar-fill" style="width:${Math.round((r.used / maxUsed) * 100)}%"></div></div>
-              <span>${fmtBytes(r.used)}</span>
-            </div></td>
-          </tr>`).join("")}</tbody></table>` : `<div class="empty">no VMs configured</div>`}
-    </div>`;
+    ${repos.length ? `<div class="cards">${repos.map(repoCard).join("")}</div>
+    ${repos.map(repoSection).join("")}` : `<div class="empty">no backup repository configured</div>`}`;
   $("#cleanup-btn").addEventListener("click", cleanupDialog);
-  $("#storage-refresh-btn").addEventListener("click", (e) => {
+  $("#storage-refresh-btn")?.addEventListener("click", (e) => {
     e.target.disabled = true;
     e.target.textContent = "Refreshing…";
     renderStorage({ refresh: true });

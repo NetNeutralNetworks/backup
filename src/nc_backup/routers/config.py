@@ -25,6 +25,17 @@ def get_config(request: Request) -> dict[str, Any]:
     return redacted_dict(request.app.state.config)
 
 
+@router.get("/repositories")
+def list_repositories(request: Request) -> list[dict[str, Any]]:
+    """The configured backup repositories (name, dir, default, max_concurrent) —
+    the valid choices for a VM's `repository`. Read-only; edit via config PUT."""
+    return [
+        {"name": r.name, "dir": str(r.dir), "default": r.default,
+         "max_concurrent": r.max_concurrent}
+        for r in request.app.state.config.backup.repositories
+    ]
+
+
 @router.put("/config")
 def put_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     """Replace the whole config (validated, atomic write).

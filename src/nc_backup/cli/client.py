@@ -536,12 +536,15 @@ def _cmd_backups_list(args: argparse.Namespace) -> int:
 
 def _cmd_backups_show(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/backups/{args.rotation}/{args.chain}"
-    return _emit(args, _api_request(args, "GET", path))
+    params = {"repository": args.repository} if getattr(args, "repository", None) else {}
+    return _emit(args, _api_request(args, "GET", path, params=params))
 
 
 def _cmd_backups_rm(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/backups/{args.rotation}/{args.chain}"
     params = {"force": "true"} if args.force else {}
+    if getattr(args, "repository", None):
+        params["repository"] = args.repository
     return _emit(args, _api_request(args, "DELETE", path, params=params))
 
 
@@ -556,6 +559,8 @@ def _cmd_orphans_list(args: argparse.Namespace) -> int:
 
 def _cmd_orphans_prune(args: argparse.Namespace) -> int:
     params = {"force": "true"} if args.force else {}
+    if getattr(args, "repository", None):
+        params["repository"] = args.repository
     return _emit(
         args,
         _api_request(args, "DELETE", f"/api/v1/vms/{args.uuid}/backups", params=params),
@@ -581,6 +586,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     for key, value in (
         ("rotation", args.rotation),
         ("chain", args.chain),
+        ("repository", getattr(args, "repository", None)),
         ("until", args.until),
         ("target_hypervisor", args.target),
     ):
@@ -593,7 +599,10 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     body = {
-        k: v for k, v in (("rotation", args.rotation), ("chain", args.chain))
+        k: v for k, v in (
+            ("rotation", args.rotation), ("chain", args.chain),
+            ("repository", getattr(args, "repository", None)),
+        )
         if v is not None
     }
     response = _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/verify", json=body)
@@ -607,6 +616,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 def _cmd_storage(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/storage"
     return _emit(args, _api_request(args, "GET", path))
+
+
+def _cmd_repositories(args: argparse.Namespace) -> int:
+    return _emit(args, _api_request(args, "GET", "/api/v1/repositories"))
 
 
 def _cmd_jobs_list(args: argparse.Namespace) -> int:
@@ -836,7 +849,15 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         base="/api/v1/clusters/{cluster}/vms",
         key="uuid",
         parents=["cluster"],
-        list_columns=["uuid", "name", "type", "schedule", "rotation"],
+        list_columns=["uuid", "name", "type", "schedule", "rotation", "repository"],
+    )
+
+    repositories = subparsers.add_parser(
+        "repositories", help="list configured backup repositories"
+    )
+    repositories.set_defaults(
+        func=_cmd_repositories,
+        table_columns=["name", "dir", "default", "max_concurrent"],
     )
 
     backup = subparsers.add_parser("backup", help="trigger a manual backup of a VM")
@@ -930,7 +951,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p.add_argument("uuid")
     p.set_defaults(
         func=_cmd_backups_list,
-        table_columns=["rotation", "chain", "points", "size_bytes", "modified"],
+        table_columns=["repository", "rotation", "chain", "points", "size_bytes", "modified"],
     )
     # `get`, matching the other groups' list/get/add/update/rm verbs;
     # `show` kept as an alias for existing muscle memory.
@@ -938,12 +959,14 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p.add_argument("uuid")
     p.add_argument("rotation")
     p.add_argument("chain")
+    p.add_argument("--repository", help="disambiguate a chain present in several repos")
     p.set_defaults(func=_cmd_backups_show)
     p = b_sub.add_parser("rm", help="delete a whole chain (requires --force)")
     p.add_argument("uuid")
     p.add_argument("rotation")
     p.add_argument("chain")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--repository", help="disambiguate a chain present in several repos")
     p.set_defaults(func=_cmd_backups_rm)
 
     cleanup = subparsers.add_parser(
@@ -965,6 +988,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     p.add_argument("uuid")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--repository", help="prune only this repository's copy (default: all)")
     p.set_defaults(func=_cmd_orphans_prune)
 
     restore = subparsers.add_parser("restore", help="restore a VM from a backup chain")
@@ -979,6 +1003,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     restore.add_argument("--rotation")
     restore.add_argument("--chain")
+    restore.add_argument("--repository", help="source repository (disambiguates a chain in several)")
     restore.add_argument("--until", help="restore up to this checkpoint")
     restore.add_argument("--target", help="target hypervisor (default: current owner)")
     restore.add_argument("--mode", choices=["files_only", "define"], default="define")
@@ -995,6 +1020,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     verify.add_argument("uuid")
     verify.add_argument("--rotation")
     verify.add_argument("--chain")
+    verify.add_argument("--repository", help="source repository (disambiguates a chain in several)")
     verify.add_argument(
         "-f", "--follow", action="store_true",
         help="stream the verify job's live output after starting it",
