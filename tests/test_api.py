@@ -704,7 +704,11 @@ def test_storage_vms_served_from_cache(tmp_path):
     assert forced["vms_as_of"] >= body["vms_as_of"]
 
 
-def test_restore_runs(tmp_path):
+def test_restore_runs(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+
+    pool_path = tmp_path / "pool"
+    monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: pool_path)
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
         backup={"dir": str(tmp_path / "b")},
@@ -724,14 +728,19 @@ def test_restore_runs(tmp_path):
         resp = c.post(
             "/api/v1/vms/u-1/restore",
             json={
-                "output_path": str(tmp_path / "out"),
+                "pool": "default",
                 "rotation": "r",
                 "chain": "c",
                 "target_hypervisor": "hv1",
             },
         )
         assert resp.status_code == 202 and resp.json()["kind"] == "restore"
-        assert _wait(c, resp.json()["id"]) == "succeeded"
+        job_id = resp.json()["id"]
+        assert _wait(c, job_id) == "succeeded"
+        # Images land in a per-VM subdir of the resolved pool path.
+        (cmd,) = [x for x in c.get(f"/api/v1/jobs/{job_id}").json()["commands"]
+                  if x["phase"] == "restore"]
+        assert cmd["argv"][cmd["argv"].index("-o") + 1] == str(pool_path / "u-1")
 
 
 def test_restore_per_disk_files_only(tmp_path, monkeypatch):
@@ -740,6 +749,7 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
     import nc_backup.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
+    monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool")
     stub = _stub(tmp_path, 'echo "$@"\nexit 0\n')
     cfg = AppConfig(
         backup={"dir": str(tmp_path / "b")},
@@ -759,7 +769,7 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
         resp = c.post(
             "/api/v1/vms/u-1/restore",
             json={
-                "output_path": str(tmp_path / "out"),
+                "pool": "default",
                 "rotation": "r", "chain": "c", "target_hypervisor": "hv1",
                 "mode": "files_only", "disks": ["vda", "vdb"],
             },
@@ -774,13 +784,71 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
         assert used == {"vda", "vdb"}
 
 
-def test_restore_unknown_vm_and_missing_output(tmp_path):
+def test_restore_pools_endpoint_lists_pools(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+
+    pools = [
+        discovery.StoragePool("default", "dir", "/pools/default", True, 100, 40),
+        discovery.StoragePool("scratch", "fs", "/pools/scratch", False, 50, 10),
+    ]
+    monkeypatch.setattr(discovery, "list_pools", lambda *a, **k: pools)
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "type": "copy"}],
+            }
+        ],
+    )
+    c = TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
+    resp = c.get("/api/v1/vms/u-1/restore-pools?target_hypervisor=hv1")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert [p["name"] for p in data] == ["default", "scratch"]
+    assert data[0]["active"] is True and data[0]["available_bytes"] == 40
+    assert data[1]["path"] == "/pools/scratch"
+
+
+def test_restore_rejects_unknown_pool(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+
+    def _reject(*a, **k):
+        raise discovery.PoolNotFound("bad")
+
+    monkeypatch.setattr(discovery, "resolve_pool_path", _reject)
+    stub = _stub(tmp_path, "echo restoring\nexit 0\n")
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")},
+        runner={"restore_command": stub},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "type": "copy"}],
+            }
+        ],
+    )
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        resp = c.post(
+            "/api/v1/vms/u-1/restore",
+            json={"pool": "bad", "rotation": "r", "chain": "c", "target_hypervisor": "hv1"},
+        )
+        assert resp.status_code == 400 and "bad" in resp.json()["detail"]
+
+
+def test_restore_unknown_vm_and_missing_pool(tmp_path):
     c = TestClient(_catalog_app(tmp_path))
     # not in config AND nothing on disk → still 404
     assert (
-        c.post("/api/v1/vms/nope/restore", json={"output_path": "/x"}).status_code
+        c.post("/api/v1/vms/nope/restore", json={"pool": "default"}).status_code
         == 404
     )
+    # pool is required
     assert c.post("/api/v1/vms/u-1/restore", json={}).status_code == 422
 
 
@@ -984,9 +1052,11 @@ def test_prune_orphan(tmp_path, monkeypatch):
     assert c.delete("/api/v1/vms/u-9/backups?force=true").status_code == 404
 
 
-def test_orphan_restore(tmp_path):
+def test_orphan_restore(tmp_path, monkeypatch):
     from nc_backup import catalog
+    import nc_backup.discovery as discovery
 
+    monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool")
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
         backup={"dir": str(tmp_path / "b")},
@@ -1009,7 +1079,7 @@ def test_orphan_restore(tmp_path):
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
-        body = {"output_path": str(tmp_path / "out")}
+        body = {"pool": "default"}
         # orphan restore requires an explicit target hypervisor
         resp = c.post("/api/v1/vms/orph-1/restore", json=body)
         assert resp.status_code == 400 and "target_hypervisor" in resp.json()["detail"]

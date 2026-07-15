@@ -563,8 +563,18 @@ def _cmd_orphans_prune(args: argparse.Namespace) -> int:
 
 
 def _cmd_restore(args: argparse.Namespace) -> int:
+    # `--list-pools`: show the eligible storage pools on the target hypervisor
+    # (the valid `--pool` values) and exit.
+    if getattr(args, "list_pools", False):
+        path = f"/api/v1/vms/{args.uuid}/restore-pools"
+        if args.target:
+            path += f"?target_hypervisor={args.target}"
+        return _emit(args, _api_request(args, "GET", path))
+    if not args.pool:
+        print("Error: --pool is required (or use --list-pools).", file=sys.stderr)
+        return 2
     body: dict[str, Any] = {
-        "output_path": args.output,
+        "pool": args.pool,
         "mode": args.mode,
         "redefine": args.redefine,
     }
@@ -959,7 +969,14 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
     restore = subparsers.add_parser("restore", help="restore a VM from a backup chain")
     restore.add_argument("uuid")
-    restore.add_argument("--output", required=True, help="restore output directory")
+    restore.add_argument(
+        "--pool", help="target libvirt storage pool (see --list-pools); "
+        "images land in <pool>/<uuid>",
+    )
+    restore.add_argument(
+        "--list-pools", action="store_true",
+        help="list the eligible storage pools on the target hypervisor and exit",
+    )
     restore.add_argument("--rotation")
     restore.add_argument("--chain")
     restore.add_argument("--until", help="restore up to this checkpoint")

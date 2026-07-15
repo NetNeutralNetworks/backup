@@ -606,7 +606,7 @@ class JobManager:
         cluster: Cluster,
         vm: Vm,
         *,
-        output_path: str,
+        pool: str,
         rotation: str | None = None,
         chain: str | None = None,
         until: str | None = None,
@@ -629,7 +629,20 @@ class JobManager:
             rot, ch = await asyncio.to_thread(
                 self._resolve_restore_chain, cfg.backup.dir, vm.uuid, rotation, chain
             )
-            output_dir = pathlib.Path(output_path)
+            # Restore only ever writes inside a real, active libvirt storage pool
+            # on the target hypervisor — never an arbitrary caller-supplied path.
+            # Resolve the pool's target dir (over ssh, so off the loop) and land
+            # this VM's images in a per-VM subdir under it.
+            if not catalog._components_safe(vm.uuid):
+                raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
+            pool_path = await asyncio.to_thread(
+                discovery.resolve_pool_path,
+                hv, pool, cfg.runner.virsh_command,
+                timeout=cfg.runner.discovery_timeout,
+                record=probes.append,
+                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
+            )
+            output_dir = pool_path / vm.uuid
             define = mode == "define"
             name = None
             if define:
@@ -743,6 +756,24 @@ class JobManager:
         self._emit_event("job.queued", job)
         asyncio.create_task(self._run(job, argv, [], "verify"))
         return job
+
+    async def list_restore_pools(
+        self, cluster: Cluster, vm: Vm, target_hypervisor: str | None = None
+    ) -> "list[discovery.StoragePool]":
+        """Filesystem storage pools on the VM's restore-target hypervisor.
+
+        Same hypervisor `submit_restore` would target (explicit override, else
+        the current owner, else the first in the cluster), so the operator picks
+        from the pools a restore would actually land in.
+        """
+        cfg = self._config()
+        hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, [])
+        return await asyncio.to_thread(
+            discovery.list_pools,
+            hv, cfg.runner.virsh_command,
+            timeout=cfg.runner.discovery_timeout,
+            ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
+        )
 
     async def _restore_target(
         self,

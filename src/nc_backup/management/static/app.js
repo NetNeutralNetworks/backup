@@ -2063,11 +2063,11 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
     <label class="field" id="r-until-field"><span>Restore up to (point in time)</span>
       <select id="r-until"></select>
     </label>
-    <label class="field"><span>Output path (on the hypervisor — never the live VM's storage)</span>
-      <input type="text" id="r-output" placeholder="/var/lib/libvirt/images/restore-${esc(uuid.slice(0, 8))}">
-    </label>
     <label class="field"><span>Target hypervisor${opts.orphan ? " (required)" : ""}</span>
       <select id="r-target">${targetOptions}</select>
+    </label>
+    <label class="field"><span>Storage pool (images restore into &lt;pool&gt;/${esc(uuid.slice(0, 8))}…)</span>
+      <select id="r-pool"><option value="">loading pools…</option></select>
     </label>
     <label class="field"><span>Mode</span>
       <select id="r-mode">
@@ -2113,17 +2113,46 @@ function restoreDialog(uuid, cluster, chains, opts = {}) {
   populateDisks();
   $("#r-mode", backdrop).addEventListener("change", populateDisks);
   $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); });
+  // Storage pools live on the target hypervisor, so (re)load them whenever the
+  // target changes. Only the pools the API returns (filesystem-backed) are
+  // valid restore targets — arbitrary paths are no longer accepted.
+  const poolSel = $("#r-pool", backdrop);
+  const loadPools = async () => {
+    const target = $("#r-target", backdrop).value;
+    if (opts.orphan && !target) {
+      poolSel.innerHTML = `<option value="">— choose a hypervisor first —</option>`;
+      return;
+    }
+    poolSel.innerHTML = `<option value="">loading pools…</option>`;
+    try {
+      const q = target ? `?target_hypervisor=${encodeURIComponent(target)}` : "";
+      const pools = await api(`/vms/${encodeURIComponent(uuid)}/restore-pools${q}`);
+      if (!pools.length) {
+        poolSel.innerHTML = `<option value="">no eligible pools on this hypervisor</option>`;
+        return;
+      }
+      poolSel.innerHTML = pools.map((p) => {
+        const label = `${p.name} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
+          + (p.active ? "" : " (inactive)");
+        return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
+      }).join("");
+    } catch (err) {
+      poolSel.innerHTML = `<option value="">could not load pools: ${esc(err.message)}</option>`;
+    }
+  };
+  loadPools();
+  $("#r-target", backdrop).addEventListener("change", loadPools);
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
-    const output = $("#r-output", backdrop).value.trim();
-    if (!output) { toast("output path is required", "error"); return; }
     if (opts.orphan && !$("#r-target", backdrop).value) {
       toast("pick a target hypervisor", "error");
       return;
     }
+    const pool = $("#r-pool", backdrop).value;
+    if (!pool) { toast("pick a storage pool", "error"); return; }
     const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
     const body = {
-      output_path: output,
+      pool,
       mode: $("#r-mode", backdrop).value,
       redefine: $("#r-redefine", backdrop).checked,
     };

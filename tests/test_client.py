@@ -179,11 +179,11 @@ def test_parser_wires_backups_restore_storage():
     assert a.func is client._cmd_backups_rm and a.force is True
 
     a = parser.parse_args(
-        ["restore", "u-1", "--output", "/out", "--mode", "files_only",
+        ["restore", "u-1", "--pool", "default", "--mode", "files_only",
          "--disk", "vda", "--disk", "vdb"]
     )
     assert (
-        a.func is client._cmd_restore and a.output == "/out" and a.mode == "files_only"
+        a.func is client._cmd_restore and a.pool == "default" and a.mode == "files_only"
     )
     assert a.disks == ["vda", "vdb"]
 
@@ -193,6 +193,50 @@ def test_parser_wires_backups_restore_storage():
 
     assert parser.parse_args(["storage"]).uuid is None
     assert parser.parse_args(["storage", "u-1"]).uuid == "u-1"
+
+
+def _restore_args(**kw):
+    base = dict(uuid="u-1", pool=None, list_pools=False, target=None, rotation=None,
+                chain=None, until=None, mode="define", redefine=False, disks=None)
+    base.update(kw)
+    return _args(**base)
+
+
+def test_restore_list_pools_hits_endpoint(monkeypatch):
+    captured = {}
+
+    def fake_req(args, method, path, **kw):
+        captured.update(method=method, path=path)
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    rc = client._cmd_restore(_restore_args(list_pools=True, target="hv1"))
+    assert rc == 0
+    assert captured["method"] == "GET"
+    assert captured["path"] == "/api/v1/vms/u-1/restore-pools?target_hypervisor=hv1"
+
+
+def test_restore_requires_pool(monkeypatch):
+    def _boom(*a, **k):
+        raise AssertionError("no request should be sent")
+
+    monkeypatch.setattr(client, "_api_request", _boom)
+    assert client._cmd_restore(_restore_args()) == 2  # neither --pool nor --list-pools
+
+
+def test_restore_sends_pool_not_output_path(monkeypatch):
+    captured = {}
+
+    def fake_req(args, method, path, **kw):
+        captured.update(method=method, path=path, json=kw.get("json"))
+        return httpx.Response(202, json={"id": "abc123"})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    rc = client._cmd_restore(_restore_args(pool="default", target="hv1", rotation="r", chain="c"))
+    assert rc == 0
+    assert captured["method"] == "POST"
+    assert captured["json"]["pool"] == "default"
+    assert "output_path" not in captured["json"]
 
 
 def test_crud_path_templating_and_method(monkeypatch):

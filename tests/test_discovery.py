@@ -295,3 +295,66 @@ def test_list_domains_survives_domstate_error():
     assert [d.uuid for d in domains] == ["u-1"]
     assert domains[0].name == "domA" and domains[0].state == "unknown"
     assert errors == []
+
+
+# ---- storage pools (restore targets) ----------------------------------------
+
+_POOL_XML = (
+    '<pool type="{t}"><name>{n}</name>'
+    '<capacity unit="bytes">100</capacity>'
+    '<available unit="bytes">40</available>'
+    '<target><path>/pools/{n}</path></target></pool>'
+)
+
+
+def _pool_runner(all_names, active_names, xml_by_name):
+    def run(argv):
+        if "pool-list" in argv:
+            names = all_names if "--all" in argv else active_names
+            return _cp(0, "".join(f"{n}\n" for n in names))
+        if "pool-dumpxml" in argv:
+            xml = xml_by_name.get(argv[-1])
+            return _cp(0, xml) if xml else _cp(1)
+        return _cp(1)
+    return run
+
+
+def test_list_pools_filters_to_filesystem_and_marks_active():
+    run = _pool_runner(
+        all_names=["default", "ceph", "stopped"],
+        active_names=["default"],
+        xml_by_name={
+            "default": _POOL_XML.format(t="dir", n="default"),
+            "ceph": '<pool type="rbd"><name>ceph</name></pool>',  # no path → filtered
+            "stopped": _POOL_XML.format(t="netfs", n="stopped"),
+        },
+    )
+    pools = discovery.list_pools(Hypervisor(name="h", fqdn="h"), runner=run)
+    assert [p.name for p in pools] == ["default", "stopped"]  # rbd excluded
+    by = {p.name: p for p in pools}
+    assert by["default"].active is True and by["default"].available_bytes == 40
+    assert by["stopped"].active is False and by["stopped"].path == "/pools/stopped"
+
+
+def test_resolve_pool_path_requires_active_fs_pool():
+    run = _pool_runner(
+        all_names=["default", "ceph", "stopped"],
+        active_names=["default"],
+        xml_by_name={
+            "default": _POOL_XML.format(t="dir", n="default"),
+            "ceph": '<pool type="rbd"><name>ceph</name></pool>',
+            "stopped": _POOL_XML.format(t="dir", n="stopped"),
+        },
+    )
+    hv = Hypervisor(name="h", fqdn="h")
+    assert str(discovery.resolve_pool_path(hv, "default", runner=run)) == "/pools/default"
+    for bad in ("ceph", "stopped", "nonexistent"):
+        with pytest.raises(discovery.PoolNotFound):
+            discovery.resolve_pool_path(hv, bad, runner=run)
+
+
+def test_list_pools_raises_when_hypervisor_unreachable():
+    def run(argv):
+        return _cp(1, "")  # pool-list fails
+    with pytest.raises(discovery.PoolQueryError):
+        discovery.list_pools(Hypervisor(name="h", fqdn="h"), runner=run)

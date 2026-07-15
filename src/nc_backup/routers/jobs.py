@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import enum
 from typing import Any
 
@@ -30,7 +31,7 @@ class RestoreMode(str, enum.Enum):
 
 
 class RestoreRequest(BaseModel):
-    output_path: str  # where to reconstruct disks (never the live VM's storage)
+    pool: str  # a listed libvirt storage pool; images land in <pool>/<uuid>
     rotation: str | None = None  # chain to restore from; default = latest
     chain: str | None = None
     until: str | None = None  # point-in-time: restore up to this checkpoint
@@ -95,53 +96,85 @@ async def vm_location(request: Request, uuid: str) -> Any:
     }
 
 
-@router.post("/vms/{uuid}/restore", status_code=202)
-async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> Any:
-    """Restore a VM from a backup chain to `output_path` (isolated by default); 409 if busy.
+def _restore_target_vm(
+    state: Any, uuid: str, target_hypervisor: str | None
+) -> tuple[Cluster, Vm]:
+    """Resolve (cluster, vm) for a restore or pool listing of `uuid`.
 
-    Also restores *orphans* (backups on disk whose VM was deleted from
-    config) — those require an explicit `target_hypervisor`, since an orphan
-    has no cluster to resolve one from.
+    A configured VM resolves directly. An orphan (backups on disk, gone from
+    config) has no cluster, so it requires an explicit, unambiguous
+    `target_hypervisor` to borrow one. Raises HTTPException per the API contract.
     """
-    state = request.app.state
     found = find_vm(state.config, uuid)
     if found is not None:
-        cluster, vm = found
-    else:
-        backup_dir = backup_dir_or_400(state)
-        if not (backup_dir / uuid).is_dir():
-            raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
-        if not body.target_hypervisor:
-            raise HTTPException(
-                400, "restoring an orphaned VM requires 'target_hypervisor'"
-            )
-        matches = [
-            (c, h)
-            for c in state.config.clusters
-            for h in c.hypervisors
-            if h.name == body.target_hypervisor
-        ]
-        if not matches:
-            raise HTTPException(400, f"unknown hypervisor '{body.target_hypervisor}'")
-        if len(matches) > 1:
-            raise HTTPException(
-                409,
-                f"hypervisor name '{body.target_hypervisor}' exists in "
-                f"multiple clusters: {', '.join(c.name for c, _ in matches)}",
-            )
-        cluster = matches[0][0]
-        meta = catalog.read_meta(backup_dir, uuid) or {}
-        last_name = meta.get("name")
-        vm = Vm(
-            uuid=uuid,
-            name=last_name if isinstance(last_name, str) else None,
-            raw=bool(meta.get("raw", False)),
+        return found
+    backup_dir = backup_dir_or_400(state)
+    if not (backup_dir / uuid).is_dir():
+        raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
+    if not target_hypervisor:
+        raise HTTPException(400, "restoring an orphaned VM requires 'target_hypervisor'")
+    matches = [
+        (c, h)
+        for c in state.config.clusters
+        for h in c.hypervisors
+        if h.name == target_hypervisor
+    ]
+    if not matches:
+        raise HTTPException(400, f"unknown hypervisor '{target_hypervisor}'")
+    if len(matches) > 1:
+        raise HTTPException(
+            409,
+            f"hypervisor name '{target_hypervisor}' exists in multiple clusters: "
+            f"{', '.join(c.name for c, _ in matches)}",
         )
+    meta = catalog.read_meta(backup_dir, uuid) or {}
+    last_name = meta.get("name")
+    vm = Vm(
+        uuid=uuid,
+        name=last_name if isinstance(last_name, str) else None,
+        raw=bool(meta.get("raw", False)),
+    )
+    return matches[0][0], vm
+
+
+@router.get("/vms/{uuid}/restore-pools")
+async def list_restore_pools(
+    request: Request, uuid: str, target_hypervisor: str | None = None
+) -> list[Any]:
+    """Filesystem storage pools on the VM's restore-target hypervisor.
+
+    These are the valid choices for a restore's `pool`: only dir/fs/netfs pools
+    (those with a writable target path) are returned. `?target_hypervisor=` picks
+    the host (required for an orphan; otherwise defaults to the restore target).
+    """
+    state = request.app.state
+    cluster, vm = _restore_target_vm(state, uuid, target_hypervisor)
+    try:
+        pools = await state.jobs.list_restore_pools(cluster, vm, target_hypervisor)
+    except discovery.PoolQueryError as exc:
+        raise HTTPException(502, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return [dataclasses.asdict(p) for p in pools]
+
+
+@router.post("/vms/{uuid}/restore", status_code=202)
+async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> Any:
+    """Restore a VM's backup chain into a libvirt storage pool; 409 if busy.
+
+    Images are reconstructed under `<pool target path>/<uuid>` on the target
+    hypervisor — never an arbitrary caller-supplied path. `pool` must be one of
+    `GET /vms/{uuid}/restore-pools`. Also restores *orphans* (backups on disk
+    whose VM was deleted from config), which require an explicit
+    `target_hypervisor`. The restored domain is isolated by default.
+    """
+    state = request.app.state
+    cluster, vm = _restore_target_vm(state, uuid, body.target_hypervisor)
     try:
         job = await state.jobs.submit_restore(
             cluster,
             vm,
-            output_path=body.output_path,
+            pool=body.pool,
             rotation=body.rotation,
             chain=body.chain,
             until=body.until,
@@ -150,6 +183,10 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
             redefine=body.redefine,
             disks=body.disks,
         )
+    except discovery.PoolNotFound as exc:
+        raise HTTPException(400, str(exc))
+    except discovery.PoolQueryError as exc:
+        raise HTTPException(502, str(exc))
     except HostKeyUnverified as exc:
         raise HTTPException(409, str(exc))
     except ValueError as exc:

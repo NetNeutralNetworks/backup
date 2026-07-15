@@ -406,3 +406,129 @@ def disk_sizes(
         if result.returncode == 0:
             sizes[dev] = _parse_domblkinfo(result.stdout)
     return sizes
+
+
+# Pool types whose target is a filesystem directory virtnbdrestore can write
+# to. Block/network pools (rbd, iscsi, logical, scsi, ...) have no usable path.
+_FS_POOL_TYPES = {"dir", "fs", "netfs"}
+
+
+@dataclass
+class StoragePool:
+    name: str
+    type: str  # dir | fs | netfs
+    path: str  # target directory (restore output lands under here)
+    active: bool
+    capacity_bytes: int
+    available_bytes: int
+
+
+class PoolNotFound(Exception):
+    def __init__(self, name: str) -> None:
+        super().__init__(f"no filesystem storage pool '{name}' on the target hypervisor")
+        self.name = name
+
+
+class PoolQueryError(Exception):
+    """The hypervisor could not be queried for its storage pools."""
+
+
+def list_pools(
+    hv: Hypervisor,
+    virsh_command: str = "virsh",
+    *,
+    runner: Runner | None = None,
+    record: Recorder | None = None,
+    timeout: float | None = None,
+    ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
+) -> list[StoragePool]:
+    """Filesystem-backed storage pools on `hv`, as restore targets.
+
+    Only dir/fs/netfs pools (those with a writable target path) are returned;
+    block/network pools are omitted. `active` reflects whether the pool is
+    started (its path is usable now). Raises the underlying virsh error if the
+    hypervisor can't be reached; a single unreadable pool is skipped, not fatal.
+    """
+    run = _resolve_runner(runner, timeout)
+    uri = resolve_uri(hv, ssh_dir, tls_dir)
+    prefix = shlex.split(virsh_command)
+
+    def pool_list(*flags: str) -> list[str]:
+        argv = prefix + ["-c", uri, "pool-list", *flags, "--name"]
+        if record is not None:
+            record(argv)
+        result = run(argv)
+        if result.returncode != 0:
+            reason = result.stderr.strip() or f"virsh exited {result.returncode}"
+            raise PoolQueryError(f"{hv.name}: pool-list failed: {reason}")
+        return result.stdout.split()
+
+    all_names = pool_list("--all")
+    active_names = set(pool_list())  # no --all → active pools only
+
+    pools: list[StoragePool] = []
+    for name in all_names:
+        try:
+            dx = _virsh(virsh_command, uri, "pool-dumpxml", name, run, record)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("list_pools: pool-dumpxml %s on '%s' failed: %s", name, hv.name, exc)
+            continue
+        if dx.returncode != 0:
+            continue
+        try:
+            root = ET.fromstring(dx.stdout)
+        except ET.ParseError:
+            continue
+        ptype = root.get("type") or ""
+        path = root.findtext("./target/path")
+        if ptype not in _FS_POOL_TYPES or not path:
+            continue  # not a writable filesystem pool
+        pools.append(
+            StoragePool(
+                name=name,
+                type=ptype,
+                path=path,
+                active=name in active_names,
+                capacity_bytes=_pool_int(root, "capacity"),
+                available_bytes=_pool_int(root, "available"),
+            )
+        )
+    pools.sort(key=lambda p: p.name)
+    return pools
+
+
+def _pool_int(root: "ET.Element", tag: str) -> int:
+    """A pool-dumpxml byte count (`<capacity>`/`<available>`), 0 if absent."""
+    text = root.findtext(tag)
+    try:
+        return int(text) if text and text.isdigit() else 0
+    except ValueError:
+        return 0
+
+
+def resolve_pool_path(
+    hv: Hypervisor,
+    pool: str,
+    virsh_command: str = "virsh",
+    *,
+    runner: Runner | None = None,
+    record: Recorder | None = None,
+    timeout: float | None = None,
+    ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """The target path of a named, active filesystem pool on `hv`.
+
+    Raises PoolNotFound if the pool is absent, not filesystem-backed, or not
+    active — restore output must land in a real, usable pool directory.
+    """
+    for candidate in list_pools(
+        hv, virsh_command, runner=runner, record=record,
+        timeout=timeout, ssh_dir=ssh_dir, tls_dir=tls_dir,
+    ):
+        if candidate.name == pool:
+            if not candidate.active:
+                raise PoolNotFound(pool)  # defined but not started → path unusable
+            return pathlib.Path(candidate.path)
+    raise PoolNotFound(pool)

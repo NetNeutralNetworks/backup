@@ -145,7 +145,8 @@ nbctl cancel <job-id>
 
 nbctl backups list <uuid>         # browse chains
 nbctl backups get <uuid> <rotation> <chain>
-nbctl restore <uuid> --output-path /var/lib/libvirt/images/restore [...]
+nbctl restore <uuid> --list-pools    # eligible storage pools on the target
+nbctl restore <uuid> --pool <pool>   # restore into <pool>/<uuid> [...]
 nbctl storage                     # volume + per-VM usage
 nbctl cleanup [--delete]          # retention dry-run / apply
 nbctl orphans list                # backups whose VM left the config
