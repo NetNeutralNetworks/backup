@@ -9,10 +9,11 @@ handler registered in `api.create_api_app`.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ..mount import MountNotFound
@@ -69,6 +70,20 @@ def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
     """Full record for the mount page: status/error + commands + captured output."""
     _owned_mount_or_404(request, uuid, mount_id)
     return request.app.state.mounts.detail(mount_id)
+
+
+@router.get("/vms/{uuid}/mounts/{mount_id}/stream")
+async def stream_mount(request: Request, uuid: str, mount_id: str) -> StreamingResponse:
+    """SSE stream of a mount's live output — command/line/progress/status events,
+    the same shape as a job's stream, so the UI renders mount progress like a backup."""
+    _owned_mount_or_404(request, uuid, mount_id)
+    mounts = request.app.state.mounts
+
+    async def gen() -> Any:
+        async for kind, data in mounts.stream(mount_id):
+            yield f"data: {json.dumps({'type': kind, 'data': data})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @router.get("/vms/{uuid}/mounts/{mount_id}/ls")

@@ -39,6 +39,18 @@ def make_manager(tmp_path, jobs=None, **system):
     return MountManager(lambda: cfg, jobs or FakeJobs())
 
 
+def open_and_wait(mgr, *args, **kwargs):
+    """open() now returns immediately and maps in a background task; drive both
+    and return the final summary. Validation errors still raise from open()."""
+    async def go():
+        summary = await mgr.open(*args, **kwargs)
+        task = mgr._sessions[summary["id"]].open_task
+        if task is not None:
+            await task
+        return mgr._sessions[summary["id"]].summary()
+    return asyncio.run(go())
+
+
 def make_session(tmp_path, *, index=8, mount_id="abc"):
     root = tmp_path / "mnt" / mount_id
     root.mkdir(parents=True, exist_ok=True)
@@ -124,8 +136,9 @@ def test_open_defaults_to_first_disk_and_records_session(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(mgr, "_map_and_mount", no_map)
-    summary = asyncio.run(mgr.open(tmp_path, "u1", "r", "c"))
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
     assert summary["disk"] == "vda"  # first disk, sorted
+    assert summary["status"] == "ready"
     assert summary["id"] in mgr._sessions
 
 
@@ -147,7 +160,7 @@ def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatc
     monkeypatch.setattr(mount, "_run", ok_run)  # teardown must not shell out
     monkeypatch.setattr(mount.shutil, "which", lambda _: None)
 
-    summary = asyncio.run(mgr.open(tmp_path, "u1", "r", "c"))
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
     assert summary["status"] == "failed"
     assert "did not become ready" in summary["error"]
     assert summary["id"] in mgr._sessions  # retained for inspection

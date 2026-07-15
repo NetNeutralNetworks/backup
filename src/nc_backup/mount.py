@@ -32,12 +32,13 @@ import shutil
 import signal
 import time
 import uuid as uuidlib
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import catalog, engine
 from .config import AppConfig
+from .jobs import _ANSI_RE, _PROGRESS_RE, _iter_output  # reuse job output parsing
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,13 @@ _LOG_MAX = 1000
 # concurrent mounts never collide on a port — and we skip the standard NBD port
 # 10809 that virtnbdmap defaults to (a stray nbdkit there won't block new mounts).
 _MAP_PORT_BASE = 10900
+# After "Done mapping" the kernel/udev may not have published the partition table
+# yet, so the first lsblk can come back empty. Retry briefly (nudging a re-read)
+# before concluding there's nothing to mount.
+_PARTITION_RETRIES = 12
+_PARTITION_POLL = 0.5
+# Bounded per-subscriber event buffer for the SSE stream (drop-oldest on overflow).
+_SUBSCRIBER_BUFFER = 2048
 # Filesystems we never try to mount: no data to browse, or need extra tooling
 # (LVM/LUKS) that the plan explicitly scopes out for now.
 _UNMOUNTABLE_FSTYPES = frozenset(
@@ -104,7 +112,10 @@ class MountSession:
     released: bool = False  # resources freed → excluded from the device pool
     proc: asyncio.subprocess.Process | None = None  # the live virtnbdmap process
     drain_task: asyncio.Task[None] | None = None  # streams proc output into `log`
+    open_task: asyncio.Task[None] | None = None  # the background map+mount task
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    progress: str | None = None  # latest tqdm redraw frame (overwritten, not kept)
+    subscribers: set[asyncio.Queue[tuple[str, Any]]] = field(default_factory=set)
     last_used: float = field(default_factory=time.monotonic)
 
     @property
@@ -198,6 +209,62 @@ class MountManager:
         session.log.append(line)
         if len(session.log) > _LOG_MAX:
             del session.log[: len(session.log) - _LOG_MAX]
+
+    # ---- live event pub/sub (mirrors JobManager's output stream) ------------
+
+    @staticmethod
+    def _offer(queue: asyncio.Queue[Any], item: Any) -> None:
+        """Non-blocking enqueue; drop the oldest entry on overflow (stalled SSE)."""
+        while True:
+            try:
+                queue.put_nowait(item)
+                return
+            except asyncio.QueueFull:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+
+    def _publish(self, session: MountSession, kind: str, data: Any) -> None:
+        """Record + fan out a mount event: 'command' | 'line' | 'progress' | 'status'."""
+        if kind == "line":
+            self._log(session, data)
+        elif kind == "command":
+            session.commands.append(data)
+        elif kind == "progress":
+            session.progress = data  # overwrite — it's an in-place tqdm redraw
+        for queue in list(session.subscribers):
+            self._offer(queue, (kind, data))
+
+    async def stream(self, mount_id: str) -> AsyncIterator[tuple[str, Any]]:
+        """Replay a mount's buffered commands/log/progress, then follow live.
+
+        Mirrors JobManager.event_stream so the mount page streams exactly like a
+        backup/restore job: 'command'/'line'/'progress' events, ending on the
+        terminal 'status' (ready|failed).
+        """
+        session = self._session_or_404(mount_id)
+        session.last_used = time.monotonic()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=_SUBSCRIBER_BUFFER)
+        backlog: list[tuple[str, Any]] = [("command", c) for c in session.commands]
+        backlog += [("line", line) for line in session.log]
+        if session.progress is not None:
+            backlog.append(("progress", session.progress))
+        terminal = session.status in ("ready", "failed")
+        if terminal:
+            backlog.append(("status", session.status))
+        else:
+            session.subscribers.add(queue)
+        try:
+            for event in backlog:
+                yield event
+            if terminal:
+                return
+            while True:
+                event = await queue.get()
+                yield event
+                if event[0] == "status" and event[1] in ("ready", "failed"):
+                    return
+        finally:
+            session.subscribers.discard(queue)
 
     @staticmethod
     def _contains(root: pathlib.Path, target: pathlib.Path) -> bool:
@@ -334,24 +401,42 @@ class MountManager:
                 mount_root=self._config().system.mount_dir / mount_id,
                 created_at=_now(),
             )
-            # Register before mapping so a failed attempt stays inspectable (its
-            # command + output are viewable on the mount page); resources are freed
-            # either way, and the record is dropped by Close or the idle reaper.
             self._sessions[session.id] = session
-            try:
-                await self._map_and_mount(session, backup_dir, data_files)
-                session.status = "ready"
-                logger.info(
-                    "mount %s: opened %s %s/%s disk=%s point=%s on %s (%d fs)",
-                    session.id, uuid, rotation, chain, disk, point or "latest",
-                    session.device, len(session.filesystems),
-                )
-            except Exception as exc:
-                session.status = "failed"
-                session.error = str(exc)
-                await self._teardown(session)  # free the device/proc, keep the record
-                logger.warning("mount %s: open failed: %s", session.id, exc)
-            return session.summary()
+
+        # Map + mount runs in the background (it streams progress and can take a
+        # while replaying increments); the caller gets the mount id immediately
+        # and the UI switches to the mount page and follows the live stream — the
+        # same shape as submitting a backup/restore job. Terminal state ('ready' /
+        # 'failed') is published on the stream when it finishes.
+        session.open_task = asyncio.create_task(
+            self._run_open(session, backup_dir, data_files), name=f"mount-open-{mount_id}"
+        )
+        return session.summary()
+
+    async def _run_open(
+        self,
+        session: MountSession,
+        backup_dir: pathlib.Path,
+        data_files: list[pathlib.Path],
+    ) -> None:
+        try:
+            await self._map_and_mount(session, backup_dir, data_files)
+            session.status = "ready"
+            logger.info(
+                "mount %s: opened %s %s/%s disk=%s point=%s on %s (%d fs)",
+                session.id, session.uuid, session.rotation, session.chain,
+                session.disk, session.point or "latest", session.device,
+                len(session.filesystems),
+            )
+            self._publish(session, "status", "ready")
+        except asyncio.CancelledError:
+            raise  # closed mid-map; close() handles teardown
+        except Exception as exc:
+            session.status = "failed"
+            session.error = str(exc)
+            await self._teardown(session)  # free the device/proc, keep the record
+            logger.warning("mount %s: open failed: %s", session.id, exc)
+            self._publish(session, "status", "failed")
 
     async def _map_and_mount(
         self,
@@ -373,10 +458,10 @@ class MountManager:
             backup_dir=backup_dir,
             uuid=session.uuid,
         )
-        session.commands.append(" ".join(argv))
+        self._publish(session, "command", " ".join(argv))
         # virtnbdmap stays running for the mount's lifetime (it holds the nbdkit
         # server backing the device); we keep the handle and kill it on close. A
-        # drain task streams its output into the session log for visibility.
+        # drain task streams its output (log lines + tqdm progress) live.
         # start_new_session puts virtnbdmap AND the nbdkit child it spawns in their
         # own process group, so teardown can kill the group and never orphan nbdkit
         # (an orphan would keep holding its port + the /dev/nbd binding).
@@ -391,14 +476,14 @@ class MountManager:
         )
         await self._await_ready(session)  # sets session.mapped_device from the log
         session.mount_root.mkdir(parents=True, exist_ok=True)
-        for dev, fstype in await self._scan_partitions(session, session.device):
+        for dev, fstype in await self._scan_partitions_settled(session):
             name = pathlib.Path(dev).name
             mp = session.mount_root / name
             mp.mkdir(exist_ok=True)
-            session.commands.append(f"mount -o ro {dev} {mp}")
+            self._publish(session, "command", f"mount -o ro {dev} {mp}")
             rc, out = await _run(["mount", "-o", "ro", dev, str(mp)])
             if rc != 0:
-                self._log(session, f"mount {dev} ({fstype}) failed: {out.strip()}")
+                self._publish(session, "line", f"mount {dev} ({fstype}) failed: {out.strip()}")
                 mp.rmdir()
                 continue
             session.filesystems.append(
@@ -408,15 +493,20 @@ class MountManager:
             raise MountError("no browsable filesystem found in the backup image")
 
     async def _drain(self, session: MountSession) -> None:
-        """Stream the mapper's output into the session log; note the mapped device."""
+        """Stream the mapper's output live: commit lines to the log, forward tqdm
+        redraws as 'progress', and note the mapped device — reusing the job output
+        parser so a mount's progress bar streams exactly like a backup's."""
         stream = session.proc.stdout if session.proc is not None else None
         if stream is None:
             return
         with contextlib.suppress(Exception):  # ends when the process stdout closes
-            async for raw in stream:
-                line = raw.decode(errors="replace").rstrip("\r\n")
-                self._log(session, line)
-                m = _MAP_DONE_RE.search(line)
+            async for text, term in _iter_output(stream):
+                clean = _ANSI_RE.sub("", text)
+                if term == "\r" or _PROGRESS_RE.search(clean):
+                    self._publish(session, "progress", clean)
+                    continue
+                self._publish(session, "line", clean)
+                m = _MAP_DONE_RE.search(clean)
                 if m:
                     session.mapped_device = m.group(1).strip()
                     session.ready_event.set()
@@ -446,11 +536,30 @@ class MountManager:
         tail = "\n".join(session.log[-20:]).strip()
         return f"{headline}\n{tail}" if tail else headline
 
-    async def _scan_partitions(
-        self, session: MountSession, device: str
+    async def _scan_partitions_settled(
+        self, session: MountSession
     ) -> list[tuple[str, str]]:
+        """Scan for mountable filesystems, retrying while the partition table
+        settles. Right after "Done mapping" the kernel/udev may not have published
+        the partitions yet, so the first lsblk can be empty; we retry (nudging a
+        partition re-read once) instead of wrongly reporting nothing to mount."""
+        device = session.device
+        self._publish(session, "command", f"lsblk -J -o NAME,FSTYPE,TYPE {device}")
+        for attempt in range(_PARTITION_RETRIES):
+            if attempt == 1 and shutil.which("blockdev"):
+                # Nudge the kernel to (re)read the partition table on the mapped dev.
+                await _run(["blockdev", "--rereadpt", device])
+            parts = await self._scan_partitions(device)
+            if parts:
+                return parts
+            if attempt == 0:
+                self._publish(session, "line",
+                              f"waiting for partitions on {device} to appear…")
+            await asyncio.sleep(_PARTITION_POLL)
+        return []
+
+    async def _scan_partitions(self, device: str) -> list[tuple[str, str]]:
         """(devpath, fstype) for each mountable partition (or the whole disk)."""
-        session.commands.append(f"lsblk -J -o NAME,FSTYPE,TYPE {device}")
         rc, out = await _run(["lsblk", "-J", "-o", "NAME,FSTYPE,TYPE", device])
         if rc != 0:
             raise MountError(f"could not read partitions of {device}: {out.strip()}")
@@ -479,10 +588,21 @@ class MountManager:
     async def close(self, mount_id: str) -> None:
         async with self._lock:
             session = self._sessions.pop(mount_id, None)
-            if session is None:
-                raise MountNotFound(f"no such mount '{mount_id}'")
-            await self._teardown(session)
-            logger.info("mount %s: closed", mount_id)
+        if session is None:
+            raise MountNotFound(f"no such mount '{mount_id}'")
+        # Cancel an in-flight open (mapping/mounting) before tearing down, so its
+        # background task can't keep touching the session we're freeing.
+        if session.open_task is not None and not session.open_task.done():
+            session.open_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await session.open_task
+        await self._teardown(session)
+        if session.status not in ("ready", "failed"):
+            # End any live stream that was following the (now closed) mapping.
+            session.status = "failed"
+            session.error = session.error or "mount closed"
+            self._publish(session, "status", "failed")
+        logger.info("mount %s: closed", mount_id)
 
     @staticmethod
     def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:

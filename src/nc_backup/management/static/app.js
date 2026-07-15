@@ -1424,34 +1424,80 @@ async function renderMountView(uuid, mountId) {
     return;
   }
   const vmName = vmNames[uuid] || uuid;
-  const ready = mount.status === "ready";
-  const failed = mount.status === "failed";
 
+  // Static info from the one-shot detail fetch; the commands/output/progress and
+  // status transitions arrive over the SSE stream (like a backup/restore job).
   main.innerHTML = `
     <h1><span class="crumb"><a href="#/vms/${encodeURIComponent(uuid)}" style="color:inherit">${esc(vmName)}</a> / </span>Browse files</h1>
     <div class="panel">
       <div class="toolbar" style="margin-bottom:0">
         <dl class="kv" style="flex:1">
-          <dt>Status</dt><dd${failed ? ` style="color:var(--err)"` : ""}>${esc(mount.status)}</dd>
+          <dt>Status</dt><dd id="mount-status"></dd>
           <dt>Chain</dt><dd class="mono">${esc(mount.rotation)}/${esc(mount.chain)}</dd>
           <dt>Disk / point</dt><dd>${esc(mount.disk)} · ${esc(mount.point || "latest")}</dd>
-          <dt>Device</dt><dd class="mono">${esc(mount.device)}</dd>
+          <dt>Device</dt><dd class="mono" id="mount-device">${esc(mount.device)}</dd>
         </dl>
         <div class="actions" style="align-self:flex-start">
           <button class="danger" id="close-mount">Close mount</button>
         </div>
       </div>
     </div>
-    ${ready ? `
-    <h2>Files</h2>
-    <div id="mount-crumbs" class="mono small" style="margin:8px 0"></div>
-    <div class="panel" id="mount-listing"><span class="muted small">loading…</span></div>` : ""}
-    ${failed ? `<h2>Error</h2>
-    <div class="log"><pre style="color:var(--err); white-space:pre-wrap; margin:0">${esc(mount.error || "mount failed")}</pre></div>` : ""}
+    <div id="mount-files"></div>
     <h2>Commands</h2>
-    <div class="log">${(mount.commands || []).map((c) => `<div class="cmd">${esc(c)}</div>`).join("") || `<div class="muted small">none run</div>`}</div>
+    <div class="log" id="mount-commands"></div>
     <h2>Output <span class="muted small">— virtnbdmap / mount</span></h2>
-    <div class="log">${(mount.log || []).map((l) => `<div>${esc(l)}</div>`).join("") || `<div class="muted small">no output captured</div>`}</div>`;
+    <div class="log" id="mount-log"></div>`;
+
+  const statusEl = $("#mount-status");
+  const setStatus = (s) => {
+    statusEl.textContent = s + (s === "mapping" ? " …" : "");
+    statusEl.style.color = s === "failed" ? "var(--err)" : "";
+  };
+  setStatus(mount.status);
+
+  const cmdNode = $("#mount-commands");
+  const addCommand = (c) => {
+    const d = document.createElement("div"); d.className = "cmd"; d.textContent = c;
+    cmdNode.appendChild(d);
+  };
+
+  const logNode = $("#mount-log");
+  const nearBottom = () => logNode.scrollTop + logNode.clientHeight >= logNode.scrollHeight - 30;
+  const appendLine = (text) => {
+    const at = nearBottom();
+    const d = document.createElement("div"); d.textContent = text;
+    logNode.appendChild(d);
+    if (at) logNode.scrollTop = logNode.scrollHeight;
+  };
+  // A tqdm bar (the "replaying.." line) redraws in place: keep one line per label.
+  const progressNodes = new Map();
+  const showProgress = (text) => {
+    const at = nearBottom();
+    const label = text.replace(/\s*\d{1,3}%.*$/, "");
+    let node = progressNodes.get(label);
+    if (!node) { node = document.createElement("div"); node.className = "progress-line"; logNode.appendChild(node); progressNodes.set(label, node); }
+    node.textContent = text;
+    if (at) logNode.scrollTop = logNode.scrollHeight;
+  };
+
+  const dlBase = `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/download`;
+
+  function showFiles() {
+    if ($("#mount-listing")) return;  // already rendered
+    $("#mount-files").innerHTML = `<h2>Files</h2>
+      <div id="mount-crumbs" class="mono small" style="margin:8px 0"></div>
+      <div class="panel" id="mount-listing"><span class="muted small">loading…</span></div>`;
+    loadDir("");
+  }
+
+  async function showError() {
+    if ($("#mount-error")) return;
+    $("#mount-files").innerHTML = `<h2>Error</h2>
+      <div class="log"><pre id="mount-error" style="color:var(--err); white-space:pre-wrap; margin:0"></pre></div>`;
+    const fresh = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`).catch(() => null);
+    $("#mount-device").textContent = fresh?.device || mount.device;
+    $("#mount-error").textContent = fresh?.error || "mount failed";
+  }
 
   $("#close-mount").onclick = async () => {
     if (!confirm("Close this mount? Any in-progress downloads will be interrupted.")) return;
@@ -1464,12 +1510,26 @@ async function renderMountView(uuid, mountId) {
     }
   };
 
-  if (!ready) return;  // nothing to browse on a failed/mapping mount
-
-  const dlBase = `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/download`;
+  // Stream commands/output/progress + status, replaying the backlog then
+  // following live — same mechanism as the job detail view.
+  const source = new EventSource(`${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/stream`);
+  onCleanup(() => source.close());
+  source.onmessage = (msg) => {
+    let ev; try { ev = JSON.parse(msg.data); } catch { return; }
+    if (ev.type === "line") appendLine(ev.data);
+    else if (ev.type === "progress") showProgress(ev.data);
+    else if (ev.type === "command") addCommand(ev.data);
+    else if (ev.type === "status") {
+      setStatus(ev.data);
+      if (ev.data === "ready") showFiles();
+      else if (ev.data === "failed") showError();
+    }
+  };
+  source.onerror = () => source.close();  // don't auto-reconnect (would re-replay)
 
   async function loadDir(path) {
     const listing = $("#mount-listing");
+    if (!listing) return;
     listing.innerHTML = `<span class="muted small">loading…</span>`;
     // Breadcrumbs: clickable path segments back to the mount root.
     const segs = path ? path.split("/") : [];
@@ -1502,8 +1562,6 @@ async function renderMountView(uuid, mountId) {
     listing.querySelectorAll("[data-dir]").forEach((tr) =>
       tr.addEventListener("click", () => loadDir(tr.dataset.dir)));
   }
-
-  loadDir("");
 }
 
 function deleteChainDialog(uuid, rotation, chain) {
