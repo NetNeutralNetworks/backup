@@ -167,6 +167,10 @@ h1 .crumb { color: var(--text-dim); font-weight: 400; }
 
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+/* Trailing action column: shrink to its buttons and stay right-aligned, so it
+ * never overflows the row (a display:flex <td> breaks table-cell layout). */
+td.row-actions { width: 1%; white-space: nowrap; text-align: right; }
+td.row-actions .actions { justify-content: flex-end; }
 th { color: var(--text-dim); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
 tr:last-child td { border-bottom: none; }
 tr.clickable { cursor: pointer; }
@@ -381,6 +385,15 @@ details.chain { border-bottom: 1px solid var(--border); }
 details.chain summary { cursor: pointer; padding: 8px 4px; list-style: none; display: flex; gap: 14px; align-items: center; }
 details.chain summary:hover { background: var(--bg-hover); }
 details.chain .chain-body { padding: 8px 4px 14px 22px; }
+
+/* foldable cluster sections */
+details.cluster > summary {
+  cursor: pointer; list-style: none; display: flex; gap: 10px; align-items: center;
+  flex-wrap: wrap; margin: -4px -2px 4px; padding: 4px 2px;
+}
+details.cluster > summary::-webkit-details-marker { display: none; }
+details.cluster > summary .fold-caret { color: var(--text-dim); transition: transform .15s; display: inline-block; }
+details.cluster[open] > summary .fold-caret { transform: rotate(90deg); }
 
 /* login screen (shown when the auth gate returns 401) */
 .login-wrap { display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }

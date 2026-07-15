@@ -617,13 +617,15 @@ function pendingKeysBanner(pending) {
         <button class="slim danger" data-hk-host-reject="${esc(host)}">Reject host</button>
       </div>
       <table>
-        <thead><tr><th>Type</th><th>Fingerprint</th><th></th><th></th></tr></thead>
+        <thead><tr><th>Type</th><th>Fingerprint</th><th></th></tr></thead>
         <tbody>${keys.map((k) => `<tr${k.status === "changed" ? ` class="hostkey-changed"` : ""}>
           <td class="mono small">${esc(k.key_type)}</td>
           <td class="mono small">${esc(k.fingerprint)}${k.status === "changed"
             ? `<br><span class="hostkey-mitm">CHANGED — was ${esc(k.old_fingerprint || "?")} (possible MITM)</span>` : ""}</td>
-          <td class="actions"><button class="slim" data-hk-confirm="${esc(k.fingerprint)}">Confirm</button></td>
-          <td class="actions"><button class="slim danger" data-hk-reject="${esc(k.fingerprint)}">Reject</button></td>
+          <td class="row-actions"><div class="actions">
+            <button class="slim" data-hk-confirm="${esc(k.fingerprint)}">Confirm</button>
+            <button class="slim danger" data-hk-reject="${esc(k.fingerprint)}">Reject</button>
+          </div></td>
         </tr>`).join("")}</tbody>
       </table>
     </div>`;
@@ -668,18 +670,21 @@ async function renderClusters() {
   const pendingKeys = await api("/hostkeys/pending").catch(() => []);
   main.innerHTML = `
     <div class="toolbar"><h1 style="margin:0">Clusters</h1><span class="spacer"></span>
+      ${clusters.length ? `<button class="slim" id="expand-all">Expand all</button>
+      <button class="slim" id="collapse-all">Collapse all</button>` : ""}
       <button class="primary" id="add-cluster">Add cluster…</button></div>
     ${serverContextLine()}
     ${pendingKeysBanner(pendingKeys)}`
     + (clusters.length ? clusters.map((cluster) => `
-    <div class="panel">
-      <div class="toolbar" style="margin-bottom:4px">
+    <details class="cluster panel" open>
+      <summary>
+        <span class="fold-caret">▸</span>
         <h2 style="margin:0">⬡ ${esc(cluster.name)}</h2>
         <span class="spacer"></span>
         <button class="slim" data-add-hv="${esc(cluster.name)}">Add hypervisor…</button>
         <button class="slim" data-add-vm="${esc(cluster.name)}">Add VM…</button>
         <button class="slim danger" data-rm-cluster="${esc(cluster.name)}">Delete cluster…</button>
-      </div>
+      </summary>
       <h2 class="muted small">Hypervisors</h2>
       ${cluster.hypervisors?.length ? `<table>
         <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
@@ -687,14 +692,16 @@ async function renderClusters() {
           <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn || "")}</td>
           <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
           <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
-          <td class="actions">
-            <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
-            <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
+          <td class="row-actions">
+            <div class="actions">
+              <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
+              <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
+            </div>
           </td>
         </tr>`).join("")}</tbody></table>` : `<div class="empty">no hypervisors</div>`}
       <h2 class="muted small">VMs</h2>
       ${vmTable(cluster.vms || [], cluster.name)}
-    </div>`).join("") : `<div class="panel empty">no clusters configured</div>`);
+    </details>`).join("") : `<div class="panel empty">no clusters configured</div>`);
 
   wireHostkeyButtons();
   wireBackupButtons();
@@ -709,13 +716,23 @@ async function renderClusters() {
     });
   });
   $("#add-cluster").addEventListener("click", clusterAddDialog);
-  main.querySelectorAll("[data-add-hv]").forEach((btn) => {
-    btn.addEventListener("click", () =>
-      hypervisorEditDialog(btn.dataset.addHv, { ...NEW_HYPERVISOR }, true));
+  const setAllFolds = (open) =>
+    main.querySelectorAll("details.cluster").forEach((d) => { d.open = open; });
+  $("#expand-all")?.addEventListener("click", () => setAllFolds(true));
+  $("#collapse-all")?.addEventListener("click", () => setAllFolds(false));
+  // These buttons live inside the fold <summary>; don't let a click toggle it.
+  const noFold = (btn, fn) => btn.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation(); fn();
   });
-  main.querySelectorAll("[data-add-vm]").forEach((btn) => {
-    btn.addEventListener("click", () => vmAddDialog(btn.dataset.addVm));
-  });
+  main.querySelectorAll("[data-add-hv]").forEach((btn) =>
+    noFold(btn, () => hypervisorEditDialog(btn.dataset.addHv, { ...NEW_HYPERVISOR }, true)));
+  main.querySelectorAll("[data-add-vm]").forEach((btn) =>
+    noFold(btn, () => vmAddDialog(btn.dataset.addVm)));
+  main.querySelectorAll("[data-rm-cluster]").forEach((btn) =>
+    noFold(btn, () => {
+      const cluster = clusters.find((c) => c.name === btn.dataset.rmCluster);
+      if (cluster) clusterRemoveDialog(cluster);
+    }));
   main.querySelectorAll("[data-rm-hv]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const [clusterName, hvName] = btn.dataset.rmHv.split("|");
@@ -723,12 +740,6 @@ async function renderClusters() {
     });
   });
   wireVmRemoveButtons(allVms);
-  main.querySelectorAll("[data-rm-cluster]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cluster = clusters.find((c) => c.name === btn.dataset.rmCluster);
-      if (cluster) clusterRemoveDialog(cluster);
-    });
-  });
 }
 
 /* ---------------- VMs ---------------- */
@@ -743,10 +754,12 @@ function vmTable(vms, clusterName) {
         <td>${esc(vm.type)}</td>
         <td class="mono small">${esc(vm.schedule || "manual")}</td>
         <td class="mono small">${esc(vm.rotation || "—")}</td>
-        <td class="actions" onclick="event.stopPropagation()">
-          <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
-          <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-          <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+        <td class="row-actions" onclick="event.stopPropagation()">
+          <div class="actions">
+            <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
+            <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+            <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+          </div>
         </td>
       </tr>`).join("")}</tbody></table>`;
 }
@@ -1134,10 +1147,12 @@ async function renderVms() {
             <td>${esc(vm.cluster)}</td>
             <td>${esc(vm.type)}</td>
             <td class="mono small">${esc(vm.schedule || "manual")}</td>
-            <td class="actions" onclick="event.stopPropagation()">
-              <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
-              <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-              <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+            <td class="row-actions" onclick="event.stopPropagation()">
+              <div class="actions">
+                <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
+                <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+                <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+              </div>
             </td>
           </tr>`).join("")}</tbody></table>` : `<div class="empty">no VMs configured</div>`}
     </div>
@@ -1155,9 +1170,11 @@ async function renderVms() {
             <td class="small">${fmtTime(o.deleted_at)}</td>
             <td>${o.chains}</td>
             <td>${fmtBytes(o.size_bytes)}</td>
-            <td class="actions" onclick="event.stopPropagation()">
-              <button class="slim" data-restore-orphan="${esc(o.uuid)}">Restore</button>
-              <button class="slim danger" data-prune="${esc(o.uuid)}">Prune…</button>
+            <td class="row-actions" onclick="event.stopPropagation()">
+              <div class="actions">
+                <button class="slim" data-restore-orphan="${esc(o.uuid)}">Restore</button>
+                <button class="slim danger" data-prune="${esc(o.uuid)}">Prune…</button>
+              </div>
             </td>
           </tr>`).join("")}</tbody></table>
     </div>` : ""}`;
@@ -1952,10 +1969,15 @@ async function cleanupDialog() {
 
 function jobsTable(jobs) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
+  // A mount row (kind "mount", persisted in the same history) links to its
+  // mount page rather than the job-detail view.
+  const rowHref = (job) => job.kind === "mount"
+    ? `#/mounts/${encodeURIComponent(job.uuid)}/${encodeURIComponent(job.id)}`
+    : `#/jobs/${esc(job.id)}`;
   return `<table>
     <thead><tr><th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
-      <tr class="clickable" onclick="location.hash='${job.href || `#/jobs/${esc(job.id)}`}'">
+      <tr class="clickable" onclick="location.hash='${rowHref(job)}'">
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
         <td>${esc(job.level || "—")}</td>
@@ -1984,22 +2006,6 @@ function mountsTable(mounts) {
       </tr>`).join("")}</tbody></table>`;
 }
 
-/* Normalize a finished mount session into a job-like row so it lists in the
- * same table as backups/restores (kind "mount"); its row links to the mount page. */
-function mountAsJobRow(m) {
-  return {
-    id: m.id,
-    uuid: m.uuid,
-    kind: "mount",
-    level: `${m.disk} · ${m.point || "latest"}`,
-    status: m.status,
-    created_at: m.created_at,
-    started_at: m.created_at,
-    ended_at: null,
-    href: `#/mounts/${encodeURIComponent(m.uuid)}/${encodeURIComponent(m.id)}`,
-  };
-}
-
 async function renderJobs() {
   main.innerHTML = `<h1>Jobs</h1>
     <div id="mounts-section"></div>
@@ -2022,15 +2028,15 @@ async function renderJobs() {
     const type = $("#f-type").value;
     if (status) params.set("status", status);
     if (type) params.set("type", type);
-    // Jobs are filtered server-side; mounts (a separate resource) are fetched
-    // whole, split by state, and folded in.
-    const jobsPromise = type === "mount"
-      ? Promise.resolve([])  // filtering to mounts only — skip the job query
-      : api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; });
-    const [jobs, mounts] = await Promise.all([jobsPromise, api("/mounts").catch(() => [])]);
+    // The job history (server-side filtered) already includes finished mounts,
+    // persisted as kind "mount"; only currently-active mounts need the live feed.
+    const [jobs, mounts] = await Promise.all([
+      api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; }),
+      api("/mounts").catch(() => []),
+    ]);
 
     // Active (mapping/ready) mounts stay up top in their own panel, always shown;
-    // finished (failed/closed) ones become job rows in the table below.
+    // finished ones live in the jobs table below (from the persisted history).
     const active = mounts.filter((m) => m.status === "mapping" || m.status === "ready");
     const sec = $("#mounts-section");
     if (sec) {
@@ -2040,17 +2046,10 @@ async function renderJobs() {
         : "";
     }
 
-    let terminal = mounts
-      .filter((m) => m.status === "failed" || m.status === "closed")
-      .map(mountAsJobRow);
-    if (type && type !== "mount") terminal = [];
-    if (status) terminal = terminal.filter((m) => m.status === status);
-    const rows = [...jobs, ...terminal].sort((a, b) =>
-      (b.started_at || b.created_at || "").localeCompare(a.started_at || a.created_at || ""));
     const panel = $("#jobs-panel");
     if (panel) {
-      panel.innerHTML = jobsTable(rows);
-      $("#jobs-count").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"}`;
+      panel.innerHTML = jobsTable(jobs);
+      $("#jobs-count").textContent = `${jobs.length} item${jobs.length === 1 ? "" : "s"}`;
     }
   }
   $("#f-status").onchange = refresh;
