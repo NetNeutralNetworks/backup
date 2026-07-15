@@ -1,4 +1,4 @@
-"""Small API client CLI (`nc-backup client <cmd>`).
+"""Small API client CLI (`nbctl <cmd>`).
 
 Built in lockstep with the API: every endpoint gets a matching command here in
 the same slice. Defaults to a concise, pretty-printed summary; two global flags
@@ -678,7 +678,7 @@ def _cmd_jobs_stream(args: argparse.Namespace) -> int:
 
 def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog=prog or "nc-backup client", description="Talk to the nc-backup API."
+        prog=prog or "nbctl", description="Talk to the nc-backup API."
     )
     parser.add_argument(
         "--url", help=f"HTTPS base URL (default: {DEFAULT_URL})"

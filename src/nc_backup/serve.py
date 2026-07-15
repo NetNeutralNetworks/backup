@@ -1,11 +1,10 @@
 """Run the control-plane API with uvicorn over HTTPS with **mandatory** mTLS.
 
-There is a single transport. On startup, if the operator hasn't supplied a full
-TLS config (cert + key + ca), the service **bootstraps its own PKI** (CA, server
-cert, admin client cert) under the TLS directory (see ``pki.py``) and persists
-the resolved paths back to the config file. uvicorn is then configured with
-``ssl_cert_reqs=CERT_REQUIRED`` and a protocol that lifts the peer cert into the
-ASGI scope for authorization.
+There is a single transport. The server **consumes** TLS material but never
+generates it: on startup it requires cert + key + CA to be present and exits
+otherwise (generate them with ``nbctl pki init``). uvicorn is then configured
+with ``ssl_cert_reqs=CERT_REQUIRED`` and a protocol that lifts the peer cert into
+the ASGI scope for authorization.
 
 HTTPS binding:
 - ``localhost`` binds both loopback addresses; the IPv6 wildcard ``::`` binds a
@@ -161,13 +160,13 @@ def _require_tls_present(tls: TlsConfig) -> None:
 
     The server only consumes TLS material; it never generates PKI. The CA +
     server/admin/ui-user certs are generated (idempotently) by the CLI:
-    `nc-backup client pki init` (or set NC_BACKUP_INIT_CERTS=1 in the container),
+    `nbctl pki init` (or set NC_BACKUP_INIT_CERTS=1 in the container),
     which also stages the UI's client bundle. Refuse to start otherwise.
     """
     if not tls.files_present():
         logger.error(
             "TLS material missing (need cert=%s, key=%s, cacert=%s). "
-            "Generate it first with `nc-backup client pki init`.",
+            "Generate it first with `nbctl pki init`.",
             tls.cert, tls.key, tls.cacert,
         )
         raise SystemExit(1)
@@ -278,8 +277,8 @@ def serve_management(
         if not (pathlib.Path(tls.cert).exists() and pathlib.Path(tls.key).exists()):
             logger.error(
                 "management.https is true but the server cert/key are missing "
-                "(%s). Start the backup service to bootstrap TLS, point "
-                "tls.cert/key at existing files, or set management.https: false.",
+                "(%s). Generate TLS with `nbctl pki init`, point tls.cert/key at "
+                "existing files, or set management.https: false.",
                 tls.cert,
             )
             raise SystemExit(1)

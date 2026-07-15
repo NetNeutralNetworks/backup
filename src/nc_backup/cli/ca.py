@@ -2,8 +2,8 @@
 
 Generates the CA itself (``generate_ca``), the server certificate
 (``issue_server_cert``), and client certificates (``issue_client_cert``) — used
-by first-boot PKI bootstrap (see ``pki.py``) and by the admin-only issuance
-endpoint. All functions return PEM strings and never touch the filesystem.
+by ``nbctl pki init`` bootstrap and ``nbctl pki issue`` (see ``pki.py``). All
+functions return PEM strings and never touch the filesystem.
 """
 
 from __future__ import annotations

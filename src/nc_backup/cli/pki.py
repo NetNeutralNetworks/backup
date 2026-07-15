@@ -1,6 +1,6 @@
 """Local PKI bootstrap + client-cert issuance for the CLI.
 
-`nc-backup client pki init` ensures a CA, a server certificate, and the admin +
+`nbctl pki init` ensures a CA, a server certificate, and the admin +
 ui-user client certificates exist — generating any that are missing (idempotent;
 existing material is never overwritten) — and stages the UI's client bundle. The
 backup **server** never generates anything; it only consumes the resulting files.
@@ -186,7 +186,7 @@ def issue_client(
     if not (ca_cert.exists() and ca_key.exists()):
         raise FileNotFoundError(
             f"no CA in {pki_dir} (expected cacert.pem + cacert.key); "
-            "run `nc-backup client pki init` first"
+            "run `nbctl pki init` first"
         )
     ca_cert_pem = ca_cert.read_bytes()
     cert, key = ca.issue_client_cert(ca_cert_pem, ca_key.read_bytes(), cn, sans or [], days)
