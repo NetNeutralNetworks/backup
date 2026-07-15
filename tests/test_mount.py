@@ -48,8 +48,8 @@ def make_manager(tmp_path, jobs=None, **system):
 
 
 def open_and_wait(mgr, *args, **kwargs):
-    """open() now returns immediately and maps in a background task; drive both
-    and return the final summary. Validation errors still raise from open()."""
+    """open() returns immediately and maps in a background task; drive both
+    and return the final summary. Validation errors raise from open()."""
     async def go():
         summary = await mgr.open(*args, **kwargs)
         task = mgr._sessions[summary["id"]].open_task
@@ -308,7 +308,7 @@ def test_ls_root_lists_filesystems_then_descends(tmp_path):
     mgr._sessions[session.id] = session
 
     # The mount root lists the mounted filesystem(s), regardless of the mount-root
-    # dir's own state (this is what the "not a directory: ''" bug got wrong).
+    # dir's own state.
     assert {e["name"] for e in mgr.ls(session.id, "")["entries"]} == {"p1"}
     # Descending into a filesystem lists its contents.
     names = {e["name"]: e["type"] for e in mgr.ls(session.id, "p1")["entries"]}

@@ -81,8 +81,8 @@ async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
     """SSE stream of a mount's live output — command/line/progress/status events,
     the same shape as a job's stream, so the UI renders mount progress like a backup.
 
-    Each yielded dict is JSON-encoded by FastAPI into a `data:` line (wire payload
-    unchanged); ownership/existence is checked by the dependency before streaming."""
+    Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
+    ownership/existence is checked by the dependency before streaming."""
     async for kind, data in request.app.state.mounts.stream(mount_id):
         yield {"type": kind, "data": data}
 

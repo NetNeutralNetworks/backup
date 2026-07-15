@@ -493,9 +493,9 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
 
 
 def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):
-    """`succeeded` must not be set until the verify phase completes. Setting it
-    before verify let the detail view (in-memory) read succeeded while the list
-    (persisted `running`) and the log still showed verify in progress."""
+    """`succeeded` must not be set until the verify phase completes, so the
+    detail view (in-memory) and the list (persisted `running`) stay consistent
+    while verify runs."""
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     cfg = _verify_cfg(
         tmp_path,

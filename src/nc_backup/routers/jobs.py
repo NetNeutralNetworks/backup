@@ -268,7 +268,7 @@ async def stream_job(request: Request, job_id: str) -> Any:
     """SSE of a job's output + status: live if running, else replay from disk.
 
     Each yielded dict is JSON-encoded by FastAPI into a `data:` line, so the wire
-    payload is `data: {"type": ..., "data": ...}` — unchanged from before.
+    payload is `data: {"type": ..., "data": ...}`.
     """
     state = request.app.state
     job = state.jobs.get(job_id)

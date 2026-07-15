@@ -3,7 +3,7 @@
 The YAML file is the source of truth. These Pydantic models validate it,
 serialize it back out (atomic write), and redact secrets for API responses.
 
-Schema (clean break from the legacy flat `hosts:` layout):
+Schema:
 
     clusters:
       - name: ...
@@ -54,7 +54,7 @@ DEFAULT_MGMT_MTLS_DIR = pathlib.Path("/etc/ncubed/backup/management/mtls")
 
 # The API is served over a single transport: HTTPS with **mandatory** mTLS.
 # The PKI (CA, server cert, admin client cert) is generated on first boot if
-# absent (see pki.py). There is no plain-HTTP and no Unix-socket transport.
+# absent (see pki.py). There is no plain-HTTP transport.
 DEFAULT_API_HOST = "localhost"
 DEFAULT_API_PORT = 8443
 DEFAULT_UI_HOST = "localhost"
@@ -223,7 +223,7 @@ class SchedulerConfig(_Model):
 
 
 class JiraServiceManagementConfig(_Model):
-    """Jira Service Management (Cloud) — the successor to OpsGenie."""
+    """Jira Service Management (Cloud) notification provider."""
 
     type: Literal[NotificationType.JIRA_SERVICE_MANAGEMENT] = (
         NotificationType.JIRA_SERVICE_MANAGEMENT
@@ -476,7 +476,7 @@ class ServiceConfig(_Model):
     management: ManagementConfig = Field(default_factory=ManagementConfig)
 
 
-# Top-level keys that mark a file as already using the new nested schema.
+# Top-level keys that mark a file as using the nested schema.
 _SERVICE_KEYS = {"tls", "backup_server", "management"}
 # Top-level keys of the legacy flat AppConfig layout.
 _LEGACY_KEYS = {

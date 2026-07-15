@@ -278,7 +278,7 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_pki_issue(args: argparse.Namespace) -> int:
-    """Mint a client cert from the local CA (replaces the old server endpoint)."""
+    """Mint a client cert from the local CA."""
     from . import pki  # lazy: pulls in cryptography only for pki commands
     from ..config import save_service_section
 

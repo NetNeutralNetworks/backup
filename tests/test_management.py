@@ -119,8 +119,8 @@ def test_unknown_server_404(app):
 
 def test_proxy_forwards_content_length_and_disposition(app):
     """A file download must keep its Content-Length + Content-Disposition so the
-    browser gets a definite-length, correctly-named download (regression: these
-    were stripped, forcing chunked framing that broke repeated downloads)."""
+    browser gets a definite-length, correctly-named download; the headers must
+    survive the proxy so framing stays definite-length."""
     body = b"file-body-contents"
 
     def make(server_id, base_url):

@@ -12,8 +12,8 @@ from nc_backup.config import (
 
 
 def _load(path):
-    """Load through the production service loader; a legacy flat AppConfig
-    file is auto-wrapped into the `backup_server` section."""
+    """Load through the production service loader; a flat AppConfig file is
+    auto-wrapped into the `backup_server` section."""
     return load_service_config(path).backup_server
 
 
@@ -289,7 +289,7 @@ def test_legacy_flat_config_autowraps(tmp_path):
     import yaml
 
     p = tmp_path / "config.yaml"
-    # A pre-unification flat AppConfig file with api.tls.
+    # A flat AppConfig file with api.tls (auto-wrapped on load).
     p.write_text(yaml.safe_dump({
         "backup": {"dir": "/b"},
         "api": {"port": 7443, "tls": {"server_names": ["legacy.example"]}},

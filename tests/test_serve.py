@@ -62,7 +62,7 @@ def test_require_config_dir_exits_when_not_writable(tmp_path):
 
 
 def test_serve_api_exits_when_tls_material_missing(tmp_path):
-    # The server no longer generates PKI; it must fail fast (with the pki-init
+    # The server does not generate PKI; it must fail fast (with the pki-init
     # hint) when the cert/key/cacert aren't present.
     config_path = tmp_path / "config.yaml"
     service = cfgmod.ServiceConfig(
@@ -104,7 +104,7 @@ def test_serve_ui_noop_when_disabled(tmp_path, monkeypatch):
 
 def test_listen_sockets_ipv6_wildcard_is_dual_stack():
     """An IPv6 wildcard ('::') binds one dual-stack socket (IPV6_V6ONLY=0) so it
-    also accepts IPv4 — the fix for the UI refusing remote IPv4 clients."""
+    also accepts IPv4, so remote IPv4 UI clients can connect."""
     import socket
 
     from nc_backup.serve import _listen_sockets

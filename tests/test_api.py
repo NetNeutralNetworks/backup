@@ -8,7 +8,7 @@ from nc_backup.config import AppConfig, load_service_config
 
 
 def load_config(path):
-    """The backup API now persists into the `backup_server` section of the
+    """The backup API persists into the `backup_server` section of the
     unified file; load that subtree for assertions."""
     return load_service_config(path).backup_server
 
@@ -977,10 +977,8 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
 # ---- regression: the runtime config is a BackupServerConfig -----------------
 # On a real server (serve.py) app.state.config is `service.backup_server`, a
 # BackupServerConfig — an AppConfig plus the service-level `enabled` flag.
-# Mutation endpoints used to re-validate dumps against bare AppConfig
-# (extra="forbid"), so every cluster CRUD call / config PUT failed with
-# `extra_forbidden` on `enabled`. Tests only ever passed plain AppConfig,
-# which is why it went unnoticed.
+# Mutation endpoints must validate dumps against BackupServerConfig, not bare
+# AppConfig (extra="forbid"), so cluster CRUD / config PUT accept `enabled`.
 
 
 def _server_app(tmp_path, **cfg_kwargs):

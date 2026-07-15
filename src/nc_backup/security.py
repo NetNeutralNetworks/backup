@@ -8,8 +8,8 @@ module adds *identity* and *authorization*:
 * ``require_client`` — every route: the caller's cert identity must be the admin
   (``api.admin_cn``), or in ``api.allowed_clients`` (empty = any CA-signed cert).
 * ``require_admin`` — host-key trust decisions: the caller must present the admin
-  cert. Certificate issuance is no longer a server action — the CLI mints certs
-  from the local CA (``nc-backup client pki issue``).
+  cert. Certificate issuance is a CLI action: the CLI mints certs from the
+  local CA (``nc-backup client pki issue``).
 
 uvicorn doesn't expose the peer cert in the ASGI scope by default. We capture it
 in a tiny ``H11Protocol`` subclass at ``connection_made`` and inject it into the

@@ -1333,11 +1333,9 @@ class JobManager:
                 if job.status == "cancelling":
                     job.status = "cancelled"
                 elif rc == 0 and not timed_out:
-                    # Stay `running` until every phase of this job has finished:
-                    # `succeeded` is set only at the very end. Marking it before
-                    # the verify (or per-disk restore) phase let the detail view
-                    # (in-memory) read "succeeded" while the list (persisted
-                    # "running") and the log still showed the phase in progress.
+                    # Stay `running` until every phase of this job has finished;
+                    # `succeeded` is set only at the very end, so a mid-job phase
+                    # (verify, per-disk restore) never surfaces as done.
                     if phase == "backup" and self._threshold_skipped(job):
                         # virtnbdbackup exits 0 without writing anything when an
                         # increment's dirty data is below the VM's --threshold.

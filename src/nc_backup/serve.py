@@ -159,7 +159,7 @@ def https_config(
 def _require_tls_present(tls: TlsConfig) -> None:
     """Fail fast if the server's TLS material is missing.
 
-    The server no longer generates any PKI — it only consumes it. The CA +
+    The server only consumes TLS material; it never generates PKI. The CA +
     server/admin/ui-user certs are generated (idempotently) by the CLI:
     `nc-backup client pki init` (or set NC_BACKUP_INIT_CERTS=1 in the container),
     which also stages the UI's client bundle. Refuse to start otherwise.
