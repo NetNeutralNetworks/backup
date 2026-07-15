@@ -539,7 +539,7 @@ const routes = {
   servers: renderServers,
   clusters: renderClusters,
   vms: renderVms,
-  storage: renderStorage,
+  repositories: renderRepositories,
   jobs: renderJobs,
   config: renderConfig,
 };
@@ -561,6 +561,7 @@ async function route() {
   main.innerHTML = `<p class="muted">Loading…</p>`;
   try {
     if (view === "vms" && arg) await renderVmDetail(decodeURIComponent(arg));
+    else if (view === "repositories" && arg) await renderRepositoryDetail(decodeURIComponent(arg));
     else if (view === "jobs" && arg) await renderJobDetail(decodeURIComponent(arg));
     else if (view === "mounts" && arg && arg2) {
       // A mount is a job now: keep the old deep link working by redirecting to
@@ -609,15 +610,25 @@ function vmCell(name, uuid) {
 /* ---------------- dashboard ---------------- */
 
 async function renderDashboard() {
-  const [status, storage, jobs] = await Promise.all([
+  const [status, repos, jobs] = await Promise.all([
     api("/status"),
-    api("/storage").catch(() => null),
+    api("/repositories").catch(() => null),
     api("/jobs?limit=8").catch(() => []),
     loadVmNames(),  // so the recent-jobs table can label VMs by name
   ]);
 
   const nextRuns = Object.entries(status.scheduler?.next_runs || {});
-  const usedPct = storage ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : null;
+  // Aggregate volume usage across every repository (each reports its volume).
+  const storage = repos?.length
+    ? repos.reduce(
+        (a, r) => ({
+          total_bytes: a.total_bytes + (r.total_bytes || 0),
+          used_bytes: a.used_bytes + (r.used_bytes || 0),
+          free_bytes: a.free_bytes + (r.free_bytes || 0),
+        }),
+        { total_bytes: 0, used_bytes: 0, free_bytes: 0 })
+    : null;
+  const usedPct = storage && storage.total_bytes ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : null;
   const barClass = usedPct > 90 ? "err" : usedPct > 75 ? "warn" : "";
 
   main.innerHTML = `
@@ -2223,63 +2234,190 @@ function restoreDialog(uuid, chains, opts = {}) {
   };
 }
 
-/* ---------------- storage ---------------- */
+/* ---------------- repositories ---------------- */
 
-async function renderStorage(opts = {}) {
-  const data = await api(
-    `/storage?vms=true${opts.refresh ? "&refresh=true" : ""}`
-  ).catch(() => null);
-  const repos = data?.repositories || [];
-  const asOf = data?.vms_as_of;
+/* Usage bar + used/free line for a repository. */
+function repoUsage(r) {
+  const pct = r.total_bytes ? Math.round((r.used_bytes / r.total_bytes) * 100) : 0;
+  const cls = pct > 90 ? "err" : pct > 75 ? "warn" : "";
+  return `<div class="card-value">${fmtBytes(r.total_bytes)}</div>
+    <div class="bar" style="width:200px"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
+    <div class="card-sub">${fmtBytes(r.used_bytes)} used (${pct}%) · ${fmtBytes(r.free_bytes)} free</div>`;
+}
 
-  const repoCard = (r) => {
-    const pct = r.total_bytes ? Math.round((r.used_bytes / r.total_bytes) * 100) : 0;
-    const cls = pct > 90 ? "err" : pct > 75 ? "warn" : "";
-    return `<div class="card">
-      <div class="card-label">${esc(r.name)}${r.default ? " · default" : ""}</div>
-      <div class="card-value">${fmtBytes(r.total_bytes)}</div>
-      <div class="bar" style="width:200px"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
-      <div class="card-sub">${fmtBytes(r.used_bytes)} used (${pct}%) · ${fmtBytes(r.free_bytes)} free</div>
-      <div class="card-sub mono small">${esc(r.dir)}</div>
-    </div>`;
-  };
+/* One VM table for a repository's detail page (a VM appears in each repo it has
+ * data in). */
+function repoVmTable(r) {
+  const rows = [...(r.vms || [])].sort((a, b) => (b.used_bytes || 0) - (a.used_bytes || 0));
+  const maxUsed = Math.max(1, ...rows.map((v) => v.used_bytes || 0));
+  const clusterCell = (v) =>
+    v.orphan ? `orphan${v.cluster ? ` · was ${v.cluster}` : ""}` : (v.cluster || "");
+  return `<div class="panel">${rows.length ? `<table>
+    <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
+    <tbody>${rows.map((v) => `
+      <tr class="clickable" onclick="location.hash='#/vms/${esc(v.uuid)}'">
+        <td>${vmCell(v.name, v.uuid)}</td>
+        <td>${esc(clusterCell(v))}</td>
+        <td>${v.chains}</td>
+        <td>${v.points}</td>
+        <td class="small">${fmtTime(v.newest)}</td>
+        <td><div class="usage-cell">
+          <div class="bar"><div class="bar-fill" style="width:${Math.round(((v.used_bytes || 0) / maxUsed) * 100)}%"></div></div>
+          <span>${fmtBytes(v.used_bytes || 0)}</span>
+        </div></td>
+      </tr>`).join("")}</tbody></table>` : `<div class="empty">no backups in this repository</div>`}</div>`;
+}
 
-  // One VM table per repository; a VM appears under each repo it has data in.
-  const repoSection = (r) => {
-    const rows = [...(r.vms || [])].sort((a, b) => (b.used_bytes || 0) - (a.used_bytes || 0));
-    const maxUsed = Math.max(1, ...rows.map((v) => v.used_bytes || 0));
-    const clusterCell = (v) =>
-      v.orphan ? `orphan${v.cluster ? ` · was ${v.cluster}` : ""}` : (v.cluster || "");
-    return `<h2>${esc(r.name)}${r.default ? " (default)" : ""}</h2>
-    <div class="panel">${rows.length ? `<table>
-      <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
-      <tbody>${rows.map((v) => `
-        <tr class="clickable" onclick="location.hash='#/vms/${esc(v.uuid)}'">
-          <td>${vmCell(v.name, v.uuid)}</td>
-          <td>${esc(clusterCell(v))}</td>
-          <td>${v.chains}</td>
-          <td>${v.points}</td>
-          <td class="small">${fmtTime(v.newest)}</td>
-          <td><div class="usage-cell">
-            <div class="bar"><div class="bar-fill" style="width:${Math.round(((v.used_bytes || 0) / maxUsed) * 100)}%"></div></div>
-            <span>${fmtBytes(v.used_bytes || 0)}</span>
-          </div></td>
-        </tr>`).join("")}</tbody></table>` : `<div class="empty">no backups in this repository</div>`}</div>`;
-  };
+async function renderRepositories(opts = {}) {
+  const [repos, perms] = await Promise.all([
+    api(`/repositories${opts.refresh ? "?refresh=true" : ""}`).catch(() => []),
+    callerPerms(),
+  ]);
+
+  // Admins get per-repo Edit/Remove and the Add button; the default is marked
+  // with a checkmark. Clicking a block opens its detail page.
+  const repoCard = (r) => `<div class="card clickable repo-card" data-repo="${esc(r.name)}">
+    <div class="card-label">${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</div>
+    ${repoUsage(r)}
+    <div class="card-sub mono small">${esc(r.dir)}</div>
+    ${perms.admin ? `<div class="card-actions">
+      <button data-action="edit" data-repo="${esc(r.name)}">Edit</button>
+      <button class="danger" data-action="remove" data-repo="${esc(r.name)}">Remove</button>
+    </div>` : ""}
+  </div>`;
 
   main.innerHTML = `
-    <div class="toolbar"><h1 style="margin:0">Storage</h1><span class="spacer"></span>
-      ${asOf ? `<span class="muted small" style="margin-right:12px">per-VM as of ${fmtTime(asOf)}</span>` : ""}
-      <button id="storage-refresh-btn">Refresh</button>
-      <button id="cleanup-btn">Retention cleanup…</button></div>
-    ${repos.length ? `<div class="cards">${repos.map(repoCard).join("")}</div>
-    ${repos.map(repoSection).join("")}` : `<div class="empty">no backup repository configured</div>`}`;
+    <div class="toolbar"><h1 style="margin:0">Repositories</h1><span class="spacer"></span>
+      <button id="repo-refresh-btn">Refresh</button>
+      <button id="cleanup-btn">Retention cleanup…</button>
+      ${perms.admin ? `<button class="primary" id="repo-add-btn">Add repository</button>` : ""}</div>
+    ${repos.length ? `<div class="cards">${repos.map(repoCard).join("")}</div>`
+      : `<div class="empty">no backup repository configured</div>`}`;
+
   $("#cleanup-btn").addEventListener("click", cleanupDialog);
-  $("#storage-refresh-btn")?.addEventListener("click", (e) => {
+  $("#repo-refresh-btn")?.addEventListener("click", (e) => {
     e.target.disabled = true;
     e.target.textContent = "Refreshing…";
-    renderStorage({ refresh: true });
+    renderRepositories({ refresh: true });
   });
+  $("#repo-add-btn")?.addEventListener("click", () => repositoryEditDialog(null));
+  main.querySelectorAll(".repo-card").forEach((card) => {
+    card.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-action]");
+      if (btn) {  // Edit/Remove — don't navigate
+        e.stopPropagation();
+        const r = repos.find((x) => x.name === btn.dataset.repo);
+        if (btn.dataset.action === "edit") repositoryEditDialog(r);
+        else repositoryRemoveDialog(r);
+        return;
+      }
+      location.hash = `#/repositories/${encodeURIComponent(card.dataset.repo)}`;
+    });
+  });
+}
+
+async function renderRepositoryDetail(name) {
+  const [r, perms] = await Promise.all([
+    api(`/repositories/${encodeURIComponent(name)}?vms=true`).catch(() => null),
+    callerPerms(),
+  ]);
+  if (!r) {
+    main.innerHTML = `<div class="toolbar"><a href="#/repositories" class="muted">← Repositories</a></div>
+      <div class="empty">unknown repository '${esc(name)}'</div>`;
+    return;
+  }
+  const adminActions = perms.admin ? `
+    <button id="repo-edit-btn">Edit</button>
+    ${r.default ? "" : `<button id="repo-default-btn">Set as default</button>`}
+    <button class="danger" id="repo-remove-btn">Remove</button>` : "";
+  main.innerHTML = `
+    <div class="toolbar">
+      <a href="#/repositories" class="muted" style="margin-right:12px">← Repositories</a>
+      <h1 style="margin:0">${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</h1>
+      ${r.vms_as_of ? `<span class="muted small" style="margin-left:12px">per-VM as of ${fmtTime(r.vms_as_of)}</span>` : ""}
+      <span class="spacer"></span>${adminActions}</div>
+    <div class="cards"><div class="card">
+      ${repoUsage(r)}
+      <div class="card-sub mono small">${esc(r.dir)}</div>
+      <div class="card-sub">max concurrent backups: ${r.max_concurrent}</div>
+    </div></div>
+    <h2>VMs</h2>
+    ${repoVmTable(r)}`;
+  $("#repo-edit-btn")?.addEventListener("click", () => repositoryEditDialog(r));
+  $("#repo-remove-btn")?.addEventListener("click", () => repositoryRemoveDialog(r));
+  $("#repo-default-btn")?.addEventListener("click", () => setDefaultRepository(r.name));
+}
+
+/* Add (POST) or edit (PUT) a repository. On edit the name is fixed (it keys the
+ * URL and VMs reference it); dir + max_concurrent are editable. Admin only. */
+function repositoryEditDialog(repo) {
+  const isNew = !repo;
+  const backdrop = openModal(isNew ? "Add repository" : `Edit repository ${repo.name}`, `
+    ${isNew
+      ? `<label class="field"><span>Name</span>
+          <input type="text" id="r-name" class="mono" placeholder="primary" autocomplete="off"></label>`
+      : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(repo.name)}</span></label>`}
+    <label class="field"><span>Directory (absolute path)</span>
+      <input type="text" id="r-dir" class="mono" placeholder="/mnt/backup" value="${esc(repo?.dir || "")}"></label>
+    <label class="field"><span>Max concurrent backups</span>
+      <input type="number" id="r-max" step="1" min="1" value="${esc(repo?.max_concurrent ?? 4)}"></label>
+    <div class="form-error" id="r-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>${isNew ? "Add repository" : "Save"}</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const name = isNew ? $("#r-name", backdrop).value.trim() : repo.name;
+    const dir = $("#r-dir", backdrop).value.trim();
+    const maxRaw = $("#r-max", backdrop).value;
+    if (!name) { $("#r-error", backdrop).textContent = "name is required"; return; }
+    if (!dir) { $("#r-error", backdrop).textContent = "directory is required"; return; }
+    const body = { name, dir, max_concurrent: Number(maxRaw) };
+    try {
+      if (isNew) await api("/repositories", { method: "POST", body });
+      else await api(`/repositories/${encodeURIComponent(name)}`, { method: "PUT", body });
+      backdrop.remove();
+      toast(`repository ${name} ${isNew ? "added" : "saved"}`, "success");
+      route();
+    } catch (err) {
+      $("#r-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+function repositoryRemoveDialog(repo) {
+  const backdrop = openModal(`Remove repository ${repo.name}`, `
+    <p class="muted">Removes the repository from the configuration. On-disk backups
+    under <span class="mono">${esc(repo.dir)}</span> are <b>not</b> deleted, but they
+    become unmanaged (not browsable or restorable) until re-added.</p>
+    <div class="form-error" id="r-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="danger" data-go>Remove</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    try {
+      await api(`/repositories/${encodeURIComponent(repo.name)}`, { method: "DELETE" });
+      backdrop.remove();
+      toast(`repository ${repo.name} removed`, "success");
+      location.hash = "#/repositories";
+      route();  // in case we were already on the list
+    } catch (err) {
+      $("#r-error", backdrop).textContent = err.message;
+    }
+  };
+}
+
+async function setDefaultRepository(name) {
+  try {
+    await api("/repositories/default", { method: "PUT", body: { name } });
+    toast(`default repository set to ${name}`, "success");
+    route();
+  } catch (err) {
+    toast(err.message, "error");
+  }
 }
 
 /* Retention cleanup: show the dry run first, delete only on confirmation. */
@@ -2733,13 +2871,14 @@ function wireSchemaForm(root) {
 
 async function renderConfig() {
   const [config, , perms] = await Promise.all([api("/config"), configSchema(), callerPerms()]);
-  // clusters/hypervisors/VMs are managed on the dedicated Clusters page, not
-  // as raw JSON here. `enabled` is the service-level flag owned by serve-api
-  // (not part of the AppConfig schema the UI edits), so it gets no tab. A
-  // non-admin only sees sections it can edit at least one field in (so `api`,
-  // which is entirely admin-only, gets no tab).
+  // clusters/hypervisors/VMs are managed on the dedicated Clusters page, and
+  // repositories on the dedicated Repositories page — not as raw JSON here.
+  // `enabled` is the service-level flag owned by serve-api (not part of the
+  // AppConfig schema the UI edits), so it gets no tab. A non-admin only sees
+  // sections it can edit at least one field in (so `api`, which is entirely
+  // admin-only, gets no tab).
   const sections = Object.keys(config)
-    .filter((s) => s !== "clusters" && s !== "enabled")
+    .filter((s) => s !== "clusters" && s !== "enabled" && s !== "repositories")
     .filter((s) => sectionEditable(s, perms));
   let active = sections[0];
 

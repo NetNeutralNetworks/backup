@@ -7,7 +7,7 @@ from nc_backup.scheduler import BackupScheduler
 
 def _cfg(tmp_path, schedule="0 0 * * *"):
     return AppConfig(
-        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         clusters=[
             {
                 "name": "c1",

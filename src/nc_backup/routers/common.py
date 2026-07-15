@@ -24,6 +24,7 @@ from starlette.datastructures import State
 from .. import catalog
 from ..config import (
     AppConfig,
+    BackupRepository,
     Cluster,
     Vm,
     masked_secret_fields,
@@ -133,7 +134,7 @@ def find_vm(config: AppConfig, uuid: str) -> tuple[Cluster, Vm] | None:
 
 
 def _repositories_or_400(state: State) -> list:
-    repos = state.config.backup.repositories
+    repos = state.config.repositories.repositories
     if not repos:
         raise HTTPException(400, "no backup repository is configured")
     return repos
@@ -178,7 +179,7 @@ def resolve_chain_repo(
     if not catalog._components_safe(uuid, rotation, chain):
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
     if repository is not None:
-        r = state.config.backup.repository_by_name(repository)
+        r = state.config.repositories.repository_by_name(repository)
         if r is None:
             raise HTTPException(404, f"unknown repository '{repository}'")
         if not catalog.chain_path(r.dir, uuid, rotation, chain).is_dir():
@@ -281,6 +282,20 @@ def save_clusters(state: State, clusters: list[Cluster]) -> None:
     then persist atomically. `state.config_lock` must be held."""
     data = state.config.model_dump(mode="json")
     data["clusters"] = [dump(c) for c in clusters]
+    persist_config(state, validated_config(state, data))
+
+
+def save_repositories(
+    state: State, repositories: list[BackupRepository], default_repository: str | None
+) -> None:
+    """Rebuild + re-validate the whole config (enforces unique repo names, the
+    default-repository rule, and VM references) then persist atomically.
+    `state.config_lock` must be held."""
+    data = state.config.model_dump(mode="json")
+    data["repositories"] = {
+        "repositories": [dump(r) for r in repositories],
+        "default_repository": default_repository,
+    }
     persist_config(state, validated_config(state, data))
 
 

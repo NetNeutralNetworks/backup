@@ -377,7 +377,7 @@ class JobManager:
         """
         if db_path.exists():
             return
-        default = cfg.backup.default_repo()
+        default = cfg.repositories.default_repo()
         if default is None:
             return
         legacy = default.dir / "state" / "jobs.db"
@@ -894,12 +894,12 @@ class JobManager:
         Omitted → the newest chain across ALL repositories.
         """
         cfg = self._config()
-        repos = cfg.backup.repositories
+        repos = cfg.repositories.repositories
         if not repos:
             raise ValueError("no backup repository is configured")
         if rotation and chain:
             if repository is not None:
-                repo = cfg.backup.repository_by_name(repository)
+                repo = cfg.repositories.repository_by_name(repository)
                 if repo is None:
                     raise ValueError(f"unknown repository '{repository}'")
                 if not catalog.chain_path(repo.dir, uuid, rotation, chain).is_dir():
@@ -927,7 +927,7 @@ class JobManager:
         if not chains:
             raise ValueError(f"no backups found for VM '{uuid}'")
         top = chains[0]  # newest across all repos
-        repo = cfg.backup.repository_by_name(top["repository"])
+        repo = cfg.repositories.repository_by_name(top["repository"])
         return repo, top["rotation"], top["chain"]
 
     def _last_job_broken(self, uuid: str) -> bool:
@@ -1135,7 +1135,7 @@ class JobManager:
         backup is safe.
         """
         cfg = self._config()
-        if not cfg.backup.repositories:
+        if not cfg.repositories.repositories:
             return
         vm = next(
             (v for c in cfg.clusters for v in c.vms if v.uuid == job.uuid), None
@@ -1145,7 +1145,7 @@ class JobManager:
         policy = cfg.retention_for(vm)
         if policy is None:
             return
-        repos = [(r.name, r.dir) for r in cfg.backup.repositories]
+        repos = [(r.name, r.dir) for r in cfg.repositories.repositories]
         removed = catalog.apply_retention_all(
             repos, job.uuid, policy.count, str(policy.unit)
         )
@@ -1874,7 +1874,7 @@ class JobManager:
             return contextlib.nullcontext()
         sem = self._repo_sems.get(job.repository)
         if sem is None:
-            repo = self._config().backup.repository_by_name(job.repository)
+            repo = self._config().repositories.repository_by_name(job.repository)
             sem = asyncio.Semaphore(repo.max_concurrent if repo is not None else 4)
             self._repo_sems[job.repository] = sem
         return sem

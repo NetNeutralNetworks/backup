@@ -195,7 +195,7 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
         "tls": {"cert": str(cert), "key": str(key), "server_names": ["keep.example"]},
-        "backup_server": {"backup": {"repositories": [{"name": "default", "dir": "/keep-backup"}]}},
+        "backup_server": {"repositories": {"repositories": [{"name": "default", "dir": "/keep-backup"}]}},
         "management": {"enabled": True,
                       "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}},
     })
@@ -204,7 +204,7 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     serve_management(p)
     got = load_service_config(p)
     assert got.tls.server_names == ["keep.example"]        # other sections preserved
-    assert str(got.backup_server.backup.default_repo().dir) == "/keep-backup"
+    assert str(got.backup_server.repositories.default_repo().dir) == "/keep-backup"
 
 
 def test_shutdown_cancelled_filter_drops_only_shutdown_noise():

@@ -185,8 +185,8 @@ backup_server:          # the API service (an AppConfig + `enabled`)
   system:   { pki, qemu_ssh, qemu_tls, max_workers,
               max_concurrent_backups_per_hypervisor, storage_refresh_seconds,
               mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
-  backup:   { repositories:[{name, dir, max_concurrent}], default_repository,
-              retention, min_free_percent }
+  repositories: { repositories:[{name, dir, max_concurrent}], default_repository }
+  backup:   { retention, min_free_percent }
   runner:   { backup_command, restore_command, map_command, virsh_command,
               keyscan_command, start_domain, scratch_dir, discovery_timeout, job_timeout }
   notifications: { enabled, provider }
@@ -703,9 +703,9 @@ token/secret/key-ish flags) are scrubbed before storing/streaming. Exposed in
   (see the compose file / `scripts/setup-hypervisor.sh`); without them, mount opens
   fail cleanly and backups/restores are unaffected. LVM/LUKS guest layouts are
   currently skipped.
-- **Storage:** `GET /storage` (volume total/used/free, computed on-demand;
-  `?vms=true` adds a per-VM breakdown of used bytes/chains/points/newest),
-  `GET /vms/{uuid}/storage`. The per-VM breakdown is **not** walked in-band — it
+- **Storage:** `GET /repositories` (per-repository volume total/used/free,
+  computed on-demand; `?vms=true` adds a per-VM breakdown of used
+  bytes/chains/points/newest), `GET /vms/{uuid}/storage`. The per-VM breakdown is **not** walked in-band — it
   is served from a background-refreshed snapshot (`StorageCache`), because
   stat-walking the whole backup volume on every open is slow on NFS and, run
   in-band, starves the asyncio event loop (many stat-churning threads vs the one
@@ -752,7 +752,8 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /vms/{uuid}/mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
 | `DELETE /vms/{uuid}/mounts/{id}` | close a mount (unmap + unmount) |
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
-| `GET /storage`, `GET /vms/{uuid}/storage` | storage usage |
+| `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{name}`, `PUT /repositories/default` | repository CRUD + usage (`?vms=`); writes are admin-only |
+| `GET /vms/{uuid}/storage` | per-VM storage usage |
 | `GET /jobs`, `GET /vms/{uuid}/jobs`, `GET /jobs/{id}` | history + detail |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /events` | log / SSE |
 | `POST /jobs/{id}/cancel` | request cancellation (202) |

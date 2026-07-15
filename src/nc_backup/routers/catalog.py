@@ -6,7 +6,6 @@ the job DB — so browsing/restore/delete keep working if `jobs.db` is lost.
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 from typing import Any
@@ -96,9 +95,9 @@ def run_cleanup(request: Request, delete: bool = False) -> Any:
     """
     state = request.app.state
     cfg: AppConfig = state.config
-    if not cfg.backup.repositories:
+    if not cfg.repositories.repositories:
         raise HTTPException(400, "no backup repository is configured")
-    repos = [(r.name, r.dir) for r in cfg.backup.repositories]
+    repos = [(r.name, r.dir) for r in cfg.repositories.repositories]
     now = datetime.datetime.now(datetime.UTC)
     report: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -146,7 +145,7 @@ def list_orphans(request: Request) -> list[Any]:
     """
     state = request.app.state
     configured = all_vm_uuids(state.config.clusters)
-    repos = state.config.backup.repositories
+    repos = state.config.repositories.repositories
     if not repos:
         raise HTTPException(400, "no backup repository is configured")
     orphans: list[Any] = []
@@ -180,10 +179,10 @@ def prune_vm_backups(
         )
     if state.jobs.is_active(uuid):
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
-    repos = state.config.backup.repositories
+    repos = state.config.repositories.repositories
     if not repos:
         raise HTTPException(400, "no backup repository is configured")
-    if repository is not None and state.config.backup.repository_by_name(repository) is None:
+    if repository is not None and state.config.repositories.repository_by_name(repository) is None:
         raise HTTPException(404, f"unknown repository '{repository}'")
     targets = [r for r in repos if repository is None or r.name == repository]
     pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
@@ -192,54 +191,11 @@ def prune_vm_backups(
     logger.info("pruned orphan %s in repositories %s (forced)", uuid, ", ".join(pruned))
 
 
-@router.get("/storage")
-async def storage_usage(
-    request: Request, vms: bool = False, refresh: bool = False
-) -> Any:
-    """Per-repository storage: each repository's volume total/used/free, plus
-    aggregate sums (for the dashboard).
-
-    With `?vms=true`, each repository carries a per-VM breakdown (used bytes,
-    chains, points, newest) served from a background-refreshed snapshot (see
-    `StorageCache`) — walking every volume in-band would starve the event loop
-    and running backups. `data["vms_as_of"]` carries the snapshot time;
-    `?refresh=true` forces a fresh walk. Note: two repositories on one filesystem
-    report (and aggregate) that volume independently.
-    """
-    state = request.app.state
-    repos = state.config.backup.repositories
-    if not repos:
-        raise HTTPException(400, "no backup repository is configured")
-    vms_by_repo: dict[str, Any] = {}
-    as_of = None
-    if vms:
-        snapshot = await state.storage_cache.get(refresh=refresh)
-        as_of = snapshot["as_of"]
-        vms_by_repo = {b["name"]: b["vms"] for b in snapshot["repositories"]}
-    default = state.config.backup.default_repo()
-    default_name = default.name if default is not None else None
-    buckets: list[dict[str, Any]] = []
-    agg = {"total_bytes": 0, "used_bytes": 0, "free_bytes": 0}
-    for r in repos:
-        usage = await asyncio.to_thread(storage.volume_usage, r.dir)
-        bucket = {"name": r.name, "dir": str(r.dir),
-                  "default": r.name == default_name, **usage}
-        if vms:
-            bucket["vms"] = vms_by_repo.get(r.name, [])
-        buckets.append(bucket)
-        for k in agg:
-            agg[k] += usage[k]
-    data: dict[str, Any] = {"repositories": buckets, **agg}
-    if vms:
-        data["vms_as_of"] = as_of
-    return data
-
-
 @router.get("/vms/{uuid}/storage")
 def vm_storage_usage(request: Request, uuid: str) -> Any:
     """A VM's backup usage: total across repositories + a per-repository breakdown."""
     state = request.app.state
-    repos = state.config.backup.repositories
+    repos = state.config.repositories.repositories
     if not repos:
         raise HTTPException(400, "no backup repository is configured")
     per_repo: list[dict[str, Any]] = []

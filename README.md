@@ -43,7 +43,7 @@ truth for configuration.
    see **SSH host keys** below.
 
 3. Copy `config.example.yaml` to `/etc/ncubed/backup/config/config.yaml` and fill in
-   at least one `backup_server.backup.repositories` entry and one cluster.
+   at least one `backup_server.repositories.repositories` entry and one cluster.
 
 4. Run the service — directly, or via the systemd units in `deploy/`:
 

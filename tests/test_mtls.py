@@ -24,8 +24,8 @@ from nc_backup.api import create_api_app
 from nc_backup.config import (
     ApiConfig,
     AppConfig,
-    BackupConfig,
     BackupRepository,
+    RepositoriesConfig,
     SchedulerConfig,
     TlsConfig,
 )
@@ -144,7 +144,7 @@ def test_admin_cert_always_allowed_even_with_allowlist(certs):
 def _rw_app(tmp_path):
     """A servable app whose config persists to a real file (so PUTs succeed)."""
     cfg = AppConfig(
-        backup=BackupConfig(
+        repositories=RepositoriesConfig(
             repositories=[BackupRepository(name="default", dir=tmp_path / "backups")]
         ),
         api=ApiConfig(allowed_clients=[]),

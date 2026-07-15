@@ -339,8 +339,8 @@ class BackupRepository(_Model):
         return self
 
 
-class BackupConfig(_Model):
-    """What/where to back up."""
+class RepositoriesConfig(_Model):
+    """Where backups live: the configured repositories and which is default."""
 
     # Backup destinations.
     repositories: list[BackupRepository] = Field(default_factory=list)
@@ -348,17 +348,9 @@ class BackupConfig(_Model):
     # single repository is configured (it's the default); required when several
     # are. Referential integrity (it names a real repository) is enforced below.
     default_repository: str | None = None
-    # Default retention: 2 months. Set explicitly to null to keep forever.
-    retention: RetentionPolicy | None = Field(
-        default_factory=lambda: RetentionPolicy(count=2, unit=RetentionUnit.MONTHS)
-    )
-    # Free space (percent of the backup volume) that must remain after this and
-    # every running/queued backup completes; a backup that would breach it is
-    # refused at start time. 0 disables the check.
-    min_free_percent: float = Field(default=10, ge=0, le=100)
 
     @model_validator(mode="after")
-    def _validate_repositories(self) -> BackupConfig:
+    def _validate_repositories(self) -> RepositoriesConfig:
         names = [r.name for r in self.repositories]
         if len(names) != len(set(names)):
             raise ValueError("duplicate repository name")
@@ -385,6 +377,19 @@ class BackupConfig(_Model):
 
     def repository_by_name(self, name: str) -> BackupRepository | None:
         return next((r for r in self.repositories if r.name == name), None)
+
+
+class BackupConfig(_Model):
+    """How backups behave (destinations live under `repositories`)."""
+
+    # Default retention: 2 months. Set explicitly to null to keep forever.
+    retention: RetentionPolicy | None = Field(
+        default_factory=lambda: RetentionPolicy(count=2, unit=RetentionUnit.MONTHS)
+    )
+    # Free space (percent of the backup volume) that must remain after this and
+    # every running/queued backup completes; a backup that would breach it is
+    # refused at start time. 0 disables the check.
+    min_free_percent: float = Field(default=10, ge=0, le=100)
 
 
 class RunnerConfig(_Model):
@@ -414,6 +419,7 @@ class RunnerConfig(_Model):
 
 class AppConfig(_Model):
     system: SystemConfig = Field(default_factory=SystemConfig)
+    repositories: RepositoriesConfig = Field(default_factory=RepositoriesConfig)
     backup: BackupConfig = Field(default_factory=BackupConfig)
     runner: RunnerConfig = Field(default_factory=RunnerConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
@@ -430,8 +436,8 @@ class AppConfig(_Model):
         if len(uuids) != len(set(uuids)):
             raise ValueError("duplicate VM uuid across clusters")
         # Every VM's named repository must exist (this validator is the only one
-        # that sees both `backup.repositories` and `clusters`).
-        repo_names = {r.name for r in self.backup.repositories}
+        # that sees both `repositories.repositories` and `clusters`).
+        repo_names = {r.name for r in self.repositories.repositories}
         for c in self.clusters:
             for v in c.vms:
                 if v.repository is not None and v.repository not in repo_names:
@@ -447,8 +453,8 @@ class AppConfig(_Model):
     def repository_for(self, vm: Vm) -> BackupRepository | None:
         """The repository a VM's NEW backups go to: its named one, else default."""
         if vm.repository is not None:
-            return self.backup.repository_by_name(vm.repository)
-        return self.backup.default_repo()
+            return self.repositories.repository_by_name(vm.repository)
+        return self.repositories.default_repo()
 
     def repository_dir(self, vm: Vm) -> pathlib.Path | None:
         repo = self.repository_for(vm)

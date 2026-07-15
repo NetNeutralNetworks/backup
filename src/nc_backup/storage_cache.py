@@ -91,7 +91,7 @@ class StorageCache:
         self._chain_cache.begin()  # new generation; drop deleted chains
         configured = {v.uuid for c in cfg.clusters for v in c.vms}
         buckets: list[dict[str, Any]] = []
-        for repo in cfg.backup.repositories:
+        for repo in cfg.repositories.repositories:
             vms: list[dict[str, Any]] = []
             for cluster in cfg.clusters:
                 for vm in cluster.vms:

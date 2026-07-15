@@ -621,7 +621,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_storage(args: argparse.Namespace) -> int:
-    path = f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/storage"
+    path = (
+        f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/repositories"
+    )
     return _emit(args, _api_request(args, "GET", path))
 
 

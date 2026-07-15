@@ -46,9 +46,9 @@ backup_server:
     # survives independently of any repository. (default: /var/lib/nc-backup)
     state_dir: /var/lib/nc-backup
 
-  # What/where to back up. Storage is keyed by VM UUID within a repository:
+  # Where backups live. Storage is keyed by VM UUID within a repository:
   # {repository.dir}/{uuid}/...
-  backup:
+  repositories:
     # Backup destinations. Each VM writes its NEW backups to its assigned
     # repository (see clusters[].vms[].repository), else `default_repository`.
     # A VM's backups may span repositories over time; browse/restore/retention
@@ -63,6 +63,9 @@ backup_server:
     # Which repository VMs default to. Optional with a single repository (it's
     # the default); required when several are configured. Must name one above.
     default_repository: primary
+
+  # How backups behave.
+  backup:
     # Default retention (omit → 2 months; null → keep forever).
     # unit: rotations | days | weeks | months
     retention:
