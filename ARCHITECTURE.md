@@ -12,25 +12,22 @@ surface. Where this document would restate behaviour, it points to SPEC instead.
 
 ## 1. Context & motivation
 
-`nc-backup` began as a stateless CLI (`main.py`) invoked by `/etc/cron.d`: cron
-decided *when*, the script matched VMs to the current minute, ran `virtnbdbackup`
-concurrently, pruned old backups, and pinged OpsGenie. VMs were identified by
-**name and pinned to a single host**, and backup/checkpoint paths were keyed by
-`host + name`.
+`nc-backup` began as a stateless, cron-driven CLI. Three properties of that
+model were rejected outright in the rewrite, and each maps to a decision in §2:
 
-That model broke down against the real requirements:
+- **Host-pinned, name-based identity** (backup paths keyed by `host + name`)
+  loses a VM's history the moment it migrates between hypervisors — replaced by
+  **UUID identity**.
+- **Cron as the scheduler** can't recover windows missed while the machine was
+  down, and a per-invocation script freezes time at import — replaced by an
+  **internal, long-lived scheduler**.
+- **A fire-and-forget script** has no memory of past runs and offers no
+  on-demand runs, browsing, cancellation, storage reporting, or dashboard —
+  replaced by an **HTTP-driven service with persisted history**.
 
-- VMs live on **clusters** and can migrate between hypervisors, so host+name
-  identity loses a VM's history the moment it moves.
-- Operators need **on-demand** backups/restores, **browsing** of what exists,
-  **cancellation**, **storage reporting**, and a **dashboard** — none of which a
-  fire-and-forget cron script can offer.
-- A cron script freezes time at import and has no memory of past runs.
-
-So `nc-backup` was rewritten as a **long-lived service** that owns scheduling,
-is driven by an HTTP API, and keeps YAML as the source of truth. The domain
-model is described in [SPEC §2](SPEC.md); the decisions that shaped the rewrite
-follow.
+So `nc-backup` is a **long-lived service** that owns scheduling, is driven by an
+HTTP API, and keeps YAML as the source of truth. The domain model is described
+in [SPEC §2](SPEC.md); the decisions that shaped the rewrite follow.
 
 ---
 
