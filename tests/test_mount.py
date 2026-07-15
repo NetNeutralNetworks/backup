@@ -340,6 +340,34 @@ def test_path_for_download_file_dir_and_guard(tmp_path):
         mgr.path_for_download(session.id, "p1/nope")
 
 
+def test_archive_targets_resolves_names_relative_to_root(tmp_path):
+    mgr = make_manager(tmp_path)
+    session = make_session(tmp_path)
+    mp = _with_fs(session)
+    (mp / "sub").mkdir()
+    (mp / "sub" / "f.txt").write_text("hi")
+    (mp / "top.txt").write_text("x")
+    mgr._sessions[session.id] = session
+
+    root, names = mgr.archive_targets(session.id, ["p1/sub", "p1/top.txt"])
+    assert root == session.mount_root.resolve()
+    assert names == ["p1/sub", "p1/top.txt"]  # relative to root, tar-safe
+
+
+def test_archive_targets_rejects_empty_and_escapes(tmp_path):
+    mgr = make_manager(tmp_path)
+    session = make_session(tmp_path)
+    _with_fs(session)
+    mgr._sessions[session.id] = session
+
+    with pytest.raises(MountError):
+        mgr.archive_targets(session.id, [])  # nothing selected
+    with pytest.raises(MountError):
+        mgr.archive_targets(session.id, ["p1", "../escape"])
+    with pytest.raises(MountNotFound):
+        mgr.archive_targets(session.id, ["p1/nope"])
+
+
 def test_ls_root_empty_when_no_filesystems(tmp_path):
     mgr = make_manager(tmp_path)
     session = make_session(tmp_path)  # no mounted filesystems (e.g. a failed mount)

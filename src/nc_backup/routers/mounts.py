@@ -1,5 +1,5 @@
 """Read-only file-restore mounts: open a backup chain as a browsable mount,
-list directories, download individual files, then close it.
+list directories, download a file or a selection of files/folders, then close it.
 
 The heavy lifting (mapping the chain, mounting, path-containment) lives in
 `MountManager` (`app.state.mounts`); these endpoints are a thin HTTP surface.
@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+import re
+
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
@@ -94,20 +96,38 @@ def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
     return request.app.state.mounts.ls(mount_id, path)
 
 
+def _safe_filename(name: str, fallback: str = "restore") -> str:
+    """A conservative attachment filename: strips anything but word chars, dot
+    and dash so it can't inject into the Content-Disposition header."""
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", name).strip("._")
+    return (base or fallback)[:100]
+
+
 @router.get("/vms/{uuid}/mounts/{mount_id}/download")
-def download_from_mount(request: Request, uuid: str, mount_id: str, path: str) -> Any:
-    """Stream a file as-is, or a directory as a .tar.gz attachment."""
+def download_from_mount(
+    request: Request,
+    uuid: str,
+    mount_id: str,
+    path: list[str] = Query(default=[]),
+) -> Any:
+    """Download from the mount. A single regular file streams as-is; anything
+    else — one directory, or several selected files/folders — streams as one
+    .tar.gz attachment (each item kept at its path relative to the mount root)."""
     _owned_mount_or_404(request, uuid, mount_id)
-    target = request.app.state.mounts.path_for_download(mount_id, path)
-    if target.is_dir():
-        name = (target.name or "mount") + ".tar.gz"
-        return StreamingResponse(
-            tar_gz_stream(target),
-            media_type="application/gzip",
-            headers={"Content-Disposition": f'attachment; filename="{name}"'},
-        )
-    return FileResponse(
-        target, filename=target.name, media_type="application/octet-stream"
+    mounts = request.app.state.mounts
+    if len(path) == 1:
+        target = mounts.path_for_download(mount_id, path[0])
+        if target.is_file():
+            return FileResponse(
+                target, filename=target.name, media_type="application/octet-stream"
+            )
+    root, names = mounts.archive_targets(mount_id, path)
+    stem = names[0].rsplit("/", 1)[-1] if len(names) == 1 else "restore"
+    filename = _safe_filename(stem) + ".tar.gz"
+    return StreamingResponse(
+        tar_gz_stream(root, names),
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

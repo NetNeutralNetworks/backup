@@ -191,12 +191,16 @@ async def _run(argv: list[str]) -> tuple[int, str]:
     return proc.returncode or 0, out.decode(errors="replace")
 
 
-async def tar_gz_stream(directory: pathlib.Path) -> AsyncIterator[bytes]:
-    """Stream a gzip'd tar of `directory` (paths relative to it) for folder
-    downloads. Uses `tar` so it streams without buffering the whole archive, and
-    stores symlinks as links (never follows them out of the read-only mount)."""
+async def tar_gz_stream(
+    root: pathlib.Path, names: list[str]
+) -> AsyncIterator[bytes]:
+    """Stream a gzip'd tar of `names` (each relative to `root`) for folder /
+    multi-selection downloads. Uses `tar` so it streams without buffering the
+    whole archive, and stores symlinks as links (never follows them out of the
+    read-only mount). `names` are already resolved-and-contained by the caller;
+    `--` guards against any leading-dash name being read as a flag."""
     proc = await asyncio.create_subprocess_exec(
-        "tar", "-czf", "-", "-C", str(directory.parent), directory.name,
+        "tar", "-czf", "-", "-C", str(root), "--", *names,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -437,6 +441,31 @@ class MountManager:
         if not target.exists():
             raise MountNotFound(f"no such path: {rel!r}")
         return target
+
+    def archive_targets(
+        self, mount_id: str, rels: list[str]
+    ) -> tuple[pathlib.Path, list[str]]:
+        """Resolve each `rels` entry within the mount and return
+        `(mount_root, [name relative to root])` for a combined .tar.gz download.
+
+        Every path runs through the same containment guard as browsing, so a
+        selection can never reach outside the read-only mount. Names are returned
+        relative to the resolved root (no `..`), safe to hand to `tar -C root`.
+        A duplicate or nested selection is fine — tar just archives each once.
+        Raises if the list is empty or any path is absent/escapes.
+        """
+        if not rels:
+            raise MountError("no path selected")
+        session = self._session_or_404(mount_id)
+        session.last_used = time.monotonic()
+        root = session.mount_root.resolve()
+        names: list[str] = []
+        for rel in rels:
+            target = self._resolve_within(session, rel)
+            if not target.exists():
+                raise MountNotFound(f"no such path: {rel!r}")
+            names.append(str(target.relative_to(root)))
+        return root, names
 
     # ---- open --------------------------------------------------------------
 

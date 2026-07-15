@@ -1702,12 +1702,173 @@ async function renderMountJob(job) {
 
   const dlBase = `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/download`;
 
+  // The file browser is a lazy-loaded checkbox tree. Folders expand in place
+  // (children fetched on first open via /ls); files and folders can be checked,
+  // and "Download selected" fetches the checked set as one .tar.gz (a single
+  // checked file streams as-is). Checking a folder selects its whole subtree —
+  // the server recurses — so the download set is the top-most checked nodes.
   function showFiles() {
-    if ($("#mount-listing")) return;  // already rendered
-    $("#mount-files").innerHTML = `<h2>Files</h2>
-      <div id="mount-crumbs" class="mono small" style="margin:8px 0"></div>
-      <div class="panel" id="mount-listing"><span class="muted small">loading…</span></div>`;
-    loadDir("");
+    if ($("#file-tree")) return;  // already rendered
+    $("#mount-files").innerHTML = `
+      <div class="toolbar" style="margin-bottom:8px">
+        <h2 style="margin:0">Files</h2>
+        <span class="spacer"></span>
+        <span class="muted small" id="sel-count">nothing selected</span>
+        <button class="slim primary" id="dl-selected" disabled>Download selected</button>
+      </div>
+      <div class="panel"><ul class="file-tree" id="file-tree"><li class="muted small">loading…</li></ul></div>`;
+
+    const treeEl = $("#file-tree");
+    const countEl = $("#sel-count");
+    const dlBtn = $("#dl-selected");
+    const roots = [];  // top-level nodes (the mounted filesystems)
+
+    const lsUrl = (path) =>
+      `/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/ls?path=${encodeURIComponent(path)}`;
+
+    // A node counts toward the download set when it's fully checked and no
+    // ancestor is. Folders download recursively, so an unexpanded checked folder
+    // still covers everything beneath it — the set is the top-most checked nodes.
+    const selectedPaths = () => {
+      const out = [];
+      const walk = (nodes) => {
+        for (const n of nodes) {
+          if (n.checked && !n.indeterminate) { out.push(n.path); continue; }
+          if (n.children) walk(n.children);
+        }
+      };
+      walk(roots);
+      return out;
+    };
+    const refreshSelection = () => {
+      const paths = selectedPaths();
+      countEl.textContent = paths.length
+        ? `${paths.length} item${paths.length === 1 ? "" : "s"} selected`
+        : "nothing selected";
+      dlBtn.disabled = paths.length === 0;
+    };
+
+    dlBtn.onclick = () => {
+      const paths = selectedPaths();
+      if (!paths.length) return;
+      const qs = paths.map((p) => `path=${encodeURIComponent(p)}`).join("&");
+      // Trigger the browser download (server sets the attachment filename).
+      const a = document.createElement("a");
+      a.href = `${dlBase}?${qs}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    };
+
+    const applyCb = (n) => {
+      if (!n.cb) return;
+      n.cb.checked = n.checked;
+      n.cb.indeterminate = n.indeterminate;
+    };
+    const setSubtree = (n, val) => {
+      n.checked = val; n.indeterminate = false; applyCb(n);
+      if (n.children) for (const c of n.children) setSubtree(c, val);
+    };
+    const refreshAncestors = (n) => {
+      let p = n.parent;
+      while (p) {
+        const kids = p.children || [];
+        const all = kids.length > 0 && kids.every((c) => c.checked && !c.indeterminate);
+        const none = kids.every((c) => !c.checked && !c.indeterminate);
+        p.checked = all;
+        p.indeterminate = !all && !none;
+        applyCb(p);
+        p = p.parent;
+      }
+    };
+    const toggle = (n, val) => {
+      setSubtree(n, val);
+      refreshAncestors(n);
+      refreshSelection();
+    };
+
+    const mkNode = (e, parent) => ({
+      name: e.name, type: e.type, size: e.size, modified: e.modified,
+      path: parent ? `${parent.path}/${e.name}` : e.name,
+      checked: parent ? parent.checked : false, indeterminate: false,
+      loaded: false, children: null, parent, cb: null,
+    });
+
+    async function loadChildren(node) {
+      const data = await api(lsUrl(node.path));
+      node.children = data.entries.map((e) => mkNode(e, node));
+      node.loaded = true;
+    }
+
+    const renderInto = (ul, nodes) => {
+      ul.innerHTML = "";
+      for (const n of nodes) ul.appendChild(renderNode(n));
+    };
+
+    function renderNode(n) {
+      const li = document.createElement("li");
+      li.className = "tree-node";
+      const row = document.createElement("div");
+      row.className = "tree-row";
+
+      const caret = document.createElement("span");
+      caret.className = "tree-caret";
+      caret.textContent = n.type === "dir" ? "▸" : "";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "tree-cb";
+      cb.disabled = n.type === "other";
+      cb.checked = n.checked;
+      cb.indeterminate = n.indeterminate;
+      n.cb = cb;
+      cb.addEventListener("change", () => toggle(n, cb.checked));
+
+      const icon = n.type === "dir" ? "📁" : n.type === "file" ? "📄" : "🔗";
+      const label = document.createElement("span");
+      label.className = "tree-label" + (n.type === "dir" ? " clickable" : "");
+      label.innerHTML = `${icon} ${esc(n.name)}` +
+        (n.type === "file" && n.size != null
+          ? ` <span class="muted small">${esc(fmtBytes(n.size))}</span>` : "");
+
+      const childrenUl = document.createElement("ul");
+      childrenUl.className = "tree-children";
+      childrenUl.hidden = true;
+
+      const expand = async () => {
+        if (n.type !== "dir") return;
+        n.expanded = !n.expanded;
+        caret.textContent = n.expanded ? "▾" : "▸";
+        childrenUl.hidden = !n.expanded;
+        if (n.expanded && !n.loaded) {
+          childrenUl.innerHTML = `<li class="muted small">loading…</li>`;
+          try {
+            await loadChildren(n);
+            renderInto(childrenUl, n.children);
+          } catch (err) {
+            childrenUl.innerHTML = `<li class="empty">${esc(err.message)}</li>`;
+          }
+        }
+      };
+      caret.addEventListener("click", expand);
+      if (n.type === "dir") label.addEventListener("click", expand);
+
+      row.append(caret, cb, label);
+      li.append(row, childrenUl);
+      return li;
+    }
+
+    // Root entries = the mounted filesystems (ls of "").
+    (async () => {
+      try {
+        const data = await api(lsUrl(""));
+        for (const e of data.entries) roots.push(mkNode(e, null));
+        if (!roots.length) { treeEl.innerHTML = `<li class="empty">no browsable files</li>`; return; }
+        renderInto(treeEl, roots);
+      } catch (err) {
+        treeEl.innerHTML = `<li class="empty">${esc(err.message)}</li>`;
+      }
+    })();
   }
 
   async function showError() {
@@ -1752,48 +1913,6 @@ async function renderMountJob(job) {
     }
   };
   source.onerror = () => source.close();  // don't auto-reconnect (would re-replay)
-
-  async function loadDir(path) {
-    const listing = $("#mount-listing");
-    if (!listing) return;
-    listing.innerHTML = `<span class="muted small">loading…</span>`;
-    // Breadcrumbs: clickable path segments back to the mount root.
-    const segs = path ? path.split("/") : [];
-    $("#mount-crumbs").innerHTML =
-      `<a href="#" data-go="">/</a>` +
-      segs.map((s, i) => ` › <a href="#" data-go="${esc(segs.slice(0, i + 1).join("/"))}">${esc(s)}</a>`).join("");
-    $("#mount-crumbs").querySelectorAll("[data-go]").forEach((a) =>
-      a.addEventListener("click", (e) => { e.preventDefault(); loadDir(a.dataset.go); }));
-    let data;
-    try {
-      data = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/ls?path=${encodeURIComponent(path)}`);
-    } catch (err) {
-      listing.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
-      return;
-    }
-    const dlHref = (p) => `${dlBase}?path=${encodeURIComponent(p)}`;
-    const rows = data.entries.map((e) => {
-      const full = path ? `${path}/${e.name}` : e.name;
-      if (e.type === "dir")
-        // Name navigates in; the ⬇ downloads the folder as a .tar.gz.
-        return `<tr>
-          <td>📁 <a href="#" class="dir-link" data-dir="${esc(full)}">${esc(e.name)}</a></td>
-          <td class="small"><a href="${dlHref(full)}" download="${esc(e.name)}.tar.gz" title="Download folder as .tar.gz">⬇ .tar.gz</a></td>
-          <td class="muted small">${esc(e.modified || "")}</td></tr>`;
-      const dl = e.type === "file"
-        ? `<a href="${dlHref(full)}" download>${esc(e.name)}</a>`
-        : `<span class="muted">${esc(e.name)}</span>`;
-      return `<tr><td>${dl}</td><td class="small">${e.size == null ? "" : fmtBytes(e.size)}</td><td class="muted small">${esc(e.modified || "")}</td></tr>`;
-    }).join("");
-    listing.innerHTML = data.entries.length || path
-      ? `<table class="small"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>
-          ${path ? `<tr><td>📁 <a href="#" class="dir-link" data-dir="${esc(path.split("/").slice(0, -1).join("/"))}">..</a></td>
-            <td class="small"><a href="${dlHref(path)}" download="${esc(path.split("/").pop() || "folder")}.tar.gz" title="Download this folder as .tar.gz">⬇ .tar.gz</a></td><td></td></tr>` : ""}
-          ${rows}</tbody></table>`
-      : `<div class="empty">empty directory</div>`;
-    listing.querySelectorAll(".dir-link").forEach((a) =>
-      a.addEventListener("click", (ev) => { ev.preventDefault(); loadDir(a.dataset.dir); }));
-  }
 }
 
 function deleteChainDialog(uuid, rotation, chain) {
