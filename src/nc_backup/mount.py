@@ -32,6 +32,7 @@ import shutil
 import signal
 import time
 import uuid as uuidlib
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -61,10 +62,18 @@ _PARTITION_RETRIES = 12
 _PARTITION_POLL = 0.5
 # Bounded per-subscriber event buffer for the SSE stream (drop-oldest on overflow).
 _SUBSCRIBER_BUFFER = 2048
-# Filesystems we never try to mount: no data to browse, or need extra tooling
-# (LVM/LUKS) that the plan explicitly scopes out for now.
+# Terminal mount states: the map is over (nothing more streams).
+_TERMINAL = ("ready", "failed", "closed")
+# How many finished mounts to retain (in memory) so completed/failed/closed ones
+# stay listed alongside active ones. Not persisted across a service restart.
+_HISTORY_MAX = 100
+# Filesystem types we never try to mount: no data to browse, or need extra
+# tooling (LVM/LUKS) that the plan scopes out for now. A BLANK fstype is NOT in
+# here on purpose: inside a container lsblk's FSTYPE column is often empty (it
+# reads the udev db, which isn't populated), so we still try to mount such a
+# partition and let mount(8) probe the superblock itself.
 _UNMOUNTABLE_FSTYPES = frozenset(
-    {"", "swap", "LVM2_member", "crypto_LUKS", "linux_raid_member"}
+    {"swap", "LVM2_member", "crypto_LUKS", "linux_raid_member"}
 )
 
 
@@ -170,6 +179,9 @@ class MountManager:
         self._config = config_getter
         self._jobs = jobs  # JobManager — consulted so we never map a chain mid-write
         self._sessions: dict[str, MountSession] = {}
+        # Finished mounts (closed/failed-then-reaped) kept so they stay listed;
+        # bounded + in-memory (dropped on restart). Newest first (appendleft).
+        self._history: deque[MountSession] = deque(maxlen=_HISTORY_MAX)
         self._lock = asyncio.Lock()  # serializes open/close (device pool + teardown)
         self._reaper: asyncio.Task[None] | None = None
 
@@ -193,7 +205,11 @@ class MountManager:
     # ---- reads -------------------------------------------------------------
 
     def list(self) -> list[dict[str, Any]]:
-        return [s.summary() for s in self._sessions.values()]
+        """Active mounts plus recent finished ones (completed/failed/closed),
+        newest first — so the Jobs page shows mount history, not just live ones."""
+        everything = [*self._sessions.values(), *self._history]
+        everything.sort(key=lambda s: s.created_at, reverse=True)
+        return [s.summary() for s in everything]
 
     def detail(self, mount_id: str) -> dict[str, Any]:
         """Full record for the mount page: status/error + commands + output log."""
@@ -201,6 +217,8 @@ class MountManager:
 
     def _session_or_404(self, mount_id: str) -> MountSession:
         session = self._sessions.get(mount_id)
+        if session is None:  # fall back to the finished-mount history
+            session = next((h for h in self._history if h.id == mount_id), None)
         if session is None:
             raise MountNotFound(f"no such mount '{mount_id}'")
         return session
@@ -248,7 +266,7 @@ class MountManager:
         backlog += [("line", line) for line in session.log]
         if session.progress is not None:
             backlog.append(("progress", session.progress))
-        terminal = session.status in ("ready", "failed")
+        terminal = session.status in _TERMINAL
         if terminal:
             backlog.append(("status", session.status))
         else:
@@ -261,7 +279,7 @@ class MountManager:
             while True:
                 event = await queue.get()
                 yield event
-                if event[0] == "status" and event[1] in ("ready", "failed"):
+                if event[0] == "status" and event[1] in _TERMINAL:
                     return
         finally:
             session.subscribers.discard(queue)
@@ -480,10 +498,19 @@ class MountManager:
             name = pathlib.Path(dev).name
             mp = session.mount_root / name
             mp.mkdir(exist_ok=True)
-            self._publish(session, "command", f"mount -o ro {dev} {mp}")
-            rc, out = await _run(["mount", "-o", "ro", dev, str(mp)])
-            if rc != 0:
-                self._publish(session, "line", f"mount {dev} ({fstype}) failed: {out.strip()}")
+            mounted = False
+            # Plain read-only first; then ro,norecovery for a journaled fs that was
+            # left dirty (mount -o ro alone refuses to replay the journal). mount(8)
+            # auto-detects the type, so a blank lsblk fstype is fine.
+            for opts in ("ro", "ro,norecovery"):
+                self._publish(session, "command", f"mount -o {opts} {dev} {mp}")
+                rc, out = await _run(["mount", "-o", opts, dev, str(mp)])
+                if rc == 0:
+                    mounted = True
+                    break
+                self._publish(session, "line",
+                              f"mount {dev} ({fstype or 'auto'}) -o {opts} failed: {out.strip()}")
+            if not mounted:
                 mp.rmdir()
                 continue
             session.filesystems.append(
@@ -545,21 +572,34 @@ class MountManager:
         partition re-read once) instead of wrongly reporting nothing to mount."""
         device = session.device
         self._publish(session, "command", f"lsblk -J -o NAME,FSTYPE,TYPE {device}")
+        last_seen = "none"
         for attempt in range(_PARTITION_RETRIES):
             if attempt == 1 and shutil.which("blockdev"):
                 # Nudge the kernel to (re)read the partition table on the mapped dev.
                 await _run(["blockdev", "--rereadpt", device])
-            parts = await self._scan_partitions(device)
-            if parts:
-                return parts
+            candidates, seen = await self._scan_partitions(device)
+            last_seen = ", ".join(seen) or "none"
+            if candidates:
+                self._publish(session, "line", f"partitions: {last_seen}")
+                return candidates
             if attempt == 0:
                 self._publish(session, "line",
                               f"waiting for partitions on {device} to appear…")
             await asyncio.sleep(_PARTITION_POLL)
+        # Nothing mountable — surface exactly what lsblk saw so the cause is clear
+        # (e.g. only the whole disk with no partitions → the nbd module was loaded
+        # without `max_part`; or partitions present but only swap/LVM).
+        self._publish(session, "line", f"lsblk saw: {last_seen}")
         return []
 
-    async def _scan_partitions(self, device: str) -> list[tuple[str, str]]:
-        """(devpath, fstype) for each mountable partition (or the whole disk)."""
+    async def _scan_partitions(self, device: str) -> tuple[list[tuple[str, str]], list[str]]:
+        """Return (mountable candidates, human description of every leaf lsblk saw).
+
+        Candidates are leaf block devices (partitions, or the whole disk when it
+        has no partition table) whose fstype isn't a known-unmountable one; a blank
+        fstype still counts (see `_UNMOUNTABLE_FSTYPES`). mount(8) probes the actual
+        type at mount time, so we don't depend on lsblk knowing it.
+        """
         rc, out = await _run(["lsblk", "-J", "-o", "NAME,FSTYPE,TYPE", device])
         if rc != 0:
             raise MountError(f"could not read partitions of {device}: {out.strip()}")
@@ -567,21 +607,25 @@ class MountManager:
             tree = json.loads(out)
         except json.JSONDecodeError as exc:
             raise MountError(f"unparsable lsblk output for {device}: {exc}")
-        found: list[tuple[str, str]] = []
+        candidates: list[tuple[str, str]] = []
+        seen: list[str] = []
 
         def walk(node: dict[str, Any]) -> None:
             children = node.get("children") or []
             for child in children:
                 walk(child)
+            if children:  # a disk/holder with children contributes its leaves only
+                return
+            name = node["name"]
             fstype = node.get("fstype") or ""
-            # A disk with a partition table contributes only its partitions; a
-            # whole-disk filesystem (no children) contributes itself.
-            if not children and fstype not in _UNMOUNTABLE_FSTYPES:
-                found.append((f"/dev/{node['name']}", fstype))
+            ntype = node.get("type") or "?"
+            seen.append(f"/dev/{name}[{fstype or 'no-fs'},{ntype}]")
+            if fstype not in _UNMOUNTABLE_FSTYPES:
+                candidates.append((f"/dev/{name}", fstype))
 
         for dev in tree.get("blockdevices", []):
             walk(dev)
-        return found
+        return candidates, seen
 
     # ---- close / teardown --------------------------------------------------
 
@@ -589,6 +633,8 @@ class MountManager:
         async with self._lock:
             session = self._sessions.pop(mount_id, None)
         if session is None:
+            if any(h.id == mount_id for h in self._history):
+                return  # already closed/retired — idempotent
             raise MountNotFound(f"no such mount '{mount_id}'")
         # Cancel an in-flight open (mapping/mounting) before tearing down, so its
         # background task can't keep touching the session we're freeing.
@@ -597,12 +643,11 @@ class MountManager:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await session.open_task
         await self._teardown(session)
-        if session.status not in ("ready", "failed"):
-            # End any live stream that was following the (now closed) mapping.
-            session.status = "failed"
-            session.error = session.error or "mount closed"
-            self._publish(session, "status", "failed")
-        logger.info("mount %s: closed", mount_id)
+        # Retire to history so a completed/failed/closed mount stays listed.
+        session.status = "failed" if session.error else "closed"
+        self._history.appendleft(session)
+        self._publish(session, "status", session.status)  # end any live stream
+        logger.info("mount %s: %s", mount_id, session.status)
 
     @staticmethod
     def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:

@@ -2000,7 +2000,7 @@ async function renderJobs() {
     const sec = $("#mounts-section");
     if (!sec) return;
     sec.innerHTML = mounts.length
-      ? `<h2 style="margin-top:0">Active mounts <span class="muted small">— file-restore browse sessions</span></h2>
+      ? `<h2 style="margin-top:0">Mounts <span class="muted small">— file-restore browse sessions (active + recent)</span></h2>
          <div class="panel">${mountsTable(mounts)}</div>`
       : "";
   }
