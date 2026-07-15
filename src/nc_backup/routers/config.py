@@ -10,6 +10,7 @@ from ..config import redacted_dict
 from .common import (
     CONFIG_SECTIONS,
     authorize_config_change,
+    merge_patch,
     persist_config,
     unknown_section,
     validated_config,
@@ -28,13 +29,30 @@ def get_config(request: Request) -> dict[str, Any]:
 def put_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     """Replace the whole config (validated, atomic write).
 
-    Validated manually against the runtime config type so a `GET /config` →
-    `PUT /config` round-trip works on a real server (whose config carries the
-    service-level `enabled` flag).
+    A full replacement: the body must carry real secrets, not the redaction
+    mask from `GET /config` (that is rejected with 422). To edit part of the
+    config without resupplying secrets, use `PATCH /config`.
     """
     state = request.app.state
     with state.config_lock:
         new_config = validated_config(state, body)
+        authorize_config_change(request, state.config, new_config)
+        persist_config(state, new_config)
+    return redacted_dict(new_config)
+
+
+@router.patch("/config")
+def patch_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Partially update the config via JSON Merge Patch (RFC 7386).
+
+    The body carries only the fields to change, merged over the current config;
+    omitted fields (including secrets) keep their stored values, so no secret is
+    ever round-tripped. A null removes a field (it then takes its default).
+    """
+    state = request.app.state
+    with state.config_lock:
+        merged = merge_patch(state.config.model_dump(mode="json"), body)
+        new_config = validated_config(state, merged)
         authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)
     return redacted_dict(new_config)
@@ -59,6 +77,23 @@ def put_config_section(request: Request, section: str, value: Any = Body(...)) -
     with state.config_lock:
         data = state.config.model_dump(mode="json")
         data[section] = value
+        new_config = validated_config(state, data)
+        authorize_config_change(request, state.config, new_config)
+        persist_config(state, new_config)
+    return redacted_dict(new_config)[section]
+
+
+@router.patch("/config/{section}")
+def patch_config_section(
+    request: Request, section: str, body: Any = Body(...)
+) -> Any:
+    """Merge-patch (RFC 7386) one config section; omitted fields keep their value."""
+    if section not in CONFIG_SECTIONS:
+        raise HTTPException(404, unknown_section(section))
+    state = request.app.state
+    with state.config_lock:
+        data = state.config.model_dump(mode="json")
+        data[section] = merge_patch(data.get(section), body)
         new_config = validated_config(state, data)
         authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)

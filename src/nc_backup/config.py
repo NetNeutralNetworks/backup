@@ -641,3 +641,25 @@ def redacted_dict(config: BaseModel) -> dict[str, Any]:
     data = config.model_dump(mode="json")
     _redact_in_place(config, data)
     return data
+
+
+def masked_secret_fields(model: BaseModel, prefix: str = "") -> list[str]:
+    """Dotted paths of any secret field still holding the redaction mask.
+
+    A write path uses this to reject a config body that echoes back a redacted
+    `GET` response verbatim: the placeholder must never be persisted as the real
+    secret. Clients omit unchanged secrets (PATCH) or send the real value.
+    """
+    found: list[str] = []
+    for name in getattr(model, "secret_fields", ()):
+        if getattr(model, name, None) == REDACTED:
+            found.append(f"{prefix}{name}")
+    for name in type(model).model_fields:
+        attr = getattr(model, name, None)
+        if isinstance(attr, BaseModel):
+            found += masked_secret_fields(attr, f"{prefix}{name}.")
+        elif isinstance(attr, list):
+            for i, item in enumerate(attr):
+                if isinstance(item, BaseModel):
+                    found += masked_secret_fields(item, f"{prefix}{name}.{i}.")
+    return found

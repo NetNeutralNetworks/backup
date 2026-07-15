@@ -41,8 +41,18 @@ def iter_files(path: str | os.PathLike[str]) -> Iterator[os.DirEntry[str]]:
 
 
 def dir_size(path: str | os.PathLike[str]) -> int:
-    """Total bytes of all regular files under `path` (one stat per file)."""
-    return sum(entry.stat().st_size for entry in iter_files(path))
+    """Total bytes of all regular files under `path` (one stat per file).
+
+    Entries that vanish between listing and stat (e.g. rotation/prune racing
+    the walk) are skipped, so a snapshot never fails on concurrent churn.
+    """
+    total = 0
+    for entry in iter_files(path):
+        try:
+            total += entry.stat().st_size
+        except OSError:
+            continue  # entry vanished mid-walk
+    return total
 
 
 def vm_usage(backup_dir: pathlib.Path, uuid: str) -> int:

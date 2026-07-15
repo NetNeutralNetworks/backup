@@ -161,6 +161,90 @@ def test_put_config_section_full_write_preserves_others(tmp_path):
     assert reloaded.notifications.provider.api_key == "keepme"
 
 
+def _app_with_secret(tmp_path, key="SUPER-SECRET"):
+    cfg_path = tmp_path / "config.yaml"
+    app = create_api_app(
+        config=AppConfig(
+            backup={"dir": "/mnt/backup"},
+            notifications={
+                "enabled": True,
+                "provider": {"type": "jira_service_management", "api_key": key},
+            },
+        ),
+        config_path=cfg_path,
+    )
+    return TestClient(app), cfg_path
+
+
+def test_patch_config_preserves_omitted_secret(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    # Edit an unrelated field; the secret is not in the body.
+    resp = client.patch("/api/v1/config", json={"backup": {"dir": "/data/new"}})
+    assert resp.status_code == 200
+    reloaded = load_config(cfg_path)
+    assert str(reloaded.backup.dir) == "/data/new"
+    # The untouched secret keeps its stored value (not clobbered).
+    assert reloaded.notifications.provider.api_key == "SUPER-SECRET"
+
+
+def test_patch_config_sets_new_secret(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    resp = client.patch(
+        "/api/v1/config", json={"notifications": {"provider": {"api_key": "NEW-KEY"}}}
+    )
+    assert resp.status_code == 200
+    assert load_config(cfg_path).notifications.provider.api_key == "NEW-KEY"
+
+
+def test_patch_config_merges_without_dropping_siblings(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    # Patch only `enabled` inside notifications; provider must survive the merge.
+    resp = client.patch("/api/v1/config", json={"notifications": {"enabled": False}})
+    assert resp.status_code == 200
+    nf = load_config(cfg_path).notifications
+    assert nf.enabled is False
+    assert nf.provider is not None and nf.provider.api_key == "SUPER-SECRET"
+
+
+def test_patch_config_null_removes_field(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    # notifications.enabled defaults to False; provider defaults to None.
+    resp = client.patch("/api/v1/config", json={"notifications": None})
+    assert resp.status_code == 200
+    nf = load_config(cfg_path).notifications
+    assert nf.enabled is False and nf.provider is None
+
+
+def test_patch_config_section_merges(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    resp = client.patch("/api/v1/config/notifications", json={"enabled": False})
+    assert resp.status_code == 200
+    nf = load_config(cfg_path).notifications
+    assert nf.enabled is False and nf.provider.api_key == "SUPER-SECRET"
+
+
+def test_put_config_rejects_redaction_mask(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    # Echo the redacted GET body straight back: the masked secret must be refused,
+    # never persisted as the literal placeholder.
+    body = client.get("/api/v1/config").json()
+    assert body["notifications"]["provider"]["api_key"] == "***"
+    resp = client.put("/api/v1/config", json=body)
+    assert resp.status_code == 422
+    assert "api_key" in resp.text
+    # Rejected before persisting: the served config still holds the secret.
+    assert client.get("/api/v1/config").json()["notifications"]["provider"]["api_key"] == "***"
+
+
+def test_patch_config_rejects_redaction_mask(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    resp = client.patch(
+        "/api/v1/config", json={"notifications": {"provider": {"api_key": "***"}}}
+    )
+    assert resp.status_code == 422
+    assert client.get("/api/v1/config").json()["notifications"]["provider"]["api_key"] == "***"
+
+
 def test_put_config_section_clusters_list(tmp_path):
     app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
     resp = TestClient(app).put(

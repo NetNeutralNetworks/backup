@@ -22,7 +22,13 @@ from pydantic import ValidationError
 from starlette.datastructures import State
 
 from .. import catalog
-from ..config import AppConfig, Cluster, Vm, save_service_section
+from ..config import (
+    AppConfig,
+    Cluster,
+    Vm,
+    masked_secret_fields,
+    save_service_section,
+)
 from ..security import is_admin
 
 logger = logging.getLogger(__name__)
@@ -148,9 +154,41 @@ def validated_config(state: State, data: dict[str, Any]) -> AppConfig:
     if "enabled" in cls.model_fields:
         data["enabled"] = getattr(state.config, "enabled", True)
     try:
-        return cls.model_validate(data)
+        validated = cls.model_validate(data)
     except ValidationError as exc:
         raise HTTPException(422, json.loads(exc.json()))
+    # Never persist the redaction placeholder as a real secret. Clients keep a
+    # stored secret by omitting it (PATCH merges over the current config); a
+    # literal "***" is a client echoing a GET response back verbatim.
+    masked = masked_secret_fields(validated)
+    if masked:
+        raise HTTPException(
+            422,
+            f"refusing to store the redaction placeholder for secret field(s): "
+            f"{', '.join(masked)}; omit them to keep the current value (PATCH) "
+            f"or send the real secret",
+        )
+    return validated
+
+
+def merge_patch(target: Any, patch: Any) -> Any:
+    """Apply an RFC 7386 JSON Merge Patch of `patch` onto `target`.
+
+    Objects merge recursively; a null removes that member (which then takes its
+    config default on re-validation); any other value — including a list —
+    replaces wholesale. Secrets the client omits are left as they are in
+    `target`, so they are never round-tripped.
+    """
+    if not isinstance(patch, dict):
+        return patch
+    if not isinstance(target, dict):
+        target = {}
+    for key, value in patch.items():
+        if value is None:
+            target.pop(key, None)
+        else:
+            target[key] = merge_patch(target.get(key), value)
+    return target
 
 
 def persist_config(state: State, new_config: AppConfig) -> None:

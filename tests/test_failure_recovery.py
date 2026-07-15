@@ -524,6 +524,42 @@ def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):
     assert job.status == "succeeded" and not job.verify_failed
 
 
+def test_cancel_during_verify_is_cancelled_not_failed(tmp_path, monkeypatch):
+    """Cancelling while post-backup verify runs must resolve to `cancelled` — no
+    false-failure alert, no hypervisor recovery — and the complete chain is kept."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _verify_cfg(
+        tmp_path,
+        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
+        # verify: announce it started, then block until killed by the cancel.
+        'd="$(dirname "$0")"; touch "$d/verify-started"\n'
+        'while true; do sleep 0.05; done\n',
+    )
+    started = tmp_path / "verify-started"
+    notifier, recover = FakeNotifier(), FakeRecover()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        for _ in range(500):  # wait until the verify phase is actually running
+            if started.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert started.exists(), "verify never started"
+        assert await jm.cancel(job.id) is True
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "cancelled" and not job.verify_failed
+    assert not notifier.alerts  # no false failure alert
+    assert not recover.calls  # no hypervisor recovery
+    # The fully-written chain survives the cancel (not treated as partial).
+    assert list(cfg.backup.dir.glob(f"{job.uuid}/**/vda.full.data"))
+
+
 def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
     """A backup that writes fine but fails verify → job failed + alert, but the
     chain is kept and no hypervisor recovery runs (the tool exited cleanly)."""
@@ -548,7 +584,9 @@ def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
     assert "verification failed" in (job.error or "")
     assert len(notifier.alerts) == 1  # alerted
     assert not recover.calls  # but NOT recovered — nothing to undo
-    assert job.cleanup_output is not None and job.cleanup_output.exists()  # chain kept
+    # Chain kept on disk (cleanup_output is cleared once the chain is complete,
+    # so a cancel/crash during verify can't delete it).
+    assert list(cfg.backup.dir.glob(f"{job.uuid}/**/vda.full.data"))  # chain kept
 
 
 def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):

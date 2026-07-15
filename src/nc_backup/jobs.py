@@ -1351,6 +1351,10 @@ class JobManager:
                         # It flips the job to `failed` on failure (finally alerts,
                         # chain kept — see `verify_failed`); otherwise the job
                         # stays `running` and we mark it succeeded below.
+                        # The chain is fully written now, so it is no longer
+                        # "partial": drop cleanup_output so a cancel or crash
+                        # during verify keeps the good chain instead of deleting it.
+                        job.cleanup_output = None
                         await self._verify_after_backup(job, mkdirs, log_file)
                         if job.status == "running":
                             job.status = "succeeded"
@@ -1361,6 +1365,8 @@ class JobManager:
                             erc, etimed = await self._exec_phase(
                                 job, extra, phase, log_file
                             )
+                            if job.status == "cancelling":
+                                break  # remapped to cancelled after the block
                             if erc != 0 or etimed:
                                 job.status = "failed"
                                 job.error = job.error or self._failure_reason(job, erc)
@@ -1370,6 +1376,12 @@ class JobManager:
                 else:
                     job.status = "failed"
                     job.error = job.error or self._failure_reason(job, rc, classified)
+                if job.status == "cancelling":
+                    # A cancel that landed after the initial phase — during verify
+                    # or a later restore phase — still resolves to cancelled, not
+                    # the "unknown state" → failed the finally would otherwise
+                    # apply (which alerts and runs hypervisor recovery).
+                    job.status = "cancelled"
         except Exception as exc:
             # Any unexpected error → a `failed` job carrying the reason, never a
             # task that dies silently and leaves the job stuck at `queued`.
