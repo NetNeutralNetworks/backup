@@ -10,7 +10,6 @@ import subprocess
 
 import pytest
 
-from nc_backup import hostkeys
 from nc_backup.config import Hypervisor
 from nc_backup.hostkeys import (
     augment_uri,

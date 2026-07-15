@@ -1,9 +1,6 @@
 """Step 9: backup failure recovery + notifications, and SIGKILL-escalation cleanup."""
 
 import asyncio
-import datetime
-
-import pytest
 
 from nc_backup import discovery, jobs, recovery
 from nc_backup.config import AppConfig

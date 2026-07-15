@@ -173,7 +173,6 @@ def test_clear_dangling_bitmap_offline_via_qemu_img_on_local_hypervisor():
             if argv[1] == "info":
                 return _cp(0, info)
             return _cp(0)  # bitmap --remove
-        uri = argv[argv.index("-c") + 1]
         sub = argv[argv.index("-c") + 2]
         if sub == "domname":
             return _cp(0, "domA\n")
