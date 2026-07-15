@@ -380,6 +380,12 @@ button.help:hover, button.help[aria-expanded="true"] { color: var(--accent); bor
 
 /* cron click-builder */
 .cron-toggle { float: right; font-weight: 400; font-size: 12px; }
+.cron-note {
+  margin: 2px 0 12px; font-size: 12px; line-height: 1.5; color: var(--warn);
+  display: flex; align-items: baseline; gap: 6px;
+}
+.cron-note::before { content: "⚠"; }
+.cron-note[hidden] { display: none; }
 .cron-builder {
   display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
   margin: 6px 0 4px; padding: 8px 10px; background: var(--bg-hover); border-radius: 8px;

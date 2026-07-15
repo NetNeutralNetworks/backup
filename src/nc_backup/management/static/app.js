@@ -358,6 +358,7 @@ function cronFieldHtml(id, label, value, placeholder, helpHtml, mode) {
       <span class="cb-inline cb-multi" id="${esc(id)}-days-wrap" hidden>on ${days}</span>
       <span class="cb-inline cb-multi" id="${esc(id)}-doms-wrap" hidden>on day ${doms}</span>
     </div>
+    <div class="cron-note" id="${esc(id)}-note" hidden>Advanced cron — the simple editor can’t represent this schedule, so it’s shown as raw cron.</div>
     <div class="help-pop" id="${esc(id)}-help" hidden>${helpHtml}</div>
     <div class="cron-preview" id="${esc(id)}-preview"></div>`;
 }
@@ -367,8 +368,27 @@ function wireCronField(backdrop, id, mode) {
   const pad = (n) => String(n).padStart(2, "0");
   const input = q(`#${id}`);
   const preview = q(`#${id}-preview`);
-  const update = () => { preview.innerHTML = cronPreviewHtml(input.value.trim(), mode); };
+  const note = q(`#${id}-note`);
+  const update = () => {
+    preview.innerHTML = cronPreviewHtml(input.value.trim(), mode);
+    refreshNote();
+  };
   input.addEventListener("input", update);
+
+  // True when the raw cron maps cleanly onto the simple picker (single fire time,
+  // month = *, and only one of day-of-month / day-of-week constrained), or when an
+  // empty schedule can mean "manual". Mirrors loadBuilder's acceptance test.
+  const isRepresentable = (raw) => {
+    raw = (raw || "").trim();
+    if (!raw) return hasManual;
+    let c; try { c = parseCron(raw); } catch { return false; }
+    const single = c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar;
+    return single && c.monthStar && (c.domStar || c.dowStar);
+  };
+  // Flag advanced cron in the raw editor so it's obvious the picker can't edit it.
+  const refreshNote = () => {
+    note.hidden = simple || !input.value.trim() || isRepresentable(input.value);
+  };
 
   // Click builder ⇄ raw cron. The builder writes into the same text input, which
   // stays the single source of truth the dialog reads on submit. The simple editor
@@ -434,6 +454,7 @@ function wireCronField(backdrop, id, mode) {
     input.style.display = s ? "none" : "";
     toggle.textContent = s ? "edit as cron" : "simple editor";
     if (s) fromBuilder();
+    refreshNote();
   };
   const enterSimple = () => loadBuilder() && (setMode(true), true);
 
