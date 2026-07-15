@@ -278,7 +278,12 @@ class SystemConfig(_Model):
     qemu_tls: pathlib.Path = DEFAULT_QEMU_TLS_DIR
     # Operational state (job/history SQLite DB) — kept off the backup volumes so
     # it survives independently of any repository. Created on first use.
-    state_dir: pathlib.Path = DEFAULT_STATE_DIR
+    # Overridable via NC_BACKUP_STATE_DIR (container/deploy convenience).
+    state_dir: pathlib.Path = Field(
+        default_factory=lambda: pathlib.Path(
+            os.environ.get("NC_BACKUP_STATE_DIR") or DEFAULT_STATE_DIR
+        )
+    )
     max_workers: int | None = None  # max simultaneous backups (default: CPU count)
     # Max simultaneous backups per hypervisor; excess backups queue (they are
     # not skipped). A per-hypervisor override wins (Hypervisor.max_concurrent_backups).

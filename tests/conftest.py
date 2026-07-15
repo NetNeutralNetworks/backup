@@ -28,6 +28,17 @@ def fake_locate(
 
 
 @pytest.fixture(autouse=True)
+def _isolated_state_dir(monkeypatch, tmp_path_factory):
+    """Point the job/history DB at a per-test tmp dir.
+
+    SystemConfig.state_dir defaults to /var/lib/nc-backup (read via
+    NC_BACKUP_STATE_DIR); tests neither have that writable nor want a DB shared
+    across tests, so each test gets its own isolated state dir.
+    """
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path_factory.mktemp("state")))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_disk_sizes(monkeypatch):
     """The free-space guard estimates a full/copy backup's size via
     `virsh domblkinfo`. Stub it so unit tests don't shell out to a real

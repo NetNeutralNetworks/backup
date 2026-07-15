@@ -19,6 +19,7 @@ import pathlib
 import platform
 import re
 import shutil
+import sqlite3
 import signal
 import subprocess
 import threading
@@ -332,9 +333,12 @@ class JobManager:
         with self._store_init_lock:
             if not self._store_initialized:
                 self._store_initialized = True
-                backup_dir = self._config().backup.dir
-                if backup_dir is not None:
-                    self._store = JobStore(backup_dir / "state" / "jobs.db")
+                cfg = self._config()
+                db_path = cfg.system.state_dir / "jobs.db"
+                try:
+                    db_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._maybe_import_legacy_db(cfg, db_path)
+                    self._store = JobStore(db_path)
                     # A prior crash left jobs "active" — surface it, or the
                     # interrupted runs would only be discoverable in history.
                     interrupted = self._store.recover_orphans()
@@ -343,7 +347,49 @@ class JobManager:
                             "marked %d job(s) from a previous run as interrupted",
                             interrupted,
                         )
+                except OSError as exc:
+                    # A missing/unwritable state dir must not take the API down;
+                    # history simply degrades to the in-memory registry.
+                    logger.error(
+                        "job store unavailable at %s: %s; history disabled", db_path, exc
+                    )
+                    self._store = None
         return self._store
+
+    @staticmethod
+    def _maybe_import_legacy_db(cfg: AppConfig, db_path: pathlib.Path) -> None:
+        """One-time best-effort copy of a pre-state_dir job DB.
+
+        Older installs kept the DB at `{backup.dir}/state/jobs.db`; on the first
+        start after the move, seed the new state dir from the default
+        repository's legacy DB if present. Best-effort — history is disposable
+        (the catalog is filesystem-derived), so a copy failure is only logged.
+        """
+        if db_path.exists():
+            return
+        default = cfg.backup.default_repository()
+        if default is None:
+            return
+        legacy = default.dir / "state" / "jobs.db"
+        if not legacy.is_file():
+            return
+        # Use SQLite's online backup API, not a file copy — the DB runs in WAL
+        # mode, so recent commits may still live in the -wal file that a plain
+        # copyfile would miss. The backup API produces a consistent snapshot.
+        try:
+            src = sqlite3.connect(str(legacy))
+            try:
+                dst = sqlite3.connect(str(db_path))
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            logger.info("migrated job history DB %s -> %s", legacy, db_path)
+        except (OSError, sqlite3.Error) as exc:  # pragma: no cover - best effort
+            logger.warning("could not migrate legacy job DB from %s: %s", legacy, exc)
+            db_path.unlink(missing_ok=True)  # don't leave a half-written copy
 
     # ---- lookups -----------------------------------------------------------
 
