@@ -3,12 +3,78 @@ from pydantic import ValidationError
 
 from nc_backup.config import (
     AppConfig,
+    BackupRepository,
     ServiceConfig,
     Vm,
     load_service_config,
     redacted_dict,
     save_service_config,
 )
+
+
+# ---- backup repositories ---------------------------------------------------
+
+
+def test_legacy_dir_migrates_to_default_repository():
+    c = AppConfig(backup={"dir": "/mnt/backup"})
+    (repo,) = c.backup.repositories
+    assert (repo.name, str(repo.dir), repo.default, repo.max_concurrent) == (
+        "default", "/mnt/backup", True, 4
+    )
+    assert str(c.backup.dir) == "/mnt/backup"  # back-compat mirror = default repo
+
+
+def test_legacy_dir_is_not_serialized_and_survives_roundtrip():
+    c = AppConfig(backup={"repositories": [
+        {"name": "p", "dir": "/mnt/a", "default": True},
+        {"name": "q", "dir": "/mnt/b", "max_concurrent": 2},
+    ]})
+    dumped = c.backup.model_dump(mode="json")
+    assert "dir" not in dumped and len(dumped["repositories"]) == 2
+    # re-validating the dump doesn't hit the "both set" guard
+    assert AppConfig(backup=dumped).backup.repository_by_name("q").max_concurrent == 2
+
+
+def test_backup_rejects_both_dir_and_repositories():
+    with pytest.raises(ValidationError):
+        AppConfig(backup={"dir": "/x", "repositories": [
+            {"name": "p", "dir": "/y", "default": True}]})
+
+
+@pytest.mark.parametrize("repos", [
+    [{"name": "p", "dir": "/a", "default": True}, {"name": "p", "dir": "/b"}],  # dup name
+    [{"name": "p", "dir": "/a"}, {"name": "q", "dir": "/b"}],                   # no default
+    [{"name": "p", "dir": "/a", "default": True},
+     {"name": "q", "dir": "/b", "default": True}],                              # two defaults
+    [{"name": "p", "dir": "relative", "default": True}],                        # non-absolute
+])
+def test_repository_validators_reject(repos):
+    with pytest.raises(ValidationError):
+        AppConfig(backup={"repositories": repos})
+
+
+def test_repository_for_resolves_named_else_default():
+    c = AppConfig(
+        backup={"repositories": [
+            {"name": "primary", "dir": "/mnt/a", "default": True},
+            {"name": "archive", "dir": "/mnt/b"},
+        ]},
+        clusters=[{"name": "c1", "vms": [
+            {"uuid": "u1"}, {"uuid": "u2", "repository": "archive"}]}],
+    )
+    vms = {v.uuid: v for v in c.clusters[0].vms}
+    assert c.repository_for(vms["u1"]).name == "primary"  # default
+    assert str(c.repository_dir(vms["u2"])) == "/mnt/b"
+
+
+def test_unknown_vm_repository_rejected():
+    with pytest.raises(ValidationError):
+        AppConfig(
+            backup={"repositories": [{"name": "p", "dir": "/a", "default": True}]},
+            clusters=[{"name": "c1", "vms": [{"uuid": "u1", "repository": "nope"}]}],
+        )
+    # a repository model can be built for the security test's use
+    assert BackupRepository(name="p", dir="/a").max_concurrent == 4
 
 
 def _load(path):
@@ -266,7 +332,7 @@ def test_redaction_masks_provider_secret():
     data = redacted_dict(config)
     assert data["notifications"]["provider"]["api_key"] == "***"
     assert data["notifications"]["provider"]["region"] == "eu"  # not a secret
-    assert data["backup"]["dir"] == "/b"
+    assert data["backup"]["repositories"][0]["dir"] == "/b"
 
 
 def test_redaction_without_provider_is_noop():

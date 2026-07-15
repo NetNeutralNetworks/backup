@@ -77,7 +77,7 @@ def test_get_config_redacts_secrets():
     )
     data = TestClient(app).get("/api/v1/config").json()
     assert data["notifications"]["provider"]["api_key"] == "***"
-    assert data["backup"]["dir"] == "/b"
+    assert data["backup"]["repositories"][0]["dir"] == "/b"  # legacy dir migrated
 
 
 def test_put_config_persists_and_reloads(tmp_path):
@@ -97,16 +97,17 @@ def test_put_config_persists_and_reloads(tmp_path):
     }
     resp = client.put("/api/v1/config", json=new)
     assert resp.status_code == 200
-    assert resp.json()["backup"]["dir"] == "/data/backups"
+    assert resp.json()["backup"]["repositories"][0]["dir"] == "/data/backups"
 
     # Written to disk and reloadable.
     assert cfg_path.exists()
     reloaded = load_config(cfg_path)
-    assert str(reloaded.backup.dir) == "/data/backups"
+    assert str(reloaded.backup.dir) == "/data/backups"  # default-repo mirror
     assert reloaded.clusters[0].vms[0].uuid == "u-1"
 
     # Reflected on subsequent GET.
-    assert client.get("/api/v1/config").json()["backup"]["dir"] == "/data/backups"
+    got = client.get("/api/v1/config").json()
+    assert got["backup"]["repositories"][0]["dir"] == "/data/backups"
 
 
 def test_put_config_rejects_invalid(tmp_path):
@@ -125,7 +126,7 @@ def test_get_config_section():
     app = create_api_app(config=AppConfig(backup={"dir": "/b"}))
     resp = TestClient(app).get("/api/v1/config/backup")
     assert resp.status_code == 200
-    assert resp.json()["dir"] == "/b"
+    assert resp.json()["repositories"][0]["dir"] == "/b"
 
 
 def test_get_config_section_unknown_is_404():
@@ -146,13 +147,13 @@ def test_put_config_section_full_write_preserves_others(tmp_path):
     )
     client = TestClient(app)
 
-    # Replace only the `backup` section.
+    # Replace only the `backup` section (legacy dir migrates to one repository).
     resp = client.put(
         "/api/v1/config/backup",
         json={"dir": "/data", "retention": {"count": 3, "unit": "weeks"}},
     )
     assert resp.status_code == 200
-    assert resp.json()["dir"] == "/data"
+    assert resp.json()["repositories"][0]["dir"] == "/data"
 
     reloaded = load_config(cfg_path)
     assert str(reloaded.backup.dir) == "/data"
@@ -179,10 +180,10 @@ def _app_with_secret(tmp_path, key="SUPER-SECRET"):
 def test_patch_config_preserves_omitted_secret(tmp_path):
     client, cfg_path = _app_with_secret(tmp_path)
     # Edit an unrelated field; the secret is not in the body.
-    resp = client.patch("/api/v1/config", json={"backup": {"dir": "/data/new"}})
+    resp = client.patch("/api/v1/config", json={"backup": {"min_free_percent": 20}})
     assert resp.status_code == 200
     reloaded = load_config(cfg_path)
-    assert str(reloaded.backup.dir) == "/data/new"
+    assert reloaded.backup.min_free_percent == 20
     # The untouched secret keeps its stored value (not clobbered).
     assert reloaded.notifications.provider.api_key == "SUPER-SECRET"
 
@@ -1229,17 +1230,17 @@ def test_put_config_section_with_backup_server_config(tmp_path):
     client = TestClient(_server_app(tmp_path))
     resp = client.put("/api/v1/config/backup", json={"dir": "/data/backups"})
     assert resp.status_code == 200, resp.json()
-    assert resp.json()["dir"] == "/data/backups"
+    assert resp.json()["repositories"][0]["dir"] == "/data/backups"
 
 
 def test_get_put_config_roundtrip_with_backup_server_config(tmp_path):
     client = TestClient(_server_app(tmp_path))
     body = client.get("/api/v1/config").json()
     assert body["enabled"] is True  # the dump carries the service-level flag
-    body["backup"] = {"dir": "/data/backups"}
+    body["backup"] = {"dir": "/data/backups"}  # legacy dir migrates to one repo
     resp = client.put("/api/v1/config", json=body)
     assert resp.status_code == 200, resp.json()
-    assert resp.json()["backup"]["dir"] == "/data/backups"
+    assert resp.json()["backup"]["repositories"][0]["dir"] == "/data/backups"
 
 
 def test_enabled_is_not_settable_over_the_api(tmp_path):

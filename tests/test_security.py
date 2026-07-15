@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from nc_backup.config import ApiConfig, AppConfig
+from nc_backup.config import ApiConfig, AppConfig, BackupRepository
 from nc_backup.routers.common import authorize_config_change
 from nc_backup.security import (
     _TLS_CERT_EXT,
@@ -156,10 +156,12 @@ def test_authorize_config_non_admin_forbidden_fields():
     old = _cfg()
     new = old.model_copy(deep=True)
     new.system.pki = old.system.pki.parent / "other-pki"  # admin-only
-    new.backup.dir = old.system.pki.parent / "backups"    # admin-only
+    new.backup.repositories = [                            # admin-only (defines destinations)
+        BackupRepository(name="r", dir=old.system.pki.parent / "backups", default=True)
+    ]
     new.api.expose_commands = False                        # whole api is admin-only
     with pytest.raises(HTTPException) as e:
         authorize_config_change(_req(peer_cn="dash"), old, new)
     assert e.value.status_code == 403
     fields = set(e.value.detail["fields"])
-    assert fields == {"system.pki", "backup.dir", "api.expose_commands"}
+    assert fields == {"system.pki", "backup.repositories", "api.expose_commands"}
