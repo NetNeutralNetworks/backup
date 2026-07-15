@@ -42,9 +42,12 @@ one is a large change, not a tweak.
   even cluster moves. This is the single decision most of the storage layout and
   discovery logic exists to serve.
 
-- **Internal scheduler, not cron.** The service runs its own cron triggers
-  (APScheduler) on its event loop, giving misfire-grace + coalescing for windows
-  missed during downtime — behaviour a stateless cron line can't provide.
+- **Internal scheduler.** The service runs its own cron triggers (APScheduler)
+  on its event loop. Because they run in-process, they share the live config and
+  job state and get misfire-grace + coalescing — a window missed while the
+  machine was down still fires once on restart instead of being lost, and a run
+  that would collide with an in-flight job for the same VM is skipped rather than
+  stacked.
 
 - **YAML is the source of truth; SQLite is only operational history.** The API
   reads and writes the one YAML config atomically. The database holds job
@@ -52,10 +55,12 @@ one is a large change, not a tweak.
   invariant (§6). This keeps config human-editable and git-friendly, and makes
   DB loss non-catastrophic.
 
-- **Clean-break schema.** The flat `hosts:` format was dropped outright (no
-  back-compat) in favour of the `clusters → hypervisors + vms` model. Carrying
-  the old shape forward would have forced host-pinned identity to survive
-  alongside UUID identity.
+- **One canonical config schema (`clusters → hypervisors + vms`).** The schema
+  mirrors the real topology — a cluster owns hypervisors, and VMs float across
+  them — which is what makes UUID identity and cross-hypervisor scheduling
+  expressible in the first place. Supporting a single shape (rather than several
+  config formats) keeps validation and every atomic read-modify-write
+  unambiguous and simple to reason about.
 
 - **Single transport: HTTPS with mandatory mTLS.** No plain HTTP, no Unix
   socket. "Local" is expressed as *the admin certificate from a loopback peer
@@ -88,10 +93,19 @@ The guiding rule is **keep external dependencies minimal — prefer the stdlib a
 tools already present.** The consequences are threaded through the whole design,
 so the rejected alternatives matter:
 
-- **Plain `uvicorn`, not `uvicorn[standard]`.** SSE runs over h11; we don't pull
-  in uvloop/httptools/websockets/watchfiles/dotenv.
-- **Hand-rolled SSE** via a Starlette `StreamingResponse` emitting
-  `text/event-stream` — no `sse-starlette`.
+- **`uvicorn` + `uvloop`, not the full `uvicorn[standard]`.** `uvloop` is added
+  for event-loop throughput under many concurrent SSE streams (`serve.py` sets
+  `loop="auto"`, so it degrades to plain asyncio if ever absent). We deliberately
+  do **not** pull the rest of `[standard]` — `httptools` in particular, because
+  the mTLS listener runs a subclass of uvicorn's h11 `H11Protocol`
+  (`ClientCertProtocol`, §5) to reach the peer cert; switching the parser to
+  `httptools` would force a second private-protocol subclass, re-expanding that
+  seam. So the listener stays on h11 (a base uvicorn dependency), and we skip
+  `websockets`/`watchfiles`/`dotenv` too.
+- **SSE via FastAPI's native `EventSourceResponse`** (`fastapi.sse`, shipped in the
+  FastAPI we already require) — a generator path operation whose yielded objects
+  FastAPI encodes into `data:` lines. No third-party `sse-starlette` (it isn't an
+  Encode/Starlette project); no hand-rolled framing.
 - **SQLite via stdlib `sqlite3`**, no ORM. Schema evolution is a `PRAGMA
   user_version` migration runner (ordered steps at startup), not Alembic/
   SQLAlchemy — the DB is a single history table with YAML as the source of
@@ -185,6 +199,17 @@ behind non-obvious code):
 
 The resulting authorization roles and cert-issuance flow are specified in
 [SPEC §5](SPEC.md).
+
+**Known cost.** `ClientCertProtocol` is the one place coupled to a uvicorn
+internal (the private `H11Protocol` + its per-request `scope` assignment); there
+is no portable ASGI mechanism for peer certificates (the ASGI TLS-extension PR has
+sat unmerged in uvicorn since 2021), and even Hypercorn — which implements the
+standard extension — would be server-specific, so switching servers wouldn't
+remove the coupling, only relocate it. We therefore keep the adapter confined to
+`security.py` (app code depends only on its scope-key contract, never on uvicorn),
+guard it with the real-TLS `tests/test_mtls.py` and a fast unit test of the
+adapter, and pin an upper uvicorn bound so a version that could change those
+internals is a deliberate, test-gated upgrade rather than a silent break.
 
 ---
 

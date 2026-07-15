@@ -266,9 +266,11 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
 
 
 def test_shutdown_cancelled_filter_drops_only_shutdown_noise():
-    """uvicorn error-logs the CancelledError it raises itself when the
-    graceful-shutdown timeout force-cancels a lingering SSE connection on
-    Ctrl+C; the filter drops exactly that record and nothing else."""
+    """When the graceful-shutdown timeout force-cancels a lingering SSE connection
+    on Ctrl+C, uvicorn logs it at ERROR twice — a one-line "Cancel N running
+    task(s), timeout graceful shutdown exceeded" and an "Exception in ASGI
+    application" CancelledError traceback. The filter drops both (matched by the
+    shared "graceful shutdown exceeded" marker) and nothing else."""
     import asyncio
     import sys
 
@@ -288,10 +290,16 @@ def test_shutdown_cancelled_filter_drops_only_shutdown_noise():
     shutdown = asyncio.CancelledError(
         "Task cancelled, timeout graceful shutdown exceeded"
     )
-    assert flt.filter(record(shutdown)) is False  # dropped
+    assert flt.filter(record(shutdown)) is False  # traceback dropped
     assert flt.filter(record(asyncio.CancelledError())) is True  # other cancels kept
     assert flt.filter(record(RuntimeError("boom"))) is True  # real errors kept
+    # The one-line ERROR (no exc_info) for the same event is dropped too.
+    one_liner = logging.LogRecord(
+        "uvicorn.error", logging.ERROR, __file__, 1,
+        "Cancel 1 running task(s), timeout graceful shutdown exceeded", None, None,
+    )
+    assert flt.filter(one_liner) is False  # dropped
     plain = logging.LogRecord(
         "uvicorn.error", logging.INFO, __file__, 1, "Shutting down", None, None
     )
-    assert flt.filter(plain) is True  # records without exc_info kept
+    assert flt.filter(plain) is True  # unrelated records kept

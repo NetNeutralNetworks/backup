@@ -11,17 +11,27 @@ from starlette.requests import Request
 from nc_backup.config import ApiConfig, AppConfig
 from nc_backup.routers.common import authorize_config_change
 from nc_backup.security import (
+    _TLS_CERT_EXT,
     is_admin,
     peer_is_loopback,
+    require_admin,
     require_admin_local,
     require_client,
 )
 
 ADMIN = "nc-backup-admin"
 
+_ABSENT = object()
 
-def _req(peer_cn=None, client=("127.0.0.1", 5000), *, admin_cn=ADMIN, allowed=None):
-    cert = {"subject": ((("commonName", peer_cn),),)} if peer_cn else None
+
+def _req(peer_cn=None, client=("127.0.0.1", 5000), *, admin_cn=ADMIN, allowed=None, cert=_ABSENT):
+    # A CN builds a verified listener cert. With neither a CN nor an explicit
+    # `cert=`, ClientCertProtocol's extension key is left absent — a genuine
+    # in-process caller (Starlette TestClient). Pass `cert=None` to simulate a
+    # request that reached the mTLS listener but presented no certificate.
+    if cert is _ABSENT:
+        cert = {"subject": ((("commonName", peer_cn),),)} if peer_cn else _ABSENT
+    extensions = {} if cert is _ABSENT else {_TLS_CERT_EXT: cert}
     app = types.SimpleNamespace(
         state=types.SimpleNamespace(
             config=AppConfig(
@@ -34,7 +44,7 @@ def _req(peer_cn=None, client=("127.0.0.1", 5000), *, admin_cn=ADMIN, allowed=No
         "headers": [],
         "app": app,
         "client": client,
-        "extensions": {"tls_client_cert": cert},
+        "extensions": extensions,
     }
     return Request(scope)
 
@@ -97,6 +107,46 @@ def test_is_admin():
     assert is_admin(_req(peer_cn=ADMIN)) is True
     # a merely-allowed client is not an admin, even when it's in allowed_clients
     assert is_admin(_req(peer_cn="dash", allowed=["dash"])) is False
+
+
+def test_certless_listener_request_is_untrusted():
+    # A request that reached the mTLS listener (extension key present) but carries
+    # no cert is denied / non-admin — not silently trusted as in-process. Can't
+    # happen under CERT_REQUIRED today; this keeps the trust decision fail-safe.
+    with pytest.raises(HTTPException) as e:
+        require_client(_req(cert=None))
+    assert e.value.status_code == 403
+    assert is_admin(_req(cert=None)) is False
+    with pytest.raises(HTTPException):
+        require_admin(_req(cert=None))
+
+
+def test_client_cert_protocol_captures_and_injects_cert(monkeypatch):
+    # The single transport adapter: connection_made captures the peer cert from
+    # the transport, and the scope setter injects it into every per-request scope.
+    from nc_backup import security
+
+    # Isolate our override from H11Protocol's own connection_made internals.
+    monkeypatch.setattr(security.H11Protocol, "connection_made", lambda self, t: None)
+    proto = security.ClientCertProtocol.__new__(security.ClientCertProtocol)
+
+    cert = {"subject": ((("commonName", "svc.internal"),),)}
+
+    class _SSL:
+        def getpeercert(self):
+            return cert
+
+    class _Transport:
+        def get_extra_info(self, name):
+            return _SSL() if name == "ssl_object" else None
+
+    proto.connection_made(_Transport())
+    assert proto._peer_cert == cert
+
+    scope = {"type": "http"}
+    proto.scope = scope  # triggers the setter
+    assert scope["extensions"][security._TLS_CERT_EXT] == cert
+    assert proto.scope is scope
 
 
 # ---- field-level config authorization (authorize_config_change) --------------

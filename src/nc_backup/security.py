@@ -29,16 +29,33 @@ from uvicorn.protocols.http.h11_impl import H11Protocol
 
 logger = logging.getLogger(__name__)
 
-# ASGI scope extension key under which the verified peer cert dict is stashed.
-_TLS_CERT_EXT = "tls_client_cert"
+# ASGI scope `extensions` key under which ClientCertProtocol stashes the verified
+# peer cert. Namespaced so it can't collide with a standard ASGI `tls` extension
+# (were uvicorn to ship one) or other middleware. Its *presence* on a scope also
+# marks a request that came through the mTLS listener — see `_came_through_listener`.
+_TLS_CERT_EXT = "nc_backup.tls"
 
 
 class ClientCertProtocol(H11Protocol):
-    """H11 protocol that lifts the verified peer certificate into the scope.
+    """H11 protocol that lifts the verified peer certificate into the ASGI scope.
 
-    ``connection_made`` records the peer cert (available once the TLS handshake
-    has completed with CERT_REQUIRED). The ``scope`` property injects it into
-    each request scope uvicorn builds on this connection.
+    This is the single, confined transport-specific adapter — the only place that
+    reaches for uvicorn/asyncio transport internals. Everything downstream depends
+    solely on the ``_TLS_CERT_EXT`` scope-key contract (via ``peer_cert_from_scope``),
+    never on uvicorn internals.
+
+    It relies on two uvicorn-internal contracts, both guarded by
+    ``tests/test_mtls.py`` (which drives the whole chain over real TLS) and by the
+    pinned uvicorn upper bound in pyproject — if an upgrade breaks either, they fail:
+      1. ``connection_made(transport)`` runs once per connection and the verified
+         peer cert is reachable via ``transport.get_extra_info("ssl_object")``.
+      2. uvicorn assigns ``self.scope = {...}`` once per request on this instance —
+         intercepted by the ``scope`` setter to inject the cert.
+
+    The setter runs for *every* request on the connection, so the key is always
+    present on a real listener request (a cert dict, or ``None`` if — impossibly
+    under CERT_REQUIRED — none was presented); its absence means the request never
+    went through this protocol (an in-process Starlette TestClient call).
     """
 
     def connection_made(self, transport: Any) -> None:  # type: ignore[override]
@@ -85,8 +102,24 @@ def cert_identities(peer_cert: dict[str, Any] | None) -> list[str]:
 
 
 def peer_cert_from_scope(request: Request) -> dict[str, Any] | None:
-    """The verified peer cert for this request, or None (Unix socket / no TLS)."""
+    """The verified peer cert for this request, or None if none was presented.
+
+    None both when the request never went through the mTLS listener (in-process)
+    and when it did but presented no cert — use `_came_through_listener` to tell
+    those apart before trusting a certless request.
+    """
     return request.scope.get("extensions", {}).get(_TLS_CERT_EXT)
+
+
+def _came_through_listener(request: Request) -> bool:
+    """True if this request passed through ClientCertProtocol (the mTLS listener).
+
+    The adapter sets `_TLS_CERT_EXT` on *every* request it handles, so the key's
+    presence marks a real network request over mandatory mTLS; its absence marks a
+    genuine in-process caller (Starlette TestClient), which is trusted since no
+    network listener can produce a certless request.
+    """
+    return _TLS_CERT_EXT in request.scope.get("extensions", {})
 
 
 def peer_is_loopback(request: Request) -> bool:
@@ -103,65 +136,68 @@ def peer_is_loopback(request: Request) -> bool:
 def require_client(request: Request) -> str | None:
     """Authorize the caller; return its identity label (None = in-process test).
 
-    - No peer cert → an in-process caller (Starlette TestClient). Allowed: no
-      network listener can produce a certless request (mTLS is mandatory).
-    - Peer cert present → the handshake already verified it against the CA.
-      Allowed if it's the admin, or its CN/SAN is in `allowed_clients` (empty
-      allowlist = any CA-signed cert); otherwise 403.
+    - Request never went through the mTLS listener (extension key absent) → an
+      in-process caller (Starlette TestClient). Trusted: no network listener can
+      produce such a request (mTLS is mandatory).
+    - Otherwise it came through the listener. Under CERT_REQUIRED it carries a
+      CA-verified cert; allowed if it's the admin, or its CN/SAN is in
+      `allowed_clients` (empty allowlist = any CA-signed cert). A listener request
+      with no usable identity is rejected (can't happen under CERT_REQUIRED —
+      defensive, so it fails safe if a plaintext transport is ever added).
     """
-    peer_cert = peer_cert_from_scope(request)
-    if peer_cert is None:
-        return None  # in-process (no TLS) — trusted
+    if not _came_through_listener(request):
+        return None  # in-process — trusted
 
-    identities = cert_identities(peer_cert)
+    identities = cert_identities(peer_cert_from_scope(request))
+    if not identities:
+        logger.warning("rejected mTLS request presenting no client-cert identity")
+        raise HTTPException(status_code=403, detail="client certificate required")
     api = request.app.state.config.api
     if api.admin_cn in identities:
         return api.admin_cn
     if not api.allowed_clients:
         # CA trust is the boundary; no allowlist configured → any CA-signed cert.
-        return identities[0] if identities else "unknown"
+        return identities[0]
     for identity in identities:
         if identity in api.allowed_clients:
             return identity
     logger.warning(
         "rejected client cert %s: none of its identities are in allowed_clients",
-        identities or "(no CN/SAN)",
+        identities,
     )
     raise HTTPException(
         status_code=403,
-        detail=f"client certificate {identities or '(no CN/SAN)'} is not authorized",
+        detail=f"client certificate {identities} is not authorized",
     )
 
 
 def is_admin(request: Request) -> bool:
     """Whether the caller is the admin — a non-raising counterpart to `require_admin`.
 
-    An in-process caller (no peer cert — Starlette TestClient; mTLS is mandatory on
-    the network listener) is trusted as admin. Any network caller counts as admin
+    A genuine in-process caller (request never went through the mTLS listener —
+    Starlette TestClient) is trusted as admin. A network caller counts as admin
     only if it presents the admin certificate (`api.admin_cn`); merely being in
     `allowed_clients` grants access but confers no admin rights.
     """
-    peer_cert = peer_cert_from_scope(request)
-    if peer_cert is None:
-        return True  # in-process (no TLS) — trusted
+    if not _came_through_listener(request):
+        return True  # in-process — trusted
     admin_cn = request.app.state.config.api.admin_cn
-    return admin_cn in cert_identities(peer_cert)
+    return admin_cn in cert_identities(peer_cert_from_scope(request))
 
 
 def require_admin(request: Request) -> str | None:
     """Authorize an admin-only action (host-key trust decisions).
 
-    Like `require_client`, an in-process caller (no peer cert — Starlette
-    TestClient; mTLS is mandatory on the network listener) is trusted. Any
-    network caller must present the admin certificate; unlike
-    `require_admin_local` there is no loopback requirement, so a remote admin
-    (or the management UI's admin bundle) can confirm keys.
+    Like `require_client`, a genuine in-process caller (request never went through
+    the mTLS listener — Starlette TestClient) is trusted. Any network caller must
+    present the admin certificate; unlike `require_admin_local` there is no loopback
+    requirement, so a remote admin (or the management UI's admin bundle) can
+    confirm keys.
     """
-    peer_cert = peer_cert_from_scope(request)
-    if peer_cert is None:
-        return None  # in-process (no TLS) — trusted
+    if not _came_through_listener(request):
+        return None  # in-process — trusted
     admin_cn = request.app.state.config.api.admin_cn
-    identities = cert_identities(peer_cert)
+    identities = cert_identities(peer_cert_from_scope(request))
     if admin_cn not in identities:
         logger.warning(
             "refused admin action: caller %s from %s is not the admin",

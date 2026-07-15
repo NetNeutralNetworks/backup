@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import enum
-import json
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import PlainTextResponse
+from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
 from .. import catalog, discovery
@@ -251,40 +251,44 @@ def get_job_log(request: Request, job_id: str, offset: int = 0) -> str:
     return text[offset:]
 
 
-@router.get("/jobs/{job_id}/stream")
-def stream_job(request: Request, job_id: str) -> StreamingResponse:
-    """SSE of a job's output + status: live if running, else replay from disk."""
-    state = request.app.state
-    job = state.jobs.get(job_id)
-    if job is None and state.jobs.record(job_id) is None:
+def _require_job(request: Request, job_id: str) -> None:
+    """404 if a job is neither live nor in history. Runs as a dependency (before the
+    SSE stream starts) so the 404 is a real response, not an error mid-stream."""
+    jobs = request.app.state.jobs
+    if jobs.get(job_id) is None and jobs.record(job_id) is None:
         raise HTTPException(404, f"unknown job '{job_id}'")
 
-    expose_commands = state.config.api.expose_commands
 
-    async def gen() -> Any:
-        source = (
-            state.jobs.event_stream(job)
-            if job is not None
-            else state.jobs.replay(job_id)
-        )
-        async for kind, data in source:
-            if kind == "command" and not expose_commands:
-                continue
-            yield f"data: {json.dumps({'type': kind, 'data': data})}\n\n"
+@router.get(
+    "/jobs/{job_id}/stream",
+    response_class=EventSourceResponse,
+    dependencies=[Depends(_require_job)],
+)
+async def stream_job(request: Request, job_id: str) -> Any:
+    """SSE of a job's output + status: live if running, else replay from disk.
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
-
-
-@router.get("/events")
-def stream_events(request: Request) -> StreamingResponse:
-    """SSE of global job lifecycle events (queued/started/finished)."""
+    Each yielded dict is JSON-encoded by FastAPI into a `data:` line, so the wire
+    payload is `data: {"type": ..., "data": ...}` — unchanged from before.
+    """
     state = request.app.state
+    job = state.jobs.get(job_id)
+    expose_commands = state.config.api.expose_commands
+    source = (
+        state.jobs.event_stream(job)
+        if job is not None
+        else state.jobs.replay(job_id)
+    )
+    async for kind, data in source:
+        if kind == "command" and not expose_commands:
+            continue
+        yield {"type": kind, "data": data}
 
-    async def gen() -> Any:
-        async for event in state.jobs.events():
-            yield f"data: {json.dumps(event)}\n\n"
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+@router.get("/events", response_class=EventSourceResponse)
+async def stream_events(request: Request) -> Any:
+    """SSE of global job lifecycle events (queued/started/finished)."""
+    async for event in request.app.state.jobs.events():
+        yield event
 
 
 @router.post("/jobs/{job_id}/cancel", status_code=202)

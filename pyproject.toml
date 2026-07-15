@@ -15,7 +15,14 @@ dependencies = [
     "croniter>=6.2.3",
     "httpx2>=2.5.0",
     "fastapi>=0.139.0",
-    "uvicorn>=0.51.0",
+    # Upper-bounded: security.ClientCertProtocol subclasses uvicorn's private
+    # H11Protocol to lift the mTLS peer cert into the ASGI scope, so a version
+    # that could change those internals is a deliberate, test-gated upgrade.
+    "uvicorn>=0.51.0,<0.53",
+    # Faster event loop for the many concurrent SSE streams. Unconditional: the
+    # service is Linux-only (libvirt/virtnbdbackup/nbd/systemd/Docker), where
+    # uvloop is always available; serve.py's loop="auto" falls back to asyncio.
+    "uvloop>=0.21",
     "APScheduler>=3.11,<4",
     "cryptography>=44",
     "starlette>=0.40",

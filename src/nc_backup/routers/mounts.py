@@ -9,11 +9,11 @@ handler registered in `api.create_api_app`.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
 from ..mount import MountNotFound, tar_gz_stream
@@ -72,18 +72,19 @@ def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
     return request.app.state.mounts.detail(mount_id)
 
 
-@router.get("/vms/{uuid}/mounts/{mount_id}/stream")
-async def stream_mount(request: Request, uuid: str, mount_id: str) -> StreamingResponse:
+@router.get(
+    "/vms/{uuid}/mounts/{mount_id}/stream",
+    response_class=EventSourceResponse,
+    dependencies=[Depends(_owned_mount_or_404)],
+)
+async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
     """SSE stream of a mount's live output — command/line/progress/status events,
-    the same shape as a job's stream, so the UI renders mount progress like a backup."""
-    _owned_mount_or_404(request, uuid, mount_id)
-    mounts = request.app.state.mounts
+    the same shape as a job's stream, so the UI renders mount progress like a backup.
 
-    async def gen() -> Any:
-        async for kind, data in mounts.stream(mount_id):
-            yield f"data: {json.dumps({'type': kind, 'data': data})}\n\n"
-
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    Each yielded dict is JSON-encoded by FastAPI into a `data:` line (wire payload
+    unchanged); ownership/existence is checked by the dependency before streaming."""
+    async for kind, data in request.app.state.mounts.stream(mount_id):
+        yield {"type": kind, "data": data}
 
 
 @router.get("/vms/{uuid}/mounts/{mount_id}/ls")

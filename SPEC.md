@@ -29,9 +29,11 @@ and configuration.
 - `virtnbdbackup` **≥ 2.47** on whatever host runs the runner (needed for
   `--ssh-private-key`; ≥ 2.30 for broken-chain auto-fallback-to-full).
 - `libvirt-clients` (`virsh`) for discovery and recovery.
-- Python ≥ 3.12. Runtime deps: `fastapi`, `uvicorn` (plain), `httpx2`,
-  `apscheduler` (3.11.x), `croniter`, `PyYAML`, `cryptography`, `starlette`,
-  `authlib`, `itsdangerous`. `pydantic` is transitive via FastAPI.
+- Python ≥ 3.12. Runtime deps: `fastapi`, `uvicorn` (+ `uvloop` for the event
+  loop; not the full `[standard]`), `httpx2`, `apscheduler` (3.11.x), `croniter`,
+  `PyYAML`, `cryptography`, `starlette`, `authlib`, `itsdangerous`. `pydantic` is
+  transitive via FastAPI. SSE uses FastAPI's built-in `EventSourceResponse`
+  (`fastapi.sse`) — no separate SSE package.
 
 ---
 

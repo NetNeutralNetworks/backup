@@ -14,7 +14,6 @@ HTTPS binding:
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import logging
 import os
@@ -53,22 +52,28 @@ _GRACEFUL_SHUTDOWN_SECONDS = 3
 
 
 class _ShutdownCancelledFilter(logging.Filter):
-    """Silence uvicorn's shutdown-cancellation traceback.
+    """Silence uvicorn's graceful-shutdown-timeout noise on `uvicorn.error`.
 
-    When the graceful-shutdown timeout expires, uvicorn cancels the remaining
-    request tasks with msg "Task cancelled, timeout graceful shutdown
-    exceeded"; its `run_asgi` then catches that CancelledError as a
-    BaseException and error-logs a full "Exception in ASGI application"
-    traceback. For a lingering SSE stream on Ctrl+C that is expected teardown,
-    not an error — drop exactly that record and keep everything else.
+    When a long-lived SSE stream (job/event/mount stream, or the UI's dashboard
+    stream through the proxy) is still open on Ctrl+C/SIGTERM, it outlives the
+    graceful-shutdown window and uvicorn force-cancels it. That is expected
+    teardown, not an error, but uvicorn logs it at ERROR twice:
+
+    - a one-line "Cancel N running task(s), timeout graceful shutdown exceeded", and
+    - a full "Exception in ASGI application" traceback whose ``CancelledError`` reads
+      "Task cancelled, timeout graceful shutdown exceeded".
+
+    Both carry the stable marker "graceful shutdown exceeded" (in the message or the
+    exception), so we drop exactly those and keep every other record. Matching the
+    marker rather than an exact string survives uvicorn's rewordings across versions
+    (the one-line form in particular changed, and has no ``exc_info`` to match on).
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        exc = record.exc_info[1] if record.exc_info else None
-        return not (
-            isinstance(exc, asyncio.CancelledError)
-            and "graceful shutdown exceeded" in str(exc)
-        )
+        text = record.getMessage()
+        if record.exc_info and record.exc_info[1] is not None:
+            text += f" {record.exc_info[1]}"
+        return "graceful shutdown exceeded" not in text
 
 
 def _quiet_shutdown_cancellations() -> None:
@@ -146,6 +151,7 @@ def https_config(
         host=host,
         port=port,
         log_level=log_level,
+        loop="auto",  # use uvloop when installed (it is), else fall back to asyncio
         ssl_certfile=str(tls.cert),
         ssl_keyfile=str(tls.key),
         ssl_ca_certs=str(tls.cacert),
@@ -373,6 +379,7 @@ def serve_management(
             host=bind_host,
             port=bind_port,
             log_level=log_level,
+            loop="auto",  # use uvloop when installed (it is), else fall back to asyncio
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
             **ssl_kwargs,
         )
