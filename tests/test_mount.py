@@ -215,6 +215,66 @@ def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
     assert summary["id"] not in mgr._sessions  # moved to history
 
 
+def _ready_mount(tmp_path, monkeypatch):
+    """Open a mount and drive it to `ready`, with subprocesses stubbed out."""
+    _chain(tmp_path, "vda")
+    mgr = make_manager(tmp_path)
+
+    async def no_map(session, backup_dir, data_files):
+        session.filesystems.append(
+            _Filesystem(device="/dev/nbd8p1", fstype="ext4",
+                        mountpoint=session.mount_root, name="nbd8p1")
+        )
+
+    async def ok_run(argv):
+        return 0, ""
+
+    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
+    monkeypatch.setattr(mount, "_run", ok_run)
+    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
+    return mgr, summary["id"]
+
+
+def test_mount_stays_visible_during_teardown(tmp_path, monkeypatch):
+    """A closing mount must not vanish from detail()/list() while its (slow)
+    teardown runs — it is moved to history atomically with leaving _sessions."""
+    mgr, mid = _ready_mount(tmp_path, monkeypatch)
+
+    async def scenario():
+        gate = asyncio.Event()
+
+        async def slow_teardown(session):
+            await gate.wait()
+
+        monkeypatch.setattr(mgr, "_teardown", slow_teardown)
+        close_task = asyncio.create_task(mgr.close(mid))
+        await asyncio.sleep(0.02)  # let close() reach teardown
+        # Mid-teardown: still discoverable, not a 404.
+        assert mgr.detail(mid)["id"] == mid
+        assert any(m["id"] == mid for m in mgr.list())
+        gate.set()
+        await close_task
+        assert mid not in mgr._sessions  # retired to history
+        assert mgr.detail(mid)["status"] == "closed"
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_close_is_idempotent(tmp_path, monkeypatch):
+    """Two racing close() calls both succeed — the second finds the mount in
+    history (moved under the same lock as the pop) instead of 404-ing."""
+    mgr, mid = _ready_mount(tmp_path, monkeypatch)
+
+    async def scenario():
+        results = await asyncio.gather(
+            mgr.close(mid), mgr.close(mid), return_exceptions=True
+        )
+        assert all(not isinstance(r, Exception) for r in results), results
+
+    asyncio.run(scenario())
+
+
 def test_failed_mount_persists_its_captured_log(tmp_path, monkeypatch):
     """A finished mount's output is written to the on-disk job log (via
     persist_log), so it survives eviction/restart like a backup/restore log."""

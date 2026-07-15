@@ -67,12 +67,15 @@ class StorageCache:
 
     async def refresh(self) -> None:
         """Recompute the snapshot once. Concurrent calls coalesce to one walk."""
-        if self._lock.locked():
-            # A walk is already running — wait for it and reuse its result
-            # rather than queueing a second full walk of the volume.
-            async with self._lock:
-                return
+        # Capture the current snapshot before contending for the lock. A plain
+        # `if locked()` check-then-acquire has a gap: two callers that both
+        # arrive before either acquires would each run a full walk. Instead,
+        # once we hold the lock, if the snapshot changed while we waited another
+        # caller already walked — reuse it rather than walking the volume again.
+        before = self._snapshot
         async with self._lock:
+            if self._snapshot is not before:
+                return
             self._snapshot = await asyncio.to_thread(self._compute)
 
     def _compute(self) -> dict[str, Any]:

@@ -146,6 +146,21 @@ def test_finished_event_triggers_single_debounced_refresh(tmp_path):
     asyncio.run(scenario())
 
 
+def test_concurrent_refresh_coalesces_to_one_walk(tmp_path):
+    """Callers that arrive together (before any walk acquires the lock) must
+    share a single volume walk, not each run their own."""
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    cfg = _cfg(tmp_path)
+    sc = StorageCache(lambda: cfg, _FakeJobs())
+
+    async def scenario():
+        computes = _count_computes(sc)
+        await asyncio.gather(sc.refresh(), sc.refresh(), sc.refresh())
+        assert computes() == 1  # three concurrent callers, one walk
+
+    asyncio.run(scenario())
+
+
 def _count_computes(sc):
     """Wrap sc._compute to count invocations; returns a getter for the count."""
     calls = 0

@@ -744,10 +744,15 @@ class MountManager:
     async def close(self, mount_id: str) -> None:
         async with self._lock:
             session = self._sessions.pop(mount_id, None)
-        if session is None:
-            if any(h.id == mount_id for h in self._history):
-                return  # already closed/retired — idempotent
-            raise MountNotFound(f"no such mount '{mount_id}'")
+            if session is None:
+                if any(h.id == mount_id for h in self._history):
+                    return  # already closed/retired — idempotent
+                raise MountNotFound(f"no such mount '{mount_id}'")
+            # Move to history under the same lock as the pop, so the mount is
+            # never absent from both maps during the (multi-second) teardown:
+            # detail/list/stream keep working, and a racing close finds it here
+            # and returns idempotently instead of 404-ing.
+            self._history.appendleft(session)
         # Cancel an in-flight open (mapping/mounting) before tearing down, so its
         # background task can't keep touching the session we're freeing.
         if session.open_task is not None and not session.open_task.done():
@@ -755,9 +760,8 @@ class MountManager:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await session.open_task
         await self._teardown(session)
-        # Retire to history so a completed/failed/closed mount stays listed.
+        # Finalize the retired session's status now that its device is freed.
         session.status = "failed" if session.error else "closed"
-        self._history.appendleft(session)
         self._publish(session, "status", session.status)  # end any live stream
         await self._persist(session)  # durable history in /jobs
         logger.info("mount %s: %s", mount_id, session.status)
