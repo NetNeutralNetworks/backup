@@ -340,9 +340,10 @@ def _parse_domblkinfo(text: str) -> int:
         value = value.strip()
         if not value.isdigit():
             continue
-        if key.strip().lower() == "capacity":
+        field = key.strip().lower()
+        if field == "capacity":
             capacity = int(value)
-        elif key.strip().lower() == "allocation":
+        elif field == "allocation":
             allocation = int(value)
     return allocation or capacity
 

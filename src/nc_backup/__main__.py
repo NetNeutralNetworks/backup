@@ -32,6 +32,24 @@ def cmd_serve_ui(args: argparse.Namespace) -> None:
     )
 
 
+def _add_serve_args(p: argparse.ArgumentParser, what: str) -> None:
+    """Common bind/config/log options shared by both service subcommands."""
+    p.add_argument(
+        "--config-file",
+        type=pathlib.Path,
+        default=config_mod.DEFAULT_CONFIG_PATH,
+        help="Configuration file path",
+    )
+    p.add_argument("--host", help=f"Override the {what} bind address.")
+    p.add_argument("--port", type=int, help=f"Override the {what} port.")
+    p.add_argument(
+        "--log-level",
+        default="info",
+        choices=["critical", "error", "warning", "info", "debug"],
+        help="Log level (default: info).",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
 
@@ -43,39 +61,13 @@ def main(argv: list[str] | None = None) -> int:
     parser_serve = subparsers.add_parser(
         "serve-api", help="Run the backup control-plane API service."
     )
-    parser_serve.add_argument(
-        "--config-file",
-        type=pathlib.Path,
-        default=config_mod.DEFAULT_CONFIG_PATH,
-        help="Configuration file path",
-    )
-    parser_serve.add_argument("--host", help="Override the HTTPS bind address.")
-    parser_serve.add_argument("--port", type=int, help="Override the HTTPS port.")
-    parser_serve.add_argument(
-        "--log-level",
-        default="info",
-        choices=["critical", "error", "warning", "info", "debug"],
-        help="Log level (default: info).",
-    )
+    _add_serve_args(parser_serve, "HTTPS")
     parser_serve.set_defaults(func=cmd_serve_api)
 
     parser_ui = subparsers.add_parser(
         "serve-ui", help="Run the management web UI service."
     )
-    parser_ui.add_argument(
-        "--config-file",
-        type=pathlib.Path,
-        default=config_mod.DEFAULT_CONFIG_PATH,
-        help="Configuration file path",
-    )
-    parser_ui.add_argument("--host", help="Override the UI bind address.")
-    parser_ui.add_argument("--port", type=int, help="Override the UI port.")
-    parser_ui.add_argument(
-        "--log-level",
-        default="info",
-        choices=["critical", "error", "warning", "info", "debug"],
-        help="Log level (default: info).",
-    )
+    _add_serve_args(parser_ui, "UI")
     parser_ui.set_defaults(func=cmd_serve_ui)
 
     args = parser.parse_args(argv)

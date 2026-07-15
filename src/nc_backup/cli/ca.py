@@ -56,13 +56,14 @@ def issue_client_cert(
         raise CertIssueError(f"could not load CA certificate/key: {exc}") from exc
 
     client_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+    client_pub = client_key.public_key()
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
 
     builder = (
         x509.CertificateBuilder()
         .subject_name(subject)
         .issuer_name(ca_cert.subject)
-        .public_key(client_key.public_key())
+        .public_key(client_pub)
         .serial_number(x509.random_serial_number())
         # small backdate absorbs clock skew between issuer and verifier
         .not_valid_before(now - datetime.timedelta(minutes=5))
@@ -87,7 +88,7 @@ def issue_client_cert(
         )
         # SKI/AKI so strict verifiers (e.g. OpenSSL via Python ssl) accept the chain.
         .add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(client_key.public_key()),
+            x509.SubjectKeyIdentifier.from_public_key(client_pub),
             critical=False,
         )
         .add_extension(
@@ -173,11 +174,12 @@ def issue_server_cert(
         raise CertIssueError(f"could not load CA certificate/key: {exc}") from exc
 
     server_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+    server_pub = server_key.public_key()
     builder = (
         x509.CertificateBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
         .issuer_name(ca_cert.subject)
-        .public_key(server_key.public_key())
+        .public_key(server_pub)
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
         .not_valid_after(now + datetime.timedelta(days=days))
@@ -186,7 +188,7 @@ def issue_server_cert(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
         )
         .add_extension(
-            x509.SubjectKeyIdentifier.from_public_key(server_key.public_key()),
+            x509.SubjectKeyIdentifier.from_public_key(server_pub),
             critical=False,
         )
         .add_extension(

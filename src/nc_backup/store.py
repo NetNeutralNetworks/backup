@@ -21,6 +21,14 @@ _COLUMNS = (
     "created_at", "started_at", "ended_at", "exit_code", "error", "commands",
 )
 
+# Invariant over _COLUMNS — built once, not per upsert (fires every job transition).
+_UPSERT_SQL = (
+    f"INSERT INTO jobs ({', '.join(_COLUMNS)}) "
+    f"VALUES ({', '.join('?' * len(_COLUMNS))}) "
+    "ON CONFLICT(id) DO UPDATE SET "
+    + ", ".join(f"{c}=excluded.{c}" for c in _COLUMNS if c != "id")
+)
+
 # Ordered schema migrations. The DB's `PRAGMA user_version` is the count of
 # migrations applied; on open we run any with an index >= that. Add a new step
 # by appending to this tuple (e.g. "ALTER TABLE jobs ADD COLUMN bytes INTEGER").
@@ -75,14 +83,8 @@ class JobStore:
 
     def upsert(self, row: dict[str, Any]) -> None:
         values = [row.get(c) for c in _COLUMNS]
-        updates = ", ".join(f"{c}=excluded.{c}" for c in _COLUMNS if c != "id")
         with self._lock:
-            self._conn.execute(
-                f"INSERT INTO jobs ({', '.join(_COLUMNS)}) "
-                f"VALUES ({', '.join('?' * len(_COLUMNS))}) "
-                f"ON CONFLICT(id) DO UPDATE SET {updates}",
-                values,
-            )
+            self._conn.execute(_UPSERT_SQL, values)
             self._conn.commit()
 
     def get(self, job_id: str) -> dict[str, Any] | None:

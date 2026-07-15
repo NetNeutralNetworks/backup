@@ -183,6 +183,9 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # bars (which end each frame with \n) are still treated as in-place progress.
 _PROGRESS_RE = re.compile(r"\d{1,3}%\|")
 
+# Output line/redraw separators. "\r\n" first so it matches as one unit.
+_SEP_RE = re.compile(r"\r\n|\n|\r")
+
 
 async def _iter_output(stream: asyncio.StreamReader) -> AsyncIterator[tuple[str, str]]:
     """Yield (text, terminator) output segments, splitting on both \\n and \\r.
@@ -203,21 +206,11 @@ async def _iter_output(stream: asyncio.StreamReader) -> AsyncIterator[tuple[str,
         buf += chunk.decode(errors="replace")
         # A trailing "\r" might be the first half of "\r\n" — keep it buffered.
         limit = len(buf) - 1 if buf.endswith("\r") else len(buf)
-        start = i = 0
-        while i < limit:
-            ch = buf[i]
-            if ch == "\n":
-                yield buf[start:i], "\n"
-                start = i = i + 1
-            elif ch == "\r":
-                if buf[i + 1] == "\n":  # \r\n → one committed line
-                    yield buf[start:i], "\n"
-                    start = i = i + 2
-                else:
-                    yield buf[start:i], "\r"
-                    start = i = i + 1
-            else:
-                i += 1
+        start = 0
+        for m in _SEP_RE.finditer(buf, 0, limit):
+            # "\r\n" and "\n" → committed line; lone "\r" → in-place redraw.
+            yield buf[start : m.start()], ("\r" if m.group() == "\r" else "\n")
+            start = m.end()
         buf = buf[start:]
     if buf:  # trailing partial with no terminator at EOF
         yield buf, "\n"
@@ -377,7 +370,8 @@ class JobManager:
                 row.pop("commands", None)
             return rows
         jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
-        summaries = [j.summary() for j in jobs][: filters.get("limit") or 50]
+        limit = filters.get("limit") or 50
+        summaries = [j.summary() for j in jobs[:limit]]
         for s in summaries:
             s.pop("commands", None)
         return summaries
@@ -1183,9 +1177,16 @@ class JobManager:
                     return cls
         return None
 
-    def _failure_reason(self, job: Job, rc: int) -> str:
-        """An actionable error for a failed job — the classifier hint, or the code."""
-        failure = self._classify_failure(job)
+    def _failure_reason(
+        self, job: Job, rc: int, failure: "_FailureClass | None" = None
+    ) -> str:
+        """An actionable error for a failed job — the classifier hint, or the code.
+
+        Pass `failure` to reuse an already-computed classification for the same
+        `job.lines`; omit it to classify on demand.
+        """
+        if failure is None:
+            failure = self._classify_failure(job)
         return failure.hint if failure is not None else f"exit code {rc}"
 
     async def _remediate_and_retry(
@@ -1318,17 +1319,19 @@ class JobManager:
                 # a stranded bitmap) doesn't force the operator to wait for the
                 # next scheduled backup. One retry only — a failure that survives
                 # it is a real problem, reported via the classifier hint.
+                classified: "_FailureClass | None" = None
                 if (
                     phase == "backup"
                     and rc != 0
                     and not timed_out
                     and job.status != "cancelling"
                 ):
-                    failure = self._classify_failure(job)
-                    if failure is not None and failure.remediation is not None:
+                    classified = self._classify_failure(job)
+                    if classified is not None and classified.remediation is not None:
                         rc, timed_out = await self._remediate_and_retry(
-                            job, argv, phase, log_file, failure
+                            job, argv, phase, log_file, classified
                         )
+                        classified = None  # retry appended output — reclassify on demand
                 job.exit_code = rc
                 if job.status == "cancelling":
                     job.status = "cancelled"
@@ -1366,7 +1369,7 @@ class JobManager:
                             job.status = "succeeded"
                 else:
                     job.status = "failed"
-                    job.error = job.error or self._failure_reason(job, rc)
+                    job.error = job.error or self._failure_reason(job, rc, classified)
         except Exception as exc:
             # Any unexpected error → a `failed` job carrying the reason, never a
             # task that dies silently and leaves the job stuck at `queued`.

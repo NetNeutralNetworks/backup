@@ -139,13 +139,26 @@ _DATA_FILE_RE = re.compile(
 )
 
 
+def _parse_data_files(names: Iterable[str]) -> list[re.Match[str]]:
+    """Regex matches for a chain's `.data` filenames; non-matches dropped.
+
+    Parse once, then feed the matches to `_disks_from_matches` /
+    `_points_from_matches` so a chain's names aren't re-matched per field.
+    """
+    return [m for name in names if (m := _DATA_FILE_RE.match(name))]
+
+
+def _disks_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
+    """Target dev names present in a chain (sorted)."""
+    return sorted({m.group("disk") for m in matches})
+
+
 def _chain_disks(names: Iterable[str]) -> list[str]:
     """Target dev names present in a chain, from its .data filenames (sorted)."""
-    disks = {m.group("disk") for name in names if (m := _DATA_FILE_RE.match(name))}
-    return sorted(disks)
+    return _disks_from_matches(_parse_data_files(names))
 
 
-def _restore_points(names: Iterable[str]) -> list[str]:
+def _points_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
     """Checkpoint tokens valid as `virtnbdrestore --until`, oldest → newest.
 
     The base full/copy is checkpoint 0 (`<name>.0`); each inc/diff embeds its
@@ -156,10 +169,7 @@ def _restore_points(names: Iterable[str]) -> list[str]:
     has_base = False
     base_name: str | None = None
     incs: dict[int, str] = {}
-    for name in names:
-        m = _DATA_FILE_RE.match(name)
-        if not m:
-            continue
+    for m in matches:
         if m.group("level") in ("full", "copy"):
             has_base = True
         elif m.group("cpt"):
@@ -173,6 +183,11 @@ def _restore_points(names: Iterable[str]) -> list[str]:
     if not has_base or not incs:
         return []
     return [f"{base_name}.0"] + [incs[n] for n in sorted(incs)]
+
+
+def _restore_points(names: Iterable[str]) -> list[str]:
+    """`_points_from_matches` for raw `.data` filenames (parses them first)."""
+    return _points_from_matches(_parse_data_files(names))
 
 
 def restore_points(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> list[str]:
@@ -259,13 +274,14 @@ def list_chains(
                 continue
             files = _scandir_files(chain.path)  # [(name, size)] — one stat each
             names = [name for name, _ in files]
+            matches = _parse_data_files(names)  # match .data names once, reuse below
             entry = {
                 "rotation": period.name,
                 "chain": chain.name,
                 "size_bytes": sum(size for _, size in files),
                 "points": sum(1 for name in names if name.endswith(".data")),
-                "restore_points": _restore_points(names),
-                "disks": _chain_disks(names),
+                "restore_points": _points_from_matches(matches),
+                "disks": _disks_from_matches(matches),
                 "modified": _iso(mtime),
             }
             if size_cache is not None:
@@ -302,13 +318,13 @@ def chain_detail(
         dump = result.stdout if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         dump = None
-    names = [str(f["name"]) for f in files]
+    matches = _parse_data_files(str(f["name"]) for f in files)  # parse names once
     return {
         "rotation": rotation,
         "chain": chain,
         "files": files,
-        "restore_points": _restore_points(names),
-        "disks": _chain_disks(names),
+        "restore_points": _points_from_matches(matches),
+        "disks": _disks_from_matches(matches),
         "dump": dump,
     }
 

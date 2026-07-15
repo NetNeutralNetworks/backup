@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+from collections import Counter
 from dataclasses import asdict
 from typing import Any
 
@@ -211,7 +212,8 @@ def add_vm(request: Request, cluster: str, vm: Vm | list[Vm]) -> Any:
         idx, c = cluster_or_404(state, cluster)
         existing = all_vm_uuids(state.config.clusters)
         uuids = [v.uuid for v in batch]
-        dupes = sorted({u for u in uuids if u in existing or uuids.count(u) > 1})
+        counts = Counter(uuids)
+        dupes = sorted({u for u in uuids if u in existing or counts[u] > 1})
         if dupes:
             raise HTTPException(
                 409, f"VM uuid(s) already exist or repeat: {', '.join(dupes)}"

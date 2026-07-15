@@ -252,6 +252,9 @@ def scan(
     of failing the sweep. `now` is an injectable ISO timestamp for the entries.
     """
     run = runner if runner is not None else _make_runner(timeout)
+    # Parse once, not per hypervisor: probe runs concurrently and known_hosts is
+    # stable during the sweep (writes happen after, under _LOCK).
+    parsed_known = _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
 
     def probe(hv: Hypervisor) -> ScanResult:
         target = ssh_target(hv)
@@ -270,7 +273,7 @@ def scan(
     ) -> ScanResult:
         known = [
             (key_type, key)
-            for host_field, key_type, key in _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
+            for host_field, key_type, key in parsed_known
             if _host_matches(host_field, kh_host)
         ]
         result = ScanResult(hv_name, kh_host, [], [])
@@ -280,10 +283,11 @@ def scan(
                 result.trusted.append(hk)
                 continue
             old = next((k for t, k in known if t == key_type), None)
+            old_fp = fingerprint(old) if old is not None else None
             if old is not None:
                 logger.warning(
                     "hostkeys: key CHANGED for %s (%s): trusted %s, offered %s — possible MITM",
-                    kh_host, key_type, fingerprint(old), hk.fingerprint,
+                    kh_host, key_type, old_fp, hk.fingerprint,
                 )
             result.pending.append(
                 PendingEntry(
@@ -291,7 +295,7 @@ def scan(
                     hypervisor=hv_name,
                     scanned_at=scanned_at,
                     status="new" if old is None else "changed",
-                    old_fingerprint=None if old is None else fingerprint(old),
+                    old_fingerprint=old_fp,
                 )
             )
         return result
@@ -401,13 +405,14 @@ def _write_known_hosts(ssh_dir: Path, confirmed: list[PendingEntry]) -> None:
         fields = line.split()
         if len(fields) >= 3 and not line.lstrip().startswith(("#", "@")):
             host_field, key_type = fields[0], fields[1]
+            tokens = host_field.split(",")
             hosts = [
-                h for h in host_field.split(",")
+                h for h in tokens
                 if not any(t == key_type and _host_matches(h, host) for host, t in replaced)
             ]
             if not hosts:
                 continue  # every host on this line is superseded
-            if len(hosts) != len(host_field.split(",")):
+            if len(hosts) != len(tokens):
                 fields[0] = ",".join(hosts)
                 line = " ".join(fields)
         kept.append(line)

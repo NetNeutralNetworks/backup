@@ -30,6 +30,7 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import time
 import uuid as uuidlib
 from collections import deque
@@ -407,8 +408,8 @@ class MountManager:
                     entries.append({"name": entry.name, "type": "other", "size": None})
                     continue
                 try:
-                    st = entry.stat()
-                    is_dir = entry.is_dir()
+                    st = entry.stat()  # follows symlinks; out-of-root ones handled above
+                    is_dir = stat.S_ISDIR(st.st_mode)
                     entries.append(
                         {
                             "name": entry.name,
