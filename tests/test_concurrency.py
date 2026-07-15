@@ -155,8 +155,8 @@ def _cfg_repos(tmp_path):
     return AppConfig(
         runner={"backup_command": str(_slow_stub(tmp_path))},
         system={"max_workers": 10, "max_concurrent_backups_per_hypervisor": 10},
-        backup={"min_free_percent": 0, "repositories": [
-            {"name": "A", "dir": str(tmp_path / "A"), "default": True, "max_concurrent": 1},
+        backup={"min_free_percent": 0, "default_repository": "A", "repositories": [
+            {"name": "A", "dir": str(tmp_path / "A"), "max_concurrent": 1},
             {"name": "B", "dir": str(tmp_path / "B"), "max_concurrent": 1},
         ]},
         clusters=[{"name": "c1", "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],

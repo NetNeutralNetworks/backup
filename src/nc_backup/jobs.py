@@ -377,7 +377,7 @@ class JobManager:
         """
         if db_path.exists():
             return
-        default = cfg.backup.default_repository()
+        default = cfg.backup.default_repo()
         if default is None:
             return
         legacy = default.dir / "state" / "jobs.db"

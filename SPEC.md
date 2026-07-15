@@ -185,7 +185,8 @@ backup_server:          # the API service (an AppConfig + `enabled`)
   system:   { pki, qemu_ssh, qemu_tls, max_workers,
               max_concurrent_backups_per_hypervisor, storage_refresh_seconds,
               mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
-  backup:   { dir, retention, min_free_percent }
+  backup:   { repositories:[{name, dir, max_concurrent}], default_repository,
+              retention, min_free_percent }
   runner:   { backup_command, restore_command, map_command, virsh_command,
               keyscan_command, start_domain, scratch_dir, discovery_timeout, job_timeout }
   notifications: { enabled, provider }

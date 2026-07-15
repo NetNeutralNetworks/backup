@@ -50,17 +50,19 @@ backup_server:
   # {repository.dir}/{uuid}/...
   backup:
     # Backup destinations. Each VM writes its NEW backups to its assigned
-    # repository (see clusters[].vms[].repository), else the one marked default.
+    # repository (see clusters[].vms[].repository), else `default_repository`.
     # A VM's backups may span repositories over time; browse/restore/retention
-    # aggregate across them. Exactly one repository must be `default`.
+    # aggregate across them.
     repositories:
       - name: primary
         dir: /mnt/backup
-        default: true
         max_concurrent: 4          # max simultaneous backups to this repo (default: 4)
       # - name: archive
       #   dir: /mnt/archive
       #   max_concurrent: 2
+    # Which repository VMs default to. Optional with a single repository (it's
+    # the default); required when several are configured. Must name one above.
+    default_repository: primary
     # Legacy single destination — still accepted and auto-migrated to one
     # `default` repository on load (set EITHER this or `repositories`, not both):
     #   dir: /mnt/backup

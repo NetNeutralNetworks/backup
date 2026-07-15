@@ -24,7 +24,7 @@ def _repo_cfg(tmp_path, state=None):
     return AppConfig(
         system={"state_dir": str(state or tmp_path / "state")},
         backup={"repositories": [
-            {"name": "p", "dir": str(tmp_path / "repo"), "default": True}]},
+            {"name": "p", "dir": str(tmp_path / "repo")}]},
     )
 
 

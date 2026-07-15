@@ -641,9 +641,9 @@ def test_backup_writes_to_assigned_repository(tmp_path, monkeypatch):
     primary, archive = tmp_path / "primary", tmp_path / "archive"
     cfg = AppConfig(
         backup={"repositories": [
-            {"name": "primary", "dir": str(primary), "default": True},
+            {"name": "primary", "dir": str(primary)},
             {"name": "archive", "dir": str(archive)},
-        ]},
+        ], "default_repository": "primary"},
         runner={"backup_command": _stub(tmp_path, "echo ok\nexit 0\n"),
                 "restore_command": str(verify)},
         clusters=[{"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}],
@@ -702,9 +702,9 @@ def test_backups_aggregate_across_repositories(tmp_path):
     _seed_chain(b, "u-1", "r2", "c2")      # unique to the archive repo
     cfg = AppConfig(
         backup={"repositories": [
-            {"name": "primary", "dir": str(a), "default": True},
+            {"name": "primary", "dir": str(a)},
             {"name": "archive", "dir": str(b)},
-        ]},
+        ], "default_repository": "primary"},
         runner={"restore_command": "true"},
         clusters=[{"name": "c1", "vms": [{"uuid": "u-1", "type": "copy"}]}],
     )
@@ -1157,9 +1157,9 @@ def test_prune_orphan(tmp_path, monkeypatch):
 def _two_repo_app(tmp_path, clusters=None):
     cfg = AppConfig(
         backup={"repositories": [
-            {"name": "primary", "dir": str(tmp_path / "a"), "default": True},
+            {"name": "primary", "dir": str(tmp_path / "a")},
             {"name": "archive", "dir": str(tmp_path / "b")},
-        ]},
+        ], "default_repository": "primary"},
         runner={"restore_command": "true"},
         clusters=clusters or [],
     )

@@ -18,47 +18,56 @@ from nc_backup.config import (
 def test_legacy_dir_migrates_to_default_repository():
     c = AppConfig(backup={"dir": "/mnt/backup"})
     (repo,) = c.backup.repositories
-    assert (repo.name, str(repo.dir), repo.default, repo.max_concurrent) == (
-        "default", "/mnt/backup", True, 4
+    assert (repo.name, str(repo.dir), repo.max_concurrent) == (
+        "default", "/mnt/backup", 4
     )
+    assert c.backup.default_repository == "default"
+    assert c.backup.default_repo().name == "default"
     assert str(c.backup.dir) == "/mnt/backup"  # back-compat mirror = default repo
 
 
 def test_legacy_dir_is_not_serialized_and_survives_roundtrip():
     c = AppConfig(backup={"repositories": [
-        {"name": "p", "dir": "/mnt/a", "default": True},
+        {"name": "p", "dir": "/mnt/a"},
         {"name": "q", "dir": "/mnt/b", "max_concurrent": 2},
-    ]})
+    ], "default_repository": "p"})
     dumped = c.backup.model_dump(mode="json")
     assert "dir" not in dumped and len(dumped["repositories"]) == 2
     # re-validating the dump doesn't hit the "both set" guard
     assert AppConfig(backup=dumped).backup.repository_by_name("q").max_concurrent == 2
 
 
+def test_single_repository_is_default_without_naming_it():
+    c = AppConfig(backup={"repositories": [{"name": "solo", "dir": "/mnt/a"}]})
+    assert c.backup.default_repository is None
+    assert c.backup.default_repo().name == "solo"
+
+
 def test_backup_rejects_both_dir_and_repositories():
     with pytest.raises(ValidationError):
         AppConfig(backup={"dir": "/x", "repositories": [
-            {"name": "p", "dir": "/y", "default": True}]})
+            {"name": "p", "dir": "/y"}], "default_repository": "p"})
 
 
-@pytest.mark.parametrize("repos", [
-    [{"name": "p", "dir": "/a", "default": True}, {"name": "p", "dir": "/b"}],  # dup name
-    [{"name": "p", "dir": "/a"}, {"name": "q", "dir": "/b"}],                   # no default
-    [{"name": "p", "dir": "/a", "default": True},
-     {"name": "q", "dir": "/b", "default": True}],                              # two defaults
-    [{"name": "p", "dir": "relative", "default": True}],                        # non-absolute
+@pytest.mark.parametrize("backup", [
+    {"repositories": [{"name": "p", "dir": "/a"}, {"name": "p", "dir": "/b"}],
+     "default_repository": "p"},                                                # dup name
+    {"repositories": [{"name": "p", "dir": "/a"}, {"name": "q", "dir": "/b"}]},  # no default, several
+    {"repositories": [{"name": "p", "dir": "/a"}], "default_repository": "q"},   # unknown default
+    {"repositories": [{"name": "p", "dir": "relative"}],
+     "default_repository": "p"},                                                # non-absolute
 ])
-def test_repository_validators_reject(repos):
+def test_repository_validators_reject(backup):
     with pytest.raises(ValidationError):
-        AppConfig(backup={"repositories": repos})
+        AppConfig(backup=backup)
 
 
 def test_repository_for_resolves_named_else_default():
     c = AppConfig(
         backup={"repositories": [
-            {"name": "primary", "dir": "/mnt/a", "default": True},
+            {"name": "primary", "dir": "/mnt/a"},
             {"name": "archive", "dir": "/mnt/b"},
-        ]},
+        ], "default_repository": "primary"},
         clusters=[{"name": "c1", "vms": [
             {"uuid": "u1"}, {"uuid": "u2", "repository": "archive"}]}],
     )
@@ -70,7 +79,7 @@ def test_repository_for_resolves_named_else_default():
 def test_unknown_vm_repository_rejected():
     with pytest.raises(ValidationError):
         AppConfig(
-            backup={"repositories": [{"name": "p", "dir": "/a", "default": True}]},
+            backup={"repositories": [{"name": "p", "dir": "/a"}]},
             clusters=[{"name": "c1", "vms": [{"uuid": "u1", "repository": "nope"}]}],
         )
     # a repository model can be built for the security test's use

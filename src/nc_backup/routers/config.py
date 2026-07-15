@@ -28,11 +28,17 @@ def get_config(request: Request) -> dict[str, Any]:
 @router.get("/repositories")
 def list_repositories(request: Request) -> list[dict[str, Any]]:
     """The configured backup repositories (name, dir, default, max_concurrent) —
-    the valid choices for a VM's `repository`. Read-only; edit via config PUT."""
+    the valid choices for a VM's `repository`. Read-only; edit via config PUT.
+
+    `default` is a computed convenience flag (which repo is `backup.default_repository`,
+    or the sole repo); the config itself stores the default by name, not per-item."""
+    backup = request.app.state.config.backup
+    default = backup.default_repo()
+    default_name = default.name if default is not None else None
     return [
-        {"name": r.name, "dir": str(r.dir), "default": r.default,
+        {"name": r.name, "dir": str(r.dir), "default": r.name == default_name,
          "max_concurrent": r.max_concurrent}
-        for r in request.app.state.config.backup.repositories
+        for r in backup.repositories
     ]
 
 

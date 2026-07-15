@@ -329,7 +329,6 @@ class BackupRepository(_Model):
 
     name: str
     dir: pathlib.Path  # base directory backups are written to
-    default: bool = False  # the repository used by VMs that don't name one
     # Max simultaneous backups writing to this repository; excess queue.
     max_concurrent: int = Field(default=4, ge=1)
 
@@ -346,6 +345,10 @@ class BackupConfig(_Model):
     # Backup destinations. A legacy top-level `dir` is normalized into a single
     # default repository named "default" (see _normalize_legacy_dir).
     repositories: list[BackupRepository] = Field(default_factory=list)
+    # Name of the repository VMs that don't name one write to. Optional when a
+    # single repository is configured (it's the default); required when several
+    # are. Referential integrity (it names a real repository) is enforced below.
+    default_repository: str | None = None
     # LEGACY: accepted as input (folded into `repositories` by the
     # before-validator) and never serialized (exclude=True → not persisted, so a
     # reload never sees both). At runtime it mirrors the DEFAULT repository's dir
@@ -382,8 +385,9 @@ class BackupConfig(_Model):
             )
         data = dict(data)
         data["repositories"] = [
-            {"name": "default", "dir": legacy, "default": True, "max_concurrent": 4}
+            {"name": "default", "dir": legacy, "max_concurrent": 4}
         ]
+        data["default_repository"] = "default"
         data.pop("dir", None)
         return data
 
@@ -392,21 +396,30 @@ class BackupConfig(_Model):
         names = [r.name for r in self.repositories]
         if len(names) != len(set(names)):
             raise ValueError("duplicate repository name")
-        if self.repositories:
-            defaults = [r for r in self.repositories if r.default]
-            if len(defaults) != 1:
+        if self.default_repository is not None:
+            if self.default_repository not in names:
                 raise ValueError(
-                    "exactly one backup repository must be marked default "
-                    f"({len(defaults)} are)"
+                    f"default_repository '{self.default_repository}' is not a "
+                    "configured repository"
                 )
+        elif len(self.repositories) > 1:
+            raise ValueError(
+                "default_repository must be set when multiple repositories are "
+                "configured"
+            )
         # Back-compat shim: `dir` mirrors the default repository's dir (None if
         # no repositories). Not serialized; lets not-yet-migrated readers work.
-        default = self.default_repository()
+        default = self.default_repo()
         self.dir = default.dir if default is not None else None
         return self
 
-    def default_repository(self) -> BackupRepository | None:
-        return next((r for r in self.repositories if r.default), None)
+    def default_repo(self) -> BackupRepository | None:
+        """The default repository: the named one, else the sole repository."""
+        if self.default_repository is not None:
+            return self.repository_by_name(self.default_repository)
+        if len(self.repositories) == 1:
+            return self.repositories[0]
+        return None
 
     def repository_by_name(self, name: str) -> BackupRepository | None:
         return next((r for r in self.repositories if r.name == name), None)
@@ -473,7 +486,7 @@ class AppConfig(_Model):
         """The repository a VM's NEW backups go to: its named one, else default."""
         if vm.repository is not None:
             return self.backup.repository_by_name(vm.repository)
-        return self.backup.default_repository()
+        return self.backup.default_repo()
 
     def repository_dir(self, vm: Vm) -> pathlib.Path | None:
         repo = self.repository_for(vm)

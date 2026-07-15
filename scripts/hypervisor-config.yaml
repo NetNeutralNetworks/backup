@@ -28,15 +28,14 @@ backup_server:
     # finishes, so the view stays current without walking the volume on open.
     # storage_refresh_seconds: 900
   backup:
-    # One backup destination, marked default. Add more entries to spread VMs
-    # across repositories (a VM's repository is set via clusters[].vms[].repository).
+    # Backup destinations. A VM's repository is set via clusters[].vms[].repository;
+    # those that don't name one use default_repository below.
     repositories:
       - name: default
         dir: /var/lib/nc-backup      # adjust to your backup volume
-        default: true
       - name: tmp
         dir: /tmp/nc-backup
-        default: false
+    default_repository: default      # required: several repositories are configured
     retention: { count: 2, unit: months }   # the default; null = keep forever
     min_free_percent: 10             # refuse a backup that would leave < this % free
   runner:

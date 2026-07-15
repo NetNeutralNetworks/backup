@@ -216,11 +216,14 @@ async def storage_usage(
         snapshot = await state.storage_cache.get(refresh=refresh)
         as_of = snapshot["as_of"]
         vms_by_repo = {b["name"]: b["vms"] for b in snapshot["repositories"]}
+    default = state.config.backup.default_repo()
+    default_name = default.name if default is not None else None
     buckets: list[dict[str, Any]] = []
     agg = {"total_bytes": 0, "used_bytes": 0, "free_bytes": 0}
     for r in repos:
         usage = await asyncio.to_thread(storage.volume_usage, r.dir)
-        bucket = {"name": r.name, "dir": str(r.dir), "default": r.default, **usage}
+        bucket = {"name": r.name, "dir": str(r.dir),
+                  "default": r.name == default_name, **usage}
         if vms:
             bucket["vms"] = vms_by_repo.get(r.name, [])
         buckets.append(bucket)

@@ -157,7 +157,7 @@ def test_authorize_config_non_admin_forbidden_fields():
     new = old.model_copy(deep=True)
     new.system.pki = old.system.pki.parent / "other-pki"  # admin-only
     new.backup.repositories = [                            # admin-only (defines destinations)
-        BackupRepository(name="r", dir=old.system.pki.parent / "backups", default=True)
+        BackupRepository(name="r", dir=old.system.pki.parent / "backups")
     ]
     new.api.expose_commands = False                        # whole api is admin-only
     with pytest.raises(HTTPException) as e:
