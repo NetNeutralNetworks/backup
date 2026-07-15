@@ -502,6 +502,11 @@ def test_jobs_list_limit_is_bounded(tmp_path):
     assert c.get("/api/v1/vms/u-1/jobs?limit=99999").status_code == 422
 
 
+def test_job_log_offset_rejects_negative(tmp_path):
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "config.yaml")
+    assert TestClient(app).get("/api/v1/jobs/j1/log?offset=-1").status_code == 422
+
+
 def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypatch):
     # virtnbdbackup's positioned multi-disk tqdm bars end each frame with \n
     # (not \r), plus blank clear/padding lines. Bar frames must be recognised by

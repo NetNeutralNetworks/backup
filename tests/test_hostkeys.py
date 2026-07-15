@@ -210,6 +210,20 @@ def test_rescan_dedupes_and_drops_now_trusted(tmp_path):
     assert list_pending(ssh) == []
 
 
+def test_pending_pruned_when_trusted_via_hashed_known_hosts(tmp_path):
+    ssh = tmp_path / "ssh"
+    run = _keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_A)]})
+    scan([_hv()], ssh, runner=run, now="t0")
+    assert list_pending(ssh)  # staged
+    # Trust it out-of-band via a HASHED host line (OpenSSH HashKnownHosts).
+    salt = b"\x01" * 20
+    digest = hmac.new(salt, b"h1.example.com", hashlib.sha1).digest()
+    hashed = f"|1|{base64.b64encode(salt).decode()}|{base64.b64encode(digest).decode()}"
+    (ssh / "known_hosts").write_text(f"{hashed} ssh-ed25519 {KEY_A}\n")
+    scan([_hv()], ssh, runner=run, now="t1")
+    assert list_pending(ssh) == []  # pruned despite the hashed host field
+
+
 def test_pending_survives_restart(tmp_path):
     ssh = tmp_path / "ssh"
     scan(

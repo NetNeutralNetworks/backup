@@ -526,3 +526,42 @@ def test_pki_issue_refuses_admin_cn(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
     client._cmd_pki_init(_pki_args(cfg))
     assert client._cmd_pki_issue(_pki_args(cfg, cn="nc-backup-admin")) == 2
+
+
+def test_pki_issue_refuses_ui_cn(tmp_path, monkeypatch):
+    # The management UI's identity is reserved (owned by `pki init`).
+    cfg = _pki_cfg(tmp_path)
+    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
+    client._cmd_pki_init(_pki_args(cfg))
+    assert client._cmd_pki_issue(_pki_args(cfg, cn="nc-backup-ui")) == 2
+
+
+def test_load_body_reports_malformed_input_cleanly():
+    # Bad YAML/JSON must raise ValueError (→ clean CLI error), not a traceback.
+    import pytest
+
+    bad_json = argparse.Namespace(json="{not: valid", file=None)
+    with pytest.raises(ValueError):
+        client._load_body(bad_json)
+    bad_yaml_file = argparse.Namespace(json=None, file=None)
+    # Feed malformed YAML via stdin.
+    import io
+    import sys as _sys
+
+    old = _sys.stdin
+    _sys.stdin = io.StringIO("key: [unclosed\n")
+    try:
+        with pytest.raises(ValueError):
+            client._load_body(bad_yaml_file)
+    finally:
+        _sys.stdin = old
+
+
+def test_config_set_exits_cleanly_on_bad_body(monkeypatch):
+    # _cmd_config_set must return 2 (not raise) and send no request.
+    def _boom(*a, **k):
+        raise AssertionError("no request should be sent")
+
+    monkeypatch.setattr(client, "_api_request", _boom)
+    args = _args(section=None, json="{bad: [", file=None)
+    assert client._cmd_config_set(args) == 2

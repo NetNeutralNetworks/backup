@@ -313,14 +313,24 @@ def scan(
 
 def _merge_pending(ssh_dir: Path, fresh: list[PendingEntry]) -> None:
     """Fold newly scanned entries into the store (by host + key type, newest
-    wins) and drop entries that known_hosts has since come to trust."""
-    trusted = {(k.host, k.key_type, k.key) for k in list_trusted(ssh_dir)}
+    wins) and drop entries that known_hosts has since come to trust.
+
+    Matches against the raw known_hosts lines (via `_host_matches`) so an entry
+    trusted through a *hashed* host line is pruned too — `list_trusted` renders
+    hashed hosts opaquely, which would never match a pending entry's real host.
+    """
+    known = _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
+
+    def is_trusted(e: PendingEntry) -> bool:
+        return any(
+            kt == e.key_type and key == e.key and _host_matches(host_field, e.host)
+            for host_field, kt, key in known
+        )
+
     merged = {(e.host, e.key_type): e for e in _load_pending(ssh_dir)}
     for entry in fresh:
         merged[(entry.host, entry.key_type)] = entry
-    kept = [
-        e for e in merged.values() if (e.host, e.key_type, e.key) not in trusted
-    ]
+    kept = [e for e in merged.values() if not is_trusted(e)]
     if kept or (ssh_dir / PENDING_NAME).exists():
         _save_pending(ssh_dir, kept)
 

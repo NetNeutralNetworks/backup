@@ -243,7 +243,7 @@ def get_job(request: Request, job_id: str) -> Any:
 
 
 @router.get("/jobs/{job_id}/log", response_class=PlainTextResponse)
-def get_job_log(request: Request, job_id: str, offset: int = 0) -> str:
+def get_job_log(request: Request, job_id: str, offset: int = Query(0, ge=0)) -> str:
     """Stored log text for a job; `?offset=` returns from that char (poll fallback)."""
     text = request.app.state.jobs.read_log(job_id)
     if text is None:

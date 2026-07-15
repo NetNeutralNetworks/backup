@@ -287,10 +287,12 @@ def _cmd_pki_issue(args: argparse.Namespace) -> int:
     system = service.backup_server.system
     cn, sans = args.cn, (args.san or [])
 
-    if cn == api.admin_cn:
-        print(f"Error: refusing to mint the admin CN '{cn}'.", file=sys.stderr)
+    # Never let `pki issue` mint the privileged admin identity or the
+    # management UI's identity — those bundles are owned by `pki init`.
+    if cn in (api.admin_cn, pki.UI_USER_CN):
+        print(f"Error: refusing to mint the reserved CN '{cn}'.", file=sys.stderr)
         return 2
-    reserved = {api.admin_cn, *api.allowed_clients}
+    reserved = {api.admin_cn, pki.UI_USER_CN, *api.allowed_clients}
     clash = sorted(s for s in sans if s in reserved)
     if clash:
         print(
@@ -385,16 +387,28 @@ def _normalize_sizes(body: Any) -> Any:
 
 
 def _load_body(args: argparse.Namespace) -> Any:
-    """Read a request body from --json, else --file, else stdin (YAML/JSON)."""
+    """Read a request body from --json, else --file, else stdin (YAML/JSON).
+
+    Raises ValueError with a clean message on unreadable input or a parse error,
+    so callers print `Error: ...` and exit non-zero instead of dumping a
+    traceback (fails closed — no request is sent).
+    """
     if getattr(args, "json", None) is not None:
-        return json.loads(args.json)
+        try:
+            return json.loads(args.json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in --json: {exc}") from exc
     source = getattr(args, "file", None) or "-"
-    if source == "-":
-        raw = sys.stdin.read()
-    else:
-        with open(source, "r", encoding="utf-8") as f:
-            raw = f.read()
-    return yaml.safe_load(raw) or {}
+    try:
+        raw = sys.stdin.read() if source == "-" else pathlib.Path(source).read_text(
+            encoding="utf-8"
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot read {source}: {exc}") from exc
+    try:
+        return yaml.safe_load(raw) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid YAML/JSON body: {exc}") from exc
 
 
 def _config_path(section: str | None) -> str:
@@ -406,7 +420,11 @@ def _cmd_config_get(args: argparse.Namespace) -> int:
 
 
 def _cmd_config_set(args: argparse.Namespace) -> int:
-    data = _load_body(args)
+    try:
+        data = _load_body(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     return _emit(args, _api_request(args, "PUT", _config_path(args.section), json=data))
 
 
