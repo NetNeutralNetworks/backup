@@ -108,6 +108,8 @@ def test_stage_management_bundle_copies_only_ui_bundle(tmp_path):
     assert not (mtls / "admin.pem").exists()
     assert not (mtls / "cacert.key").exists()
     assert stat.S_IMODE((mtls / "ui-user.key").stat().st_mode) == 0o600
+    # The dir holds a private key → not world-traversable.
+    assert stat.S_IMODE(mtls.stat().st_mode) == 0o700
 
 
 def test_stage_management_bundle_skips_when_sources_absent(tmp_path):

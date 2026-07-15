@@ -328,8 +328,9 @@ def _cmd_pki_issue(args: argparse.Namespace) -> int:
         out.mkdir(parents=True, exist_ok=True)
         crt_p, key_p, ca_p = out / f"{cn}.pem", out / f"{cn}.key", out / "cacert.pem"
         crt_p.write_text(cert)
-        key_p.write_text(key)
-        key_p.chmod(0o600)  # the private key must not be world-readable
+        # Create the key 0600 from the start — never world-readable, even
+        # briefly, between a default-umask write and a chmod.
+        pki._write(key_p, key, 0o600)
         ca_p.write_text(cacrt)
         note = " (added to allowed_clients)" if authorized else ""
         print(f"wrote {crt_p}, {key_p}, {ca_p}{note}")

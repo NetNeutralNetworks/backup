@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import pathlib
 import shutil
 
@@ -58,8 +59,16 @@ class ResolvedTls:
 
 
 def _write(path: pathlib.Path, text: str, mode: int) -> None:
-    path.write_text(text, encoding="utf-8")
-    path.chmod(mode)
+    """Write `text` to `path`, created with `mode` from the start.
+
+    Uses os.open so a private key (0600) is never briefly world-readable
+    between a default-umask create and a chmod. The trailing chmod fixes an
+    already-existing file's mode too.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(path, mode)
 
 
 def bootstrap(
@@ -160,10 +169,15 @@ def stage_management_bundle(
     if not all(src.exists() for src in sources.values()):
         return False
     mgmt_dir.mkdir(parents=True, exist_ok=True)
+    mgmt_dir.chmod(0o700)  # holds a private key — not world-traversable
     for name, src in sources.items():
         dst = mgmt_dir / name
-        shutil.copyfile(src, dst)
-        dst.chmod(0o600 if name.endswith(".key") else 0o644)
+        if name.endswith(".key"):
+            # Recreate the key at 0600 (never a world-readable copy window).
+            _write(dst, src.read_text(encoding="utf-8"), 0o600)
+        else:
+            shutil.copyfile(src, dst)
+            dst.chmod(0o644)
     logger.info("staged management mTLS bundle (ui-user) in %s", mgmt_dir)
     return True
 

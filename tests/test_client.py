@@ -513,7 +513,10 @@ def test_pki_issue_writes_bundle_and_authorizes(tmp_path, monkeypatch):
     )
     assert rc == 0
     assert (tmp_path / "out" / "dash.internal.pem").is_file()
-    assert (tmp_path / "out" / "dash.internal.key").is_file()
+    key = tmp_path / "out" / "dash.internal.key"
+    assert key.is_file()
+    import stat
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600  # private key locked down
     allowed = yaml.safe_load(cfg.read_text())["backup_server"]["api"]["allowed_clients"]
     assert allowed == ["dash.internal"]
 
