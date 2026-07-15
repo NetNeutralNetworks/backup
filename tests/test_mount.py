@@ -117,7 +117,7 @@ def test_open_defaults_to_first_disk_and_records_session(tmp_path, monkeypatch):
     _chain(tmp_path, "vda", "vdb")
     mgr = make_manager(tmp_path)
 
-    async def no_map(session, backup_dir, full_data):
+    async def no_map(session, backup_dir, data_files):
         session.filesystems.append(
             _Filesystem(device="/dev/nbd8p1", fstype="ext4",
                         mountpoint=session.mount_root, name="nbd8p1")

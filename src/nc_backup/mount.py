@@ -255,18 +255,19 @@ class MountManager:
         disk = disk or disks[0]
         if disk not in disks:
             raise MountNotFound(f"no disk '{disk}' in chain (have: {', '.join(disks)})")
-        full_data = chain_dir / f"{disk}.full.data"
-        if not full_data.is_file():
-            # A `copy` chain names its base <disk>.copy.data, not .full.data.
-            copy_data = chain_dir / f"{disk}.copy.data"
-            if not copy_data.is_file():
-                raise MountNotFound(f"no base image for disk '{disk}' in chain")
-            full_data = copy_data
 
         if point is not None:
             points = catalog.restore_points(backup_dir, uuid, rotation, chain)
             if point not in points:
                 raise MountError(f"unknown restore point {point!r} for this chain")
+
+        # The ordered base+increments virtnbdmap replays to reach `point` (or the
+        # whole chain when point is None). virtnbdmap takes them as one comma list.
+        data_files = catalog.chain_data_files(
+            backup_dir, uuid, rotation, chain, disk, until=point
+        )
+        if not data_files:
+            raise MountNotFound(f"no base image for disk '{disk}' in chain")
 
         async with self._lock:
             index = self._alloc_device()
@@ -283,7 +284,7 @@ class MountManager:
                 created_at=_now(),
             )
             try:
-                await self._map_and_mount(session, backup_dir, full_data)
+                await self._map_and_mount(session, backup_dir, data_files)
             except Exception:
                 await self._teardown(session)  # never leak a half-open mount
                 raise
@@ -299,7 +300,7 @@ class MountManager:
         self,
         session: MountSession,
         backup_dir: pathlib.Path,
-        full_data: pathlib.Path,
+        data_files: list[pathlib.Path],
     ) -> None:
         device_node = pathlib.Path(session.device)
         if not device_node.exists():
@@ -309,9 +310,8 @@ class MountManager:
             )
         argv = engine.build_map_argv(
             self._config().runner.map_command,
-            full_data,
+            data_files,
             session.device,
-            until=session.point,
             backup_dir=backup_dir,
             uuid=session.uuid,
         )

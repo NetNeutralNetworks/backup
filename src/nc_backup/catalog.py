@@ -183,6 +183,54 @@ def restore_points(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: st
     return _restore_points(f.name for f in cdir.iterdir() if f.is_file())
 
 
+def chain_data_files(
+    backup_dir: pathlib.Path,
+    uuid: str,
+    rotation: str,
+    chain: str,
+    disk: str,
+    *,
+    until: str | None = None,
+) -> list[pathlib.Path]:
+    """Ordered `.data` files to hand `virtnbdmap -f` for one disk of a chain.
+
+    The base (full/copy) first, then the increments in checkpoint order. `until`
+    is a restore-point token from `restore_points` (e.g. `virtnbdbackup.2`, or the
+    base `…​.0`); increments past its checkpoint number are dropped. `until=None`
+    maps the whole chain (latest state). Empty if the disk has no base image.
+    """
+    cdir = chain_path(backup_dir, uuid, rotation, chain)
+    if not cdir.is_dir():
+        return []
+    base: pathlib.Path | None = None
+    incs: dict[int, pathlib.Path] = {}
+    for f in cdir.iterdir():
+        m = _DATA_FILE_RE.match(f.name)
+        if not m or m.group("disk") != disk:
+            continue
+        if m.group("level") in ("full", "copy"):
+            base = f
+        elif m.group("cpt"):
+            try:
+                incs[int(m.group("cpt").rsplit(".", 1)[1])] = f
+            except (IndexError, ValueError):
+                continue
+    if base is None:
+        return []
+    limit: int | None = None
+    if until is not None:
+        try:
+            limit = int(until.rsplit(".", 1)[1])  # "virtnbdbackup.2" → 2; base "….0" → 0
+        except (IndexError, ValueError):
+            limit = None
+    ordered = [base]
+    for n in sorted(incs):
+        if limit is not None and n > limit:
+            break
+        ordered.append(incs[n])
+    return ordered
+
+
 def list_chains(
     backup_dir: pathlib.Path,
     uuid: str,

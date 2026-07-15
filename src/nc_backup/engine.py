@@ -161,40 +161,33 @@ def build_verify_argv(
 
 def build_map_argv(
     command_template: str,
-    full_data_file: Path,
+    data_files: list[Path],
     device: str,
     *,
-    until: str | None = None,
     backup_dir: Path = Path("/"),
     uuid: str = "",
 ) -> list[str]:
-    """virtnbdmap argv: map a chain to a read-only NBD block device for file browse.
+    """virtnbdmap argv: map a chain to an NBD block device for read-only browsing.
 
-    Points at the chain's full `.data` file; virtnbdmap starts an nbdkit process
-    with a COW overlay and replays the chain's increments on top of it, so the
-    backup files on disk are never modified. `device` is the /dev/nbdN to bind.
+    `data_files` is the ordered sequence virtnbdmap replays — the base full/copy
+    image first, then the incrementals up to the desired restore point. virtnbdmap
+    takes them as a single **comma-separated** `-f` value (not a `--until` flag)
+    and replays the increments onto an nbdkit copy-on-write overlay, so the backup
+    files on disk are never modified. `device` is the /dev/nbdN to bind (`-d`;
+    virtnbdmap defaults to /dev/nbd0). Point-in-time = pass fewer increments; the
+    whole chain = pass them all.
 
-    Purely local — no hypervisor URI, NBD endpoint, or SSH key (like verify).
-
-    NOTE (point-in-time): `until` selects an older restore point. How virtnbdmap
-    exposes this in the pinned version is the one capability the README does not
-    demonstrate and MUST be verified before relying on it (see the plan's "gating
-    unknown"). It is passed as `-u <checkpoint>` here on the assumption virtnbdmap
-    mirrors virtnbdrestore's flag; if the tool instead maps only the latest state,
-    the caller falls back to reconstructing to the point with virtnbdrestore and
-    mapping that image. Isolated here so only this line changes once confirmed.
+    Purely local — no hypervisor URI, NBD endpoint, or SSH key (like verify). We do
+    NOT pass --readonly: the COW overlay already protects the backup, and a
+    writable overlay lets journaled filesystems mount without `-o norecovery`.
     """
     prefix = command_template.format(
         backup_dir=backup_dir, ssh_dir=Path("/"), hostname="", uuid=uuid
     )
-    argv = shlex.split(prefix) + [
-        "--nocolor",
-        "-f", str(full_data_file),
+    return shlex.split(prefix) + [
+        "-f", ",".join(str(f) for f in data_files),
         "-d", device,
     ]
-    if until:
-        argv += ["-u", until]
-    return argv
 
 
 def rotation_dir_name(vm: Vm, now: datetime.datetime) -> str:

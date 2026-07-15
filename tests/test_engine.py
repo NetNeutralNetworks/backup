@@ -6,11 +6,31 @@ from nc_backup.engine import (
     BackupSpec,
     RestoreSpec,
     build_backup_argv,
+    build_map_argv,
     build_restore_argv,
     chain_dir_name,
     redact_argv,
     rotation_dir_name,
 )
+
+
+def test_build_map_argv_joins_files_and_has_no_until_flag():
+    files = [
+        Path("/b/u/r/c/vda.full.data"),
+        Path("/b/u/r/c/vda.inc.virtnbdbackup.1.data"),
+    ]
+    argv = build_map_argv("virtnbdmap", files, "/dev/nbd8")
+    # virtnbdmap takes the chain as one comma-separated -f value (no -u flag).
+    assert argv == [
+        "virtnbdmap",
+        "-f", "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
+        "-d", "/dev/nbd8",
+    ]
+    assert "-u" not in argv and "--until" not in argv
+    # A single (full-only) map is just the one file.
+    assert build_map_argv("virtnbdmap", [Path("/x/vda.full.data")], "/dev/nbd9") == [
+        "virtnbdmap", "-f", "/x/vda.full.data", "-d", "/dev/nbd9",
+    ]
 
 
 def test_redact_argv_masks_password():
