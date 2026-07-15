@@ -2364,6 +2364,40 @@ async function configSchema() {
   return CONFIG_SCHEMA;
 }
 const schemaDef = (name) => CONFIG_SCHEMA.$defs[name];
+
+/* Caller permissions from /status, cached per server for the session (the
+ * backend cert identity — hence admin-ness — and the editable-path whitelist
+ * are stable for a session, so we fetch once, not on every config render).
+ * Cleared on logout. */
+let CALLER_PERMS = {};
+async function callerPerms() {
+  const key = currentServer || "";
+  if (!CALLER_PERMS[key]) {
+    const st = await api("/status");
+    CALLER_PERMS[key] = {
+      admin: !!(st.caller && st.caller.admin),
+      editablePaths: st.config_editable_paths || [],
+    };
+  }
+  return CALLER_PERMS[key];
+}
+
+/* Mirrors the backend's `_non_admin_may_change`: a dotted config path is
+ * editable if the caller is admin, or the path equals / sits beneath a
+ * whitelisted prefix. */
+function pathEditable(fullPath, perms) {
+  if (perms.admin) return true;
+  return perms.editablePaths.some((p) => fullPath === p || fullPath.startsWith(`${p}.`));
+}
+
+/* Whether a top-level section has any non-admin-editable field (else its tab is
+ * hidden for non-admins — e.g. `api`). */
+function sectionEditable(section, perms) {
+  if (perms.admin) return true;
+  return perms.editablePaths.some(
+    (p) => p === section || p.startsWith(`${section}.`) || section.startsWith(`${p}.`),
+  );
+}
 const resolveRef = (node) => (node && node.$ref ? schemaDef(node.$ref.split("/").pop()) : node);
 
 /* anyOf [X, null] → {node: X, nullable: true} */
@@ -2514,11 +2548,15 @@ function wireSchemaForm(root) {
 }
 
 async function renderConfig() {
-  const [config] = await Promise.all([api("/config"), configSchema()]);
+  const [config, , perms] = await Promise.all([api("/config"), configSchema(), callerPerms()]);
   // clusters/hypervisors/VMs are managed on the dedicated Clusters page, not
   // as raw JSON here. `enabled` is the service-level flag owned by serve-api
-  // (not part of the AppConfig schema the UI edits), so it gets no tab.
-  const sections = Object.keys(config).filter((s) => s !== "clusters" && s !== "enabled");
+  // (not part of the AppConfig schema the UI edits), so it gets no tab. A
+  // non-admin only sees sections it can edit at least one field in (so `api`,
+  // which is entirely admin-only, gets no tab).
+  const sections = Object.keys(config)
+    .filter((s) => s !== "clusters" && s !== "enabled")
+    .filter((s) => sectionEditable(s, perms));
   let active = sections[0];
 
   function tabBody() {
@@ -2530,19 +2568,37 @@ async function renderConfig() {
     return schemaObjectHtml(resolveRef(CONFIG_SCHEMA.properties[active]), config[active], "") + footer;
   }
 
+  // Disable inputs a non-admin may not edit (their current values are kept in
+  // the DOM, so the full-section save round-trips unchanged and passes the
+  // backend check). Admins skip this entirely.
+  function gateFields(root) {
+    if (perms.admin) return;
+    root.querySelectorAll('[id^="sf-"]').forEach((el) => {
+      const fullPath = `${active}.${el.id.slice(3)}`;
+      if (pathEditable(fullPath, perms)) return;
+      el.disabled = true;
+      el.title = "admin only";
+      const label = el.closest(".field, .check");
+      if (label) label.classList.add("admin-only");
+    });
+  }
+
   function collect() {
     return collectSchemaObject(resolveRef(CONFIG_SCHEMA.properties[active]), $("#cfg-body"), "");
   }
 
   function render() {
+    const gateNote = perms.admin ? "" :
+      ` Fields marked <span class="admin-only-tag">admin only</span> can only be changed with the admin certificate.`;
     main.innerHTML = `<h1>Config</h1>
       <p class="muted small">Saving replaces the whole section (the full config is re-validated
       server-side, other sections untouched). Secrets are shown redacted — re-enter them before
-      saving a section that contains any.</p>
+      saving a section that contains any.${gateNote}</p>
       <div class="tabs">${sections.map((s) =>
         `<button class="tab ${s === active ? "active" : ""}" data-tab="${esc(s)}">${esc(s)}</button>`).join("")}</div>
       <div class="panel" id="cfg-body">${tabBody()}</div>`;
     wireSchemaForm($("#cfg-body"));
+    gateFields($("#cfg-body"));
     main.querySelectorAll("[data-tab]").forEach((tab) => {
       tab.onclick = () => { active = tab.dataset.tab; render(); };
     });
@@ -2695,6 +2751,7 @@ function renderLogin() {
 async function logout() {
   await fetch("/auth/logout", { method: "POST" }).catch(() => {});
   authMode = "local";
+  CALLER_PERMS = {};  // drop cached per-server permissions
   renderLogin();
 }
 

@@ -133,6 +133,21 @@ def require_client(request: Request) -> str | None:
     )
 
 
+def is_admin(request: Request) -> bool:
+    """Whether the caller is the admin — a non-raising counterpart to `require_admin`.
+
+    An in-process caller (no peer cert — Starlette TestClient; mTLS is mandatory on
+    the network listener) is trusted as admin. Any network caller counts as admin
+    only if it presents the admin certificate (`api.admin_cn`); merely being in
+    `allowed_clients` grants access but confers no admin rights.
+    """
+    peer_cert = peer_cert_from_scope(request)
+    if peer_cert is None:
+        return True  # in-process (no TLS) — trusted
+    admin_cn = request.app.state.config.api.admin_cn
+    return admin_cn in cert_identities(peer_cert)
+
+
 def require_admin(request: Request) -> str | None:
     """Authorize an admin-only action (host-key trust decisions).
 

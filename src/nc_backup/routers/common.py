@@ -18,18 +18,85 @@ import logging
 import pathlib
 from typing import Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from pydantic import ValidationError
 from starlette.datastructures import State
 
 from .. import catalog
 from ..config import AppConfig, Cluster, Vm, save_service_section
+from ..security import is_admin
 
 logger = logging.getLogger(__name__)
 
 # Top-level config sections (system, backup, runner, notifications, api,
 # scheduler, clusters) — each viewable/replaceable on its own.
 CONFIG_SECTIONS = tuple(AppConfig.model_fields)
+
+# Config paths a non-admin client may modify (everything else is admin-only).
+# Each entry matches that exact leaf OR any path beneath it (prefix match), so
+# e.g. `backup.retention` also covers `backup.retention.count`, and the whole
+# `notifications`/`scheduler`/`clusters` subtrees are editable.
+NON_ADMIN_CONFIG_PATHS: tuple[str, ...] = (
+    "system.max_workers",
+    "system.max_concurrent_backups_per_hypervisor",
+    "system.storage_refresh_seconds",
+    "system.mount_idle_timeout_seconds",
+    "backup.retention",
+    "runner.discovery_timeout",
+    "runner.job_timeout",
+    "notifications",
+    "scheduler",
+    "clusters",
+)
+
+
+def _changed_leaf_paths(old: Any, new: Any, prefix: str = "") -> list[str]:
+    """Dotted paths of every leaf that differs between two config dumps.
+
+    Recurses into dicts; anything else (scalars, lists) compares as a whole leaf.
+    So `clusters` (a list) yields the single path `clusters` when it changes,
+    while nested objects yield e.g. `backup.retention.count`.
+    """
+    if isinstance(old, dict) and isinstance(new, dict):
+        changed: list[str] = []
+        for key in old.keys() | new.keys():
+            sub = f"{prefix}.{key}" if prefix else key
+            changed.extend(_changed_leaf_paths(old.get(key), new.get(key), sub))
+        return changed
+    return [prefix] if old != new else []
+
+
+def _non_admin_may_change(path: str) -> bool:
+    return any(
+        path == allowed or path.startswith(f"{allowed}.")
+        for allowed in NON_ADMIN_CONFIG_PATHS
+    )
+
+
+def authorize_config_change(
+    request: Request, old_config: AppConfig, new_config: AppConfig
+) -> None:
+    """Reject a non-admin's config edit that touches any admin-only field.
+
+    The admin (and in-process callers) may change anything. For everyone else,
+    every leaf that differs between the current and proposed config must be
+    covered by `NON_ADMIN_CONFIG_PATHS`; otherwise 403. A no-op write (nothing
+    changed) is always allowed.
+    """
+    if is_admin(request):
+        return
+    changed = _changed_leaf_paths(
+        old_config.model_dump(mode="json"), new_config.model_dump(mode="json")
+    )
+    forbidden = sorted({p for p in changed if not _non_admin_may_change(p)})
+    if forbidden:
+        raise HTTPException(
+            403,
+            {
+                "detail": "admin certificate required to edit these fields",
+                "fields": forbidden,
+            },
+        )
 
 
 def unknown_section(section: str) -> str:

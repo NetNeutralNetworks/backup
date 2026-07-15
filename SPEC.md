@@ -1,0 +1,908 @@
+# nc-backup — Specification
+
+`nc-backup` is a long-lived scheduling service and control-plane for backing up
+libvirt/QEMU virtual machines with [virtnbdbackup]. It owns *when* and *how*
+VMs are backed up, exposes an HTTPS+mTLS control API and a web UI, and keeps
+YAML as the source of truth. This document specifies its behaviour, interfaces,
+and configuration.
+
+[virtnbdbackup]: https://github.com/abbbi/virtnbdbackup
+
+---
+
+## 1. Overview
+
+- Backs up VMs on one or more libvirt hypervisors via `virtnbdbackup`
+  (full / incremental / copy), restores them, browses and prunes backups, and
+  reports storage usage.
+- A VM is identified by its **libvirt domain UUID**, not a host — so its backup
+  history survives the VM migrating between hypervisors in a cluster.
+- Runs as two independent processes: the **backup API** (`serve-api`) and the
+  **management web UI** (`serve-ui`), plus a **client CLI** (`client`).
+- Single control-plane transport: **HTTPS with mandatory mutual TLS**. No plain
+  HTTP, no Unix socket.
+- Configuration is one YAML file (source of truth). SQLite holds operational
+  job history only — never what backups exist.
+
+### Requirements
+
+- `virtnbdbackup` **≥ 2.47** on whatever host runs the runner (needed for
+  `--ssh-private-key`; ≥ 2.30 for broken-chain auto-fallback-to-full).
+- `libvirt-clients` (`virsh`) for discovery and recovery.
+- Python ≥ 3.12. Runtime deps: `fastapi`, `uvicorn` (plain), `httpx2`,
+  `apscheduler` (3.11.x), `croniter`, `PyYAML`, `cryptography`, `starlette`,
+  `authlib`, `itsdangerous`. `pydantic` is transitive via FastAPI.
+
+---
+
+## 2. Concepts & data model
+
+### Cluster / hypervisor / VM
+
+```yaml
+clusters:
+  - name: <cluster>
+    hypervisors:
+      - name: <hv-name>                 # unique within the cluster
+        fqdn: <host>                     # optional; substituted into {fqdn}
+        uri: "qemu+ssh://root@{fqdn}/system"   # libvirt connection template
+        nbd_ip: <ip>                     # optional; --nbd-ip, else fqdn
+        nbd_tls: false                   # optional; append --tls
+        max_concurrent_backups: <n>      # optional; overrides system default
+    vms:
+      - uuid: <domain-uuid>              # PRIMARY KEY, unique across all clusters
+        name: <last-known-name>          # informational; refreshed from libvirt
+        type: auto | copy                # default backup level
+        compress: false
+        raw: false                       # also back up raw (non-qcow2) disks
+        disks: []                        # target dev names; empty = all
+        schedule: "<5-field cron>"       # omit → not auto-scheduled (manual only)
+        rotation: "0 0 1 * *"            # rotation-period cron (auto only; default
+                                         # monthly). MUST be unset for `copy` VMs.
+        retention: { count: N, unit: … } # optional per-VM override
+        threshold: <bytes>               # optional; --threshold (min inc/diff change)
+```
+
+- `threshold` (bytes, optional): the minimum amount of *changed* data required
+  to run an incremental/differential (virtnbdbackup `--threshold`). When less
+  than this has changed since the last checkpoint the inc/diff writes nothing
+  and the job ends **`skipped`**. It gates incremental runs only — a **full is
+  never skipped** (no parent checkpoint); nc-backup emits the flag for
+  inc/diff/auto runs (an `auto` VM's incrementals) but never for an explicit
+  full/copy. The API takes **bytes only**; the CLI/UI accept human sizes
+  (`"1MB"`, `"2.3GiB"`) and convert before sending.
+
+- A VM is defined **on a cluster**, not pinned to a hypervisor. At run time
+  `discovery` (via `virsh`) locates which hypervisor currently defines the UUID.
+- `fqdn` is optional: a local `qemu:///system` URI needs none. `{fqdn}` in a URI
+  template substitutes empty (never the literal `"None"`) when unset.
+- **Uniqueness (enforced at validation):** cluster name; hypervisor name within
+  its cluster; VM `uuid` globally across all clusters.
+
+### Storage layout (keyed by UUID)
+
+```
+{backup.dir}/
+  {uuid}/
+    {rotation}/{chain}/          # a backup chain: a full + its increments
+      *.full.data, *.inc.*.data, *.chksum, *.qcow.json, vmconfig.*.xml …
+    checkpoints/                 # virtnbdbackup --checkpointdir (chained VMs;
+                                 # a `copy` uses its own per-backup dir instead)
+    logs/{job_id}.log            # per-job captured output
+    meta.json                    # last-known {name,cluster,raw,deleted_at} (orphans)
+  state/jobs.db                  # SQLite job history (reserved top-level dir)
+```
+
+- **rotation** — the rotation-cron period folder (`%Y%m%d_%H%M%S` of the period
+  start). Groups one or more chains. A `copy` VM has **no rotation** — each copy
+  is a standalone full, so its period folder is just that backup's timestamp
+  (one chain per period), keeping every copy in its own folder.
+- **chain** — a self-contained full + its increments, folder named by the
+  full's timestamp. A rotation period may hold multiple chains.
+- Cluster is **not** in the path, so a VM moving clusters keeps its history.
+- `checkpoints/` and `logs/` are reserved names beside chains; `state/` is
+  reserved at the top level. All filesystem walkers skip them consistently.
+
+### Chains (full vs incremental)
+
+The engine (`jobs._resolve_chain`) decides the level and chain folder itself,
+rather than relying on virtnbdbackup's empty-folder heuristic. A **new full →
+new chain folder** when:
+
+- full/copy is explicitly requested, or
+- the VM's `type` is `copy`, or
+- the rotation period has no chain yet, or
+- the VM's **last job was broken** (failed / cancelled / interrupted — chain
+  suspect).
+
+Otherwise it **continues the latest chain** (incremental). A broken chain is
+superseded by a fresh full *without* discarding the earlier chain's good restore
+points; multiple chains coexist in one rotation period.
+
+---
+
+## 3. Architecture
+
+### Processes (`python -m nc_backup <cmd>`)
+
+| Command | Role |
+|---|---|
+| `serve-api` | Backup control-plane API (HTTPS+mTLS + scheduler). |
+| `serve-ui`  | Management web UI (reverse-proxies to the API over mTLS). |
+| `client`    | API client CLI (talks to the local API by default). |
+
+Logging is configured once at the entrypoint (`log.configure_logging`); every
+module uses a named `logging.getLogger(__name__)`. The `client` command prints
+to stdout/stderr instead of logging.
+
+### Modules (`src/nc_backup/`)
+
+- `config.py` — Pydantic models, YAML load + atomic write, secret redaction.
+- `discovery.py` — `virsh` UUID → (hypervisor, domain name, state); `list_disks`,
+  `list_domains`; concurrent per-hypervisor probes with a configurable timeout.
+- `engine.py` — pure backup/restore argv construction from the runner template
+  (placeholder substitution + standard args); rotation/chain folder naming;
+  argv secret redaction.
+- `jobs.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
+  output pub/sub (progress classification), failure/recovery/retention
+  orchestration.
+- `store.py` — `JobStore` (SQLite, WAL) with `PRAGMA user_version` migrations;
+  keyset-paginated history.
+- `catalog.py` — filesystem-derived chain listing, chain detail
+  (`virtnbdrestore -o dump`), delete, retention, orphan handling.
+- `storage.py` — volume `disk_usage`; per-VM used bytes (single-stat scandir walk).
+- `storage_cache.py` — `StorageCache`: background-refreshed per-VM storage
+  snapshot (timer + `job.finished` debounce), mtime-keyed `ChainSizeCache`.
+- `mount.py` — `MountManager`: read-only file-restore mounts. Maps a chain to a
+  `/dev/nbdN` (from a device pool) with `virtnbdmap`, mounts its filesystems
+  read-only, serves a path-guarded browse/download surface, and reaps idle
+  sessions. Best-effort idempotent teardown; all mounts torn down on shutdown.
+- `recovery.py` — conservative hypervisor cleanup after failure/cancel.
+- `scheduler.py` — APScheduler `AsyncIOScheduler` driving scheduled backups.
+- `notifications.py` — pluggable failure alerts (JSM).
+- `pki.py` / `ca.py` — PKI bootstrap + client-cert issuance (`cryptography`).
+- `security.py` — mTLS peer-cert extraction + authorization dependencies.
+- `hostkeys.py` — SSH host-key trust store (scan → confirm) + URI augmentation.
+- `serve.py` — uvicorn wiring, HTTPS/mTLS socket setup, graceful shutdown.
+- `api.py` + `routers/` — FastAPI app factory and feature routers.
+- `management/` — the web UI (Starlette app + static vanilla-JS SPA).
+
+---
+
+## 4. Configuration
+
+One unified YAML file (default `/etc/ncubed/backup/config/config.yaml`), the
+source of truth. Complete field shape:
+
+```yaml
+tls: { server_names, cert, key, cacert }   # server TLS; the CA lives in system.pki
+backup_server:          # the API service (an AppConfig + `enabled`)
+  enabled: true
+  system:   { pki, qemu_ssh, qemu_tls, max_workers,
+              max_concurrent_backups_per_hypervisor, storage_refresh_seconds,
+              mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
+  backup:   { dir, retention, min_free_percent }
+  runner:   { backup_command, restore_command, map_command, virsh_command,
+              keyscan_command, start_domain, scratch_dir, discovery_timeout, job_timeout }
+  notifications: { enabled, provider }
+  api:      { host, port, admin_cn, allowed_clients, expose_commands }
+  scheduler:{ enabled, misfire_grace_time }
+  clusters: [ { name, hypervisors:[{name, fqdn, uri, nbd_ip, nbd_tls,
+                                     max_concurrent_backups}],
+                vms:[{uuid, name, type, compress, raw, disks, schedule,
+                      rotation, retention, threshold}] } ]
+management:             # the web UI (independently enabled)
+  { enabled, host, port, https, session_secret, session_idle_timeout_minutes,
+    auth: { mode, local, oauth }, servers: [{id, label, url, cert, key, cacert, default}] }
+```
+
+### Reference `config.yaml`
+
+The annotated reference (also shipped as `config.example.yaml`). Paths shown are
+the defaults; commented fields fall back to those defaults.
+
+```yaml
+# ---- shared server TLS ------------------------------------------------------
+# Presented by BOTH listeners with the SAME cert (the API adds mandatory mTLS;
+# the UI is server-cert only). Bootstrapped on first boot if cert/key/cacert are
+# unset: server.pem/server.key/cacert.pem under /etc/ncubed/backup/tls, and the
+# CA (cacert.pem + cacert.key) under backup_server.system.pki.
+tls:
+  server_names: []              # extra SANs for the auto-generated server cert
+  # cert:   /etc/ncubed/backup/tls/server.pem     # uncomment to supply your own
+  # key:    /etc/ncubed/backup/tls/server.key
+  # cacert: /etc/ncubed/backup/tls/cacert.pem
+
+# ---- the backup control-plane API service -----------------------------------
+backup_server:
+  enabled: true
+  system:
+    pki:      /etc/ncubed/backup/api/pki        # CA key + admin/ui-user client certs
+    qemu_ssh: /etc/ncubed/backup/api/qemu-ssh   # ssh key + known_hosts for qemu+ssh
+    qemu_tls: /etc/ncubed/backup/api/qemu-tls   # client certs for qemu+tls (?pkipath=)
+    max_workers: 4                              # max simultaneous backups (default: CPU count)
+    max_concurrent_backups_per_hypervisor: 2    # per-hv cap; excess backups queue
+    storage_refresh_seconds: 900                # background storage-snapshot interval
+  backup:
+    dir: /mnt/backup                            # backup volume; storage keyed by {dir}/{uuid}/...
+    retention: { count: 2, unit: months }       # omit → 2 months; null → keep forever
+    min_free_percent: 10                        # refuse a backup that would breach this; 0 disables
+  runner:
+    backup_command: virtnbdbackup               # may be a `docker run …` template
+    restore_command: virtnbdrestore
+    virsh_command: virsh                        # discovery + recovery (same privilege)
+    keyscan_command: ssh-keyscan                # collects hypervisor SSH host keys
+    start_domain: true                          # append --start-domain
+    scratch_dir: /var/tmp                       # --scratchdir (fleecing data)
+    discovery_timeout: 30                       # seconds per virsh probe
+    job_timeout:                                # optional wall-clock ceiling (s) per run
+  notifications:
+    enabled: false
+    # provider: { type: jira_service_management, api_key: "<secret>", region: us }  # us | eu
+  api:
+    host: localhost                             # loopback only; "::" = all interfaces
+    port: 8443
+    admin_cn: nc-backup-admin                   # only cert allowed to issue client certs (localhost)
+    allowed_clients: []                         # CN/SAN allowlist; empty = any CA-signed cert
+    expose_commands: true                       # include executed commands in job detail/stream
+  scheduler:
+    enabled: true
+    misfire_grace_time: 3600                    # seconds a missed run may still fire (coalesced)
+  clusters:
+    - name: cluster-a
+      hypervisors:
+        - name: hv101
+          fqdn: hv101.example.com
+          uri: "qemu+ssh://root@{fqdn}/system"  # {fqdn} substituted; qemu+tls:// also supported
+          nbd_ip: 10.0.0.101                    # optional; --nbd-ip, else fqdn
+          nbd_tls: false                        # optional; append --tls to the NBD data channel
+          # max_concurrent_backups: 2           # optional per-hv override
+      vms:
+        - uuid: 550e8400-e29b-41d4-a716-446655440000
+          name: FW02                            # informational; refreshed from libvirt
+          type: auto                            # auto (full+incremental) | copy
+          compress: true
+          raw: false                            # also back up raw (non-qcow2) disks
+          disks: []                             # target dev names; empty = all
+          schedule: "* * 2,15 * *"              # omit → manual only
+          rotation: "0 0 1 * *"                 # rotation-period cron; MUST be unset for copy
+          retention: { count: 12, unit: rotations }   # optional per-VM override
+          # threshold: 1048576                  # optional; min changed bytes for an inc/diff
+
+# ---- the management web UI service ------------------------------------------
+management:
+  enabled: false
+  host: localhost                               # loopback only; "::" = all interfaces
+  port: 9443
+  https: true                                   # serve over the shared tls cert (else plain HTTP)
+  session_secret:                               # unset → generated + written back on first start
+  session_idle_timeout_minutes: 30              # idle logout (local+oauth); 0 = never
+  auth:
+    mode: local                                 # none | local | oauth
+    local: { username: admin, password: "changeme" }   # plaintext hashed on first start
+    # oauth: { issuer, client_id, client_secret, redirect_base, scopes: [openid, email, profile] }
+  servers:                                      # backends the UI/CLI reach over mTLS
+    - id: local
+      label: "local backup server"
+      url: "https://localhost:8443"
+      # cert/key/cacert default to the ui-user bundle under /etc/ncubed/backup/management/mtls
+      # (staged there by the API from its PKI); set only to use a different bundle.
+      default: true                             # the CLI's default --server target
+```
+
+- Writes are **atomic** (`tempfile` + `os.replace` + `fsync`). Section writes
+  splice one top-level section and re-validate the whole document.
+- `GET /config` redacts secret fields (`redacted_dict`).
+- **Runner templates** substitute `{backup_dir}`, `{ssh_dir}`, `{hostname}`,
+  `{uuid}`; the standard virtnbdbackup/virtnbdrestore args are appended. Default
+  is the bare `virtnbdbackup`/`virtnbdrestore` binary; a docker `run …` template
+  works too (wires its own mounts and `--name nc-backup-{uuid}` for cancel).
+- **Retention policy** = `{count: int≥1, unit: rotations|days|weeks|months}`.
+  Default `{count: 2, unit: months}`. Explicit `null` = keep forever. Effective
+  policy = VM override else `backup.retention`.
+- `runner.start_domain` defaults **true** (append `--start-domain`).
+- `backup.min_free_percent` (default `10`, `0` disables): free space, as a
+  percentage of the backup volume, that must remain after this and every
+  running/queued backup finishes — enforced by the free-space guard (§6).
+
+---
+
+## 5. Transport & security
+
+### mTLS (mandatory)
+
+- Single HTTPS listener (`api.host`/`api.port`, default `:8443`) with
+  `ssl_cert_reqs=CERT_REQUIRED`. Unauthenticated connections are rejected at the
+  TLS handshake.
+- **First boot bootstraps a PKI** (`pki.bootstrap`, idempotent) if the operator
+  hasn't supplied `tls.cert`+`key`+`cacert`: generates a CA, a server cert
+  (CN = hostname; SANs = hostname + loopback + `tls.server_names`), an **admin**
+  client cert (`CN = api.admin_cn`, default `nc-backup-admin`), and a non-admin
+  **`ui-user`** client cert (`CN = nc-backup-ui`) for the web UI. The CA
+  (`cacert.pem` + `cacert.key`) and the `admin`/`ui-user` client bundles (`.pem`
+  public, `.key` private) live in `system.pki` (default
+  `/etc/ncubed/backup/api/pki`), so the issuance key and client certs aren't
+  distributed with the server cert. The server cert (`server.pem`/`server.key`)
+  and a copy of `cacert.pem` land in a fixed `/etc/ncubed/backup/tls` (no
+  configurable `tls.dir`) — the listener's `ssl_ca_certs`. Keys `0600`, dirs
+  `0700`. Resolved server-TLS paths are persisted to the `tls` config section;
+  the CA is addressed via `system.pki`, not stored on `tls`.
+
+### Authorization roles (`security.py`)
+
+- `require_client` (every route): the caller's cert identity (CN or any
+  DNS/URI/IP SAN) must be the admin CN, or in `api.allowed_clients`. An **empty
+  allowlist means any CA-signed cert** (the admin is always allowed).
+- `require_admin` (host-key trust): the caller must present the admin cert
+  (`api.admin_cn`) from any address.
+- `require_admin_local` (cert issuance only): admin CN **and** a loopback peer
+  address.
+- `is_admin` (non-raising): whether the caller presents the admin cert — used to
+  gate the *degree* of config/backup access below. Being in `allowed_clients`
+  grants access but confers **no** admin rights.
+
+### Admin-only configuration & backups
+
+Editing server configuration is restricted to the admin cert. A non-admin (any
+authorized `allowed_clients` identity — including the web UI's shared `ui-user`
+bundle) may change only an operational whitelist; anything else is admin-only.
+Enforced in the backup API on every config write (`PUT /config` and
+`PUT /config/{section}`, `routers/config.py` → `authorize_config_change` in
+`routers/common.py`) by diffing the current vs. proposed config: every changed
+leaf must be covered by `NON_ADMIN_CONFIG_PATHS`, else **403** with the offending
+`fields`. A no-op resubmission (nothing changed) always passes, so a non-admin's
+full-section save succeeds as long as it only alters whitelisted fields.
+
+Non-admin-editable paths (`NON_ADMIN_CONFIG_PATHS`):
+
+- `system`: `max_workers`, `max_concurrent_backups_per_hypervisor`,
+  `storage_refresh_seconds`, `mount_idle_timeout_seconds`
+- `backup`: `retention`
+- `runner`: `discovery_timeout`, `job_timeout`
+- `notifications`, `scheduler`, `clusters` (whole sections — cluster/hypervisor/VM
+  management stays open to non-admins, as do the dedicated `clusters.py` routes)
+
+Everything else in `system`/`backup`/`runner`, and the **entire `api` section**,
+is admin-only. Backup deletion is likewise guarded: a non-admin may not delete a
+VM's **last remaining** backup chain (`delete_backup`) nor prune all of an
+orphan's backups (`prune_vm_backups`) — both are admin-only (**403**). Retention
+cleanup already never removes the newest chain.
+
+`GET /api/v1/status` advertises the caller's role to the UI: `caller.admin`
+(bool) and `config_editable_paths` (the whitelist). The web UI caches these per
+server and renders admin-only fields disabled + hides the fully-admin `api` tab,
+so a non-admin never hits a surprise save-time 403 (the backend still enforces).
+
+### Client-cert issuance
+
+`POST /api/v1/clients {cn, sans?, days?, authorize?}` → **201**
+`{cn, cert, key, ca, authorized}`. Admin-only + localhost-only. Refuses issuing
+`cn == admin_cn`, and refuses `admin_cn`/allowlisted names smuggled via `sans`.
+`authorize: true` appends `cn` to `allowed_clients` and persists.
+
+### SSH host-key trust (`hostkeys.py`)
+
+Hypervisors are reached over `qemu+ssh://`; every connection verifies the host
+against `{system.qemu_ssh}/known_hosts` (default `/etc/ncubed/backup/api/qemu-ssh`).
+Trust is **review-then-confirm**:
+
+- `scan` runs `ssh-keyscan` and classifies each key as trusted / **new** /
+  **changed** (same host+type, different key — possible MITM). New/changed keys
+  land in a pending store (`known_hosts.pending.json`), never trusted
+  automatically.
+- `confirm` writes to `known_hosts` (a *changed* key also removes the stale one);
+  `reject` drops without trusting.
+- `augment_uri` pins `known_hosts=` (and `keyfile=` when a key exists) onto every
+  `*+ssh` URI; explicit operator params win, and `no_verify` is never added.
+
+### SSH authentication for the data path
+
+The libvirt/virsh connection uses the URI's `keyfile=`, but virtnbdbackup's own
+SSH (paramiko) session ignores it — so nc-backup also passes
+**`--ssh-private-key`** (auto-resolved from `system.qemu_ssh` as
+`id_ed25519`/`id_ecdsa`/`id_rsa`) for `*+ssh` backups and restores.
+
+For `qemu+tls://` connections, `resolve_uri` always appends
+`?pkipath=<system.qemu_tls>` (default `/etc/ncubed/backup/api/qemu-tls`) — the
+same augmentation as `known_hosts=` for `*+ssh`, applied to every discovery,
+backup, restore and recovery URI (virsh + virtnbdbackup both read the client
+certs from there). Populate that dir with `clientcert.pem`/`clientkey.pem`/
+`cacert.pem` (e.g. `cmk issueCertificate provider=root domain=$(hostname -f)`).
+An explicit `pkipath` in the operator's `uri` wins, and `no_verify` is never
+overridden.
+
+### Web UI authentication
+
+The management UI (`serve-ui`) authenticates browser users separately from the
+API's mTLS — the UI holds a client cert (the non-admin `ui-user` bundle by
+default, from `management.servers`, defaulting under
+`/etc/ncubed/backup/management/mtls`) and proxies to the backup API on the user's
+behalf. Config: `management.auth = {mode, local, oauth}` with
+`mode ∈ none | local | oauth`. Validation rejects `mode: local` without a
+`local` block and `mode: oauth` without an `oauth` block.
+
+Because the gateway presents the **same non-admin `ui-user` cert for every**
+browser user (there is no per-user role model — session login only gates *access*
+to the UI), all UI users are non-admin at the backup API. Admin-only actions
+(§Admin-only configuration & backups) therefore cannot be performed through the
+web UI at all; they require the admin cert directly — e.g. the `client` CLI
+pointed at the admin bundle. The UI simply presents those fields read-only.
+
+| Mode | Behaviour |
+|---|---|
+| `none` | No login; every request is treated as authenticated (dev only — bind to localhost). |
+| `local` | A single fixed user: `local = {username, password}`. |
+| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes}`. |
+
+**Session.** A signed cookie via Starlette `SessionMiddleware`
+(`same_site=lax`, `https_only=false`), keyed by `management.session_secret`. If
+unset, a random secret is generated on startup (logins don't survive a restart)
+and, when management is enabled, persisted back to the config so they do.
+Authentication state is a `user` value stored in the session.
+
+**Idle timeout.** `management.session_idle_timeout_minutes` (default 30, 0
+disables) expires a session after that many minutes without a request. It is
+*sliding* — each authenticated request stamps `last_seen` and resets the clock —
+and applies to both `local` and `oauth` sessions (`none` has no session). An
+`oauth` session is *additionally* bounded by the IdP access token's own expiry
+(`token_expires_at`, captured at the callback), so it ends at whichever comes
+first. On expiry the session is cleared and the next request gets **401** — the
+SPA maps that to the login screen.
+
+**Local passwords.** Stored as `pbkdf2_sha256$iterations$salt$hash`
+(PBKDF2-HMAC-SHA256, 200 000 iterations, 16-byte salt). A plaintext `password`
+in the config is accepted and **hashed in place on first `serve-ui` startup**
+(when management is enabled). Verification is constant-time and accepts either a
+hash or (legacy) plaintext.
+
+**Endpoints** (served by the UI process, not the backup API):
+
+| Method & path | Purpose |
+|---|---|
+| `GET /auth/me` | current user + `mode` + configured `servers`; 401 if not authenticated |
+| `POST /auth/login` | `local`: `{username, password}` → sets the session (401 on bad creds). `oauth`: redirects to the provider. |
+| `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` from `email`/`sub`. |
+| `POST /auth/logout` | clears the session |
+| `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
+| `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped) |
+
+All `/ui/*` and `/s/*` routes require an authenticated session (or `mode: none`);
+unauthenticated requests get **401** `{"detail": …}`. `management.servers` lists
+the backends the UI/CLI can reach (`{id, label, url, cert, key, cacert,
+default}`); the failed-login source address is logged.
+
+---
+
+## 6. Jobs & concurrency
+
+- **One job per VM.** A per-UUID mutex makes backup, manual full/inc, restore,
+  and verify mutually exclusive for a VM. Scheduler records a **`skipped`** job
+  for a busy VM; manual API calls get **409** with the running job's id.
+- Concurrency across VMs is bounded by `system.max_workers` (default CPU count).
+- **Per-hypervisor cap:** at most `system.max_concurrent_backups_per_hypervisor` backups
+  (default **2**) run at once on any one hypervisor; a per-hypervisor
+  `max_concurrent_backups` overrides it. Excess backups **queue** (stay `queued`,
+  not skipped). Implemented as a per-hypervisor `asyncio.Semaphore` acquired
+  *before* the global `max_workers` slot, so a backup waiting for a busy
+  hypervisor doesn't hold a worker slot and starve other hypervisors. Applies to
+  backups only (verify is local; restore is unaffected). The limit is fixed at
+  first use per hypervisor (a change needs a restart, like `max_workers`).
+- NBD ports are allocated per running job from a pool (base 20000), freed on
+  completion.
+- Runs execute as `subprocess` off the event loop, each in its own process group
+  (`start_new_session=True`) so it is addressable for cancellation.
+- Job **states:** `queued` → `running` → `succeeded` | `failed` | `cancelled` |
+  `skipped`; `cancelling` is transient; `interrupted` is set for jobs found
+  active at boot after a crash.
+- **`skipped`** (a clean no-op, not a failure — no alert, no recovery, chain
+  untouched, and the previous run isn't treated as broken): a scheduled backup
+  for a VM that already has a running job, or an increment below the VM's
+  `threshold` (virtnbdbackup exits 0 without writing; detected from its output).
+- Optional `runner.job_timeout` (seconds) bounds a run; on expiry it is torn down
+  via the normal cancellation path and marked `failed`.
+
+### Free-space guard (backups)
+
+At **start time** (worker slot acquired, before launch) a backup is refused when
+`free − Σ(reservations) < backup.min_free_percent%` of the volume total, so it
+**fails immediately** with a clear reason and alerts. Each backup's size is
+estimated at **submit** time — `virtnbdbackup --printonly` for inc/diff, summed
+disk sizes (`virsh domblkinfo`, Allocation→Capacity) for full/copy — and held as
+a reservation (released when terminal). The sum covers this job plus every other
+running/queued backup, so concurrent backups can't collectively overrun the
+floor. Estimation is best-effort (a failure reserves 0). `min_free_percent: 0`
+disables the guard (and skips estimation).
+
+### Post-backup verify
+
+Every successful backup is verified in the **same job** as a second `verify`
+phase (`virtnbdrestore -o verify` on the just-written chain — local, no
+hypervisor/NBD): shares the slot, per-VM lock, log and stream. The job stays
+**`running`** through verify — `succeeded` is set only after verify passes, so
+the status never reads success while verify is still in progress. A failed
+verify marks the job **`failed`**
+and alerts, but **keeps the chain and skips hypervisor recovery** (the backup
+tool exited cleanly — nothing to undo). A `skipped` (threshold) backup writes
+nothing new and is **not** verified. Verify is also available on demand for any
+chain (§9).
+
+### Cancellation (clean hypervisor teardown)
+
+1. Mark `cancelling`; **SIGTERM** the process group (virtnbdbackup traps it and
+   tears down its checkpoint / NBD export itself).
+2. Wait a bounded grace period. If it exits: `cancelled`, delete the partial
+   output dir, free the port, release the lock.
+3. Else escalate to **SIGKILL** (+ best-effort `docker kill nc-backup-{uuid}`)
+   and run `recovery.recover(uuid)`. `_run` awaits this escalation before
+   releasing the per-VM lock, so a new submit can't race the in-flight recovery.
+
+### Failure handling & recovery
+
+- **On failure** (non-zero exit, not a cancel): run `recovery.recover(uuid)`
+  (idempotent `domjobabort` + `checkpoint-delete` + dangling-bitmap removal +
+  checkpoint-store reset + stale socket/scratch cleanup), then send the failure
+  alert. State `failed`.
+- **Checkpoints/bitmaps** (chain-abandoning recovery, `checkpoints=True`):
+  checkpoints are deleted **without** `--metadata` so libvirt also drops the
+  qcow2 dirty bitmap (metadata-only would strand it → the next full fails with
+  "Bitmap already exists"). Any *dangling* `virtnbdbackup.*` bitmap that remains
+  is then removed directly — live via QMP `block-dirty-bitmap-remove` on a
+  running domain (no downtime), else offline via `qemu-img bitmap --remove`. This
+  leaves zero `virtnbdbackup.*` bitmaps, so the next full can't collide.
+- **Checkpoint store:** virtnbdbackup's own `{uuid}/checkpoints` store is also
+  emptied (scoped to chained backup jobs), so a stale definition whose bitmap
+  was just removed can't fail the next full's *redefine* ("missing or broken
+  bitmap"). A `copy` never uses this shared store — it gets its own per-backup
+  checkpointdir — and a restore never touches it.
+- **Pre-flight:** when a VM whose last job was broken starts again, recovery runs
+  first so it begins clean.
+- **Recover-again:** if the fresh run also fails, recover once more — bounded, no
+  retry loop.
+- The shared `scratch_dir` is only cleared when no other job is running (its
+  files aren't namespaced per VM).
+
+#### Failure classification & auto-retry
+
+A failed backup/restore's captured output is matched against known
+virtnbdbackup/libvirt failure signatures (`_FAILURE_CLASSES`, akin to how
+`discovery` classifies host-key errors). This drives two things:
+
+- **Actionable error:** the job's `error` becomes a specific remediation hint
+  instead of a bare `exit code N` — covering qcow2-v2 images (convert to qcow3
+  or use `copy`), missing libvirt backup features, broken bitmap chains, a failed
+  checkpoint *redefine* (missing/broken bitmap → use `copy` or clear the
+  checkpoint store), and the apparmor NBD-socket denial. These still **fail** the
+  job (no auto-fix).
+- **Auto recovery + retry (once, in place):** two cases carry a `remediation` and
+  get a single automatic recovery-then-retry:
+  - `cannot acquire state change lock` → `domjobabort` only
+    (`recovery.recover(checkpoints=False)`, keeping the chain so an inc
+    continues), then retry.
+  - `Bitmap already exists` (dangling bitmap) → full chain-abandoning recovery
+    (`checkpoints=True`, which removes the stranded bitmap live/offline as above,
+    but with no `output_dir` so the fresh chain is kept), then retry the full.
+  If the retry still fails, the job fails with the classifier hint. One retry
+  only — never a loop; the on-failure recovery also runs in the `finally`, so the
+  *next* run starts clean regardless.
+
+### Executed-command visibility
+
+Each job records an ordered `commands` list (`{phase, argv}`, phase ∈
+`discovery`/`backup`/`verify`/`restore`/`recovery`). Secret flags (`--password`, and
+token/secret/key-ish flags) are scrubbed before storing/streaming. Exposed in
+`GET /jobs/{id}` and as distinct `command` events on the stream; suppressed by
+`api.expose_commands: false` or the client `--no-commands` flag.
+
+---
+
+## 7. Progress streaming, history & logs
+
+- Subprocess output is read splitting on both `\n` and `\r`. A frame is treated
+  as a **progress redraw** when `\r`-terminated *or* it matches a tqdm bar
+  signature (`\d{1,3}%\|`) — covering virtnbdbackup's positioned multi-disk bars
+  which end each frame with `\n`. ANSI control sequences are stripped; blank
+  clear/padding lines are dropped.
+- **Progress frames** stream live as `progress` events but are **never
+  persisted** to the log. Committed lines are appended to the per-job log file
+  and streamed as `line` events. The pub/sub keeps only the latest progress
+  frame (bounded), so a late subscriber sees the current bar once.
+- **Job history** (`store.py`, SQLite): filtered, newest-first, keyset-paginated
+  by a compound `(created_at, id)` cursor. History is operational only; catalog,
+  restore, delete, and storage never read the DB.
+- **SSE:** `GET /jobs/{id}/stream` replays buffered output then follows to
+  completion (or replays the stored log for a finished job); `GET /events`
+  streams global lifecycle events (`job.queued`/`started`/`progress`/`finished`).
+- Memory is bounded: SSE subscriber/event queues drop oldest on overflow;
+  finished jobs are evicted from the live registry beyond a cap (served from the
+  store + on-disk log thereafter).
+
+---
+
+## 8. Retention & orphans
+
+### Retention (`catalog.apply_retention`, whole chains only)
+
+- `unit: rotations` — keep the newest `count` chains.
+- `unit: days|weeks|months` — delete chains whose start (from the chain-folder
+  timestamp, else mtime) is older than `now − count·unit` (months = calendar
+  months).
+- **Safety invariant:** never delete the newest **functional** chain (one with a
+  completed `.data` file), matched by stable `(rotation, chain)` key — a VM
+  always keeps one restorable backup. A crashed never-completed newer chain is a
+  victim like any other, not a shield.
+- Applied **automatically after every successful backup** (under the per-VM
+  lock) and **on demand** via `POST /cleanup` (dry-run by default;
+  `?delete=true` acts; busy VMs reported in `skipped_busy`; orphans untouched).
+
+### Orphans (VM removed from config, backups kept)
+
+- Deleting a VM or cluster persists the config change first, then trims the
+  affected VMs' backups to the newest functional chain and writes `meta.json`
+  (name/cluster/raw/deleted_at). **409** while any affected VM has a running job.
+- Orphans are **listable** (`GET /orphans`), **restorable** (require an explicit
+  `target_hypervisor`; `meta.json` supplies name + raw), and **prunable**
+  (`DELETE /vms/{uuid}/backups?force=true`). Retention never touches them.
+
+---
+
+## 9. Backup, restore, catalog, storage, scheduling
+
+- **Manual backup:** `POST /vms/{uuid}/backup {level?}` — `level` ∈
+  `auto|full|inc|diff|copy` overrides the VM's `type`. 409 if busy. Subject to
+  the free-space guard, the per-VM `threshold` (may end `skipped`), and a
+  post-backup verify phase (§6).
+- **Verify (on demand):** `POST /vms/{uuid}/verify {rotation?, chain?}` — a
+  standalone `kind="verify"` job running `virtnbdrestore -o verify` on the chosen
+  (default newest) chain, under the per-VM lock. Works for orphans too. 202.
+- **Restore:** `POST /vms/{uuid}/restore` — body: `output_path` (required, never
+  the live VM's storage), `rotation`+`chain` (default latest), `until`
+  (point-in-time checkpoint token, e.g. `virtnbdbackup.2`), `target_hypervisor`
+  (default: current owner via discovery, else the cluster's first), `mode`
+  (`files_only` | `define`, default `define` = `-c -D`, not started), `redefine`
+  (default false → isolated `{name}-restored`), `disks` (files-only: target devs
+  to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
+  subset runs it once per disk as sequential phases in the one job. Also restores
+  orphans (explicit `target_hypervisor` required).
+- **Catalog** (filesystem-derived, works without the DB): list chains, per-chain
+  detail (`virtnbdrestore -o dump`), delete a whole chain (always requires
+  `?force=true`; 409 if a job runs). Both listings expose a chain's
+  `restore_points` (`--until` tokens, derived from `.data` filenames: full = `0`,
+  then each increment's checkpoint name; empty for single-backup chains) and its
+  `disks` (target devs). Raw disks are always full-copied (dirty bitmaps are
+  qcow2-only).
+- **File restore (read-only mount):** `POST /vms/{uuid}/mounts {rotation, chain,
+  point?, disk?}` maps one disk of a chain to a `/dev/nbdN` with `virtnbdmap`
+  (nbdkit COW overlay — the backup files are never modified) and mounts its
+  filesystems read-only, returning a `mount_id` + the mounted roots. `disk`
+  defaults to the chain's first; `point` picks a restore point (default: latest).
+  Then `GET …/mounts/{id}/ls?path=` browses directories and
+  `GET …/mounts/{id}/download?path=` streams a single file; `DELETE …/mounts/{id}`
+  unmounts, kills the mapper, and frees the device. `GET /mounts` lists all open
+  sessions. Local operation (no hypervisor). Refused (409) while a job runs for
+  the VM — the newest increment may be mid-write. **Path safety:** every `path`
+  is resolved and confined to the mount root (`..` and symlinks that escape,
+  including guest-absolute ones, are rejected); listings never follow an escaping
+  symlink, so no host metadata leaks. Sessions are reaped after
+  `system.mount_idle_timeout_seconds` (default 1800, 0 disables) and all are torn
+  down on shutdown. `MountManager` allocates devices from
+  `system.mount_nbd_first..mount_nbd_last` (default 8–15) and mounts under
+  `system.mount_dir`. **Requires** the host to expose `/dev/nbd*` with the `nbd`
+  module loaded (`modprobe nbd max_part=16`), `nbdkit` installed, and the API
+  container to hold `CAP_SYS_ADMIN` with an unconfined AppArmor profile
+  (see the compose file / `scripts/setup-hypervisor.sh`); without them, mount opens
+  fail cleanly and backups/restores are unaffected. LVM/LUKS guest layouts are
+  currently skipped.
+- **Storage:** `GET /storage` (volume total/used/free, computed on-demand;
+  `?vms=true` adds a per-VM breakdown of used bytes/chains/points/newest),
+  `GET /vms/{uuid}/storage`. The per-VM breakdown is **not** walked in-band — it
+  is served from a background-refreshed snapshot (`StorageCache`), because
+  stat-walking the whole backup volume on every open is slow on NFS and, run
+  in-band, starves the asyncio event loop (many stat-churning threads vs the one
+  loop thread under a single GIL) and the running backups' IOPS. One
+  single-threaded walker recomputes the snapshot on a timer
+  (`system.storage_refresh_seconds`, default 900) and, debounced, whenever a
+  backup finishes (`job.finished`); a `ChainSizeCache` keyed on each chain dir's
+  mtime skips re-stat'ing unchanged (immutable, completed) chains. The response
+  carries `vms_as_of`; `?refresh=true` forces a fresh walk. The cache is
+  in-memory and always rebuildable — it never touches `jobs.db`, keeping the
+  catalog filesystem-derived.
+- **Scheduling:** APScheduler `AsyncIOScheduler` in the `serve-api` lifespan —
+  one `CronTrigger.from_crontab(vm.schedule, timezone=UTC)` per scheduled VM
+  calling `submit_backup`, with `misfire_grace_time` + coalescing (a window
+  missed during downtime runs once on restart). Rescheduled on config change. A
+  scheduled run for a VM that's already backing up records a `skipped` job (no
+  alert); one that can't even start for another reason records a `failed` job +
+  fires the alert.
+  `schedule`/`rotation` are cron-validated at config time and reject expressions
+  that set both day-of-month and day-of-week (APScheduler ANDs; cron ORs).
+
+---
+
+## 10. API surface (v1)
+
+Base path `/api/v1` (except `/health`). All behind mTLS. Bodies are the Pydantic
+models; errors are `{"detail": …}`; a running-job conflict is **409**.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /health`, `GET /api/v1/status` | liveness; service/scheduler/mTLS summary |
+| `GET/PUT /config`, `GET/PUT /config/{section}` | read/replace whole or one section (redacted) |
+| `POST /clients` | issue a client cert (admin+localhost) |
+| `GET/POST /clusters`, `GET/PUT/DELETE /clusters/{cluster}` | cluster CRUD |
+| `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{name}` | hypervisor CRUD |
+| `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
+| `GET /clusters/{cluster}/domains` | discover all libvirt domains (flagged `configured`) |
+| `POST /vms/{uuid}/backup` | manual backup (202) |
+| `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
+| `POST /vms/{uuid}/restore` | restore job (202) |
+| `GET /vms/{uuid}/location` | which hypervisor currently defines the VM |
+| `GET /vms/{uuid}/backups`, `…/{rotation}/{chain}` | list chains / chain detail |
+| `DELETE /vms/{uuid}/backups/{rotation}/{chain}` | delete a chain (`?force=true`) |
+| `POST /vms/{uuid}/mounts`, `GET /vms/{uuid}/mounts`, `GET /mounts` | open a read-only file-restore mount / list |
+| `GET /vms/{uuid}/mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
+| `DELETE /vms/{uuid}/mounts/{id}` | close a mount (unmap + unmount) |
+| `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
+| `GET /storage`, `GET /vms/{uuid}/storage` | storage usage |
+| `GET /jobs`, `GET /vms/{uuid}/jobs`, `GET /jobs/{id}` | history + detail |
+| `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /events` | log / SSE |
+| `POST /jobs/{id}/cancel` | request cancellation (202) |
+| `POST /cleanup?delete=` | apply retention (dry-run default) |
+| `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/{scan,confirm,reject}` | SSH host-key trust |
+
+Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
+`DELETE` → 204 (404 if absent); missing parent → 404; post-splice validation
+failure → 422.
+
+---
+
+## 11. Client CLI
+
+`nc-backup client <command>` (default target: local API, admin bundle
+auto-loaded). Global flags: `-v/--verbose`, `--raw`, `-t/--table`,
+`--no-commands`, `--url`, `--server`, `--cert/--key/--cacert`,
+`--server-cert`, `--insecure`.
+
+Commands: `health`, `status`, `config get/set`, `clients create`,
+`clusters|hypervisors|vms list/get/add/update/rm`, `domains`, `backup`
+(`--level`, `--follow`), `verify` (`--rotation`, `--chain`, `--follow`),
+`locate`, `hostkeys scan/list/pending/confirm/reject`,
+`jobs list/get/log/stream/cancel`, `events`, `backups list/get/rm`, `restore`
+(`--until`, `--disk` repeatable, `--mode`, …), `cleanup`, `orphans list/prune`,
+`storage`.
+
+- `backup <uuid> --follow` triggers then streams the job in one command;
+  `verify` supports `--follow` the same way.
+- A VM's `threshold` in `vms add/update` bodies accepts human sizes (`"1MB"`);
+  the client converts it to bytes before the (bytes-only) API. `hostkeys
+  confirm/reject` accept fingerprints, `--host`, or `--all`.
+- On a TTY the streamed progress bar is pinned to the bottom line and refreshes
+  in place (log lines scroll above); off a TTY the bar frames are dropped for a
+  clean capture.
+
+---
+
+## 12. Notifications
+
+`notifications = {enabled, provider}`. The provider is a discriminated union on
+`type`; the first is **Jira Service Management** (`jira_service_management`, the
+OpsGenie successor) with `api_key` (secret) + `region` (us/eu). The service
+sends **failure alerts only** — a backup job that fails, or a scheduled backup
+that can't start. `enabled: true` with no provider is rejected; secrets are
+masked in API responses.
+
+---
+
+## 13. Operational gotchas & rationale
+
+The sharp edges that shaped the design — worth knowing before changing this
+behaviour.
+
+### Storage-view speed (NFS / GIL / IOPS)
+
+- The per-VM storage breakdown is O(files) `stat` calls across the whole backup
+  volume. On NFS / spinning disks each `stat` is a round-trip, so a full walk
+  takes seconds to minutes. **Never walk it in-band on a request:** offloading to
+  threads doesn't save you, because many stat-churning threads still starve the
+  single asyncio event-loop thread under the GIL (the SSE feed and async
+  endpoints stall) and flood the volume's IOPS against running backups.
+- Hence: one single-threaded background walker (`StorageCache`) serves a cached
+  snapshot; an mtime-keyed cache skips re-`stat`ing completed (immutable) chains;
+  a walk is triggered on a timer + (debounced) on `job.finished`. The view is
+  slightly stale (`vms_as_of`); `?refresh=true` forces a walk.
+- The **free-space guard** deliberately uses `statvfs` (df-style, O(1)) plus the
+  in-memory reservation sum — **not** a directory walk — so it stays cheap even
+  as the volume fills.
+
+### QEMU / libvirt authentication
+
+- **qemu+ssh:** two separate auth surfaces. The libvirt/virsh connection reads
+  `keyfile=`/`known_hosts=` from the URI (pinned by `augment_uri`), but
+  **virtnbdbackup's own paramiko session ignores the URI** — so `--ssh-private-key`
+  is passed explicitly (needs virtnbdbackup ≥ 2.47). Both must line up or the
+  data copy fails while discovery succeeds.
+- **Host keys are refused until confirmed.** A newly added hypervisor's key sits
+  in the pending store; every connection to it fails with an actionable
+  `HostKeyUnverified` until an admin confirms — this is intended, not a bug.
+- **qemu+tls:** every `qemu+tls://` URI is auto-given `?pkipath=<system.qemu_tls>`;
+  that dir must contain `clientcert.pem`/`clientkey.pem`/`cacert.pem`. There is no
+  ssh key on this transport — auth is entirely the client cert.
+- **Two independent TLS domains** that are easy to conflate: the control-plane
+  mTLS PKI (`system.pki` + `tls/`) secures the API, while `system.qemu_tls`
+  secures the libvirt connection to hypervisors. Different CAs, different files.
+
+### Dirty bitmaps & checkpoints (the "Bitmap already exists" trap)
+
+- Incrementals rely on qcow2 **dirty bitmaps** paired with libvirt
+  **checkpoints**. If a checkpoint is deleted with `--metadata` (libvirt forgets
+  it but the qcow2 bitmap stays), the bitmap is **dangling** — and the next full
+  fails hard with `Bitmap already exists: virtnbdbackup.0`.
+- Recovery therefore deletes checkpoints **without** `--metadata` (so libvirt
+  drops the bitmap too), then removes any *remaining* `virtnbdbackup.*` bitmap
+  directly — live via QMP `block-dirty-bitmap-remove` (no downtime) or offline
+  via `qemu-img bitmap --remove`. It also empties virtnbdbackup's checkpoint
+  store so a stale definition can't fail the next full's *redefine*
+  (`missing or broken bitmap`). Net: zero leftover `virtnbdbackup.*` bitmaps.
+- **qcow2 v2 images cannot store persistent bitmaps** → incrementals are
+  impossible; only `copy` works. The classifier surfaces this with a hint
+  (convert to qcow2 v3, or set the VM `type: copy`). **Raw disks** likewise have
+  no bitmaps and are always full-copied.
+- A **broken last job** (failed/cancelled/interrupted) makes the chain suspect,
+  so the next run starts a fresh full in a new chain folder rather than layering
+  an increment on possibly-corrupt state.
+
+### Concurrency & liveness
+
+- The per-hypervisor cap is acquired **before** the global `max_workers` slot, so
+  a backup queued behind a busy hypervisor doesn't hold a worker slot and starve
+  other hypervisors.
+- `cannot acquire state change lock` (a stale libvirt block job) is auto-remediated
+  once: `domjobabort` (keeping the chain) then retry.
+- The AppArmor NBD-socket denial is a recognised failure signature with a hint —
+  it fails the job rather than hanging.
+- `scratch_dir` is **shared** (not namespaced per VM), so it is only cleaned when
+  no other job is running; concurrent jobs must tolerate each other's fleecing files.
+
+### Restore & data safety
+
+- A restore's `output_path` must **never** be the live VM's storage — restores
+  reconstruct into a separate path and, by default, define an isolated
+  `{name}-restored` domain rather than overwriting the original.
+- A file-restore **mount is read-only end to end**: `virtnbdmap`'s COW overlay
+  absorbs any writes and the filesystems are mounted `-o ro`, so browsing/​
+  downloading never mutates the backup `.data` files. The user-supplied browse
+  path is confined to the mount root (traversal + escaping-symlink guard).
+- An increment below the VM's `threshold` writes nothing and ends **`skipped`**,
+  not `succeeded` — don't treat `skipped` as "a backup was taken".
+
+---
+
+## 14. Durability invariants
+
+- SQLite (`state/jobs.db`) is **only** operational history. Catalog, restore,
+  delete, and storage are filesystem-derived — losing/deleting `jobs.db` still
+  lets you browse, restore, and delete backups (recreated empty at next boot).
+- Backups for a UUID **missing from config** still list (as orphans); config only
+  enriches names/labels.
+- Per-job logs on disk and virtnbdbackup's own logfiles survive DB loss.
+- A running/interrupted job found at boot is marked `interrupted`.
+
+---
+
+## 15. Deployment
+
+- Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.47
+  `.deb` + `libvirt-clients` + `qemu-utils`; entrypoint runs `both` / `api` / `ui`.
+- Or install the package (`pip install .`) and run `serve-api` / `serve-ui`.
+- `scripts/setup-hypervisor.sh` turns a machine into a libvirt/qemu lab
+  hypervisor with guest VMs exercising the backup paths, and writes an example
+  config (`scripts/hypervisor-config.yaml`).
+
+---
+
+## 16. Out of scope
+
+- Central multi-server aggregation across backup servers (the single-server UI
+  exists; cross-server rollup does not).
+- Live cross-cluster migration handling beyond UUID-keyed storage.
+- Config in a database (YAML stays source of truth).
+- Automatic expiry of orphaned backups (pruned manually today).

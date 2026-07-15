@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from .. import catalog, storage
 from ..config import AppConfig
+from ..security import is_admin
 from .common import all_vm_uuids, backup_dir_or_400, find_vm
 
 logger = logging.getLogger(__name__)
@@ -54,7 +55,11 @@ def delete_backup(
         raise HTTPException(409, "deleting a backup requires ?force=true")
     if state.jobs.is_active(uuid):
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
-    if not catalog.delete_chain(backup_dir_or_400(state), uuid, rotation, chain):
+    backup_dir = backup_dir_or_400(state)
+    # A non-admin must not leave a VM with zero backups.
+    if not is_admin(request) and len(catalog.list_chains(backup_dir, uuid)) <= 1:
+        raise HTTPException(403, "only the admin may delete a VM's last backup")
+    if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
     logger.info("deleted backup chain %s/%s of VM %s (forced)", rotation, chain, uuid)
 
@@ -133,6 +138,9 @@ def prune_vm_backups(request: Request, uuid: str, force: bool = False) -> None:
     state = request.app.state
     if not force:
         raise HTTPException(409, "pruning a VM's backups requires ?force=true")
+    # Pruning deletes every backup (always including the last), so it's admin-only.
+    if not is_admin(request):
+        raise HTTPException(403, "only the admin may prune all of a VM's backups")
     if find_vm(state.config, uuid) is not None:
         raise HTTPException(
             409,

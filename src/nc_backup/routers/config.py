@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from ..config import redacted_dict
 from .common import (
     CONFIG_SECTIONS,
+    authorize_config_change,
     persist_config,
     unknown_section,
     validated_config,
@@ -34,6 +35,7 @@ def put_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, 
     state = request.app.state
     with state.config_lock:
         new_config = validated_config(state, body)
+        authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)
     return redacted_dict(new_config)
 
@@ -58,5 +60,6 @@ def put_config_section(request: Request, section: str, value: Any = Body(...)) -
         data = state.config.model_dump(mode="json")
         data[section] = value
         new_config = validated_config(state, data)
+        authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)
     return redacted_dict(new_config)[section]

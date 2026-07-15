@@ -24,6 +24,7 @@ from .config import AppConfig, TlsConfig
 from .jobs import JobConflict, JobManager
 from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .routers import ALL_ROUTERS
+from .routers.common import NON_ADMIN_CONFIG_PATHS
 from .scheduler import BackupScheduler
 from .security import require_client
 from .storage_cache import StorageCache
@@ -134,7 +135,13 @@ def create_api_app(
         }
         # `identity` is None for in-process callers (TestClient / the local
         # CLI over the admin bundle resolves to the admin CN).
-        if identity is None or identity == config.api.admin_cn:
+        is_admin = identity is None or identity == config.api.admin_cn
+        # Tells the UI who it is and which config paths a non-admin may edit, so
+        # the config form can gate fields instead of failing the save with a 403.
+        # `config_editable_paths` is the same whitelist the backend enforces.
+        data["caller"] = {"admin": is_admin}
+        data["config_editable_paths"] = list(NON_ADMIN_CONFIG_PATHS)
+        if is_admin:
             data["listeners"]["admin_cn"] = config.api.admin_cn
             data["listeners"]["allowed_clients"] = config.api.allowed_clients
         return data
