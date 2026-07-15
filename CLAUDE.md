@@ -6,3 +6,6 @@
 
 ## Docs & writing
 - Document the system as it is now. Do not narrate history or compare past vs. present.
+
+## Git
+- Do not commit automatically. Commit only when explicitly asked, and only for that prompt.
