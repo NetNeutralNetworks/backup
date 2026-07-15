@@ -3,7 +3,7 @@
 # One file, two independently-enabled parts started as SEPARATE processes:
 #   nc-backup serve-api  → the backup control-plane API
 #   nc-backup serve-ui   → the management web UI
-# The CLI (`nc-backup client ...`) reads this file's `management.servers` for
+# The CLI (`nbctl ...`) reads this file's `management.servers` for
 # its TLS certs.
 
 # ---- shared server TLS ------------------------------------------------------

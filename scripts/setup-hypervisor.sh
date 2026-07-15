@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Turn THIS machine (a plain Ubuntu/Debian VM) into a libvirt/qemu hypervisor
-# that nc-backup can target, with three guest VMs that exercise different backup
+# that nc-backup can target, with four guest VMs that exercise different backup
 # paths. Idempotent — safe to re-run.
 #
 #   sudo ./scripts/setup-hypervisor.sh                     # install + define + boot guests
@@ -69,10 +69,14 @@ CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
 CONFIG_OUT="${CONFIG_OUT:-/etc/ncubed/backup/config/config.yaml}"   # nc-backup's default config path
 CONFIG_SRC="${CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-config.yaml}"   # copied → CONFIG_OUT
-# Backup storage (matches backup.dir in hypervisor-config.yaml). Wiped by teardown.
+# Backup storage (matches the default repository's dir in hypervisor-config.yaml). Wiped by teardown.
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
 URI="qemu:///system"              # this script's own virsh calls (local root)
 SSH_DIR="${SSH_DIR:-/etc/ncubed/backup/api/qemu-ssh}"   # nc-backup's client key / known_hosts / authorized_keys (system.qemu_ssh)
+PKI_DIR="${PKI_DIR:-/etc/ncubed/backup/api/pki}"        # CA key + admin/ui-user client certs (system.pki)
+QEMU_TLS_DIR="${QEMU_TLS_DIR:-/etc/ncubed/backup/api/qemu-tls}"   # client certs for qemu+tls:// (system.qemu_tls)
+TLS_DIR="${TLS_DIR:-/etc/ncubed/backup/tls}"            # server cert/key + CA copy (shared tls)
+MGMT_MTLS_DIR="${MGMT_MTLS_DIR:-/etc/ncubed/backup/management/mtls}"   # UI's staged mTLS bundle
 SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/10-nc-backup.conf}"
 IMAGES_DIR="/var/lib/libvirt/images"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
@@ -495,7 +499,7 @@ virsh -c "$URI" list --all
 # (pre-seeded: scanning your own loopback can't be MITMed), and authorized_keys
 # (honored for root via an sshd drop-in). A remote server's key passed with
 # --key lands in the same authorized_keys; its OWN known_hosts is populated via
-# 'nc-backup client hostkeys scan/confirm' from that server.
+# 'nbctl hostkeys scan/confirm' from that server.
 authorize_key() {
   grep -qxF "$1" "${SSH_DIR}/authorized_keys" || echo "$1" >>"${SSH_DIR}/authorized_keys"
 }
@@ -582,7 +586,7 @@ CONF
     log "localhost host keys trusted in ${SSH_DIR}/known_hosts:"
     ssh-keygen -lf "${SSH_DIR}/known_hosts" 2>/dev/null | sed 's/^/    /' || true
   else
-    warn "ssh-keyscan localhost returned nothing — trust it later with: nc-backup client hostkeys scan"
+    warn "ssh-keyscan localhost returned nothing — trust it later with: nbctl hostkeys scan"
   fi
 }
 
@@ -602,21 +606,40 @@ HOST_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')"
 HOST_IP="${HOST_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
 HOST_IP="${HOST_IP:-<this-host-ip>}"
 
-# ---- example nc-backup config ------------------------------------------------
+# ---- nc-backup directory tree ------------------------------------------------
+# Create every directory the config references up front so nothing downstream has
+# to. The dirs that hold private keys are 0700 (root-only); `nbctl pki init`
+# re-asserts 0700 on tls/pki when it runs. qemu-ssh is created by the SSH step
+# above; re-created here idempotently in case that was skipped.
 CONFIG_DIR="$(dirname "$CONFIG_OUT")"
-install -d -m 755 "$CONFIG_DIR"   # create the config directory if missing
+install -d -m 700 "$CONFIG_DIR" "$SSH_DIR" "$PKI_DIR" "$QEMU_TLS_DIR" "$TLS_DIR" "$MGMT_MTLS_DIR"
+
+# ---- example nc-backup config ------------------------------------------------
 if [ ! -f "$CONFIG_SRC" ]; then
   warn "config file not found (${CONFIG_SRC}) — skipping config generation."
 else
   # Always overwrite: the config is a copy of the in-repo example, so a re-run
-  # picks up its latest form (edit the source, not the installed copy).
+  # picks up its latest form (edit the source, not the installed copy). 0600:
+  # it carries the UI's session secret + local password (hashed on first serve).
   log "Installing nc-backup config ${CONFIG_SRC} → ${CONFIG_OUT}"
-  install -m 644 "$CONFIG_SRC" "$CONFIG_OUT"
+  install -m 600 "$CONFIG_SRC" "$CONFIG_OUT"
 fi
 
-# The management UI's mTLS bundle (management/mtls/{ui-user.pem,ui-user.key,
-# cacert.pem}) is staged automatically by serve-api on first start — it copies
-# the ui-user bundle + CA cert out of its private PKI so the UI never reads it.
+# ---- TLS/PKI bootstrap -------------------------------------------------------
+# The API + UI require mTLS material: a CA and server/admin/ui-user certs.
+# serve-api never generates PKI — `nbctl pki init` does (idempotent; existing
+# certs are left untouched). It also stages the UI's mTLS bundle
+# (management/mtls/{ui-user.pem,ui-user.key,cacert.pem}) by copying the ui-user
+# cert/key + CA cert out of the API's private PKI so the UI never reads the PKI
+# itself. Run it here when nc-backup is importable; otherwise generate the certs
+# manually before starting serve-api (it refuses to start without them).
+if python -c 'import nc_backup' >/dev/null 2>&1; then
+  log "Bootstrapping TLS/PKI (nbctl pki init)…"
+  python -m nc_backup.cli --config "${CONFIG_OUT}" pki init \
+    || warn "pki init failed — run 'python -m nc_backup.cli --config ${CONFIG_OUT} pki init' before serve-api."
+else
+  warn "nc-backup not importable — run 'python -m nc_backup.cli --config ${CONFIG_OUT} pki init' before serve-api to generate the TLS certs."
+fi
 
 cat <<EOF
 
@@ -633,13 +656,14 @@ cat <<EOF
 
 Back them up with nc-backup (sudo: the ssh client key in ${SSH_DIR} is root-only):
 
+  # TLS certs were bootstrapped above (nbctl pki init); serve-api can start.
   sudo python -m nc_backup serve-api --config-file ${CONFIG_OUT} &   # API on https://localhost:8443
-  # Optional web UI (set management.enabled: true first): https://localhost:9443
+  # Optional web UI (management.enabled is already true): https://localhost:9443
   # sudo python -m nc_backup serve-ui --config-file ${CONFIG_OUT} &
-  sudo python -m nc_backup client backup ${OFF_UUID} --level copy    # offline copy
-  sudo python -m nc_backup client backup ${TWO_UUID} --level full    # then --level inc
-  sudo python -m nc_backup client backup ${RAW_UUID} --level full    # raw disk full-copied
-  sudo python -m nc_backup client backup ${MAN_UUID} --level full    # manual (no schedule)
+  sudo python -m nc_backup.cli backup ${OFF_UUID} --level copy    # offline copy
+  sudo python -m nc_backup.cli backup ${TWO_UUID} --level full    # then --level inc
+  sudo python -m nc_backup.cli backup ${RAW_UUID} --level full    # raw disk full-copied
+  sudo python -m nc_backup.cli backup ${MAN_UUID} --level full    # manual (no schedule)
 
 Tear down with:  sudo $0 teardown   # destroys guests + disks and wipes ${BACKUP_DIR}
 EOF
