@@ -114,7 +114,9 @@ def create_api_app(
             "config_file": str(app.state.config_path)
             if app.state.config_path
             else None,
-            "backup_dir": str(config.backup.dir) if config.backup.dir else None,
+            "backup_dir": (
+                str(d.dir) if (d := config.backup.default_repo()) else None
+            ),
             "scheduler": {
                 "enabled": config.scheduler.enabled,
                 "running": bool(app.state.scheduler and app.state.scheduler.running),

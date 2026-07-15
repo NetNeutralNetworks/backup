@@ -52,7 +52,7 @@ def _fake_locate(
 
 def _config(tmp_path, command):
     return AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         runner={"backup_command": command},
         clusters=[
             {
@@ -127,7 +127,7 @@ def _verify_cfg_from_backup(tmp_path, backup_stub):
     verify.write_text("#!/bin/bash\nexit 0\n")
     verify.chmod(0o755)
     return AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         runner={"backup_command": str(backup_stub), "restore_command": str(verify)},
         clusters=[
             {
@@ -342,7 +342,7 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
     )
     stub.chmod(0o755)
     cfg = AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         runner={"backup_command": str(stub)},
         clusters=[
             {
@@ -412,7 +412,7 @@ def test_timeout_escalation_recovers_only_once(tmp_path, monkeypatch):
     )
     stub.chmod(0o755)
     cfg = AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         runner={"backup_command": str(stub), "job_timeout": 0.3},
         clusters=[
             {
@@ -446,7 +446,7 @@ def _verify_cfg(tmp_path, backup_body, verify_body):
     verify.write_text("#!/bin/bash\n" + verify_body)
     verify.chmod(0o755)
     return AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         runner={"backup_command": str(backup), "restore_command": str(verify)},
         clusters=[
             {
@@ -497,7 +497,7 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     verify.write_text("#!/bin/bash\nexit 0\n")
     verify.chmod(0o755)
     cfg = AppConfig(
-        backup={"dir": str(tmp_path / "b"), "min_free_percent": 0},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}], "min_free_percent": 0},
         system={"qemu_tls": "/etc/ncubed/backup/api/qemu-tls"},
         runner={"backup_command": str(backup), "restore_command": str(verify)},
         clusters=[
@@ -594,7 +594,7 @@ def test_cancel_during_verify_is_cancelled_not_failed(tmp_path, monkeypatch):
     assert not notifier.alerts  # no false failure alert
     assert not recover.calls  # no hypervisor recovery
     # The fully-written chain survives the cancel (not treated as partial).
-    assert list(cfg.backup.dir.glob(f"{job.uuid}/**/vda.full.data"))
+    assert list(cfg.backup.default_repo().dir.glob(f"{job.uuid}/**/vda.full.data"))
 
 
 def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
@@ -623,7 +623,7 @@ def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
     assert not recover.calls  # but NOT recovered — nothing to undo
     # Chain kept on disk (cleanup_output is cleared once the chain is complete,
     # so a cancel/crash during verify can't delete it).
-    assert list(cfg.backup.dir.glob(f"{job.uuid}/**/vda.full.data"))  # chain kept
+    assert list(cfg.backup.default_repo().dir.glob(f"{job.uuid}/**/vda.full.data"))  # chain kept
 
 
 def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):

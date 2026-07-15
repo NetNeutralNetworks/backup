@@ -84,7 +84,7 @@ clusters:
 ### Storage layout (keyed by UUID)
 
 ```
-{backup.dir}/
+{repository.dir}/
   {uuid}/
     {rotation}/{chain}/          # a backup chain: a full + its increments
       *.full.data, *.inc.*.data, *.chksum, *.qcow.json, vmconfig.*.xml …

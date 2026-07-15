@@ -63,9 +63,6 @@ backup_server:
     # Which repository VMs default to. Optional with a single repository (it's
     # the default); required when several are configured. Must name one above.
     default_repository: primary
-    # Legacy single destination — still accepted and auto-migrated to one
-    # `default` repository on load (set EITHER this or `repositories`, not both):
-    #   dir: /mnt/backup
     # Default retention (omit → 2 months; null → keep forever).
     # unit: rotations | days | weeks | months
     retention:

@@ -34,7 +34,7 @@ def _locate_by_map(mapping):
 
 def _cfg(tmp_path, hvs, vms, *, per_hv=2):
     return AppConfig(
-        backup={"dir": str(tmp_path / "b"), "min_free_percent": 0},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}], "min_free_percent": 0},
         runner={"backup_command": str(_slow_stub(tmp_path))},
         # High global cap so the per-hypervisor cap is the only limiter.
         system={"max_workers": 10, "max_concurrent_backups_per_hypervisor": per_hv},

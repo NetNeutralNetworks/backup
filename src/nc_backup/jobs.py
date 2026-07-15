@@ -370,10 +370,10 @@ class JobManager:
     def _maybe_import_legacy_db(cfg: AppConfig, db_path: pathlib.Path) -> None:
         """One-time best-effort copy of a pre-state_dir job DB.
 
-        Older installs kept the DB at `{backup.dir}/state/jobs.db`; on the first
-        start after the move, seed the new state dir from the default
-        repository's legacy DB if present. Best-effort — history is disposable
-        (the catalog is filesystem-derived), so a copy failure is only logged.
+        Older installs kept the DB under the default repository's dir
+        (`<repo>/state/jobs.db`); on the first start after the move, seed the new
+        state dir from it if present. Best-effort — history is disposable (the
+        catalog is filesystem-derived), so a copy failure is only logged.
         """
         if db_path.exists():
             return

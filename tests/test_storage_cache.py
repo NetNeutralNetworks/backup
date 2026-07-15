@@ -18,7 +18,7 @@ def _seed_chain(backup_dir, uuid, rotation, chain):
 
 def _cfg(tmp_path):
     return AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         clusters=[
             {
                 "name": "c1",

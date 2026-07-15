@@ -342,19 +342,12 @@ class BackupRepository(_Model):
 class BackupConfig(_Model):
     """What/where to back up."""
 
-    # Backup destinations. A legacy top-level `dir` is normalized into a single
-    # default repository named "default" (see _normalize_legacy_dir).
+    # Backup destinations.
     repositories: list[BackupRepository] = Field(default_factory=list)
     # Name of the repository VMs that don't name one write to. Optional when a
     # single repository is configured (it's the default); required when several
     # are. Referential integrity (it names a real repository) is enforced below.
     default_repository: str | None = None
-    # LEGACY: accepted as input (folded into `repositories` by the
-    # before-validator) and never serialized (exclude=True → not persisted, so a
-    # reload never sees both). At runtime it mirrors the DEFAULT repository's dir
-    # as a back-compat shim for code not yet made repository-aware; prefer
-    # AppConfig.repository_dir(vm).
-    dir: pathlib.Path | None = Field(default=None, exclude=True)
     # Default retention: 2 months. Set explicitly to null to keep forever.
     retention: RetentionPolicy | None = Field(
         default_factory=lambda: RetentionPolicy(count=2, unit=RetentionUnit.MONTHS)
@@ -363,33 +356,6 @@ class BackupConfig(_Model):
     # every running/queued backup completes; a backup that would breach it is
     # refused at start time. 0 disables the check.
     min_free_percent: float = Field(default=10, ge=0, le=100)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_legacy_dir(cls, data: Any) -> Any:
-        """Fold a legacy single `dir` into one default repository.
-
-        Fires on every load path (full config, section PUT, tests). A config
-        that sets both `dir` and `repositories` is an error — no silent
-        divergence about where backups go.
-        """
-        if not isinstance(data, dict):
-            return data
-        legacy = data.get("dir")
-        if legacy in (None, ""):
-            data.pop("dir", None)
-            return data
-        if data.get("repositories"):
-            raise ValueError(
-                "backup: set either the legacy 'dir' or 'repositories', not both"
-            )
-        data = dict(data)
-        data["repositories"] = [
-            {"name": "default", "dir": legacy, "max_concurrent": 4}
-        ]
-        data["default_repository"] = "default"
-        data.pop("dir", None)
-        return data
 
     @model_validator(mode="after")
     def _validate_repositories(self) -> BackupConfig:
@@ -407,10 +373,6 @@ class BackupConfig(_Model):
                 "default_repository must be set when multiple repositories are "
                 "configured"
             )
-        # Back-compat shim: `dir` mirrors the default repository's dir (None if
-        # no repositories). Not serialized; lets not-yet-migrated readers work.
-        default = self.default_repo()
-        self.dir = default.dir if default is not None else None
         return self
 
     def default_repo(self) -> BackupRepository | None:

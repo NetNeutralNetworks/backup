@@ -15,38 +15,22 @@ from nc_backup.config import (
 # ---- backup repositories ---------------------------------------------------
 
 
-def test_legacy_dir_migrates_to_default_repository():
-    c = AppConfig(backup={"dir": "/mnt/backup"})
-    (repo,) = c.backup.repositories
-    assert (repo.name, str(repo.dir), repo.max_concurrent) == (
-        "default", "/mnt/backup", 4
-    )
-    assert c.backup.default_repository == "default"
-    assert c.backup.default_repo().name == "default"
-    assert str(c.backup.dir) == "/mnt/backup"  # back-compat mirror = default repo
-
-
-def test_legacy_dir_is_not_serialized_and_survives_roundtrip():
+def test_repositories_survive_roundtrip():
     c = AppConfig(backup={"repositories": [
         {"name": "p", "dir": "/mnt/a"},
         {"name": "q", "dir": "/mnt/b", "max_concurrent": 2},
     ], "default_repository": "p"})
     dumped = c.backup.model_dump(mode="json")
-    assert "dir" not in dumped and len(dumped["repositories"]) == 2
-    # re-validating the dump doesn't hit the "both set" guard
-    assert AppConfig(backup=dumped).backup.repository_by_name("q").max_concurrent == 2
+    assert len(dumped["repositories"]) == 2 and dumped["default_repository"] == "p"
+    reloaded = AppConfig(backup=dumped).backup
+    assert reloaded.repository_by_name("q").max_concurrent == 2
+    assert reloaded.default_repo().name == "p"
 
 
 def test_single_repository_is_default_without_naming_it():
     c = AppConfig(backup={"repositories": [{"name": "solo", "dir": "/mnt/a"}]})
     assert c.backup.default_repository is None
     assert c.backup.default_repo().name == "solo"
-
-
-def test_backup_rejects_both_dir_and_repositories():
-    with pytest.raises(ValidationError):
-        AppConfig(backup={"dir": "/x", "repositories": [
-            {"name": "p", "dir": "/y"}], "default_repository": "p"})
 
 
 @pytest.mark.parametrize("backup", [
@@ -104,7 +88,9 @@ def test_parses_clusters_and_vms(tmp_path):
     path = tmp_path / "c.yaml"
     path.write_text(
         "backup:\n"
-        "  dir: /data\n"
+        "  repositories:\n"
+        "    - name: default\n"
+        "      dir: /data\n"
         "clusters:\n"
         "  - name: c1\n"
         "    hypervisors:\n"
@@ -116,7 +102,7 @@ def test_parses_clusters_and_vms(tmp_path):
         "        schedule: '0 0 * * *'\n"
     )
     config = _load(path)
-    assert str(config.backup.dir) == "/data"
+    assert str(config.backup.default_repo().dir) == "/data"
     vm = config.clusters[0].vms[0]
     assert vm.uuid == "u-1"
     assert vm.type == "copy"
@@ -291,7 +277,7 @@ def test_save_load_roundtrip(tmp_path):
     path = tmp_path / "c.yaml"
     service = ServiceConfig(
         backup_server={
-            "backup": {"dir": "/data"},
+            "backup": {"repositories": [{"name": "default", "dir": "/data"}]},
             "notifications": {
                 "enabled": True,
                 "provider": {"type": "jira_service_management", "api_key": "secret"},
@@ -328,7 +314,7 @@ def test_notifications_reject_unknown_provider():
 
 def test_redaction_masks_provider_secret():
     config = AppConfig(
-        backup={"dir": "/b"},
+        backup={"repositories": [{"name": "default", "dir": "/b"}]},
         notifications={
             "enabled": True,
             "provider": {
@@ -360,7 +346,7 @@ def test_service_config_roundtrip(tmp_path):
     service = ServiceConfig.model_validate(
         {
             "tls": {"server_names": ["s.example"]},
-            "backup_server": {"enabled": True, "backup": {"dir": "/b"},
+            "backup_server": {"enabled": True, "backup": {"repositories": [{"name": "default", "dir": "/b"}]},
                               "api": {"port": 9443}},
             "management": {"enabled": True,
                           "auth": {"mode": "local", "local": {"username": "a", "password": "p"}},
@@ -383,7 +369,7 @@ def test_legacy_flat_config_autowraps(tmp_path):
     p = tmp_path / "config.yaml"
     # A flat AppConfig file with api.tls (auto-wrapped on load).
     p.write_text(yaml.safe_dump({
-        "backup": {"dir": "/b"},
+        "backup": {"repositories": [{"name": "default", "dir": "/b"}]},
         "api": {"port": 7443, "tls": {"server_names": ["legacy.example"]}},
         "clusters": [],
     }))
@@ -401,16 +387,16 @@ def test_save_service_section_preserves_others(tmp_path):
     p = tmp_path / "config.yaml"
     p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
         "tls": {"server_names": ["s.example"]},
-        "backup_server": {"backup": {"dir": "/old"}},
+        "backup_server": {"backup": {"repositories": [{"name": "default", "dir": "/old"}]}},
         "management": {"enabled": True, "session_secret": "SECRET",
                       "servers": [{"id": "s", "label": "S", "url": "https://x",
                                    "cert": "/c", "key": "/k", "cacert": "/ca"}]},
     }).model_dump(mode="json")))
     # A backup-API edit must not clobber tls/management.
     save_service_section(p, "backup_server",
-                         BackupServerConfig(backup={"dir": "/new"}).model_dump(mode="json"))
+                         BackupServerConfig(backup={"repositories": [{"name": "default", "dir": "/new"}]}).model_dump(mode="json"))
     got = load_service_config(p)
-    assert str(got.backup_server.backup.dir) == "/new"
+    assert str(got.backup_server.backup.default_repo().dir) == "/new"
     assert got.management.session_secret == "SECRET"
     assert got.management.servers[0].id == "s"
     assert got.tls.server_names == ["s.example"]

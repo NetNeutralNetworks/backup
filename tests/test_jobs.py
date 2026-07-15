@@ -13,7 +13,7 @@ _UTC = datetime.UTC
 
 
 def _mgr(tmp_path):
-    cfg = AppConfig(backup={"dir": str(tmp_path / "b")})
+    cfg = AppConfig(backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]})
     return JobManager(lambda: cfg)
 
 
@@ -137,7 +137,7 @@ def test_copy_uses_isolated_checkpoint_dir(tmp_path):
 
 def _cluster_cfg(tmp_path):
     return AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         clusters=[
             {
                 "name": "c1",
@@ -198,7 +198,7 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
     verify_stub.write_text("#!/bin/bash\nexit 0\n")  # silent post-backup verify
     verify_stub.chmod(0o755)
     cfg = AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         runner={"backup_command": str(stub), "restore_command": str(verify_stub)},
         clusters=[
             {
@@ -283,7 +283,7 @@ def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
     import nc_backup.jobs as jobs_mod
     from nc_backup.jobs import Job
 
-    cfg = AppConfig(backup={"dir": str(tmp_path / "b"), "min_free_percent": 0})
+    cfg = AppConfig(backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}], "min_free_percent": 0})
     jm = JobManager(lambda: cfg)
 
     def boom(d):  # must not even be consulted when disabled
@@ -313,7 +313,7 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
     vm_dir.chmod(0o500)
 
     cfg = AppConfig(
-        backup={"dir": str(backup_dir)},
+        backup={"repositories": [{"name": "default", "dir": str(backup_dir)}]},
         runner={"backup_command": "true"},
         clusters=[
             {
@@ -353,7 +353,7 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     stub.write_text("#!/bin/bash\necho running\nsleep 60\n")
     stub.chmod(0o755)
     cfg = AppConfig(
-        backup={"dir": str(tmp_path / "b")},
+        backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
         runner={"backup_command": str(stub), "job_timeout": 0.3},
         clusters=[
             {
@@ -381,7 +381,7 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()
     (ssh / "id_ed25519").write_text("k")
-    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"qemu_ssh": str(ssh)})
+    cfg = AppConfig(backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, system={"qemu_ssh": str(ssh)})
     jm = JobManager(lambda: cfg)
     # ssh URI → the discovered key; non-ssh URIs get nothing.
     assert jm._ssh_private_key("qemu+ssh://root@h/system") == str(ssh / "id_ed25519")
@@ -392,7 +392,7 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
 def test_ssh_private_key_none_when_no_key_in_qemu_ssh(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()  # empty — no id_* key
-    cfg = AppConfig(backup={"dir": str(tmp_path / "b")}, system={"qemu_ssh": str(ssh)})
+    cfg = AppConfig(backup={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, system={"qemu_ssh": str(ssh)})
     jm = JobManager(lambda: cfg)
     assert jm._ssh_private_key("qemu+ssh://root@h/system") is None
 

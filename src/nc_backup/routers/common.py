@@ -132,15 +132,6 @@ def find_vm(config: AppConfig, uuid: str) -> tuple[Cluster, Vm] | None:
     return None
 
 
-def backup_dir_or_400(state: State) -> pathlib.Path:
-    # Back-compat: the DEFAULT repository's dir. Prefer the repository-aware
-    # resolvers below; this stays for endpoints not yet made multi-repo.
-    backup_dir = state.config.backup.dir
-    if backup_dir is None:
-        raise HTTPException(400, "no backup repository is configured")
-    return backup_dir
-
-
 def _repositories_or_400(state: State) -> list:
     repos = state.config.backup.repositories
     if not repos:
@@ -323,9 +314,9 @@ def replace_cluster(state: State, idx: int, cluster: Cluster) -> None:
 
 def orphan_vm_backups(state: State, cluster_name: str, vm: Vm) -> str | None:
     """Disk phase of a VM delete (see `catalog.orphan_vm`)."""
-    backup_dir = state.config.backup.dir
-    if backup_dir is None:
+    repo = state.config.repository_for(vm)
+    if repo is None:
         return None  # no backup storage configured — config-only delete
     return catalog.orphan_vm(
-        backup_dir, vm.uuid, name=vm.name, cluster=cluster_name, raw=vm.raw
+        repo.dir, vm.uuid, name=vm.name, cluster=cluster_name, raw=vm.raw
     )
