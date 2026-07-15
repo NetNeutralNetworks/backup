@@ -85,11 +85,6 @@ class JobStore:
             )
             self._conn.commit()
 
-    @staticmethod
-    def cursor_for(row: dict[str, Any]) -> str:
-        """The pagination cursor pointing just past `row` (see `query`)."""
-        return f"{row['created_at']}|{row['id']}"
-
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -110,7 +105,7 @@ class JobStore:
     ) -> list[dict[str, Any]]:
         """History newest-first. `cursor` is the last-seen row's keyset position.
 
-        The cursor is `"{created_at}|{id}"` (see `cursor_for`), matching the
+        The cursor is `"{created_at}|{id}"`, matching the
         `(created_at, id)` sort order — a bare created_at also works but can
         skip rows that share the boundary timestamp. Several jobs can be
         created in the same microsecond (e.g. one cron minute firing many

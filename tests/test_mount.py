@@ -314,12 +314,6 @@ def test_ls_root_lists_filesystems_then_descends(tmp_path):
     names = {e["name"]: e["type"] for e in mgr.ls(session.id, "p1")["entries"]}
     assert names == {"dir": "dir", "file.txt": "file"}
 
-    assert mgr.file_for_download(session.id, "p1/file.txt").read_text() == "hello"
-    with pytest.raises(MountNotFound):
-        mgr.file_for_download(session.id, "p1/dir")  # a directory is not downloadable
-    with pytest.raises(MountError):
-        mgr.file_for_download(session.id, "../escape")
-
 
 def test_path_for_download_file_dir_and_guard(tmp_path):
     mgr = make_manager(tmp_path)
@@ -398,7 +392,7 @@ def test_ls_does_not_follow_escaping_symlink(tmp_path):
     with pytest.raises(MountError):  # and it cannot be traversed into
         mgr.ls(session.id, "p1/escape")
     with pytest.raises(MountError):
-        mgr.file_for_download(session.id, "p1/escape/shadow")
+        mgr.path_for_download(session.id, "p1/escape/shadow")
 
 
 # ---- teardown ----------------------------------------------------------------

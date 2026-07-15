@@ -38,7 +38,7 @@ def test_cursor_pagination(tmp_path):
         store.upsert(_row(f"j{i}", "u", created_at=f"{ts}T00:00:00"))
     page1 = store.query(limit=2)
     assert [r["id"] for r in page1] == ["j2", "j1"]
-    page2 = store.query(limit=2, cursor=JobStore.cursor_for(page1[-1]))
+    page2 = store.query(limit=2, cursor=f"{page1[-1]['created_at']}|{page1[-1]['id']}")
     assert [r["id"] for r in page2] == ["j0"]
 
 
@@ -57,7 +57,7 @@ def test_cursor_pagination_does_not_skip_created_at_ties(tmp_path):
         if not page:
             break
         seen += [r["id"] for r in page]
-        cursor = JobStore.cursor_for(page[-1])
+        cursor = f"{page[-1]['created_at']}|{page[-1]['id']}"
     assert seen == ["b1", "a3", "a2", "a1"]  # every row on exactly one page
 
 

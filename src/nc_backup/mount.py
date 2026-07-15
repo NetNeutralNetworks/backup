@@ -423,15 +423,6 @@ class MountManager:
                     entries.append({"name": entry.name, "type": "other", "size": None})
         return {"path": rel.strip("/"), "entries": entries}
 
-    def file_for_download(self, mount_id: str, rel: str) -> pathlib.Path:
-        """The absolute, contained path of a regular file to stream, or raise."""
-        session = self._session_or_404(mount_id)
-        session.last_used = time.monotonic()
-        target = self._resolve_within(session, rel)
-        if not target.is_file():
-            raise MountNotFound(f"not a file: {rel!r}")
-        return target
-
     def path_for_download(self, mount_id: str, rel: str) -> pathlib.Path:
         """The contained path to download — a file (streamed as-is) or a directory
         (streamed as a .tar.gz, see `tar_gz_stream`). Raises if it escapes/absent."""
