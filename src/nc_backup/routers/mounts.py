@@ -64,6 +64,13 @@ def list_all_mounts(request: Request) -> list[Any]:
     return request.app.state.mounts.list()
 
 
+@router.get("/vms/{uuid}/mounts/{mount_id}")
+def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
+    """Full record for the mount page: status/error + commands + captured output."""
+    _owned_mount_or_404(request, uuid, mount_id)
+    return request.app.state.mounts.detail(mount_id)
+
+
 @router.get("/vms/{uuid}/mounts/{mount_id}/ls")
 def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
     """List a directory within the mount (`path` relative to the mount root)."""

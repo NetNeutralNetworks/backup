@@ -129,6 +129,35 @@ def test_open_defaults_to_first_disk_and_records_session(tmp_path, monkeypatch):
     assert summary["id"] in mgr._sessions
 
 
+def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatch):
+    """A map/mount failure doesn't raise — it yields a `failed` session whose
+    command + captured log stay viewable, with the device released for reuse."""
+    _chain(tmp_path, "vda")
+    mgr = make_manager(tmp_path)
+
+    async def boom(session, backup_dir, data_files):
+        session.commands.append("virtnbdmap -f … -d /dev/nbd8")
+        session.log.append("nbdkit: error: cannot open plugin")
+        raise MountError("/dev/nbd8 did not become ready in time")
+
+    async def ok_run(argv):
+        return 0, ""
+
+    monkeypatch.setattr(mgr, "_map_and_mount", boom)
+    monkeypatch.setattr(mount, "_run", ok_run)  # teardown must not shell out
+    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
+
+    summary = asyncio.run(mgr.open(tmp_path, "u1", "r", "c"))
+    assert summary["status"] == "failed"
+    assert "did not become ready" in summary["error"]
+    assert summary["id"] in mgr._sessions  # retained for inspection
+    detail = mgr.detail(summary["id"])
+    assert any("nbdkit" in line for line in detail["log"])
+    assert detail["commands"]
+    # The device was released, so the pool can hand it back out.
+    assert mgr._alloc_device() == mgr._config().system.mount_nbd_first
+
+
 def test_open_rejects_unknown_disk(tmp_path, monkeypatch):
     _chain(tmp_path, "vda")
     mgr = make_manager(tmp_path)

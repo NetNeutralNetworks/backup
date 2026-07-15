@@ -26,6 +26,7 @@ import datetime
 import json
 import logging
 import pathlib
+import re
 import shutil
 import time
 import uuid as uuidlib
@@ -38,10 +39,14 @@ from .config import AppConfig
 
 logger = logging.getLogger(__name__)
 
-# How long to wait for the mapped device to present a non-zero size after the
-# mapper starts before giving up (nbdkit + kernel setup is usually sub-second).
+# How long to wait for virtnbdmap to report the mapped device before giving up.
 _DEVICE_READY_TIMEOUT = 15.0
 _DEVICE_POLL_INTERVAL = 0.25
+# virtnbdmap announces success with "Done mapping backup image to [/dev/nbdN]".
+# We wait for this (rather than guessing) and take the device it actually used.
+_MAP_DONE_RE = re.compile(r"mapping backup image to \[([^\]]+)\]")
+# Cap the retained per-session log so a chatty/looping mapper can't grow it unbounded.
+_LOG_MAX = 1000
 # Filesystems we never try to mount: no data to browse, or need extra tooling
 # (LVM/LUKS) that the plan explicitly scopes out for now.
 _UNMOUNTABLE_FSTYPES = frozenset(
@@ -79,16 +84,26 @@ class MountSession:
     chain: str
     disk: str  # the target dev whose chain was mapped (e.g. "vda")
     point: str | None  # restore-point checkpoint, or None = whole chain (latest)
-    device_index: int  # N in /dev/nbdN
+    device_index: int  # N in the /dev/nbdN we asked virtnbdmap for (-d)
     mount_root: pathlib.Path
     created_at: str
+    status: str = "mapping"  # mapping | ready | failed
+    error: str | None = None  # set when status == failed
+    commands: list[str] = field(default_factory=list)  # commands run, for visibility
+    log: list[str] = field(default_factory=list)  # captured virtnbdmap/mount output
     filesystems: list[_Filesystem] = field(default_factory=list)
+    # The device virtnbdmap actually reported (may differ from the requested one);
+    # used for mounting + teardown once known.
+    mapped_device: str | None = None
+    released: bool = False  # resources freed → excluded from the device pool
     proc: asyncio.subprocess.Process | None = None  # the live virtnbdmap process
+    drain_task: asyncio.Task[None] | None = None  # streams proc output into `log`
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     last_used: float = field(default_factory=time.monotonic)
 
     @property
     def device(self) -> str:
-        return f"/dev/nbd{self.device_index}"
+        return self.mapped_device or f"/dev/nbd{self.device_index}"
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -99,11 +114,17 @@ class MountSession:
             "disk": self.disk,
             "point": self.point,
             "device": self.device,
+            "status": self.status,
+            "error": self.error,
             "created_at": self.created_at,
             "roots": [
                 {"name": fs.name, "fstype": fs.fstype} for fs in self.filesystems
             ],
         }
+
+    def detail(self) -> dict[str, Any]:
+        """Summary plus the executed commands and captured output (mount page)."""
+        return {**self.summary(), "commands": list(self.commands), "log": list(self.log)}
 
 
 def _now() -> str:
@@ -157,11 +178,20 @@ class MountManager:
     def list(self) -> list[dict[str, Any]]:
         return [s.summary() for s in self._sessions.values()]
 
+    def detail(self, mount_id: str) -> dict[str, Any]:
+        """Full record for the mount page: status/error + commands + output log."""
+        return self._session_or_404(mount_id).detail()
+
     def _session_or_404(self, mount_id: str) -> MountSession:
         session = self._sessions.get(mount_id)
         if session is None:
             raise MountNotFound(f"no such mount '{mount_id}'")
         return session
+
+    def _log(self, session: MountSession, line: str) -> None:
+        session.log.append(line)
+        if len(session.log) > _LOG_MAX:
+            del session.log[: len(session.log) - _LOG_MAX]
 
     @staticmethod
     def _contains(root: pathlib.Path, target: pathlib.Path) -> bool:
@@ -283,17 +313,23 @@ class MountManager:
                 mount_root=self._config().system.mount_dir / mount_id,
                 created_at=_now(),
             )
+            # Register before mapping so a failed attempt stays inspectable (its
+            # command + output are viewable on the mount page); resources are freed
+            # either way, and the record is dropped by Close or the idle reaper.
+            self._sessions[session.id] = session
             try:
                 await self._map_and_mount(session, backup_dir, data_files)
-            except Exception:
-                await self._teardown(session)  # never leak a half-open mount
-                raise
-            self._sessions[session.id] = session
-            logger.info(
-                "mount %s: opened %s %s/%s disk=%s point=%s on %s (%d fs)",
-                session.id, uuid, rotation, chain, disk, point or "latest",
-                session.device, len(session.filesystems),
-            )
+                session.status = "ready"
+                logger.info(
+                    "mount %s: opened %s %s/%s disk=%s point=%s on %s (%d fs)",
+                    session.id, uuid, rotation, chain, disk, point or "latest",
+                    session.device, len(session.filesystems),
+                )
+            except Exception as exc:
+                session.status = "failed"
+                session.error = str(exc)
+                await self._teardown(session)  # free the device/proc, keep the record
+                logger.warning("mount %s: open failed: %s", session.id, exc)
             return session.summary()
 
     async def _map_and_mount(
@@ -302,36 +338,41 @@ class MountManager:
         backup_dir: pathlib.Path,
         data_files: list[pathlib.Path],
     ) -> None:
-        device_node = pathlib.Path(session.device)
-        if not device_node.exists():
+        requested = pathlib.Path(f"/dev/nbd{session.device_index}")
+        if not requested.exists():
             raise MountError(
-                f"{session.device} is missing — is the nbd kernel module loaded "
+                f"{requested} is missing — is the nbd kernel module loaded "
                 "(modprobe nbd max_part=16) and /dev/nbd* exposed to the container?"
             )
         argv = engine.build_map_argv(
             self._config().runner.map_command,
             data_files,
-            session.device,
+            str(requested),
             backup_dir=backup_dir,
             uuid=session.uuid,
         )
+        session.commands.append(" ".join(argv))
         # virtnbdmap stays running for the mount's lifetime (it holds the nbdkit
-        # server backing the device); we keep the handle and kill it on close.
+        # server backing the device); we keep the handle and kill it on close. A
+        # drain task streams its output into the session log for visibility.
         session.proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
-        await self._await_device_ready(session)
+        session.drain_task = asyncio.create_task(
+            self._drain(session), name=f"mount-drain-{session.id}"
+        )
+        await self._await_ready(session)  # sets session.mapped_device from the log
         session.mount_root.mkdir(parents=True, exist_ok=True)
-        for dev, fstype in await self._scan_partitions(session.device):
+        for dev, fstype in await self._scan_partitions(session, session.device):
             name = pathlib.Path(dev).name
             mp = session.mount_root / name
             mp.mkdir(exist_ok=True)
+            session.commands.append(f"mount -o ro {dev} {mp}")
             rc, out = await _run(["mount", "-o", "ro", dev, str(mp)])
             if rc != 0:
-                logger.warning("mount %s: %s (%s) not mounted: %s",
-                               session.id, dev, fstype, out.strip())
+                self._log(session, f"mount {dev} ({fstype}) failed: {out.strip()}")
                 mp.rmdir()
                 continue
             session.filesystems.append(
@@ -340,28 +381,50 @@ class MountManager:
         if not session.filesystems:
             raise MountError("no browsable filesystem found in the backup image")
 
-    async def _await_device_ready(self, session: MountSession) -> None:
-        """Wait until the mapped device reports a non-zero size (or the mapper dies)."""
-        size_file = pathlib.Path(f"/sys/block/nbd{session.device_index}/size")
+    async def _drain(self, session: MountSession) -> None:
+        """Stream the mapper's output into the session log; note the mapped device."""
+        stream = session.proc.stdout if session.proc is not None else None
+        if stream is None:
+            return
+        with contextlib.suppress(Exception):  # ends when the process stdout closes
+            async for raw in stream:
+                line = raw.decode(errors="replace").rstrip("\r\n")
+                self._log(session, line)
+                m = _MAP_DONE_RE.search(line)
+                if m:
+                    session.mapped_device = m.group(1).strip()
+                    session.ready_event.set()
+
+    async def _await_ready(self, session: MountSession) -> None:
+        """Wait for virtnbdmap to report the mapped device (or die / time out).
+
+        On failure the raised message carries the tail of the captured output so
+        the cause (nbdkit error, wrong/absent device, bad flag) is visible without
+        digging — and the full log is kept on the session for the mount page.
+        """
         deadline = time.monotonic() + _DEVICE_READY_TIMEOUT
         while time.monotonic() < deadline:
+            if session.ready_event.is_set():
+                return
             if session.proc is not None and session.proc.returncode is not None:
-                out = b""
-                if session.proc.stdout is not None:
-                    with contextlib.suppress(Exception):
-                        out = await session.proc.stdout.read()
                 raise MountError(
-                    f"virtnbdmap exited early (rc={session.proc.returncode}): "
-                    f"{out.decode(errors='replace').strip()}"
+                    self._fail(session, f"virtnbdmap exited (rc={session.proc.returncode})")
                 )
-            with contextlib.suppress(OSError, ValueError):
-                if int(size_file.read_text().strip()) > 0:
-                    return
             await asyncio.sleep(_DEVICE_POLL_INTERVAL)
-        raise MountError(f"{session.device} did not become ready in time")
+        raise MountError(
+            self._fail(session, f"/dev/nbd{session.device_index} did not become ready in time")
+        )
 
-    async def _scan_partitions(self, device: str) -> list[tuple[str, str]]:
+    @staticmethod
+    def _fail(session: MountSession, headline: str) -> str:
+        tail = "\n".join(session.log[-20:]).strip()
+        return f"{headline}\n{tail}" if tail else headline
+
+    async def _scan_partitions(
+        self, session: MountSession, device: str
+    ) -> list[tuple[str, str]]:
         """(devpath, fstype) for each mountable partition (or the whole disk)."""
+        session.commands.append(f"lsblk -J -o NAME,FSTYPE,TYPE {device}")
         rc, out = await _run(["lsblk", "-J", "-o", "NAME,FSTYPE,TYPE", device])
         if rc != 0:
             raise MountError(f"could not read partitions of {device}: {out.strip()}")
@@ -396,7 +459,12 @@ class MountManager:
             logger.info("mount %s: closed", mount_id)
 
     async def _teardown(self, session: MountSession) -> None:
-        """Best-effort, idempotent reverse of open. Never raises."""
+        """Best-effort, idempotent release of a session's resources. Never raises.
+
+        Frees the mounts, mapper and device but leaves the record in `_sessions`
+        (so a failed session's log stays viewable); `close`/`stop`/the reaper drop
+        the record. Marks the session `released` so its device leaves the pool.
+        """
         for fs in session.filesystems:
             rc, out = await _run(["umount", "-l", str(fs.mountpoint)])
             if rc != 0:
@@ -410,6 +478,10 @@ class MountManager:
             except (asyncio.TimeoutError, ProcessLookupError):
                 with contextlib.suppress(ProcessLookupError):
                     session.proc.kill()
+        if session.drain_task is not None:
+            session.drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await session.drain_task
         # Belt-and-suspenders: ensure the device is disconnected even if the
         # mapper left it bound (qemu-nbd ships in the image and knows /dev/nbd*).
         if shutil.which("qemu-nbd"):
@@ -417,12 +489,15 @@ class MountManager:
         if session.mount_root.exists():
             with contextlib.suppress(OSError):
                 shutil.rmtree(session.mount_root)
+        session.filesystems = []
+        session.released = True
 
     # ---- device pool -------------------------------------------------------
 
     def _alloc_device(self) -> int:
         cfg = self._config().system
-        used = {s.device_index for s in self._sessions.values()}
+        # A released (torn-down) session no longer holds its device, so exclude it.
+        used = {s.device_index for s in self._sessions.values() if not s.released}
         for n in range(cfg.mount_nbd_first, cfg.mount_nbd_last + 1):
             if n not in used:
                 return n

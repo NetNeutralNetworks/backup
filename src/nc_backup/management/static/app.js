@@ -1409,24 +1409,30 @@ async function mountDialog(uuid, rotation, chain) {
   };
 }
 
-/* The file browser for one open mount: navigate directories, download files,
- * and close the mount. Not live — the mount stays open until closed (or reaped
- * server-side after an idle timeout). */
+/* One mount's page: status + the commands/output that produced it, plus (when
+ * the mount succeeded) the file browser. Reached after every open attempt — a
+ * failed map lands here too, so its command + log are visible. Not live — the
+ * mount stays open until closed (or reaped server-side after an idle timeout). */
 async function renderMountView(uuid, mountId) {
   await loadVmNames();  // so a deep-linked mount can still show the VM name
-  const mounts = await api(`/vms/${encodeURIComponent(uuid)}/mounts`).catch(() => []);
-  const mount = mounts.find((m) => m.id === mountId);
-  if (!mount) {
+  let mount;
+  try {
+    mount = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`);
+  } catch {
     main.innerHTML = `<h1>Mount</h1><div class="panel"><div class="empty">
       This mount is no longer open. <a href="#/vms/${encodeURIComponent(uuid)}">Back to VM</a></div></div>`;
     return;
   }
   const vmName = vmNames[uuid] || uuid;
+  const ready = mount.status === "ready";
+  const failed = mount.status === "failed";
+
   main.innerHTML = `
     <h1><span class="crumb"><a href="#/vms/${encodeURIComponent(uuid)}" style="color:inherit">${esc(vmName)}</a> / </span>Browse files</h1>
     <div class="panel">
       <div class="toolbar" style="margin-bottom:0">
         <dl class="kv" style="flex:1">
+          <dt>Status</dt><dd${failed ? ` style="color:var(--err)"` : ""}>${esc(mount.status)}</dd>
           <dt>Chain</dt><dd class="mono">${esc(mount.rotation)}/${esc(mount.chain)}</dd>
           <dt>Disk / point</dt><dd>${esc(mount.disk)} · ${esc(mount.point || "latest")}</dd>
           <dt>Device</dt><dd class="mono">${esc(mount.device)}</dd>
@@ -1436,8 +1442,29 @@ async function renderMountView(uuid, mountId) {
         </div>
       </div>
     </div>
-    <div id="mount-crumbs" class="mono small" style="margin:12px 0"></div>
-    <div class="panel" id="mount-listing"><span class="muted small">loading…</span></div>`;
+    ${ready ? `
+    <h2>Files</h2>
+    <div id="mount-crumbs" class="mono small" style="margin:8px 0"></div>
+    <div class="panel" id="mount-listing"><span class="muted small">loading…</span></div>` : ""}
+    ${failed ? `<h2>Error</h2>
+    <div class="log"><pre style="color:var(--err); white-space:pre-wrap; margin:0">${esc(mount.error || "mount failed")}</pre></div>` : ""}
+    <h2>Commands</h2>
+    <div class="log">${(mount.commands || []).map((c) => `<div class="cmd">${esc(c)}</div>`).join("") || `<div class="muted small">none run</div>`}</div>
+    <h2>Output <span class="muted small">— virtnbdmap / mount</span></h2>
+    <div class="log">${(mount.log || []).map((l) => `<div>${esc(l)}</div>`).join("") || `<div class="muted small">no output captured</div>`}</div>`;
+
+  $("#close-mount").onclick = async () => {
+    if (!confirm("Close this mount? Any in-progress downloads will be interrupted.")) return;
+    try {
+      await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`, { method: "DELETE" });
+      toast("mount closed", "success");
+      location.hash = `#/vms/${encodeURIComponent(uuid)}`;
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  if (!ready) return;  // nothing to browse on a failed/mapping mount
 
   const dlBase = `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/download`;
 
@@ -1475,17 +1502,6 @@ async function renderMountView(uuid, mountId) {
     listing.querySelectorAll("[data-dir]").forEach((tr) =>
       tr.addEventListener("click", () => loadDir(tr.dataset.dir)));
   }
-
-  $("#close-mount").onclick = async () => {
-    if (!confirm("Close this mount? Any in-progress downloads will be interrupted.")) return;
-    try {
-      await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`, { method: "DELETE" });
-      toast("mount closed", "success");
-      location.hash = `#/vms/${encodeURIComponent(uuid)}`;
-    } catch (err) {
-      toast(err.message, "error");
-    }
-  };
 
   loadDir("");
 }
