@@ -119,9 +119,9 @@ def test_listen_sockets_ipv6_wildcard_is_dual_stack():
             s.close()
 
 
-def test_serve_ui_https_without_cert_exits(tmp_path):
+def test_serve_ui_without_cert_exits(tmp_path):
     from nc_backup.serve import serve_management
-    p = _service_file(tmp_path, {"enabled": True, "https": True})  # no tls cert
+    p = _service_file(tmp_path, {"enabled": True})  # HTTPS-only, but no tls cert
     with pytest.raises(SystemExit):
         serve_management(p)
 
@@ -131,14 +131,14 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     from nc_backup.config import ServiceConfig
     from nc_backup.serve import serve_management
 
-    # a service with the shared tls cert set (files must exist) + management https on
+    # a service with the shared tls cert set (files must exist) — management is HTTPS-only
     cert = tmp_path / "server.pem"; cert.write_text("x")
     key = tmp_path / "server.key"; key.write_text("x")
     cacert = tmp_path / "cacert.pem"; cacert.write_text("x")
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
         "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
-        "management": {"enabled": True, "https": True,
+        "management": {"enabled": True,
                       "servers": [{"id": "s", "label": "S", "url": "https://x",
                                    "cert": "/c", "key": "/k", "cacert": "/ca"}]},
     })
@@ -159,9 +159,12 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
     from nc_backup.config import ServiceConfig, load_service_config
     from nc_backup.serve import serve_management
 
+    cert = tmp_path / "server.pem"; cert.write_text("x")
+    key = tmp_path / "server.key"; key.write_text("x")
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
-        "management": {"enabled": True, "https": False,  # plaintext pw, no session_secret
+        "tls": {"cert": str(cert), "key": str(key)},
+        "management": {"enabled": True,  # plaintext pw, no session_secret
                       "auth": {"mode": "local", "local": {"username": "admin", "password": "changeme"}}},
     })
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
@@ -187,11 +190,13 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     from nc_backup.config import ServiceConfig, load_service_config
     from nc_backup.serve import serve_management
 
+    cert = tmp_path / "server.pem"; cert.write_text("x")
+    key = tmp_path / "server.key"; key.write_text("x")
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
-        "tls": {"server_names": ["keep.example"]},
+        "tls": {"cert": str(cert), "key": str(key), "server_names": ["keep.example"]},
         "backup_server": {"backup": {"dir": "/keep-backup"}},
-        "management": {"enabled": True, "https": False,
+        "management": {"enabled": True,
                       "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}},
     })
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))

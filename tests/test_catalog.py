@@ -294,3 +294,36 @@ def test_list_orphans_excludes_configured_and_uses_meta(tmp_path):
     assert one["chains"] == 2 and one["size_bytes"] > 0 and one["newest"]
     two = next(o for o in orphans if o["uuid"] == "orphan-2")
     assert two["name"] is None and two["deleted_at"] is None
+
+
+# ---- path-traversal hardening (uuid/rotation/chain come from API/CLI) --------
+
+
+def test_delete_vm_dir_rejects_unsafe_uuid(tmp_path):
+    backup_dir = tmp_path / "b"
+    backup_dir.mkdir()
+    sibling = tmp_path / "keepme"
+    sibling.mkdir()
+    (sibling / "important").write_text("x")
+    for bad in ("..", "/etc", "a/b", ".", ""):
+        assert catalog.delete_vm_dir(backup_dir, bad) is False
+    assert catalog.delete_vm_dir(backup_dir, "state") is False  # reserved
+    assert sibling.exists()  # nothing outside the backup dir was touched
+
+
+def test_delete_chain_rejects_unsafe_components(tmp_path):
+    backup_dir = tmp_path / "b"
+    _seed(backup_dir, "u1", "r1", "c1")
+    assert catalog.delete_chain(backup_dir, "..", "r1", "c1") is False
+    assert catalog.delete_chain(backup_dir, "u1", "..", "c1") is False
+    assert catalog.delete_chain(backup_dir, "u1", "r1", "..") is False
+    # the legit chain is untouched and still deletable
+    assert catalog.delete_chain(backup_dir, "u1", "r1", "c1") is True
+
+
+def test_reads_reject_unsafe_components(tmp_path):
+    backup_dir = tmp_path / "b"
+    assert catalog.list_chains(backup_dir, "..") == []
+    assert catalog.chain_detail(backup_dir, "..", "r", "c") is None
+    assert catalog.restore_points(backup_dir, "u1", "..", "c") == []
+    assert catalog.chain_data_files(backup_dir, "u1", "r", "..", "vda") == []

@@ -41,6 +41,28 @@ _TOP_RESERVED = {"state"}
 _META = "meta.json"
 
 
+def _components_safe(*names: str) -> bool:
+    """True only if every path component is a single, safe segment.
+
+    uuid/rotation/chain arrive straight from API/CLI input, so fail closed:
+    reject empty, '.'/'..', absolute, or separator/NUL-bearing components that
+    could escape {backup_dir} into shutil.rmtree or an arbitrary read. Callers
+    treat a False here as "no such backup" (their normal absent path).
+    """
+    for name in names:
+        if (
+            not name
+            or name in (".", "..")
+            or "/" in name
+            or "\\" in name
+            or "\x00" in name
+            or os.sep in name
+            or (os.altsep is not None and os.altsep in name)
+        ):
+            return False
+    return True
+
+
 def _default_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
 
@@ -192,6 +214,8 @@ def _restore_points(names: Iterable[str]) -> list[str]:
 
 def restore_points(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> list[str]:
     """`_restore_points` for a chain on disk (empty if it doesn't exist)."""
+    if not _components_safe(uuid, rotation, chain):
+        return []
     cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return []
@@ -214,6 +238,8 @@ def chain_data_files(
     base `…​.0`); increments past its checkpoint number are dropped. `until=None`
     maps the whole chain (latest state). Empty if the disk has no base image.
     """
+    if not _components_safe(uuid, rotation, chain):
+        return []
     cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return []
@@ -259,6 +285,8 @@ def list_chains(
     offload it. Pass a `size_cache` to reuse an unchanged chain's listing (keyed
     on its dir mtime) and skip that stat storm on a repeat walk.
     """
+    if not _components_safe(uuid):
+        return []
     root = pathlib.Path(backup_dir) / uuid
     chains: list[dict[str, Any]] = []
     if not root.is_dir():
@@ -301,6 +329,8 @@ def chain_detail(
     runner: Runner = _default_runner,
 ) -> dict[str, Any] | None:
     """Per-chain detail: file listing + authoritative `virtnbdrestore -o dump`."""
+    if not _components_safe(uuid, rotation, chain):
+        return None
     cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return None
@@ -331,6 +361,8 @@ def chain_detail(
 
 def delete_chain(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> bool:
     """Delete a whole chain folder; returns False if it doesn't exist."""
+    if not _components_safe(uuid, rotation, chain):
+        return False
     cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return False
@@ -557,7 +589,8 @@ def orphan_vm(
 
 def delete_vm_dir(backup_dir: pathlib.Path, uuid: str) -> bool:
     """Prune a VM entirely: remove `{backup_dir}/{uuid}` and everything in it."""
-    if uuid in _TOP_RESERVED:  # never let a crafted "uuid" nuke the job DB
+    # Never let a crafted "uuid" nuke the job DB or escape the backup dir.
+    if uuid in _TOP_RESERVED or not _components_safe(uuid):
         return False
     root = pathlib.Path(backup_dir) / uuid
     if not root.is_dir():

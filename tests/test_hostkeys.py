@@ -323,6 +323,20 @@ def test_augment_uri_preserves_existing_params_and_overrides(tmp_path):
     ) == "qemu+ssh://root@h1/system?no_verify=1"
 
 
+def test_augment_uri_no_verify_zero_still_pins(tmp_path):
+    # libvirt reads no_verify as an int: 0 means DO verify, so pinning must
+    # still be added (and a non-integer value fails closed to pinning too).
+    out = augment_uri("qemu+ssh://root@h1/system?no_verify=0", tmp_path)
+    assert "known_hosts=" in out and "no_verify=0" in out
+    assert "known_hosts=" in augment_uri(
+        "qemu+ssh://root@h1/system?no_verify=maybe", tmp_path
+    )
+    # only a truthy integer disables it
+    assert augment_uri(
+        "qemu+ssh://root@h1/system?no_verify=2", tmp_path
+    ) == "qemu+ssh://root@h1/system?no_verify=2"
+
+
 def test_augment_uri_keyfile_only_when_present(tmp_path):
     assert "keyfile=" not in augment_uri("qemu+ssh://root@h1/system", tmp_path)
     (tmp_path / "id_ed25519").write_text("key")

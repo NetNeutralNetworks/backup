@@ -78,14 +78,14 @@ def _login(client):
 
 
 def test_auth_gate_blocks_before_login(app):
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         assert client.get("/auth/me").status_code == 401
         assert client.get("/ui/schema").status_code == 401
         assert client.get("/s/a/api/v1/status").status_code == 401
 
 
 def test_local_login_logout_flow(app):
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         assert client.post(
             "/auth/login", json={"username": "admin", "password": "no"}
         ).status_code == 401
@@ -103,7 +103,7 @@ def test_local_login_logout_flow(app):
 
 def test_proxy_routes_to_selected_server_and_strips_prefix(app):
     calls = _stub_upstreams(app)
-    with TestClient(app) as tc:
+    with TestClient(app, base_url="https://testserver") as tc:
         _login(tc)
         assert tc.get("/s/b/api/v1/status").json()["ok"] == "b"
         assert calls[-1] == ("b", "/api/v1/status")  # prefix stripped
@@ -112,7 +112,7 @@ def test_proxy_routes_to_selected_server_and_strips_prefix(app):
 
 
 def test_unknown_server_404(app):
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         _login(client)
         assert client.get("/s/nope/api/v1/status").status_code == 404
 
@@ -138,7 +138,7 @@ def test_proxy_forwards_content_length_and_disposition(app):
 
     for server_id, client in list(app.state.clients.items()):
         app.state.clients[server_id] = make(server_id, client.base_url)
-    with TestClient(app) as tc:
+    with TestClient(app, base_url="https://testserver") as tc:
         _login(tc)
         r = tc.get("/s/a/api/v1/vms/x/mounts/m/download?path=report.bin")
         assert r.status_code == 200
@@ -165,7 +165,7 @@ def test_proxy_retries_idempotent_request_on_stale_connection(app):
         return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
 
     app.state.clients["a"] = make(app.state.clients["a"].base_url)
-    with TestClient(app) as tc:
+    with TestClient(app, base_url="https://testserver") as tc:
         _login(tc)
         r = tc.get("/s/a/api/v1/status")
         assert r.status_code == 200
@@ -185,17 +185,29 @@ def test_proxy_does_not_retry_request_with_body(app):
         return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
 
     app.state.clients["a"] = make(app.state.clients["a"].base_url)
-    with TestClient(app) as tc:
+    with TestClient(app, base_url="https://testserver") as tc:
         _login(tc)
         r = tc.post("/s/a/api/v1/vms/x/backup", json={"level": "full"})
         assert r.status_code == 502
         assert len(calls) == 1  # no retry for a body-carrying request
 
 
+def test_session_cookie_is_secure(monkeypatch):
+    """Management is HTTPS-only, so the session cookie must be marked Secure —
+    the browser never sends it over a plaintext channel."""
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    with TestClient(mgmt.create_app(_cfg()), base_url="https://testserver") as client:
+        resp = _login(client)
+        assert resp.status_code == 200
+        set_cookie = resp.headers.get("set-cookie", "").lower()
+        assert "session=" in set_cookie
+        assert "secure" in set_cookie
+
+
 def test_mode_none_needs_no_login(monkeypatch):
     monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg(mode="none")
-    with TestClient(mgmt.create_app(cfg)) as client:
+    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
         assert client.get("/auth/me").status_code == 200
 
 
@@ -207,7 +219,7 @@ def test_local_session_expires_after_idle_timeout(monkeypatch):
     cfg.session_idle_timeout_minutes = 30
     clock = {"now": 1_000_000}
     monkeypatch.setattr(mgmt.time, "time", lambda: clock["now"])
-    with TestClient(mgmt.create_app(cfg)) as client:
+    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
         assert _login(client).status_code == 200
         clock["now"] += 20 * 60  # active before the window closes
         assert client.get("/auth/me").status_code == 200  # slides last_seen forward
@@ -223,7 +235,7 @@ def test_local_timeout_zero_disables_expiry(monkeypatch):
     cfg.session_idle_timeout_minutes = 0  # disabled
     clock = {"now": 1_000_000}
     monkeypatch.setattr(mgmt.time, "time", lambda: clock["now"])
-    with TestClient(mgmt.create_app(cfg)) as client:
+    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
         assert _login(client).status_code == 200
         clock["now"] += 100 * 3600  # days later
         assert client.get("/auth/me").status_code == 200
@@ -235,7 +247,7 @@ def test_login_works_against_a_hashed_stored_password(monkeypatch):
     monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg()
     cfg.auth.local.password = hash_password("pw")
-    with TestClient(mgmt.create_app(cfg)) as c:
+    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
         assert c.post("/auth/login", json={"username": "admin", "password": "pw"}).status_code == 200
         assert c.post("/auth/login", json={"username": "admin", "password": "no"}).status_code == 401
         assert c.post("/auth/login", json={"username": "admin", "password": "no"}).status_code == 401

@@ -112,8 +112,7 @@ backup_server:
 management:
   enabled: false
   host: localhost                 # loopback only (safe default); "::" = all interfaces (remote access)
-  port: 9443
-  https: true                     # serve over the shared `tls` cert (else plain HTTP)
+  port: 9443                      # always HTTPS over the shared `tls` cert (no plain HTTP)
   # Signs the session cookie. Leave unset and one is generated + written back on
   # first start (so sessions survive restarts).
   session_secret:

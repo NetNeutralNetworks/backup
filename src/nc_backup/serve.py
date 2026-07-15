@@ -270,25 +270,23 @@ def serve_management(
     bind_host = host or mgmt.host
     bind_port = port or mgmt.port
 
-    ssl_kwargs: dict[str, object] = {}
-    scheme = "http"
-    if mgmt.https:
-        tls = service.tls
-        if not (pathlib.Path(tls.cert).exists() and pathlib.Path(tls.key).exists()):
-            logger.error(
-                "management.https is true but the server cert/key are missing "
-                "(%s). Generate TLS with `nbctl pki init`, point tls.cert/key at "
-                "existing files, or set management.https: false.",
-                tls.cert,
-            )
-            raise SystemExit(1)
-        ssl_kwargs = {
-            "ssl_certfile": str(tls.cert),
-            "ssl_keyfile": str(tls.key),
-        }
-        scheme = "https"
+    # Management is HTTPS-only (no plain-HTTP transport), so the shared TLS
+    # cert/key must be present.
+    tls = service.tls
+    if not (pathlib.Path(tls.cert).exists() and pathlib.Path(tls.key).exists()):
+        logger.error(
+            "management is served over HTTPS but the server cert/key are missing "
+            "(%s). Generate TLS with `nbctl pki init` or point tls.cert/key at "
+            "existing files.",
+            tls.cert,
+        )
+        raise SystemExit(1)
+    ssl_kwargs: dict[str, object] = {
+        "ssl_certfile": str(tls.cert),
+        "ssl_keyfile": str(tls.key),
+    }
 
-    logger.info("management UI on %s://%s:%s", scheme, bind_host, bind_port)
+    logger.info("management UI on https://%s:%s", bind_host, bind_port)
     _quiet_shutdown_cancellations()
     # Bind through _listen_sockets (as serve_api does), not uvicorn's own
     # host binding: an IPv6 wildcard ("::") is then created with IPV6_V6ONLY=0

@@ -438,8 +438,18 @@ def augment_uri(uri: str, ssh_dir: Path | None) -> str:
     if not parts.scheme.endswith("+ssh"):
         return uri
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
-    if "no_verify" in params:  # operator explicitly disabled verification
-        return uri
+    no_verify = params.get("no_verify")
+    if no_verify is not None:
+        # libvirt parses no_verify as an int: nonzero disables host-key
+        # checking, 0 keeps it on. Only skip our known_hosts pinning when it is
+        # truly disabled; 0 / blank / unparseable falls through and is pinned
+        # (fail closed — a `no_verify=0` URI must still be verified).
+        try:
+            disabled = int(no_verify) != 0
+        except ValueError:
+            disabled = False
+        if disabled:  # operator explicitly disabled verification
+            return uri
     added = False
     if "known_hosts" not in params:
         params["known_hosts"] = str(ssh_dir / KNOWN_HOSTS_NAME)

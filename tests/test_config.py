@@ -270,7 +270,7 @@ def test_service_config_roundtrip(tmp_path):
             "tls": {"server_names": ["s.example"]},
             "backup_server": {"enabled": True, "backup": {"dir": "/b"},
                               "api": {"port": 9443}},
-            "management": {"enabled": True, "https": True,
+            "management": {"enabled": True,
                           "auth": {"mode": "local", "local": {"username": "a", "password": "p"}},
                           "servers": [{"id": "local", "label": "L", "url": "https://x",
                                        "cert": "/c", "key": "/k", "cacert": "/ca", "default": True}]},

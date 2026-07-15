@@ -1058,6 +1058,57 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
         assert '"type": "command"' not in c.get(f"/api/v1/jobs/{job_id}/stream").text
 
 
+def _app_with_fake_mount(tmp_path, expose):
+    """An API app whose mounts manager is a stub in the `ready` state with a
+    recorded command, so the router's expose_commands gating can be exercised
+    without real device mapping."""
+    from types import SimpleNamespace
+
+    cfg = AppConfig(
+        backup={"dir": str(tmp_path / "b")}, api={"expose_commands": expose}
+    )
+    app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+
+    class FakeMounts:
+        def _session_or_404(self, mount_id):
+            return SimpleNamespace(uuid="u-1")
+
+        def detail(self, mount_id):
+            return {
+                "id": mount_id,
+                "uuid": "u-1",
+                "status": "ready",
+                "commands": ["virtnbdmap -f … -d /dev/nbd8"],
+                "log": ["nbdkit ready"],
+            }
+
+        async def stream(self, mount_id):
+            for ev in (("command", "virtnbdmap …"), ("line", "hi"), ("status", "ready")):
+                yield ev
+
+    app.state.mounts = FakeMounts()
+    return app
+
+
+def test_mount_detail_hides_commands_when_not_exposed(tmp_path):
+    c = TestClient(_app_with_fake_mount(tmp_path, expose=False))
+    body = c.get("/api/v1/vms/u-1/mounts/m1").json()
+    assert "commands" not in body
+    assert body["status"] == "ready"  # non-command fields preserved
+
+
+def test_mount_detail_shows_commands_when_exposed(tmp_path):
+    c = TestClient(_app_with_fake_mount(tmp_path, expose=True))
+    assert c.get("/api/v1/vms/u-1/mounts/m1").json()["commands"]
+
+
+def test_mount_stream_filters_command_events_when_not_exposed(tmp_path):
+    c = TestClient(_app_with_fake_mount(tmp_path, expose=False))
+    text = c.get("/api/v1/vms/u-1/mounts/m1/stream").text
+    assert '"type": "command"' not in text
+    assert '"type": "line"' in text  # other events still stream
+
+
 # ---- regression: the runtime config is a BackupServerConfig -----------------
 # On a real server (serve.py) app.state.config is `service.backup_server`, a
 # BackupServerConfig — an AppConfig plus the service-level `enabled` flag.

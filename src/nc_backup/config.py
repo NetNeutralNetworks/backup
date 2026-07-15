@@ -440,7 +440,8 @@ class ManagementConfig(_Model):
     enabled: bool = False
     host: str = DEFAULT_UI_HOST
     port: int = DEFAULT_UI_PORT
-    https: bool = True  # serve over the shared TLS cert (else plain HTTP)
+    # Always served over the shared TLS cert — there is no plain-HTTP transport
+    # (matching the API). The session cookie is therefore always Secure.
     session_secret: str | None = None  # signs the session cookie; random if unset
     # Idle-session timeout: a logged-in session with no requests for this many
     # minutes is expired and must re-authenticate. Sliding — each request resets

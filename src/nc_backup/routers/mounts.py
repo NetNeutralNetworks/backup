@@ -69,9 +69,14 @@ def list_all_mounts(request: Request) -> list[Any]:
 
 @router.get("/vms/{uuid}/mounts/{mount_id}")
 def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
-    """Full record for the mount page: status/error + commands + captured output."""
+    """Full record for the mount page: status/error + captured output, plus the
+    executed commands when `api.expose_commands` is set."""
     _owned_mount_or_404(request, uuid, mount_id)
-    return request.app.state.mounts.detail(mount_id)
+    state = request.app.state
+    record = state.mounts.detail(mount_id)
+    if not state.config.api.expose_commands:
+        record.pop("commands", None)
+    return record
 
 
 @router.get(
@@ -85,7 +90,11 @@ async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
 
     Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
     ownership/existence is checked by the dependency before streaming."""
-    async for kind, data in request.app.state.mounts.stream(mount_id):
+    state = request.app.state
+    expose_commands = state.config.api.expose_commands
+    async for kind, data in state.mounts.stream(mount_id):
+        if kind == "command" and not expose_commands:
+            continue
         yield {"type": kind, "data": data}
 
 

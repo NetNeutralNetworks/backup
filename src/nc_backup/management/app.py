@@ -278,8 +278,15 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             "management.session_secret unset — using a random secret; "
             "logins will not survive a restart"
         )
+    # Management is HTTPS-only, so the session cookie is always Secure — the
+    # browser never sends it in cleartext.
     middleware = [
-        Middleware(SessionMiddleware, secret_key=secret, same_site="lax", https_only=False)
+        Middleware(
+            SessionMiddleware,
+            secret_key=secret,
+            same_site="lax",
+            https_only=True,
+        )
     ]
     app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.clients = clients  # exposed for tests / introspection
