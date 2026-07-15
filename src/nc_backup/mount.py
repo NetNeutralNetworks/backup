@@ -43,8 +43,9 @@ from .jobs import _ANSI_RE, _PROGRESS_RE, _iter_output  # reuse job output parsi
 
 logger = logging.getLogger(__name__)
 
-# How long to wait for virtnbdmap to report the mapped device before giving up.
-_DEVICE_READY_TIMEOUT = 15.0
+# How often we poll for virtnbdmap's "Done mapping" signal / process exit while
+# waiting for the device. The overall wait is bounded by the configurable
+# system.mount_ready_timeout_seconds (0 = wait while the mapper stays alive).
 _DEVICE_POLL_INTERVAL = 0.25
 # virtnbdmap announces success with "Done mapping backup image to [/dev/nbdN]".
 # We wait for this (rather than guessing) and take the device it actually used.
@@ -153,8 +154,11 @@ class MountSession:
         return {**self.summary(), "commands": list(self.commands), "log": list(self.log)}
 
     def job_row(self) -> dict[str, Any]:
-        """A JobStore row for this mount (kind='mount'), so finished mounts persist
-        in the `/jobs` history. Written at terminal state (failed/closed)."""
+        """A JobStore row for this mount (kind='mount') so it IS a first-class job:
+        persisted from `open` through mapping → ready → closed/failed, listed in
+        `/jobs`, and served by the generic job detail/log endpoints. `ended_at` is
+        set only once terminal, so a live mount reads as ongoing like any job."""
+        terminal = self.status in ("failed", "closed")
         return {
             "id": self.id,
             "uuid": self.uuid,
@@ -162,10 +166,10 @@ class MountSession:
             "hypervisor": None,
             "kind": "mount",
             "level": f"{self.disk} · {self.point or 'latest'}",
-            "status": self.status,  # 'failed' | 'closed'
+            "status": self.status,  # mapping | ready | failed | closed
             "created_at": self.created_at,
             "started_at": self.created_at,
-            "ended_at": _now(),
+            "ended_at": _now() if terminal else None,
             "exit_code": None,
             "error": self.error,
             "commands": list(self.commands),
@@ -243,6 +247,12 @@ class MountManager:
         async with self._lock:
             for session in list(self._sessions.values()):
                 await self._teardown(session)
+                # The mount is really gone now (device unmapped), so close out its
+                # job row — otherwise a mapping/ready row would look live forever
+                # after the service restarts.
+                if session.status not in ("failed", "closed"):
+                    session.status = "closed"
+                await self._persist(session)
             self._sessions.clear()
 
     # ---- reads -------------------------------------------------------------
@@ -272,10 +282,16 @@ class MountManager:
             del session.log[: len(session.log) - _LOG_MAX]
 
     async def _persist(self, session: MountSession) -> None:
-        """Record a finished mount in the JobStore (best-effort). Kept off the
-        mount's critical path — a persistence hiccup must never fail a mount."""
+        """Record a finished mount in the JobStore + write its captured output to
+        the on-disk job log (best-effort). This is what makes a mount's log
+        survive alongside backup/restore logs: the store row is served by
+        `/jobs/{id}` and the log file by `/jobs/{id}/log` + the replay stream,
+        so a closed/failed mount stays inspectable after it leaves memory or a
+        restart. Kept off the mount's critical path — a persistence hiccup must
+        never fail a mount."""
         with contextlib.suppress(Exception):
             await self._jobs.persist_row(session.job_row)
+            await self._jobs.persist_log(session.uuid, session.id, "\n".join(session.log))
 
     # ---- live event pub/sub (mirrors JobManager's output stream) ------------
 
@@ -480,9 +496,14 @@ class MountManager:
             )
             self._sessions[session.id] = session
 
+        # Record it as a job row straight away (status "mapping"), so a mount is a
+        # first-class job in `/jobs` from the moment it starts — not only once it
+        # finishes. Re-persisted on each transition below.
+        await self._persist(session)
+
         # Map + mount runs in the background (it streams progress and can take a
         # while replaying increments); the caller gets the mount id immediately
-        # and the UI switches to the mount page and follows the live stream — the
+        # and the UI switches to the job page and follows the live stream — the
         # same shape as submitting a backup/restore job. Terminal state ('ready' /
         # 'failed') is published on the stream when it finishes.
         session.open_task = asyncio.create_task(
@@ -506,6 +527,7 @@ class MountManager:
                 len(session.filesystems),
             )
             self._publish(session, "status", "ready")
+            await self._persist(session)  # refresh the job row: mapping → ready
         except asyncio.CancelledError:
             raise  # closed mid-map; close() handles teardown
         except Exception as exc:
@@ -601,12 +623,16 @@ class MountManager:
     async def _await_ready(self, session: MountSession) -> None:
         """Wait for virtnbdmap to report the mapped device (or die / time out).
 
+        Bounded by system.mount_ready_timeout_seconds; 0 waits indefinitely, so a
+        large VM whose mapper takes minutes to write its block map isn't cut off
+        (a dead mapper still fails immediately — we check its exit each poll).
         On failure the raised message carries the tail of the captured output so
         the cause (nbdkit error, wrong/absent device, bad flag) is visible without
         digging — and the full log is kept on the session for the mount page.
         """
-        deadline = time.monotonic() + _DEVICE_READY_TIMEOUT
-        while time.monotonic() < deadline:
+        timeout = self._config().system.mount_ready_timeout_seconds
+        deadline = time.monotonic() + timeout if timeout > 0 else None
+        while deadline is None or time.monotonic() < deadline:
             if session.ready_event.is_set():
                 return
             if session.proc is not None and session.proc.returncode is not None:
@@ -615,7 +641,12 @@ class MountManager:
                 )
             await asyncio.sleep(_DEVICE_POLL_INTERVAL)
         raise MountError(
-            self._fail(session, f"/dev/nbd{session.device_index} did not become ready in time")
+            self._fail(
+                session,
+                f"/dev/nbd{session.device_index} did not become ready within "
+                f"{timeout:g}s (raise system.mount_ready_timeout_seconds for very "
+                "large disks)",
+            )
         )
 
     @staticmethod

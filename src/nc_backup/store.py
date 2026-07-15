@@ -41,7 +41,10 @@ _MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE jobs ADD COLUMN commands TEXT",
 )
 
-_ACTIVE = ("queued", "running", "cancelling")
+# Non-terminal statuses: a row left in one of these by a crashed process is an
+# orphan (recover_orphans marks it interrupted). Mounts add "mapping"/"ready" —
+# a mount is a job whose live device can't survive a restart.
+_ACTIVE = ("queued", "running", "cancelling", "mapping", "ready")
 
 
 def _now() -> str:

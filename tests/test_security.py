@@ -120,7 +120,8 @@ def test_authorize_config_non_admin_whitelisted_ok():
     new = old.model_copy(deep=True)
     new.system.max_workers = 4
     new.runner.discovery_timeout = 5
-    # no exception: both are on the non-admin whitelist
+    new.system.mount_ready_timeout_seconds = 1200  # non-admins tune the mount wait
+    # no exception: all are on the non-admin whitelist
     authorize_config_change(_req(peer_cn="dash"), old, new)
 
 

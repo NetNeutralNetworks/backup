@@ -421,6 +421,24 @@ class JobManager:
 
         await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
 
+    async def persist_log(self, uuid: str, job_id: str, text: str) -> None:
+        """Write the full on-disk log for an arbitrary history row (e.g. a mount)
+        to the same per-VM logs dir backup/restore jobs use, so `read_log` and
+        the `replay` stream serve it — and it survives eviction/restart like any
+        other job's output. Best-effort: a write failure must never fail a mount."""
+
+        def write() -> None:
+            path = self._log_path(uuid, job_id)
+            if path is None:
+                return
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            except OSError as exc:  # pragma: no cover - best effort
+                logger.warning("could not write log for %s: %s", job_id, exc)
+
+        await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
+
     def _add_command(self, job: Job, phase: str, argv: list[str]) -> None:
         """Record + broadcast an executed command (kept separate from output)."""
         self._publish(job, "command", {"phase": phase, "argv": redact_argv(argv)})

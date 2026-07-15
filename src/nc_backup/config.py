@@ -286,6 +286,12 @@ class SystemConfig(_Model):
     # Auto-close a mount left idle (no browse/download) this long, so a forgotten
     # session never leaks a block device + mount indefinitely. 0 disables reaping.
     mount_idle_timeout_seconds: int = Field(default=1800, ge=0)
+    # How long to wait for virtnbdmap to report the mapped /dev/nbdN before giving
+    # up. A large VM's mapper spends minutes writing its block map before it
+    # reports "Done mapping", so this must comfortably exceed that; raise it for
+    # very large disks. 0 = wait indefinitely (bounded only by the mapper staying
+    # alive — if it exits, the mount fails at once regardless).
+    mount_ready_timeout_seconds: int = Field(default=600, ge=0)
 
     @model_validator(mode="after")
     def _validate_mount_pool(self) -> SystemConfig:

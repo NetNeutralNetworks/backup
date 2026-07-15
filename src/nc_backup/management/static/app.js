@@ -89,7 +89,11 @@ function fmtDuration(startIso, endIso) {
 
 function pill(status) {
   const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted", "skipped"];
-  const cls = known.includes(status) ? `pill-${status}` : "pill-neutral";
+  // Mount lifecycle statuses reuse the closest job-pill styling (label unchanged):
+  // mapping ≈ in-progress, ready ≈ done-ok, closed ≈ neutral/finished.
+  const alias = { mapping: "running", ready: "succeeded", closed: "neutral" };
+  const key = alias[status] || status;
+  const cls = known.includes(key) ? `pill-${key}` : "pill-neutral";
   return `<span class="pill ${cls}">${esc(status)}</span>`;
 }
 
@@ -558,9 +562,12 @@ async function route() {
   try {
     if (view === "vms" && arg) await renderVmDetail(decodeURIComponent(arg));
     else if (view === "jobs" && arg) await renderJobDetail(decodeURIComponent(arg));
-    else if (view === "mounts" && arg && arg2)
-      await renderMountView(decodeURIComponent(arg), decodeURIComponent(arg2));
-    else await (routes[view] || renderDashboard)();
+    else if (view === "mounts" && arg && arg2) {
+      // A mount is a job now: keep the old deep link working by redirecting to
+      // the job page (the mount id is the job id).
+      location.hash = `#/jobs/${encodeURIComponent(arg2)}`;
+      return;
+    } else await (routes[view] || renderDashboard)();
   } catch (err) {
     main.innerHTML = `<h1>Error</h1><div class="panel">${esc(err.message)}</div>`;
   }
@@ -1601,7 +1608,7 @@ async function mountDialog(uuid, rotation, chain) {
         },
       });
       backdrop.remove();
-      location.hash = `#/mounts/${encodeURIComponent(uuid)}/${encodeURIComponent(m.id)}`;
+      location.hash = `#/jobs/${encodeURIComponent(m.id)}`;
     } catch (err) {
       $("#mount-error", backdrop).textContent = err.message;
       go.disabled = false;
@@ -1610,51 +1617,63 @@ async function mountDialog(uuid, rotation, chain) {
   };
 }
 
-/* One mount's page: status + the commands/output that produced it, plus (when
- * the mount succeeded) the file browser. Reached after every open attempt — a
- * failed map lands here too, so its command + log are visible. Not live — the
- * mount stays open until closed (or reaped server-side after an idle timeout). */
-async function renderMountView(uuid, mountId) {
+/* A mount rendered as a job: the standard job layout (status / commands /
+ * output) plus a special "ready" section — the read-only file browser — shown
+ * while the mount is mapped. Reached via #/jobs/{id} like any job. A mount is a
+ * first-class job row now, so a finished/failed/interrupted one still replays
+ * its persisted commands + log here even after its live session is gone (after
+ * an idle reap or a service restart). `job` is the /jobs/{id} record. */
+async function renderMountJob(job) {
+  const uuid = job.uuid;
+  const mountId = job.id;
   await loadVmNames();  // so a deep-linked mount can still show the VM name
-  let mount;
-  try {
-    mount = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`);
-  } catch {
-    main.innerHTML = `<h1>Mount</h1><div class="panel"><div class="empty">
-      This mount is no longer open. <a href="#/vms/${encodeURIComponent(uuid)}">Back to VM</a></div></div>`;
-    return;
-  }
   const vmName = vmNames[uuid] || uuid;
 
-  // Static info from the one-shot detail fetch; the commands/output/progress and
-  // status transitions arrive over the SSE stream (like a backup/restore job).
+  // The in-memory mount session, if it's still around, drives live output +
+  // browsing + close; once it's gone we fall back to the persisted job record
+  // and on-disk log (streamed via the generic /jobs replay), so nothing 404s.
+  const live = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`).catch(() => null);
+  const sessionAlive = Boolean(live);
+  let status = live?.status || job.status;
+  const isLiveStatus = (s) => s === "mapping" || s === "ready";
+
   main.innerHTML = `
-    <h1><span class="crumb"><a href="#/vms/${encodeURIComponent(uuid)}" style="color:inherit">${esc(vmName)}</a> / </span>Browse files</h1>
+    <h1><span class="crumb"><a href="#/jobs" style="color:inherit">Jobs</a> / </span><span class="mono">${esc(mountId.slice(0, 8))}</span></h1>
     <div class="panel">
       <div class="toolbar" style="margin-bottom:0">
-        <dl class="kv" style="flex:1">
-          <dt>Status</dt><dd id="mount-status"></dd>
-          <dt>Chain</dt><dd class="mono">${esc(mount.rotation)}/${esc(mount.chain)}</dd>
-          <dt>Disk / point</dt><dd>${esc(mount.disk)} · ${esc(mount.point || "latest")}</dd>
-          <dt>Device</dt><dd class="mono" id="mount-device">${esc(mount.device)}</dd>
-        </dl>
+        <dl class="kv" style="flex:1" id="job-kv"></dl>
         <div class="actions" style="align-self:flex-start">
           <button class="danger" id="close-mount">Close mount</button>
         </div>
       </div>
     </div>
     <div id="mount-files"></div>
-    <h2>Commands</h2>
+    <h2>Executed commands</h2>
     <div class="log" id="mount-commands"></div>
-    <h2>Output <span class="muted small">— virtnbdmap / mount</span></h2>
+    <h2>Output ${sessionAlive && isLiveStatus(status) ? '<span class="pill pill-running">live</span>' : ""}
+      <span class="muted small">— virtnbdmap / mount</span></h2>
     <div class="log" id="mount-log"></div>`;
 
-  const statusEl = $("#mount-status");
-  const setStatus = (s) => {
-    statusEl.textContent = s + (s === "mapping" ? " …" : "");
-    statusEl.style.color = s === "failed" ? "var(--err)" : "";
+  const kv = $("#job-kv");
+  function renderKv() {
+    const err = live?.error || job.error;
+    kv.innerHTML = `
+      <dt>Status</dt><dd>${pill(status)}${err ? ` <span class="small" style="color:var(--err)">${esc(err)}</span>` : ""}</dd>
+      <dt>Kind / level</dt><dd>mount · ${esc(job.level || "—")}</dd>
+      <dt>VM</dt><dd><a href="#/vms/${esc(uuid)}" class="mono">${esc(vmName)}</a></dd>
+      ${live ? `<dt>Chain</dt><dd class="mono">${esc(live.rotation)}/${esc(live.chain)}</dd>` : ""}
+      ${live ? `<dt>Device</dt><dd class="mono" id="mount-device">${esc(live.device)}</dd>` : ""}
+      <dt>Created</dt><dd>${fmtTime(job.created_at)}</dd>
+      <dt>Started / ended</dt><dd>${fmtTime(job.started_at)} → ${fmtTime(job.ended_at)} (${fmtDuration(job.started_at, job.ended_at)})</dd>`;
+  }
+  const closeBtn = $("#close-mount");
+  const refreshCloseBtn = () => {
+    // Closing (tearing down the device) only makes sense while the session is
+    // live; a finished/interrupted mount has nothing to close.
+    closeBtn.disabled = !(sessionAlive && isLiveStatus(status));
   };
-  setStatus(mount.status);
+  renderKv();
+  refreshCloseBtn();
 
   const cmdNode = $("#mount-commands");
   const addCommand = (c) => {
@@ -1696,24 +1715,28 @@ async function renderMountView(uuid, mountId) {
     $("#mount-files").innerHTML = `<h2>Error</h2>
       <div class="log"><pre id="mount-error" style="color:var(--err); white-space:pre-wrap; margin:0"></pre></div>`;
     const fresh = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`).catch(() => null);
-    $("#mount-device").textContent = fresh?.device || mount.device;
-    $("#mount-error").textContent = fresh?.error || "mount failed";
+    if (fresh?.device && $("#mount-device")) $("#mount-device").textContent = fresh.device;
+    $("#mount-error").textContent = fresh?.error || live?.error || job.error || "mount failed";
   }
 
-  $("#close-mount").onclick = async () => {
+  closeBtn.onclick = async () => {
     if (!confirm("Close this mount? Any in-progress downloads will be interrupted.")) return;
     try {
       await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`, { method: "DELETE" });
       toast("mount closed", "success");
-      location.hash = `#/vms/${encodeURIComponent(uuid)}`;
+      route();  // re-render as a finished job: status "closed" + its persisted log
     } catch (err) {
       toast(err.message, "error");
     }
   };
 
-  // Stream commands/output/progress + status, replaying the backlog then
-  // following live — same mechanism as the job detail view.
-  const source = new EventSource(`${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/stream`);
+  // Live mounts stream from the mount session (command/line/progress + terminal
+  // status); once the session is gone we replay the persisted commands + log via
+  // the same /jobs stream every finished job uses. The event shape is identical.
+  const streamUrl = sessionAlive
+    ? `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/stream`
+    : `${serverBase()}/api/v1/jobs/${encodeURIComponent(mountId)}/stream`;
+  const source = new EventSource(streamUrl);
   onCleanup(() => source.close());
   source.onmessage = (msg) => {
     let ev; try { ev = JSON.parse(msg.data); } catch { return; }
@@ -1721,9 +1744,11 @@ async function renderMountView(uuid, mountId) {
     else if (ev.type === "progress") showProgress(ev.data);
     else if (ev.type === "command") addCommand(ev.data);
     else if (ev.type === "status") {
-      setStatus(ev.data);
-      if (ev.data === "ready") showFiles();
-      else if (ev.data === "failed") showError();
+      status = ev.data;
+      renderKv();
+      refreshCloseBtn();
+      if (ev.data === "ready" && sessionAlive) showFiles();
+      else if (ev.data === "failed" || ev.data === "interrupted") showError();
     }
   };
   source.onerror = () => source.close();  // don't auto-reconnect (would re-replay)
@@ -2153,15 +2178,11 @@ async function cleanupDialog() {
 
 function jobsTable(jobs) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
-  // A mount row (kind "mount", persisted in the same history) links to its
-  // mount page rather than the job-detail view.
-  const rowHref = (job) => job.kind === "mount"
-    ? `#/mounts/${encodeURIComponent(job.uuid)}/${encodeURIComponent(job.id)}`
-    : `#/jobs/${esc(job.id)}`;
+  // Every job kind — including mounts — links to the same job-detail view.
   return `<table>
     <thead><tr><th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
-      <tr class="clickable" onclick="location.hash='${rowHref(job)}'">
+      <tr class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'">
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
         <td>${esc(job.level || "—")}</td>
@@ -2172,14 +2193,14 @@ function jobsTable(jobs) {
       </tr>`).join("")}</tbody></table>`;
 }
 
-/* Active (mapping/ready) mounts, shown up top in their own panel so a live
- * browse session is obvious; each row links to its mount page. Finished
- * (failed/closed) mounts move into the jobs table below instead. */
+/* Active (mapping/ready) mounts, pinned up top in their own panel so a live
+ * browse session is obvious; each row opens the same job-detail page. They're
+ * de-duplicated out of the jobs table below (a mount is one job row now). */
 function mountsTable(mounts) {
   return `<table>
     <thead><tr><th>Mount</th><th>Status</th><th>VM</th><th>Chain</th><th>Disk / point</th><th>Device</th><th>Opened</th></tr></thead>
     <tbody>${mounts.map((m) => `
-      <tr class="clickable" onclick="location.hash='#/mounts/${esc(m.uuid)}/${esc(m.id)}'">
+      <tr class="clickable" onclick="location.hash='#/jobs/${esc(m.id)}'">
         <td class="mono small">${esc(m.id.slice(0, 8))}</td>
         <td>${esc(m.status)}</td>
         <td>${vmCell(vmNames[m.uuid], m.uuid)}</td>
@@ -2196,7 +2217,7 @@ async function renderJobs() {
     <div class="toolbar">
       <select id="f-status">
         <option value="">all statuses</option>
-        ${["queued", "running", "succeeded", "skipped", "failed", "cancelled", "interrupted", "closed"].map((s) => `<option>${s}</option>`).join("")}
+        ${["queued", "running", "succeeded", "skipped", "failed", "cancelled", "interrupted", "mapping", "ready", "closed"].map((s) => `<option>${s}</option>`).join("")}
       </select>
       <select id="f-type">
         <option value="">all kinds</option><option>backup</option><option>restore</option><option>mount</option>
@@ -2219,9 +2240,12 @@ async function renderJobs() {
       api("/mounts").catch(() => []),
     ]);
 
-    // Active (mapping/ready) mounts stay up top in their own panel, always shown;
-    // finished ones live in the jobs table below (from the persisted history).
+    // Active (mapping/ready) mounts stay pinned up top in their own panel;
+    // since a mount is a persisted job row now, it also comes back in `jobs`, so
+    // drop the active ones from the table below to avoid listing them twice.
     const active = mounts.filter((m) => m.status === "mapping" || m.status === "ready");
+    const activeIds = new Set(active.map((m) => m.id));
+    const tableJobs = jobs.filter((j) => !activeIds.has(j.id));
     const sec = $("#mounts-section");
     if (sec) {
       sec.innerHTML = active.length
@@ -2232,8 +2256,8 @@ async function renderJobs() {
 
     const panel = $("#jobs-panel");
     if (panel) {
-      panel.innerHTML = jobsTable(jobs);
-      $("#jobs-count").textContent = `${jobs.length} item${jobs.length === 1 ? "" : "s"}`;
+      panel.innerHTML = jobsTable(tableJobs);
+      $("#jobs-count").textContent = `${tableJobs.length} item${tableJobs.length === 1 ? "" : "s"}`;
     }
   }
   $("#f-status").onchange = refresh;
@@ -2249,6 +2273,9 @@ async function renderJobs() {
 
 async function renderJobDetail(jobId) {
   let job = await api(`/jobs/${encodeURIComponent(jobId)}`);
+  // A mount is a job with a special "ready" file-browser section — render it
+  // through its own view (same job layout, plus browsing while it's mapped).
+  if (job.kind === "mount") return renderMountJob(job);
   const isLive = ["queued", "running", "cancelling"].includes(job.status);
 
   main.innerHTML = `

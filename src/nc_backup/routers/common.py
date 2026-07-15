@@ -41,6 +41,7 @@ NON_ADMIN_CONFIG_PATHS: tuple[str, ...] = (
     "system.max_concurrent_backups_per_hypervisor",
     "system.storage_refresh_seconds",
     "system.mount_idle_timeout_seconds",
+    "system.mount_ready_timeout_seconds",
     "backup.retention",
     "runner.discovery_timeout",
     "runner.job_timeout",

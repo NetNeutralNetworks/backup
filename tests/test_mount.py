@@ -30,12 +30,16 @@ class FakeJobs:
     def __init__(self, active: bool = False) -> None:
         self._active = active
         self.rows: list[dict] = []  # persisted history rows
+        self.logs: dict[str, str] = {}  # job_id -> on-disk log text
 
     def is_active(self, uuid: str) -> bool:
         return self._active
 
     async def persist_row(self, snapshot) -> None:
         self.rows.append(snapshot())
+
+    async def persist_log(self, uuid: str, job_id: str, text: str) -> None:
+        self.logs[job_id] = text
 
 
 def make_manager(tmp_path, jobs=None, **system):
@@ -173,9 +177,14 @@ def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatc
     assert detail["commands"]
     # The device was released, so the pool can hand it back out.
     assert mgr._alloc_device() == mgr._config().system.mount_nbd_first
-    # A finished mount is persisted to the job history as kind "mount".
-    row = next(r for r in mgr._jobs.rows if r["id"] == summary["id"])
+    # A mount is a job row across its whole life: persisted from open (mapping)
+    # through to the terminal state, kind "mount". The terminal row is the last.
+    statuses = [r["status"] for r in mgr._jobs.rows if r["id"] == summary["id"]]
+    assert statuses == ["mapping", "failed"]
+    row = [r for r in mgr._jobs.rows if r["id"] == summary["id"]][-1]
     assert row["kind"] == "mount" and row["status"] == "failed"
+    assert row["ended_at"] is not None  # terminal → ended_at set
+    assert mgr._jobs.rows[0]["ended_at"] is None  # the "mapping" row is ongoing
 
 
 def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
@@ -198,9 +207,64 @@ def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
     summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
     assert summary["status"] == "ready"
     asyncio.run(mgr.close(summary["id"]))
-    row = next(r for r in mgr._jobs.rows if r["id"] == summary["id"])
+    # The full lifecycle is persisted as job rows: mapping → ready → closed.
+    statuses = [r["status"] for r in mgr._jobs.rows if r["id"] == summary["id"]]
+    assert statuses == ["mapping", "ready", "closed"]
+    row = [r for r in mgr._jobs.rows if r["id"] == summary["id"]][-1]
     assert row["kind"] == "mount" and row["status"] == "closed"
-    assert row["id"] not in mgr._sessions  # moved to history
+    assert summary["id"] not in mgr._sessions  # moved to history
+
+
+def test_failed_mount_persists_its_captured_log(tmp_path, monkeypatch):
+    """A finished mount's output is written to the on-disk job log (via
+    persist_log), so it survives eviction/restart like a backup/restore log."""
+    _chain(tmp_path, "vda")
+    mgr = make_manager(tmp_path)
+
+    async def boom(session, backup_dir, data_files):
+        session.log.append("nbdkit: error: cannot open plugin")
+        raise MountError("/dev/nbd8 did not become ready in time")
+
+    async def ok_run(argv):
+        return 0, ""
+
+    monkeypatch.setattr(mgr, "_map_and_mount", boom)
+    monkeypatch.setattr(mount, "_run", ok_run)
+    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
+
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
+    assert "nbdkit" in mgr._jobs.logs[summary["id"]]
+
+
+# ---- readiness timeout -------------------------------------------------------
+
+def test_await_ready_times_out_using_configured_timeout(tmp_path, monkeypatch):
+    mgr = make_manager(tmp_path, mount_ready_timeout_seconds=5)
+    session = make_session(tmp_path)
+
+    class Proc:  # a mapper that's alive but never reports "Done mapping"
+        returncode = None
+
+    session.proc = Proc()
+    # Fake clock: first poll is inside the 5s window, the next is past it.
+    ticks = iter([0.0, 1.0, 10.0])
+    monkeypatch.setattr(mount.time, "monotonic", lambda: next(ticks, 100.0))
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(mount.asyncio, "sleep", no_sleep)
+    with pytest.raises(MountError) as exc:
+        asyncio.run(mgr._await_ready(session))
+    assert "mount_ready_timeout_seconds" in str(exc.value)
+
+
+def test_await_ready_zero_timeout_waits_but_returns_when_ready(tmp_path):
+    """0 = no deadline; it must still return promptly once the device is ready."""
+    mgr = make_manager(tmp_path, mount_ready_timeout_seconds=0)
+    session = make_session(tmp_path)
+    session.ready_event.set()
+    asyncio.run(mgr._await_ready(session))  # returns without timing out
 
 
 def test_open_rejects_unknown_disk(tmp_path, monkeypatch):
