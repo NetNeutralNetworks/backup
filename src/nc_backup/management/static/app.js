@@ -337,23 +337,26 @@ function cronPreviewHtml(expr, mode) {
   return lines.join("<br>");
 }
 
-function cronFieldHtml(id, label, value, placeholder, helpHtml) {
+function cronFieldHtml(id, label, value, placeholder, helpHtml, mode) {
   const days = CRON_DOWS.map((d, i) =>
     `<label class="cb-day"><input type="checkbox" value="${i}">${d}</label>`).join("");
-  const doms = Array.from({ length: 31 }, (_, i) => `<option>${i + 1}</option>`).join("");
+  const doms = Array.from({ length: 31 }, (_, i) =>
+    `<label class="cb-day"><input type="checkbox" value="${i + 1}">${i + 1}</label>`).join("");
+  // Only a schedule can be "manual" (no runs); a rotation is always required.
+  const manualOpt = mode === "schedule" ? `<option value="manual">manual</option>` : "";
   return `
     <label class="field"><span>${esc(label)}
       <button type="button" class="help" data-help="${esc(id)}" aria-expanded="false" title="field help">?</button>
-      <a href="#" class="cron-toggle" data-cron-toggle="${esc(id)}">simple editor</a></span>
+      <a href="#" class="cron-toggle" data-cron-toggle="${esc(id)}">edit as cron</a></span>
       <input type="text" id="${esc(id)}" class="mono" value="${esc(value)}" placeholder="${esc(placeholder)}"
              autocomplete="off" spellcheck="false"></label>
     <div class="cron-builder" id="${esc(id)}-builder" hidden>
-      <span class="cb-inline">Every
-        <select id="${esc(id)}-freq"><option value="day">day</option><option value="week">week</option><option value="month">month</option></select>
+      <span class="cb-inline">Type
+        <select id="${esc(id)}-freq"><option value="day">day</option><option value="week">week</option><option value="month">month</option>${manualOpt}</select>
       </span>
-      <span class="cb-inline" id="${esc(id)}-days-wrap" hidden>on ${days}</span>
-      <span class="cb-inline" id="${esc(id)}-dom-wrap" hidden>on day <select id="${esc(id)}-dom">${doms}</select></span>
-      <span class="cb-inline">at <input type="time" id="${esc(id)}-time" value="02:00"></span>
+      <span class="cb-inline" id="${esc(id)}-time-wrap">at <input type="time" id="${esc(id)}-time" value="02:00"></span>
+      <span class="cb-inline cb-multi" id="${esc(id)}-days-wrap" hidden>on ${days}</span>
+      <span class="cb-inline cb-multi" id="${esc(id)}-doms-wrap" hidden>on day ${doms}</span>
     </div>
     <div class="help-pop" id="${esc(id)}-help" hidden>${helpHtml}</div>
     <div class="cron-preview" id="${esc(id)}-preview"></div>`;
@@ -361,55 +364,67 @@ function cronFieldHtml(id, label, value, placeholder, helpHtml) {
 
 function wireCronField(backdrop, id, mode) {
   const q = (sel) => $(sel, backdrop);
+  const pad = (n) => String(n).padStart(2, "0");
   const input = q(`#${id}`);
   const preview = q(`#${id}-preview`);
   const update = () => { preview.innerHTML = cronPreviewHtml(input.value.trim(), mode); };
   input.addEventListener("input", update);
 
   // Click builder ⇄ raw cron. The builder writes into the same text input, which
-  // stays the single source of truth the dialog reads on submit.
+  // stays the single source of truth the dialog reads on submit. The simple editor
+  // is the default; the raw cron only appears via "edit as cron".
   const builder = q(`#${id}-builder`);
   const freq = q(`#${id}-freq`);
   const time = q(`#${id}-time`);
+  const timeWrap = q(`#${id}-time-wrap`);
   const daysWrap = q(`#${id}-days-wrap`);
-  const domWrap = q(`#${id}-dom-wrap`);
-  const dom = q(`#${id}-dom`);
+  const domsWrap = q(`#${id}-doms-wrap`);
   const toggle = q(`[data-cron-toggle="${id}"]`);
+  const hasManual = mode === "schedule";
 
   const syncRows = () => {
-    daysWrap.hidden = freq.value !== "week";
-    domWrap.hidden = freq.value !== "month";
+    const f = freq.value;
+    timeWrap.hidden = f === "manual";
+    daysWrap.hidden = f !== "week";     // weekly → pick weekdays
+    domsWrap.hidden = f !== "month";    // monthly → pick days of the month
   };
+  const checked = (wrap) => [...wrap.querySelectorAll("input:checked")].map((c) => c.value);
   const buildCron = () => {
+    if (freq.value === "manual") return "";
     const [h, m] = (time.value || "02:00").split(":");
     const hh = +h || 0, mm = +m || 0;
     if (freq.value === "week") {
-      const picked = [...daysWrap.querySelectorAll("input:checked")]
-        .map((c) => CRON_DOWS[+c.value].toLowerCase());
-      return `${mm} ${hh} * * ${picked.length ? picked.join(",") : "*"}`;
+      const days = checked(daysWrap).map((v) => CRON_DOWS[+v].toLowerCase());
+      return `${mm} ${hh} * * ${days.length ? days.join(",") : "*"}`;
     }
-    if (freq.value === "month") return `${mm} ${hh} ${dom.value} * *`;
+    if (freq.value === "month") {
+      const dom = checked(domsWrap);
+      return `${mm} ${hh} ${dom.length ? dom.join(",") : "1"} * *`;
+    }
     return `${mm} ${hh} * * *`;
   };
   const fromBuilder = () => { input.value = buildCron(); update(); };
+
+  // Load the current cron into the builder; return false if it can't be faithfully
+  // represented (then we keep the raw editor rather than silently rewriting it).
   const loadBuilder = () => {
-    let c = null;
-    try { c = parseCron(input.value.trim()); } catch { /* leave defaults */ }
-    if (c) {
-      const h = [...c.hour].sort((a, b) => a - b)[0] ?? 2;
-      const mi = [...c.minute].sort((a, b) => a - b)[0] ?? 0;
-      time.value = `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}`;
-      if (!c.domStar && c.dowStar) {
-        freq.value = "month";
-        dom.value = String([...c.dom].sort((a, b) => a - b)[0] || 1);
-      } else if (c.domStar && !c.dowStar) {
-        freq.value = "week";
-        daysWrap.querySelectorAll("input").forEach((cb) => { cb.checked = c.dow.has(+cb.value); });
-      } else {
-        freq.value = "day";
-      }
+    const raw = input.value.trim();
+    if (!raw) { if (hasManual) { freq.value = "manual"; syncRows(); return true; } return false; }
+    let c; try { c = parseCron(raw); } catch { return false; }
+    const single = c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar;
+    if (!single || !c.monthStar || (!c.domStar && !c.dowStar)) return false;
+    time.value = `${pad([...c.hour][0])}:${pad([...c.minute][0])}`;
+    if (!c.domStar) {
+      freq.value = "month";
+      domsWrap.querySelectorAll("input").forEach((cb) => { cb.checked = c.dom.has(+cb.value); });
+    } else if (!c.dowStar) {
+      freq.value = "week";
+      daysWrap.querySelectorAll("input").forEach((cb) => { cb.checked = c.dow.has(+cb.value); });
+    } else {
+      freq.value = "day";
     }
     syncRows();
+    return true;
   };
 
   let simple = false;
@@ -418,15 +433,23 @@ function wireCronField(backdrop, id, mode) {
     builder.hidden = !s;
     input.style.display = s ? "none" : "";
     toggle.textContent = s ? "edit as cron" : "simple editor";
-    if (s) { loadBuilder(); fromBuilder(); }
+    if (s) fromBuilder();
   };
-  toggle.addEventListener("click", (e) => { e.preventDefault(); setMode(!simple); });
+  const enterSimple = () => loadBuilder() && (setMode(true), true);
+
   freq.addEventListener("change", () => { syncRows(); fromBuilder(); });
   time.addEventListener("input", fromBuilder);
-  dom.addEventListener("change", fromBuilder);
   daysWrap.addEventListener("change", fromBuilder);
+  domsWrap.addEventListener("change", fromBuilder);
+  toggle.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (simple) setMode(false);
+    else if (!enterSimple()) toast("this schedule is too complex for the simple editor — edit it as cron", "error");
+  });
 
-  update();
+  // Default to the simple editor; fall back to raw cron when not representable.
+  if (!enterSimple()) setMode(false);
+
   const help = q(`[data-help="${id}"]`);
   const pop = q(`#${id}-help`);
   help.addEventListener("click", () => {
@@ -1034,8 +1057,8 @@ async function vmEditDialog(vm) {
         <option value="auto" ${vm.type === "auto" ? "selected" : ""}>auto (full + incremental chain)</option>
         <option value="copy" ${vm.type === "copy" ? "selected" : ""}>copy (standalone full)</option>
       </select></label>
-    ${cronFieldHtml("e-schedule", "Schedule (cron, empty = manual only)", vm.schedule || "", "0 2 * * *", SCHEDULE_HELP)}
-    <div id="e-rotation-row">${cronFieldHtml("e-rotation", "Rotation (cron)", vm.rotation || "", "0 0 1 * *", ROTATION_HELP)}</div>
+    ${cronFieldHtml("e-schedule", "Schedule", vm.schedule || "", "0 2 * * *", SCHEDULE_HELP, "schedule")}
+    <div id="e-rotation-row">${cronFieldHtml("e-rotation", "Rotation", vm.rotation || "", "0 0 1 * *", ROTATION_HELP, "rotation")}</div>
     <label class="field"><span>Disks (comma-separated target devs, empty = all)</span>
       <input type="text" id="e-disks" class="mono" value="${esc((vm.disks || []).join(", "))}"></label>
     <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
@@ -1126,8 +1149,8 @@ async function vmAddDialog(clusterName) {
         <option value="auto">auto (full + incremental chain)</option>
         <option value="copy">copy (standalone full)</option>
       </select></label>
-    ${cronFieldHtml("a-schedule", "Schedule (cron, empty = manual only)", "", "0 2 * * *", SCHEDULE_HELP)}
-    <div id="a-rotation-row">${cronFieldHtml("a-rotation", "Rotation (cron)", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP)}</div>
+    ${cronFieldHtml("a-schedule", "Schedule", "", "0 2 * * *", SCHEDULE_HELP, "schedule")}
+    <div id="a-rotation-row">${cronFieldHtml("a-rotation", "Rotation", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP, "rotation")}</div>
     <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
       <input type="text" id="a-threshold"></label>
     ${retentionFieldHtml("a", null, backupCfg?.retention, units)}

@@ -388,6 +388,8 @@ button.help:hover, button.help[aria-expanded="true"] { color: var(--accent); bor
 .cron-builder select, .cron-builder input[type=time] { width: auto; }
 .cron-builder .cb-day { display: inline-flex; align-items: center; gap: 3px; color: var(--text); font-size: 12px; }
 .cron-builder .cb-day input { margin: 0; }
+/* weekday / day-of-month pickers take a full row so their checkboxes wrap */
+.cron-builder .cb-multi { flex-basis: 100%; gap: 4px 10px; }
 
 /* segmented toggle (Simple / Advanced) */
 .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
