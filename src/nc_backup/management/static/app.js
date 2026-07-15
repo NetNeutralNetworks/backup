@@ -346,11 +346,10 @@ function cronFieldHtml(id, label, value, placeholder, helpHtml, mode) {
   const manualOpt = mode === "schedule" ? `<option value="manual">manual</option>` : "";
   return `
     <label class="field"><span>${esc(label)}
-      <button type="button" class="help" data-help="${esc(id)}" aria-expanded="false" title="field help">?</button>
-      <a href="#" class="cron-toggle" data-cron-toggle="${esc(id)}">edit as cron</a></span>
+      <button type="button" class="help" data-help="${esc(id)}" aria-expanded="false" title="field help">?</button></span>
       <input type="text" id="${esc(id)}" class="mono" value="${esc(value)}" placeholder="${esc(placeholder)}"
              autocomplete="off" spellcheck="false"></label>
-    <div class="cron-builder" id="${esc(id)}-builder" hidden>
+    <div class="cron-builder" id="${esc(id)}-builder">
       <span class="cb-inline">Type
         <select id="${esc(id)}-freq"><option value="day">day</option><option value="week">week</option><option value="month">month</option>${manualOpt}</select>
       </span>
@@ -358,7 +357,7 @@ function cronFieldHtml(id, label, value, placeholder, helpHtml, mode) {
       <span class="cb-inline cb-multi" id="${esc(id)}-days-wrap" hidden>on ${days}</span>
       <span class="cb-inline cb-multi" id="${esc(id)}-doms-wrap" hidden>on day ${doms}</span>
     </div>
-    <div class="cron-note" id="${esc(id)}-note" hidden>Advanced cron — the simple editor can’t represent this schedule, so it’s shown as raw cron.</div>
+    <div class="cron-note" id="${esc(id)}-note" hidden>Advanced cron — the picker can’t represent this schedule; edit the cron field directly.</div>
     <div class="help-pop" id="${esc(id)}-help" hidden>${helpHtml}</div>
     <div class="cron-preview" id="${esc(id)}-preview"></div>`;
 }
@@ -369,11 +368,16 @@ function wireCronField(backdrop, id, mode) {
   const input = q(`#${id}`);
   const preview = q(`#${id}-preview`);
   const note = q(`#${id}-note`);
-  const update = () => {
-    preview.innerHTML = cronPreviewHtml(input.value.trim(), mode);
-    refreshNote();
-  };
-  input.addEventListener("input", update);
+
+  // The picker and the raw cron box are shown together and kept in sync: the picker
+  // writes into the text input (the single source of truth read on submit), and
+  // editing the raw cron reloads the picker when the schedule is representable.
+  const freq = q(`#${id}-freq`);
+  const time = q(`#${id}-time`);
+  const timeWrap = q(`#${id}-time-wrap`);
+  const daysWrap = q(`#${id}-days-wrap`);
+  const domsWrap = q(`#${id}-doms-wrap`);
+  const hasManual = mode === "schedule";
 
   // True when the raw cron maps cleanly onto the simple picker (single fire time,
   // month = *, and only one of day-of-month / day-of-week constrained), or when an
@@ -385,22 +389,17 @@ function wireCronField(backdrop, id, mode) {
     const single = c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar;
     return single && c.monthStar && (c.domStar || c.dowStar);
   };
-  // Flag advanced cron in the raw editor so it's obvious the picker can't edit it.
+  // Flag advanced cron so it's obvious the picker above no longer matches the schedule.
   const refreshNote = () => {
-    note.hidden = simple || !input.value.trim() || isRepresentable(input.value);
+    note.hidden = !input.value.trim() || isRepresentable(input.value);
   };
-
-  // Click builder ⇄ raw cron. The builder writes into the same text input, which
-  // stays the single source of truth the dialog reads on submit. The simple editor
-  // is the default; the raw cron only appears via "edit as cron".
-  const builder = q(`#${id}-builder`);
-  const freq = q(`#${id}-freq`);
-  const time = q(`#${id}-time`);
-  const timeWrap = q(`#${id}-time-wrap`);
-  const daysWrap = q(`#${id}-days-wrap`);
-  const domsWrap = q(`#${id}-doms-wrap`);
-  const toggle = q(`[data-cron-toggle="${id}"]`);
-  const hasManual = mode === "schedule";
+  const update = () => {
+    preview.innerHTML = cronPreviewHtml(input.value.trim(), mode);
+    refreshNote();
+  };
+  // User edited the raw cron: reload the picker when representable (no-op otherwise),
+  // then refresh preview + note.
+  input.addEventListener("input", () => { loadBuilder(); update(); });
 
   const syncRows = () => {
     const f = freq.value;
@@ -447,29 +446,15 @@ function wireCronField(backdrop, id, mode) {
     return true;
   };
 
-  let simple = false;
-  const setMode = (s) => {
-    simple = s;
-    builder.hidden = !s;
-    input.style.display = s ? "none" : "";
-    toggle.textContent = s ? "edit as cron" : "simple editor";
-    if (s) fromBuilder();
-    refreshNote();
-  };
-  const enterSimple = () => loadBuilder() && (setMode(true), true);
-
   freq.addEventListener("change", () => { syncRows(); fromBuilder(); });
   time.addEventListener("input", fromBuilder);
   daysWrap.addEventListener("change", fromBuilder);
   domsWrap.addEventListener("change", fromBuilder);
-  toggle.addEventListener("click", (e) => {
-    e.preventDefault();
-    if (simple) setMode(false);
-    else if (!enterSimple()) toast("this schedule is too complex for the simple editor — edit it as cron", "error");
-  });
 
-  // Default to the simple editor; fall back to raw cron when not representable.
-  if (!enterSimple()) setMode(false);
+  // Populate the picker from the current cron (leaves defaults if not representable),
+  // then render the preview + advanced-cron note.
+  loadBuilder();
+  update();
 
   const help = q(`[data-help="${id}"]`);
   const pop = q(`#${id}-help`);
