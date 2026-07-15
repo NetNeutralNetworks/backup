@@ -220,7 +220,7 @@ def serve_api(
 
     _require_tls_present(service.tls)
 
-    app = create_api_app(config=config, config_path=path, tls=service.tls)
+    app = create_api_app(config=config, config_path=path)
 
     bind_host = host or config.api.host
     bind_port = port or config.api.port

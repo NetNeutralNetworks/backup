@@ -20,7 +20,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .config import AppConfig, TlsConfig
+from .config import AppConfig
 from .jobs import JobConflict, JobManager
 from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .routers import ALL_ROUTERS
@@ -33,7 +33,6 @@ from .storage_cache import StorageCache
 def create_api_app(
     config: AppConfig | None = None,
     config_path: pathlib.Path | None = None,
-    tls: TlsConfig | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -70,8 +69,6 @@ def create_api_app(
     # two concurrent writes would otherwise both splice the same old config
     # and one update would be silently lost.
     app.state.config_lock = threading.Lock()
-    # Shared server TLS (ServiceConfig.tls); needed by `clients create` issuance.
-    app.state.tls = tls if tls is not None else TlsConfig()
     app.state.jobs = JobManager(lambda: app.state.config)
     app.state.scheduler = None  # set by lifespan when enabled
     app.state.storage_cache = StorageCache(lambda: app.state.config, app.state.jobs)

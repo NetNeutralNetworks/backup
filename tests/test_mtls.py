@@ -59,7 +59,7 @@ def _app(allowed=None):
         api=ApiConfig(allowed_clients=allowed or []),
         scheduler=SchedulerConfig(enabled=False),
     )
-    return create_api_app(config=cfg, tls=TlsConfig())
+    return create_api_app(config=cfg)
 
 
 def _tcp_socket() -> tuple[socket.socket, int]:
@@ -148,7 +148,7 @@ def _rw_app(tmp_path):
         scheduler=SchedulerConfig(enabled=False),
     )
     return create_api_app(
-        config=cfg, config_path=tmp_path / "service.yaml", tls=TlsConfig()
+        config=cfg, config_path=tmp_path / "service.yaml"
     )
 
 

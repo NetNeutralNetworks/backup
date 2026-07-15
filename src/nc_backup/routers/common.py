@@ -8,7 +8,6 @@ Routers reach app-wide state through `request.app.state` (set up by
 - `state.config_lock` — serializes every config read-modify-write
 - `state.jobs` — the JobManager
 - `state.scheduler` — BackupScheduler when enabled, else None
-- `state.tls` — the shared server TlsConfig (client-cert issuance)
 """
 
 from __future__ import annotations
