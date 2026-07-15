@@ -42,6 +42,33 @@ services:
     restart: unless-stopped
     #ports:
     #  - "8443:8443"              # control-plane API (mTLS HTTPS)
+    # Read-only file-restore mounts (Browse files): virtnbdmap maps a chain to an
+    # NBD block device and the API mounts it read-only. That needs CAP_SYS_ADMIN,
+    # an unconfined AppArmor profile (mount() is otherwise blocked), and the host's
+    # /dev/nbd* nodes. The host must also load the module WITH partition support:
+    #   modprobe nbd max_part=16        # add `nbd` (+ options file) to /etc/modules-load.d
+    # Remove this block to disable the feature (mount opens will 4xx cleanly).
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    devices:
+      - "/dev/nbd0:/dev/nbd0"
+      - "/dev/nbd1:/dev/nbd1"
+      - "/dev/nbd2:/dev/nbd2"
+      - "/dev/nbd3:/dev/nbd3"
+      - "/dev/nbd4:/dev/nbd4"
+      - "/dev/nbd5:/dev/nbd5"
+      - "/dev/nbd6:/dev/nbd6"
+      - "/dev/nbd7:/dev/nbd7"
+      - "/dev/nbd8:/dev/nbd8"
+      - "/dev/nbd9:/dev/nbd9"
+      - "/dev/nbd10:/dev/nbd10"
+      - "/dev/nbd11:/dev/nbd11"
+      - "/dev/nbd12:/dev/nbd12"
+      - "/dev/nbd13:/dev/nbd13"
+      - "/dev/nbd14:/dev/nbd14"
+      - "/dev/nbd15:/dev/nbd15"
     volumes:
       - config:/etc/ncubed/backup/config          # config.yaml
       - tls:/etc/ncubed/backup/tls                # server cert/key + cacert.pem

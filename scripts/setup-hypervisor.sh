@@ -40,6 +40,8 @@
 #     virtnbdrestore so the generated `sudo …` runner config works unattended
 #   * adds an AppArmor exception (if AppArmor is active) so the guest qemu may
 #     create virtnbdbackup's NBD sockets under /var/tmp (else the backup fails)
+#   * loads the nbd kernel module (max_part) so nc-backup can map a backup chain
+#     to /dev/nbdN and mount it read-only for file-level restores (Browse files)
 #   * copies the example config (scripts/hypervisor-config.yaml) — naming the
 #     cluster + all four guests — to the nc-backup config path
 set -euo pipefail
@@ -76,6 +78,12 @@ IMAGES_DIR="/var/lib/libvirt/images"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
 APPARMOR_LOCAL="${APPARMOR_LOCAL:-/etc/apparmor.d/local/abstractions/libvirt-qemu}"
 APPARMOR_MARK="# nc-backup: allow virtnbdbackup NBD sockets/scratch"
+# nc-backup's read-only file-restore mounts (Browse files) map a backup chain to
+# /dev/nbdN with virtnbdmap, so the host needs the nbd module loaded WITH
+# partition scanning. Persisted here so it survives a reboot; reverted by teardown.
+NBD_MODULES_LOAD="${NBD_MODULES_LOAD:-/etc/modules-load.d/nbd.conf}"
+NBD_MODPROBE_CONF="${NBD_MODPROBE_CONF:-/etc/modprobe.d/nbd.conf}"
+NBD_MAX_PART="${NBD_MAX_PART:-16}"
 # virtnbdbackup is installed from the project's pinned .deb (below), not apt:
 # the archive lags and misses --ssh-private-key (2.47), which nc-backup needs
 # for the qemu+ssh data path.
@@ -163,6 +171,16 @@ teardown_all() {
     if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
       systemctl reload apparmor 2>/dev/null || true
     fi
+  fi
+  for f in "$NBD_MODULES_LOAD" "$NBD_MODPROBE_CONF"; do
+    if [ -f "$f" ]; then
+      log "Removing nbd module config ${f}…"
+      rm -f "$f"
+    fi
+  done
+  # Best-effort unload; kept if a device is still mapped (harmless to leave).
+  if [ -d /sys/module/nbd ]; then
+    modprobe -r nbd 2>/dev/null || true
   fi
 }
 
@@ -259,6 +277,28 @@ setup_apparmor() {
     apparmor_parser -r "$prof" 2>/dev/null || true
   done
   log "  AppArmor reloaded."
+}
+
+# Load the nbd kernel module with partition scanning so nc-backup can map a
+# backup chain to a partitioned /dev/nbdN and mount it read-only (Browse files).
+# Persists the module + its max_part option across reboots. Idempotent; the
+# config files are removed by teardown. No-op-friendly: warns (doesn't fail) if
+# the module can't be loaded, since backups themselves don't need it.
+setup_nbd_module() {
+  log "Enabling the nbd kernel module (max_part=${NBD_MAX_PART}) for file-restore mounts…"
+  install -d -m 0755 "$(dirname "$NBD_MODULES_LOAD")" "$(dirname "$NBD_MODPROBE_CONF")"
+  echo "nbd" >"$NBD_MODULES_LOAD"
+  echo "options nbd max_part=${NBD_MAX_PART}" >"$NBD_MODPROBE_CONF"
+  # If it's already loaded without partition support, reload to pick up max_part
+  # (only possible when no device is in use — otherwise leave it for next boot).
+  if [ -r /sys/module/nbd/parameters/max_part ]; then
+    if [ "$(cat /sys/module/nbd/parameters/max_part)" -lt 1 ]; then
+      modprobe -r nbd 2>/dev/null || warn "nbd module in use; reboot to apply max_part."
+    fi
+  fi
+  modprobe nbd max_part="${NBD_MAX_PART}" 2>/dev/null \
+    && log "  nbd module ready (/dev/nbd* available)." \
+    || warn "could not load the nbd module — file-restore mounts will be unavailable."
 }
 
 # ---- packages ----------------------------------------------------------------
@@ -555,6 +595,7 @@ else
   log "Skipping passwordless-sudo setup (--no-sudoers)."
 fi
 setup_apparmor
+setup_nbd_module
 
 # Best-effort primary IP for the qemu+ssh URI hint.
 HOST_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')"

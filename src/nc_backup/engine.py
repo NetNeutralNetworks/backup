@@ -159,6 +159,44 @@ def build_verify_argv(
     return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", "verify"]
 
 
+def build_map_argv(
+    command_template: str,
+    full_data_file: Path,
+    device: str,
+    *,
+    until: str | None = None,
+    backup_dir: Path = Path("/"),
+    uuid: str = "",
+) -> list[str]:
+    """virtnbdmap argv: map a chain to a read-only NBD block device for file browse.
+
+    Points at the chain's full `.data` file; virtnbdmap starts an nbdkit process
+    with a COW overlay and replays the chain's increments on top of it, so the
+    backup files on disk are never modified. `device` is the /dev/nbdN to bind.
+
+    Purely local — no hypervisor URI, NBD endpoint, or SSH key (like verify).
+
+    NOTE (point-in-time): `until` selects an older restore point. How virtnbdmap
+    exposes this in the pinned version is the one capability the README does not
+    demonstrate and MUST be verified before relying on it (see the plan's "gating
+    unknown"). It is passed as `-u <checkpoint>` here on the assumption virtnbdmap
+    mirrors virtnbdrestore's flag; if the tool instead maps only the latest state,
+    the caller falls back to reconstructing to the point with virtnbdrestore and
+    mapping that image. Isolated here so only this line changes once confirmed.
+    """
+    prefix = command_template.format(
+        backup_dir=backup_dir, ssh_dir=Path("/"), hostname="", uuid=uuid
+    )
+    argv = shlex.split(prefix) + [
+        "--nocolor",
+        "-f", str(full_data_file),
+        "-d", device,
+    ]
+    if until:
+        argv += ["-u", until]
+    return argv
+
+
 def rotation_dir_name(vm: Vm, now: datetime.datetime) -> str:
     """Rotation-*period* folder name.
 

@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .config import AppConfig, TlsConfig
 from .jobs import JobConflict, JobManager
+from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .routers import ALL_ROUTERS
 from .scheduler import BackupScheduler
 from .security import require_client
@@ -43,9 +44,12 @@ def create_api_app(
         # Background-refresh the Storage view off the request path (needs the
         # running loop for its tasks).
         app.state.storage_cache.start()
+        # Reap idle file-restore mounts; also tears every mount down on shutdown.
+        app.state.mounts.start()
         try:
             yield
         finally:
+            await app.state.mounts.stop()
             await app.state.storage_cache.stop()
             if app.state.scheduler is not None:
                 app.state.scheduler.shutdown()
@@ -70,6 +74,7 @@ def create_api_app(
     app.state.jobs = JobManager(lambda: app.state.config)
     app.state.scheduler = None  # set by lifespan when enabled
     app.state.storage_cache = StorageCache(lambda: app.state.config, app.state.jobs)
+    app.state.mounts = MountManager(lambda: app.state.config, app.state.jobs)
 
     @app.exception_handler(JobConflict)
     async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:
@@ -79,6 +84,17 @@ def create_api_app(
             status_code=409,
             content={"detail": {"message": str(exc), "running_job": exc.job_id}},
         )
+
+    @app.exception_handler(MountError)
+    async def mount_error_to_http(request: Request, exc: MountError) -> JSONResponse:
+        # Map the mount exception family to status codes in one place, so the
+        # mounts router stays a thin pass-through (no per-route try/except).
+        status = (
+            404 if isinstance(exc, MountNotFound)
+            else 409 if isinstance(exc, MountConflict)
+            else 400
+        )
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
 
     @app.get("/health")
     def health() -> dict[str, str]:

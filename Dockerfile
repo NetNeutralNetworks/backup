@@ -47,8 +47,14 @@ RUN apt-get update \
         /tmp/virtnbdbackup.deb \
         # virsh — discovery + recovery (config: runner.virsh_command)
         libvirt-clients \
-        # qemu-img/qemu-nbd for restores
+        # qemu-img/qemu-nbd for restores; qemu-nbd also disconnects mount devices
         qemu-utils \
+        # virtnbdmap's NBD backend + lsblk/mount for read-only file-restore mounts
+        # (needs CAP_SYS_ADMIN + /dev/nbd* + host `modprobe nbd max_part=16` — see
+        # docker-compose.yml). util-linux (lsblk/mount) is already in the base.
+        nbdkit \
+        # common guest filesystems the mount path must recognise
+        ntfs-3g \
         # qemu+ssh:// transport to the hypervisors
         openssh-client \
         ca-certificates \

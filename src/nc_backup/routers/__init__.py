@@ -5,7 +5,7 @@ TLS, locks) via `request.app.state` — see `common.py` for the shared helpers.
 `api.create_api_app` assembles them.
 """
 
-from . import catalog, clients, clusters, config, hostkeys, jobs
+from . import catalog, clients, clusters, config, hostkeys, jobs, mounts
 
 ALL_ROUTERS = (
     config.router,
@@ -14,4 +14,5 @@ ALL_ROUTERS = (
     hostkeys.router,
     jobs.router,
     catalog.router,
+    mounts.router,
 )

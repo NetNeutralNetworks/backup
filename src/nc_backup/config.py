@@ -274,6 +274,24 @@ class SystemConfig(_Model):
     # walking the whole backup volume on every open; a walk is also triggered
     # (debounced) whenever a backup finishes. Default 15 min.
     storage_refresh_seconds: int = Field(default=900, ge=10)
+    # Read-only file-restore mounts (see MountManager): where a mapped backup's
+    # filesystems are mounted, and the pool of /dev/nbdN device indices the mapper
+    # may claim. The nbd kernel module must be loaded on the host with partition
+    # support (`modprobe nbd max_part=16`) and /dev/nbd* exposed to the container.
+    mount_dir: pathlib.Path = pathlib.Path("/var/tmp/nc-backup-mounts")
+    # Device indices usable for mounts (/dev/nbd{first..last}). Keep clear of any
+    # indices virtnbdbackup itself might use; a mount claims one for its lifetime.
+    mount_nbd_first: int = Field(default=8, ge=0)
+    mount_nbd_last: int = Field(default=15, ge=0)
+    # Auto-close a mount left idle (no browse/download) this long, so a forgotten
+    # session never leaks a block device + mount indefinitely. 0 disables reaping.
+    mount_idle_timeout_seconds: int = Field(default=1800, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_mount_pool(self) -> SystemConfig:
+        if self.mount_nbd_last < self.mount_nbd_first:
+            raise ValueError("mount_nbd_last must be >= mount_nbd_first")
+        return self
 
 
 class BackupConfig(_Model):
@@ -295,6 +313,9 @@ class RunnerConfig(_Model):
 
     backup_command: str = "virtnbdbackup"
     restore_command: str = "virtnbdrestore"
+    map_command: str = (
+        "virtnbdmap"  # maps a chain to /dev/nbdN for read-only file restores
+    )
     virsh_command: str = (
         "virsh"  # used for discovery + recovery (same privilege as runner)
     )

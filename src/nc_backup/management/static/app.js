@@ -407,13 +407,15 @@ async function apiServer(serverId, path) {
 
 async function route() {
   for (const fn of viewCleanups.splice(0)) { try { fn(); } catch { /* ignore */ } }
-  const [view = "dashboard", arg] = location.hash.replace(/^#\//, "").split("/");
+  const [view = "dashboard", arg, arg2] = location.hash.replace(/^#\//, "").split("/");
   document.querySelectorAll(".nav-item").forEach((n) =>
     n.classList.toggle("active", n.dataset.view === view));
   main.innerHTML = `<p class="muted">Loading…</p>`;
   try {
     if (view === "vms" && arg) await renderVmDetail(decodeURIComponent(arg));
     else if (view === "jobs" && arg) await renderJobDetail(decodeURIComponent(arg));
+    else if (view === "mounts" && arg && arg2)
+      await renderMountView(decodeURIComponent(arg), decodeURIComponent(arg2));
     else await (routes[view] || renderDashboard)();
   } catch (err) {
     main.innerHTML = `<h1>Error</h1><div class="panel">${esc(err.message)}</div>`;
@@ -1310,6 +1312,16 @@ async function renderVmDetail(uuid) {
     });
   });
 
+  // open a read-only mount of a chain to browse/download files
+  main.querySelectorAll("[data-browse-chain]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const node = btn.closest("details.chain");
+      mountDialog(uuid, node.dataset.rotation, node.dataset.chain);
+    });
+  });
+
   // expandable chain details + delete
   main.querySelectorAll("details.chain").forEach((node) => {
     node.addEventListener("toggle", async () => {
@@ -1339,11 +1351,143 @@ function chainRow(uuid, chain) {
       <span class="muted small">${fmtBytes(chain.size_bytes)}</span>
       <span class="muted small">modified ${fmtTime(chain.modified)}</span>
       <span style="flex:1"></span>
+      <button class="slim" data-browse-chain>Browse files…</button>
       <button class="slim" data-verify-chain>Verify</button>
       <button class="slim danger" data-del-chain>Delete…</button>
     </summary>
     <div class="chain-body"><span class="muted small">loading…</span></div>
   </details>`;
+}
+
+/* Open a read-only mount of a chain: pick a disk (if several) and a restore
+ * point, then map it and jump to the file browser. Reuses the chain-detail
+ * endpoint (which already returns disks + restore_points). */
+async function mountDialog(uuid, rotation, chain) {
+  let detail;
+  try {
+    detail = await api(`/vms/${encodeURIComponent(uuid)}/backups/${encodeURIComponent(rotation)}/${encodeURIComponent(chain)}`);
+  } catch (err) {
+    return toast(err.message, "error");
+  }
+  const disks = detail.disks || [];
+  const points = detail.restore_points || [];
+  const backdrop = openModal("Browse backup files", `
+    <p>Mount <b class="mono">${esc(rotation)}/${esc(chain)}</b> read-only to browse and download files.</p>
+    ${disks.length > 1 ? `<label class="field"><span>Disk</span>
+      <select id="mount-disk">${disks.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("")}</select></label>` : ""}
+    <label class="field"><span>Restore point</span>
+      <select id="mount-point">
+        <option value="" selected>Latest (whole chain)</option>
+        ${points.map((p, i) => `<option value="${esc(p)}">point ${i} · ${esc(p)}</option>`).join("")}
+      </select></label>
+    <div class="form-error" id="mount-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Open mount</button>
+    </div>`);
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const go = $("[data-go]", backdrop);
+    go.disabled = true;
+    go.textContent = "Mapping…";
+    try {
+      const m = await api(`/vms/${encodeURIComponent(uuid)}/mounts`, {
+        method: "POST",
+        body: {
+          rotation, chain,
+          point: $("#mount-point", backdrop).value || null,
+          disk: disks.length > 1 ? $("#mount-disk", backdrop).value : null,
+        },
+      });
+      backdrop.remove();
+      location.hash = `#/mounts/${encodeURIComponent(uuid)}/${encodeURIComponent(m.id)}`;
+    } catch (err) {
+      $("#mount-error", backdrop).textContent = err.message;
+      go.disabled = false;
+      go.textContent = "Open mount";
+    }
+  };
+}
+
+/* The file browser for one open mount: navigate directories, download files,
+ * and close the mount. Not live — the mount stays open until closed (or reaped
+ * server-side after an idle timeout). */
+async function renderMountView(uuid, mountId) {
+  await loadVmNames();  // so a deep-linked mount can still show the VM name
+  const mounts = await api(`/vms/${encodeURIComponent(uuid)}/mounts`).catch(() => []);
+  const mount = mounts.find((m) => m.id === mountId);
+  if (!mount) {
+    main.innerHTML = `<h1>Mount</h1><div class="panel"><div class="empty">
+      This mount is no longer open. <a href="#/vms/${encodeURIComponent(uuid)}">Back to VM</a></div></div>`;
+    return;
+  }
+  const vmName = vmNames[uuid] || uuid;
+  main.innerHTML = `
+    <h1><span class="crumb"><a href="#/vms/${encodeURIComponent(uuid)}" style="color:inherit">${esc(vmName)}</a> / </span>Browse files</h1>
+    <div class="panel">
+      <div class="toolbar" style="margin-bottom:0">
+        <dl class="kv" style="flex:1">
+          <dt>Chain</dt><dd class="mono">${esc(mount.rotation)}/${esc(mount.chain)}</dd>
+          <dt>Disk / point</dt><dd>${esc(mount.disk)} · ${esc(mount.point || "latest")}</dd>
+          <dt>Device</dt><dd class="mono">${esc(mount.device)}</dd>
+        </dl>
+        <div class="actions" style="align-self:flex-start">
+          <button class="danger" id="close-mount">Close mount</button>
+        </div>
+      </div>
+    </div>
+    <div id="mount-crumbs" class="mono small" style="margin:12px 0"></div>
+    <div class="panel" id="mount-listing"><span class="muted small">loading…</span></div>`;
+
+  const dlBase = `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/download`;
+
+  async function loadDir(path) {
+    const listing = $("#mount-listing");
+    listing.innerHTML = `<span class="muted small">loading…</span>`;
+    // Breadcrumbs: clickable path segments back to the mount root.
+    const segs = path ? path.split("/") : [];
+    $("#mount-crumbs").innerHTML =
+      `<a href="#" data-go="">/</a>` +
+      segs.map((s, i) => ` ${esc(s)} <a href="#" data-go="${esc(segs.slice(0, i + 1).join("/"))}">›</a>`).join("");
+    $("#mount-crumbs").querySelectorAll("[data-go]").forEach((a) =>
+      a.addEventListener("click", (e) => { e.preventDefault(); loadDir(a.dataset.go); }));
+    let data;
+    try {
+      data = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/ls?path=${encodeURIComponent(path)}`);
+    } catch (err) {
+      listing.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const rows = data.entries.map((e) => {
+      const full = path ? `${path}/${e.name}` : e.name;
+      if (e.type === "dir")
+        return `<tr class="clickable" data-dir="${esc(full)}"><td>📁 ${esc(e.name)}</td><td></td><td class="muted small">${esc(e.modified || "")}</td></tr>`;
+      const dl = e.type === "file"
+        ? `<a href="${dlBase}?path=${encodeURIComponent(full)}" download>${esc(e.name)}</a>`
+        : `<span class="muted">${esc(e.name)}</span>`;
+      return `<tr><td>${dl}</td><td class="small">${e.size == null ? "" : fmtBytes(e.size)}</td><td class="muted small">${esc(e.modified || "")}</td></tr>`;
+    }).join("");
+    listing.innerHTML = data.entries.length
+      ? `<table class="small"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>
+          ${path ? `<tr class="clickable" data-dir="${esc(path.split("/").slice(0, -1).join("/"))}"><td>📁 ..</td><td></td><td></td></tr>` : ""}
+          ${rows}</tbody></table>`
+      : `<div class="empty">empty directory</div>`;
+    listing.querySelectorAll("[data-dir]").forEach((tr) =>
+      tr.addEventListener("click", () => loadDir(tr.dataset.dir)));
+  }
+
+  $("#close-mount").onclick = async () => {
+    if (!confirm("Close this mount? Any in-progress downloads will be interrupted.")) return;
+    try {
+      await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`, { method: "DELETE" });
+      toast("mount closed", "success");
+      location.hash = `#/vms/${encodeURIComponent(uuid)}`;
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  loadDir("");
 }
 
 function deleteChainDialog(uuid, rotation, chain) {
