@@ -16,7 +16,7 @@ from .. import catalog, discovery
 from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..config import Cluster, Vm
-from .common import backup_dir_or_400, find_vm
+from .common import find_vm, repositories_for_uuid
 
 router = APIRouter(prefix="/api/v1")
 
@@ -109,8 +109,8 @@ def _restore_target_vm(
     found = find_vm(state.config, uuid)
     if found is not None:
         return found
-    backup_dir = backup_dir_or_400(state)
-    if not (backup_dir / uuid).is_dir():
+    repos = repositories_for_uuid(state, uuid)  # every repo holding the orphan
+    if not repos:
         raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
     if not target_hypervisor:
         raise HTTPException(400, "restoring an orphaned VM requires 'target_hypervisor'")
@@ -128,7 +128,7 @@ def _restore_target_vm(
             f"hypervisor name '{target_hypervisor}' exists in multiple clusters: "
             f"{', '.join(c.name for c, _ in matches)}",
         )
-    meta = catalog.read_meta(backup_dir, uuid) or {}
+    meta = catalog.read_meta(repos[0][1], uuid) or {}  # first repo's meta.json
     last_name = meta.get("name")
     vm = Vm(
         uuid=uuid,
@@ -216,10 +216,10 @@ async def trigger_verify(
     if found is not None:
         cluster, vm = found
     else:
-        backup_dir = backup_dir_or_400(state)
-        if not (backup_dir / uuid).is_dir():
+        repos = repositories_for_uuid(state, uuid)
+        if not repos:
             raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
-        meta = catalog.read_meta(backup_dir, uuid) or {}
+        meta = catalog.read_meta(repos[0][1], uuid) or {}
         last_name = meta.get("name")
         cluster = Cluster(name="(orphan)")
         vm = Vm(uuid=uuid, name=last_name if isinstance(last_name, str) else None)

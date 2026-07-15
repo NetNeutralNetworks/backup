@@ -101,8 +101,10 @@ def test_get_computes_cold_then_serves_cached(tmp_path):
     async def scenario():
         computes = _count_computes(sc)
         snap = await sc.get()
-        assert snap["vms"][0]["uuid"] == "u-1"
-        assert snap["vms"][0]["used_bytes"] > 0 and snap["as_of"]
+        bucket = snap["repositories"][0]  # the single default repository
+        assert bucket["name"] == "default"
+        assert bucket["vms"][0]["uuid"] == "u-1"
+        assert bucket["vms"][0]["used_bytes"] > 0 and snap["as_of"]
         again = await sc.get()  # cached
         assert again["as_of"] == snap["as_of"]
         assert computes() == 1  # only the cold walk ran

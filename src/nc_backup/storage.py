@@ -10,7 +10,12 @@ from typing import Any
 
 
 def volume_usage(backup_dir: pathlib.Path) -> dict[str, int]:
-    usage = shutil.disk_usage(str(backup_dir))
+    # A repository dir may not exist yet (nothing backed up there); report the
+    # filesystem of its nearest existing ancestor (the mount) rather than raise.
+    p = pathlib.Path(backup_dir)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    usage = shutil.disk_usage(str(p))
     return {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
 
 

@@ -658,9 +658,14 @@ def delete_vm_dir(backup_dir: pathlib.Path, uuid: str) -> bool:
 
 
 def list_orphans(
-    backup_dir: pathlib.Path, configured_uuids: set[str]
+    backup_dir: pathlib.Path,
+    configured_uuids: set[str],
+    *,
+    repository: str | None = None,
 ) -> list[dict[str, Any]]:
-    """On-disk VM dirs whose uuid is in no cluster, enriched from meta.json."""
+    """On-disk VM dirs in `backup_dir` whose uuid is in no cluster, enriched from
+    meta.json. Each row is tagged with `repository` (which repo it lives in), so
+    the same uuid orphaned in several repositories yields one row per repo."""
     orphans: list[dict[str, Any]] = []
     for uuid in vm_dirs(backup_dir):
         if uuid in configured_uuids:
@@ -670,6 +675,7 @@ def list_orphans(
         orphans.append(
             {
                 "uuid": uuid,
+                "repository": repository,
                 "name": meta.get("name"),
                 "cluster": meta.get("cluster"),
                 "deleted_at": meta.get("deleted_at"),

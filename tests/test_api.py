@@ -740,21 +740,25 @@ def test_storage_endpoints(tmp_path):
     app = _catalog_app(tmp_path)
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
     c = TestClient(app)
-    # Volume total/used/free is computed on-demand (no ?vms).
+    # Per-repository volume totals + aggregate; no per-VM breakdown without ?vms.
     vol = c.get("/api/v1/storage").json()
-    assert vol["total_bytes"] > 0 and "vms" not in vol
+    assert vol["total_bytes"] > 0
+    assert [r["name"] for r in vol["repositories"]] == ["default"]
+    assert vol["repositories"][0]["total_bytes"] > 0 and "vms" not in vol["repositories"][0]
     vm = c.get("/api/v1/vms/u-1/storage").json()
-    assert vm["uuid"] == "u-1" and vm["used_bytes"] > 0
+    assert vm["uuid"] == "u-1" and vm["total_used_bytes"] > 0
+    assert vm["per_repository"][0]["repository"] == "default"
 
 
 def test_storage_vms_served_from_cache(tmp_path):
     app = _catalog_app(tmp_path)
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
     c = TestClient(app)
-    # ?vms=true carries the per-VM breakdown plus the snapshot timestamp.
+    # ?vms=true carries the per-repository per-VM breakdown + snapshot timestamp.
     body = c.get("/api/v1/storage?vms=true").json()
     assert body["vms_as_of"]  # snapshot stamped
-    assert body["vms"][0]["uuid"] == "u-1" and body["vms"][0]["used_bytes"] > 0
+    repo = body["repositories"][0]
+    assert repo["vms"][0]["uuid"] == "u-1" and repo["vms"][0]["used_bytes"] > 0
     # A second read is served from the cached snapshot: same timestamp, no rewalk.
     again = c.get("/api/v1/storage?vms=true").json()
     assert again["vms_as_of"] == body["vms_as_of"]
@@ -1109,6 +1113,50 @@ def test_prune_orphan(tmp_path, monkeypatch):
     assert c.delete("/api/v1/vms/u-9/backups?force=true").status_code == 204
     assert not (tmp_path / "b" / "u-9").exists()
     assert c.delete("/api/v1/vms/u-9/backups?force=true").status_code == 404
+
+
+def _two_repo_app(tmp_path, clusters=None):
+    cfg = AppConfig(
+        backup={"repositories": [
+            {"name": "primary", "dir": str(tmp_path / "a"), "default": True},
+            {"name": "archive", "dir": str(tmp_path / "b")},
+        ]},
+        runner={"restore_command": "true"},
+        clusters=clusters or [],
+    )
+    return create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+
+
+def test_orphans_across_repositories(tmp_path):
+    _seed_chain(tmp_path / "a", "orph", "r", "c")
+    _seed_chain(tmp_path / "b", "orph", "r", "c")  # same orphan in both repos
+    c = TestClient(_two_repo_app(tmp_path))
+    orphans = c.get("/api/v1/orphans").json()
+    assert sorted(o["repository"] for o in orphans) == ["archive", "primary"]
+    assert all(o["uuid"] == "orph" for o in orphans)
+    # prune only the archive copy
+    assert c.delete("/api/v1/vms/orph/backups?force=true&repository=archive").status_code == 204
+    assert (tmp_path / "a" / "orph").is_dir() and not (tmp_path / "b" / "orph").exists()
+    # prune the remaining copies (all repos)
+    assert c.delete("/api/v1/vms/orph/backups?force=true").status_code == 204
+    assert not (tmp_path / "a" / "orph").exists()
+
+
+def test_storage_per_repository_breakdown(tmp_path):
+    _seed_chain(tmp_path / "a", "u-1", "r", "c")  # only in the primary repo
+    app = _two_repo_app(tmp_path, clusters=[
+        {"name": "c1", "vms": [{"uuid": "u-1", "type": "copy"}]}])
+    c = TestClient(app)
+    body = c.get("/api/v1/storage?vms=true").json()
+    assert {r["name"] for r in body["repositories"]} == {"primary", "archive"}
+    primary = next(r for r in body["repositories"] if r["name"] == "primary")
+    archive = next(r for r in body["repositories"] if r["name"] == "archive")
+    assert primary["vms"][0]["uuid"] == "u-1"
+    assert archive["vms"] == []  # the VM has no data in archive
+    vm = c.get("/api/v1/vms/u-1/storage").json()
+    assert vm["total_used_bytes"] > 0
+    assert [p["repository"] for p in vm["per_repository"]] == ["primary"]
+    assert vm["repository"] == "primary"  # write-target
 
 
 def test_orphan_restore(tmp_path, monkeypatch):

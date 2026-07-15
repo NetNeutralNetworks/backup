@@ -61,7 +61,9 @@ class StorageCache:
         """The latest snapshot; computes one inline if cold (or `refresh`)."""
         if refresh or self._snapshot is None:
             await self.refresh()
-        return self._snapshot if self._snapshot is not None else {"vms": [], "as_of": None}
+        if self._snapshot is not None:
+            return self._snapshot
+        return {"repositories": [], "as_of": None}
 
     # ---- refresh -----------------------------------------------------------
 
@@ -79,25 +81,41 @@ class StorageCache:
             self._snapshot = await asyncio.to_thread(self._compute)
 
     def _compute(self) -> dict[str, Any]:
-        """Walk the volume once (single-threaded, in a worker thread)."""
+        """Walk every repository once (single-threaded, in a worker thread).
+
+        One bucket per repository; a VM appears under each repository where it
+        holds chains (its backups may span repositories). Orphans (uuids in no
+        cluster) are listed per repository too.
+        """
         cfg = self._config()
-        backup_dir = cfg.backup.dir
-        vms: list[dict[str, Any]] = []
-        if backup_dir is not None:
-            self._chain_cache.begin()  # new generation; drop deleted chains
+        self._chain_cache.begin()  # new generation; drop deleted chains
+        configured = {v.uuid for c in cfg.clusters for v in c.vms}
+        buckets: list[dict[str, Any]] = []
+        for repo in cfg.backup.repositories:
+            vms: list[dict[str, Any]] = []
             for cluster in cfg.clusters:
                 for vm in cluster.vms:
-                    vms.append(
-                        {
-                            "uuid": vm.uuid,
-                            "name": vm.name,
-                            "cluster": cluster.name,
-                            **catalog.vm_report(
-                                backup_dir, vm.uuid, size_cache=self._chain_cache
-                            ),
-                        }
+                    report = catalog.vm_report(
+                        repo.dir, vm.uuid, size_cache=self._chain_cache
                     )
-        return {"vms": vms, "as_of": datetime.datetime.now(datetime.UTC).isoformat()}
+                    if report["chains"]:  # only where the VM actually has data
+                        vms.append({
+                            "uuid": vm.uuid, "name": vm.name, "cluster": cluster.name,
+                            "repository": repo.name, **report,
+                        })
+            for orphan in catalog.list_orphans(repo.dir, configured, repository=repo.name):
+                vms.append({
+                    "uuid": orphan["uuid"], "name": orphan["name"],
+                    "cluster": orphan["cluster"], "repository": repo.name,
+                    "orphan": True, "used_bytes": orphan["size_bytes"],
+                    "chains": orphan["chains"], "points": orphan["points"],
+                    "newest": orphan["newest"],
+                })
+            buckets.append({"name": repo.name, "vms": vms})
+        return {
+            "repositories": buckets,
+            "as_of": datetime.datetime.now(datetime.UTC).isoformat(),
+        }
 
     # ---- background loops --------------------------------------------------
 

@@ -18,7 +18,6 @@ from ..config import AppConfig
 from ..security import is_admin
 from .common import (
     all_vm_uuids,
-    backup_dir_or_400,
     find_vm,
     repositories_for_uuid,
     resolve_chain_repo,
@@ -96,8 +95,10 @@ def run_cleanup(request: Request, delete: bool = False) -> Any:
     `skipped_busy`). Orphans are untouched — prune those explicitly.
     """
     state = request.app.state
-    backup_dir = backup_dir_or_400(state)
     cfg: AppConfig = state.config
+    if not cfg.backup.repositories:
+        raise HTTPException(400, "no backup repository is configured")
+    repos = [(r.name, r.dir) for r in cfg.backup.repositories]
     now = datetime.datetime.now(datetime.UTC)
     report: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -109,8 +110,9 @@ def run_cleanup(request: Request, delete: bool = False) -> Any:
             if delete and state.jobs.is_active(vm.uuid):
                 skipped.append(vm.uuid)
                 continue
-            victims = catalog.apply_retention(
-                backup_dir,
+            # Retention spans every repository the VM has chains in.
+            victims = catalog.apply_retention_all(
+                repos,
                 vm.uuid,
                 policy.count,
                 str(policy.unit),
@@ -138,23 +140,31 @@ def run_cleanup(request: Request, delete: bool = False) -> Any:
 
 @router.get("/orphans")
 def list_orphans(request: Request) -> list[Any]:
-    """On-disk backups whose VM is in no cluster (deleted VMs/clusters).
-
-    Filesystem-derived, enriched from each orphan's `meta.json` (last-known
-    name/cluster, written at delete time).
+    """On-disk backups whose VM is in no cluster (deleted VMs/clusters), across
+    all repositories. Each row is tagged with its `repository`; the same uuid
+    orphaned in several repositories appears once per repository.
     """
     state = request.app.state
-    return catalog.list_orphans(
-        backup_dir_or_400(state), all_vm_uuids(state.config.clusters)
-    )
+    configured = all_vm_uuids(state.config.clusters)
+    repos = state.config.backup.repositories
+    if not repos:
+        raise HTTPException(400, "no backup repository is configured")
+    orphans: list[Any] = []
+    for r in repos:
+        orphans.extend(catalog.list_orphans(r.dir, configured, repository=r.name))
+    orphans.sort(key=lambda o: o["newest"] or "", reverse=True)
+    return orphans
 
 
 @router.delete("/vms/{uuid}/backups", status_code=204)
-def prune_vm_backups(request: Request, uuid: str, force: bool = False) -> None:
+def prune_vm_backups(
+    request: Request, uuid: str, force: bool = False, repository: str | None = None
+) -> None:
     """Prune an orphan: delete ALL its backups including the `{uuid}` dir.
 
-    Requires `?force=true`; refused for configured VMs (remove the VM first,
-    or delete individual chains) and while a job is running.
+    Requires `?force=true`; refused for configured VMs (remove the VM first, or
+    delete individual chains) and while a job is running. `?repository=` prunes
+    only that repository's copy; omitted prunes the orphan from every repository.
     """
     state = request.app.state
     if not force:
@@ -170,35 +180,77 @@ def prune_vm_backups(request: Request, uuid: str, force: bool = False) -> None:
         )
     if state.jobs.is_active(uuid):
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
-    if not catalog.delete_vm_dir(backup_dir_or_400(state), uuid):
+    repos = state.config.backup.repositories
+    if not repos:
+        raise HTTPException(400, "no backup repository is configured")
+    if repository is not None and state.config.backup.repository_by_name(repository) is None:
+        raise HTTPException(404, f"unknown repository '{repository}'")
+    targets = [r for r in repos if repository is None or r.name == repository]
+    pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
+    if not pruned:
         raise HTTPException(404, f"no backups on disk for '{uuid}'")
-    logger.info("pruned orphan %s: all backups deleted (forced)", uuid)
+    logger.info("pruned orphan %s in repositories %s (forced)", uuid, ", ".join(pruned))
 
 
 @router.get("/storage")
 async def storage_usage(
     request: Request, vms: bool = False, refresh: bool = False
 ) -> Any:
-    """Backup volume total/used/free bytes.
+    """Per-repository storage: each repository's volume total/used/free, plus
+    aggregate sums (for the dashboard).
 
-    With `?vms=true`, adds a per-configured-VM breakdown (used bytes, chains,
-    points, newest). That breakdown is served from a background-refreshed
-    snapshot (see `StorageCache`) rather than walked in-band — walking the whole
-    volume on every open is slow on NFS and starves the event loop and running
-    backups. `data["vms_as_of"]` carries the snapshot time; `?refresh=true`
-    forces a fresh walk before returning.
+    With `?vms=true`, each repository carries a per-VM breakdown (used bytes,
+    chains, points, newest) served from a background-refreshed snapshot (see
+    `StorageCache`) — walking every volume in-band would starve the event loop
+    and running backups. `data["vms_as_of"]` carries the snapshot time;
+    `?refresh=true` forces a fresh walk. Note: two repositories on one filesystem
+    report (and aggregate) that volume independently.
     """
     state = request.app.state
-    backup_dir = backup_dir_or_400(state)
-    data: dict[str, Any] = await asyncio.to_thread(storage.volume_usage, backup_dir)
+    repos = state.config.backup.repositories
+    if not repos:
+        raise HTTPException(400, "no backup repository is configured")
+    vms_by_repo: dict[str, Any] = {}
+    as_of = None
     if vms:
         snapshot = await state.storage_cache.get(refresh=refresh)
-        data["vms"] = snapshot["vms"]
-        data["vms_as_of"] = snapshot["as_of"]
+        as_of = snapshot["as_of"]
+        vms_by_repo = {b["name"]: b["vms"] for b in snapshot["repositories"]}
+    buckets: list[dict[str, Any]] = []
+    agg = {"total_bytes": 0, "used_bytes": 0, "free_bytes": 0}
+    for r in repos:
+        usage = await asyncio.to_thread(storage.volume_usage, r.dir)
+        bucket = {"name": r.name, "dir": str(r.dir), "default": r.default, **usage}
+        if vms:
+            bucket["vms"] = vms_by_repo.get(r.name, [])
+        buckets.append(bucket)
+        for k in agg:
+            agg[k] += usage[k]
+    data: dict[str, Any] = {"repositories": buckets, **agg}
+    if vms:
+        data["vms_as_of"] = as_of
     return data
 
 
 @router.get("/vms/{uuid}/storage")
 def vm_storage_usage(request: Request, uuid: str) -> Any:
-    """Bytes used by one VM's backups."""
-    return storage.vm_storage(backup_dir_or_400(request.app.state), uuid)
+    """A VM's backup usage: total across repositories + a per-repository breakdown."""
+    state = request.app.state
+    repos = state.config.backup.repositories
+    if not repos:
+        raise HTTPException(400, "no backup repository is configured")
+    per_repo: list[dict[str, Any]] = []
+    total = 0
+    for r in repos:
+        used = storage.vm_usage(r.dir, uuid)
+        if used:
+            per_repo.append({"repository": r.name, "used_bytes": used})
+            total += used
+    found = find_vm(state.config, uuid)
+    write_repo = state.config.repository_for(found[1]).name if found else None
+    return {
+        "uuid": uuid,
+        "repository": write_repo,  # where new backups go (None for an orphan)
+        "total_used_bytes": total,
+        "per_repository": per_repo,
+    }
