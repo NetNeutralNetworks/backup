@@ -686,7 +686,8 @@ async function renderClusters() {
         <button class="slim danger" data-rm-cluster="${esc(cluster.name)}">Delete cluster…</button>
       </summary>
       <h2 class="muted small">Hypervisors</h2>
-      ${cluster.hypervisors?.length ? `<table>
+      ${cluster.hypervisors?.length ? `<table class="fixed-cols">
+        <colgroup><col style="width:150px"><col style="width:190px"><col><col style="width:180px"><col style="width:140px"></colgroup>
         <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
         <tbody>${cluster.hypervisors.map((hv) => `<tr>
           <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn || "")}</td>
@@ -746,7 +747,8 @@ async function renderClusters() {
 
 function vmTable(vms, clusterName) {
   if (!vms.length) return `<div class="empty">no VMs</div>`;
-  return `<table>
+  return `<table class="fixed-cols">
+    <colgroup><col><col style="width:80px"><col style="width:150px"><col style="width:130px"><col style="width:220px"></colgroup>
     <thead><tr><th>VM</th><th>Type</th><th>Schedule</th><th>Rotation</th><th></th></tr></thead>
     <tbody>${vms.map((vm) => `
       <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">

@@ -392,8 +392,14 @@ details.cluster > summary {
   flex-wrap: wrap; margin: -4px -2px 4px; padding: 4px 2px;
 }
 details.cluster > summary::-webkit-details-marker { display: none; }
+details.cluster > summary .spacer { flex: 1; }  /* push the header buttons right */
 details.cluster > summary .fold-caret { color: var(--text-dim); transition: transform .15s; display: inline-block; }
 details.cluster[open] > summary .fold-caret { transform: rotate(90deg); }
+
+/* Fixed column widths so type/schedule/rotation line up across every cluster's
+ * VM table (auto layout sizes each table to its own content, which misaligns). */
+table.fixed-cols { table-layout: fixed; }
+table.fixed-cols td { overflow-wrap: anywhere; }
 
 /* login screen (shown when the auth gate returns 401) */
 .login-wrap { display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }
