@@ -42,6 +42,7 @@ management:
   port: 9443
   https: true                         # serve over the shared tls cert
   session_secret: "<random hex>"      # signs the session cookie
+  auth:
     mode: local                       # none | local | oauth
     local: { username: admin, password: "changeme" }   # plaintext or a pbkdf2_sha256$… hash
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes }
@@ -58,10 +59,9 @@ management:
   at your provider). Behind real TLS, set the session cookie to `https_only`
   (a one-line change in `management/app.py`).
 - Each backend needs its own mTLS client cert. Mint one per server with
-  `nc-backup client clients create --cn dashboard --authorize` and point the
-  server entry's `cert`/`key`/`cacert` at it. The **CLI** reads the same
-  `servers` list — `nc-backup client --server <id> …`, defaulting to the entry
-  marked `default: true`.
+  `nbctl pki issue --cn dashboard --authorize` and point the server entry's
+  `cert`/`key`/`cacert` at it. The **CLI** reads the same `servers` list —
+  `nbctl --server <id> …`, defaulting to the entry marked `default: true`.
 
 Light/dark theme toggle in the sidebar footer (first visit follows the OS
 `prefers-color-scheme`; the choice persists in `localStorage`).
