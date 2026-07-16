@@ -13,6 +13,7 @@ const main = $("#main");
  * signed-in user. `currentServer` is threaded into every data-plane URL. */
 let currentServer = localStorage.getItem("nc-server") || null;
 let clusterView = localStorage.getItem("nc-cluster-view") || "simple";  // simple | advanced
+let vmView = localStorage.getItem("nc-vm-view") || "simple";  // simple | advanced
 let availableServers = [];
 let authMode = "none";
 
@@ -1370,29 +1371,70 @@ function hypervisorRemoveDialog(clusterName, hvName) {
   };
 }
 
+/* uuid -> most recent backup job, from a newest-first history slice. Best-effort
+ * display hint (like vmNames): a VM whose last backup predates the slice reads as
+ * "never". */
+function lastBackupByVm(jobs) {
+  const map = {};
+  for (const j of jobs || []) if (!map[j.uuid]) map[j.uuid] = j;
+  return map;
+}
+
+/* Last-backup status cell: outcome pill + when it ended. */
+function lastBackupCell(job) {
+  if (!job) return `<span class="muted">never</span>`;
+  return `${pill(job.status)} <span class="muted small">${fmtTime(job.ended_at || job.started_at)}</span>`;
+}
+
 async function renderVms() {
-  const [{ clusters, vms }, orphans] = await Promise.all([
+  const [{ clusters, vms }, orphans, status, backupJobs] = await Promise.all([
     fetchAllVms(),
     api("/orphans").catch(() => []),
+    api("/status").catch(() => null),
+    api("/jobs?type=backup&limit=500").catch(() => []),
   ]);
-  main.innerHTML = `<h1>VMs</h1>
-    <div class="panel">
-      ${vms.length ? `<table>
-        <thead><tr><th>VM</th><th>Cluster</th><th>Type</th><th>Schedule</th><th></th></tr></thead>
+  const nextRuns = status?.scheduler?.next_runs || {};
+  const lastBackup = lastBackupByVm(backupJobs);
+  const simple = vmView === "simple";
+  const actions = (vm) => `<td class="row-actions" onclick="event.stopPropagation()">
+    <div class="actions">
+      <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
+      <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+      <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+    </div></td>`;
+  const vmsTable = simple
+    ? `<table class="fixed-cols">
+        <colgroup><col><col><col style="width:200px"><col style="width:200px"></colgroup>
+        <thead><tr><th>VM</th><th>Schedule</th><th>Last backup</th><th></th></tr></thead>
+        <tbody>${vms.map((vm) => `
+          <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
+            <td>${esc(vm.name || vm.uuid)}</td>
+            <td title="${esc(vm.schedule || "manual")}">${esc(cronShort(vm.schedule))}</td>
+            <td>${lastBackupCell(lastBackup[vm.uuid])}</td>
+            ${actions(vm)}
+          </tr>`).join("")}</tbody></table>`
+    : `<table class="fixed-cols">
+        <colgroup><col><col style="width:130px"><col style="width:80px"><col style="width:150px"><col style="width:200px"><col style="width:150px"><col style="width:200px"></colgroup>
+        <thead><tr><th>VM</th><th>Cluster</th><th>Type</th><th>Schedule</th><th>Last backup</th><th>Next backup</th><th></th></tr></thead>
         <tbody>${vms.map((vm) => `
           <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
             <td>${vmCell(vm.name, vm.uuid)}</td>
             <td>${esc(vm.cluster)}</td>
             <td>${esc(vm.type)}</td>
             <td class="mono small">${esc(vm.schedule || "manual")}</td>
-            <td class="row-actions" onclick="event.stopPropagation()">
-              <div class="actions">
-                <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
-                <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-                <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
-              </div>
-            </td>
-          </tr>`).join("")}</tbody></table>` : `<div class="empty">no VMs configured</div>`}
+            <td>${lastBackupCell(lastBackup[vm.uuid])}</td>
+            <td class="small">${nextRuns[vm.uuid] ? fmtTime(nextRuns[vm.uuid]) : "—"}</td>
+            ${actions(vm)}
+          </tr>`).join("")}</tbody></table>`;
+  main.innerHTML = `
+    <div class="toolbar"><h1 style="margin:0">VMs</h1><span class="spacer"></span>
+      <div class="segmented" id="vm-view">
+        <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
+        <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
+      </div>
+    </div>
+    <div class="panel">
+      ${vms.length ? vmsTable : `<div class="empty">no VMs configured</div>`}
     </div>
     ${orphans.length ? `
     <h2>Orphaned backups (${orphans.length})</h2>
@@ -1420,6 +1462,14 @@ async function renderVms() {
   wireVmEditButtons(vms);
   wireVmRemoveButtons(vms);
   wireOrphanButtons(orphans, clusters);
+  main.querySelectorAll("#vm-view [data-view-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.viewMode === vmView) return;
+      vmView = btn.dataset.viewMode;
+      localStorage.setItem("nc-vm-view", vmView);
+      renderVms();
+    });
+  });
 }
 
 /* Restore/Prune buttons on orphan rows (VMs + Storage pages). */
