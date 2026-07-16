@@ -2665,10 +2665,18 @@ async function renderJobDetail(jobId) {
 
   const kv = $("#job-kv");
   function renderKv(j) {
+    // Live jobs carry `name`; DB-loaded ones don't — fall back to the current
+    // config name, then the bare uuid (orphan/renamed). Name over muted uuid,
+    // matching vmCell.
+    const vmName = j.name || vmNames[j.uuid];
+    const vmField = vmName
+      ? `<a href="#/vms/${esc(j.uuid)}">${esc(vmName)}</a>`
+        + `<br><span class="mono small muted">${esc(j.uuid)}</span>`
+      : `<a href="#/vms/${esc(j.uuid)}" class="mono">${esc(j.uuid)}</a>`;
     kv.innerHTML = `
       <dt>Status</dt><dd>${pill(j.status)}${j.error ? ` <span class="small" style="color:var(--err)">${esc(j.error)}</span>` : ""}</dd>
       <dt>Kind / level</dt><dd>${esc(j.kind)} · ${esc(j.level || "—")}</dd>
-      <dt>VM</dt><dd><a href="#/vms/${esc(j.uuid)}" class="mono">${esc(j.uuid)}</a></dd>
+      <dt>VM</dt><dd>${vmField}</dd>
       <dt>Cluster / hypervisor</dt><dd>${esc(j.cluster || "—")} · ${esc(j.hypervisor || "—")}</dd>
       <dt>Created</dt><dd>${fmtTime(j.created_at)}</dd>
       <dt>Started / ended</dt><dd>${fmtTime(j.started_at)} → ${fmtTime(j.ended_at)} (${fmtDuration(j.started_at, j.ended_at)})</dd>
