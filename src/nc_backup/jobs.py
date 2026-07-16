@@ -37,6 +37,7 @@ from .engine import (
     BackupSpec,
     RestoreSpec,
     build_backup_argv,
+    build_dump_argv,
     build_restore_argv,
     build_verify_argv,
     chain_dir_name,
@@ -277,6 +278,9 @@ class Job:
     # backup volume (see JobManager._reservations) so concurrent backups can't
     # collectively overrun the free-space floor.
     reserved_bytes: int = 0
+    # The chain dir a backup writes into ({repo}/{uuid}/{rotation}/{chain}),
+    # kept so metrics finalize can dump+stat the chain without re-resolving.
+    output_dir: pathlib.Path | None = None
     lines: list[str] = field(default_factory=list)
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
@@ -310,12 +314,18 @@ class _ResourceSampler:
     """
 
     def __init__(
-        self, job: "Job", metrics: MetricsStore, interval: float, kind: str
+        self,
+        job: "Job",
+        metrics: MetricsStore,
+        interval: float,
+        kind: str,
+        bus: Any | None = None,
     ) -> None:
         self._job = job
         self._metrics = metrics
         self._interval = max(1.0, interval)
         self._kind = kind
+        self._bus = bus
         self._task: asyncio.Task[None] | None = None
         self._t0 = time.monotonic()
         self.duration = 0.0
@@ -351,6 +361,8 @@ class _ResourceSampler:
                 logger.exception(
                     "job %s: resource sample write failed", self._job.id
                 )
+            if self._bus is not None:
+                self._bus.publish("resource", row)
 
     async def stop(self) -> None:
         self.duration = time.monotonic() - self._t0
@@ -369,6 +381,7 @@ class JobManager:
         notifier: Notifier | None = None,
         recover: Callable[..., recovery.RecoveryResult] | None = None,
         metrics: Callable[[], MetricsStore | None] | None = None,
+        bus: Any | None = None,
     ) -> None:
         self._config = config_getter
         self._jobs: dict[str, Job] = {}  # live jobs (this process)
@@ -388,6 +401,8 @@ class JobManager:
         # Used for resource sampling, per-backup summaries, and the vm_state
         # read-model. All writes are best-effort and never fail a job.
         self._metrics = metrics if metrics is not None else (lambda: None)
+        # Live-sample fan-out (SSE /metrics/stream); publishes are loop-side.
+        self._bus = bus
         workers = config_getter().config.system.max_workers or (os.cpu_count() or 4)
         self._sem = asyncio.Semaphore(workers)
         # Per-hypervisor concurrent-backup cap. One semaphore per hypervisor
@@ -489,6 +504,31 @@ class JobManager:
             row["commands"] = json.loads(row["commands"]) if row.get("commands") else []
         return row
 
+    def live_counts(self) -> dict[str, int]:
+        """This process's live jobs by state (running/queued gauges)."""
+        counts = {"running": 0, "queued": 0, "cancelling": 0}
+        for job in self._jobs.values():
+            if job.status in counts:
+                counts[job.status] += 1
+        return counts
+
+    # Store aggregates surfaced for the metrics endpoints (the JobStore is
+    # internal to the manager; these run one GROUP-BY each, no history pull).
+
+    def job_counts(self) -> list[dict[str, Any]]:
+        store = self._job_store()
+        return store.counts_by_status() if store is not None else []
+
+    def success_rates(
+        self, kind: str = "backup", window: int = 20
+    ) -> list[dict[str, Any]]:
+        store = self._job_store()
+        return store.vm_success_rates(kind, window) if store is not None else []
+
+    def queue_waits(self, kind: str = "backup") -> dict[str, float] | None:
+        store = self._job_store()
+        return store.queue_wait_seconds(kind) if store is not None else None
+
     def history(self, **filters: Any) -> list[dict[str, Any]]:
         """Newest-first job history (from the store; in-memory fallback)."""
         store = self._job_store()
@@ -561,9 +601,17 @@ class JobManager:
 
         await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
 
-    def _add_command(self, job: Job, phase: str, argv: list[str]) -> None:
-        """Record + broadcast an executed command (kept separate from output)."""
-        self._publish(job, "command", {"phase": phase, "argv": redact_argv(argv)})
+    def _add_command(self, job: Job, phase: str, argv: list[str]) -> dict[str, Any]:
+        """Record + broadcast an executed command (kept separate from output).
+
+        Returns the recorded entry — `_exec_phase` stamps `duration_seconds`
+        onto it in place when the phase exits (job.commands holds the same dict).
+        """
+        entry: dict[str, Any] = {
+            "phase": phase, "argv": redact_argv(argv), "started_at": _now(),
+        }
+        self._publish(job, "command", entry)
+        return entry
 
     def _emit_event(self, event_type: str, job: Job) -> None:
         payload = {"type": event_type, "job": job.summary()}
@@ -648,6 +696,7 @@ class JobManager:
             repository_dir=repo.dir,
             nbd_port=spec.nbd_port,
             reserved_bytes=reserved,
+            output_dir=output_dir,
         )
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
@@ -1237,27 +1286,32 @@ class JobManager:
         if metrics is None:
             return None
         interval = self._config().config.system.metrics_sample_seconds
-        sampler = _ResourceSampler(job, metrics, interval, kind)
+        sampler = _ResourceSampler(job, metrics, interval, kind, bus=self._bus)
         sampler.start()
         return sampler
 
     async def _finalize_job_metrics(
         self, job: Job, sampler: "_ResourceSampler | None"
     ) -> None:
-        """Best-effort: update vm_state last-backup + record the backup summary."""
+        """Best-effort: vm_state last-backup/-verify, chain sizes, job summary."""
         metrics = self._metrics()
         if metrics is None:
             return
         try:
             if job.kind == "backup":
                 await asyncio.to_thread(self._record_last_backup, metrics, job)
-            if (
-                sampler is not None
-                and job.kind == "backup"
-                and job.status == "succeeded"
-            ):
+            await asyncio.to_thread(self._record_last_verify, metrics, job)
+            chain_sizes: dict[str, Any] | None = None
+            if job.kind == "backup" and job.status == "succeeded":
+                # Authoritative sizes (dump + stat) — computed once per chain
+                # write; every later read is a chain_stats lookup.
+                chain_sizes = await asyncio.to_thread(
+                    self._record_chain_sizes, metrics, job
+                )
+            if sampler is not None and job.status == "succeeded":
                 await asyncio.to_thread(
-                    self._record_summary, metrics, job, sampler.samples, sampler.duration
+                    self._record_summary, metrics, job, sampler.samples,
+                    sampler.duration, chain_sizes,
                 )
         except Exception:  # metrics must never affect the job outcome
             logger.exception("job %s: metrics finalize failed", job.id)
@@ -1287,17 +1341,98 @@ class JobManager:
         })
 
     @staticmethod
+    def _record_last_verify(metrics: MetricsStore, job: Job) -> None:
+        """vm_state last-verify from a standalone verify job or a backup's
+        inline verify phase (`succeeded` is only set after that phase passes;
+        `verify_failed` marks a clean backup whose verify failed)."""
+        if job.kind == "verify":
+            status = job.status
+        elif job.kind == "backup" and job.status == "succeeded":
+            status = "succeeded"
+        elif job.kind == "backup" and job.verify_failed:
+            status = "failed"
+        else:
+            return
+        metrics.upsert_last_verify({
+            "uuid": job.uuid, "cluster": job.cluster, "name": job.name,
+            "last_verify_at": job.ended_at, "last_verify_status": status,
+            "last_verify_job_id": job.id,
+        })
+
+    def _record_chain_sizes(
+        self, metrics: MetricsStore, job: Job
+    ) -> dict[str, Any] | None:
+        """Authoritative sizes for the chain this backup wrote (dump + stat).
+
+        Upserts the finalize-owned chain_stats columns (chain totals) and
+        returns this job's own delta — an increment's logical/stored bytes are
+        the chain totals minus the previous ones, so the per-backup summary
+        reflects that run's compression, not the whole chain's.
+        """
+        out_dir = job.output_dir
+        if out_dir is None or job.repository is None:
+            return None
+        rotation, chain = out_dir.parent.name, out_dir.name
+        cfg = self._config()
+        argv = build_dump_argv(
+            cfg.config.runner.restore_command, out_dir,
+            backup_dir=job.repository_dir or pathlib.Path("/"), uuid=job.uuid,
+        )
+        dump: str | None = None
+        try:
+            result = subprocess.run(
+                argv, capture_output=True, text=True, timeout=600
+            )
+            dump = result.stdout if result.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            logger.debug("job %s: chain dump failed", job.id, exc_info=True)
+        stats = catalog.parse_dump_stats(dump)
+        logical = stats["logical_bytes"] if stats else None
+        stored = catalog.chain_stored_bytes(out_dir)
+        if logical is None and stored is None:
+            return None
+        prev = metrics.get_chain(job.repository, job.uuid, rotation, chain)
+        metrics.upsert_chain_sizes({
+            "repository": job.repository, "uuid": job.uuid,
+            "rotation": rotation, "chain": chain,
+            "logical_bytes": logical, "stored_bytes": stored,
+            "compression_ratio": (
+                logical / stored if logical and stored else None
+            ),
+            "computed_at": _now(),
+        })
+
+        def delta(now: int | None, before: Any) -> int | None:
+            if now is None:
+                return None
+            if isinstance(before, int) and 0 < before <= now:
+                return now - before
+            return now
+
+        job_logical = delta(logical, prev.get("logical_bytes") if prev else None)
+        job_stored = delta(stored, prev.get("stored_bytes") if prev else None)
+        return {
+            "logical_bytes": job_logical, "stored_bytes": job_stored,
+            "compression_ratio": (
+                job_logical / job_stored if job_logical and job_stored else None
+            ),
+        }
+
+    @staticmethod
     def _record_summary(
         metrics: MetricsStore,
         job: Job,
         samples: "list[tuple[float, resource.Sample]]",
         duration: float,
+        chain_sizes: dict[str, Any] | None = None,
     ) -> None:
-        """Compute + store one coarse per-backup aggregate from the fine samples.
+        """Compute + store one coarse per-job aggregate from the fine samples.
 
         Disk bytes are physical block counters on a local repo, or the
         syscall-minus-socket approximation on a network share. Byte totals come
         from the last (cumulative) sample; peak from the max inter-sample rate.
+        `chain_sizes` (backups only) carries this run's authoritative
+        logical/stored bytes + compression from the chain dump.
         """
         fs = storage.filesystem_info(job.repository_dir or "/")
         net_in = net_out = disk_read = disk_write = 0
@@ -1329,14 +1464,19 @@ class JobManager:
                 prev = cur
         avg_disk_write = disk_write / duration if duration > 0 else 0.0
         avg_net = (net_in + net_out) / duration if duration > 0 else 0.0
+        sizes = chain_sizes or {}
         metrics.record_summary({
             "job_id": job.id, "uuid": job.uuid, "repository": job.repository,
-            "level": job.level, "ts": job.ended_at, "duration_seconds": duration,
+            "level": job.level, "kind": job.kind, "ts": job.ended_at,
+            "duration_seconds": duration,
             "fstype": fs.fstype, "block_io": 1 if fs.block_io else 0,
             "net_in_bytes": net_in, "net_out_bytes": net_out,
             "disk_read_bytes": disk_read, "disk_write_bytes": disk_write,
             "avg_disk_write_bps": avg_disk_write, "peak_disk_write_bps": peak_disk_write,
             "avg_net_bps": avg_net, "peak_net_bps": peak_net,
+            "logical_bytes": sizes.get("logical_bytes"),
+            "stored_bytes": sizes.get("stored_bytes"),
+            "compression_ratio": sizes.get("compression_ratio"),
         })
 
     def backfill_last_backup(self) -> int:
@@ -1500,7 +1640,8 @@ class JobManager:
         # we never start work for an already-cancelled job.
         if job.status == "cancelling":
             return -1, False
-        self._add_command(job, phase, argv)
+        command = self._add_command(job, phase, argv)
+        phase_t0 = time.monotonic()
         logger.info("job %s: running %s", job.id, " ".join(argv))
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1561,6 +1702,9 @@ class JobManager:
                 if job.kill_task is None:
                     job.kill_task = asyncio.create_task(self._kill_after_grace(job))
         rc = await consume_task
+        # In-place: job.commands holds this dict, so the phase duration shows
+        # up in job detail (persisted on the job's next store write).
+        command["duration_seconds"] = round(time.monotonic() - phase_t0, 3)
         return rc, timed_out
 
     @staticmethod

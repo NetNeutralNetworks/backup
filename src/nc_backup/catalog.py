@@ -13,6 +13,7 @@ orphans keep a display name; `{backup_dir}/state/` (the job DB) is reserved.
 
 from __future__ import annotations
 
+import ast
 import calendar
 import datetime
 import json
@@ -24,7 +25,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from . import storage
@@ -138,8 +139,13 @@ class ChainSizeCache:
         self._prev, self._cur = self._cur, {}
 
     def get(self, key: _ChainKey, mtime: float) -> ChainEntry | None:
-        """Cached entry for `key` if its dir mtime is unchanged, else None."""
-        hit = self._prev.get(key)
+        """Cached entry for `key` if its dir mtime is unchanged, else None.
+
+        Checks the current generation first so repeat lookups within one walk
+        (e.g. an orphan listed for the snapshot and again for its chain rows)
+        hit without re-stat'ing.
+        """
+        hit = self._cur.get(key) or self._prev.get(key)
         if hit is not None and hit[0] == mtime:
             self._cur[key] = hit  # carry it into this generation
             return hit[1]
@@ -311,6 +317,7 @@ def list_chains(
                 "restore_points": _points_from_matches(matches),
                 "disks": _disks_from_matches(matches),
                 "modified": _iso(mtime),
+                "mtime": mtime,  # cache/read-model key (see ChainSizeCache)
             }
             if size_cache is not None:
                 size_cache.put(key, mtime, entry)
@@ -377,6 +384,83 @@ def chain_detail(
     }
 
 
+def _iter_dict_literals(text: str) -> Iterator[dict[str, Any]]:
+    """Python-dict literals embedded in `text` (brace-matched, best-effort).
+
+    `virtnbdrestore -o dump` prints one dict repr per data file among free-text
+    log lines; the repr may span lines. Anything that doesn't literal_eval to a
+    dict is skipped.
+    """
+    i = 0
+    while (start := text.find("{", i)) != -1:
+        depth = 0
+        end = -1
+        for j in range(start, min(len(text), start + 65536)):
+            c = text[j]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+        if end == -1:
+            return
+        try:
+            rec = ast.literal_eval(text[start : end + 1])
+            if isinstance(rec, dict):
+                yield rec
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            pass
+        i = end + 1
+
+
+def parse_dump_stats(dump: str | None) -> dict[str, Any] | None:
+    """Aggregate logical sizes from `virtnbdrestore -o dump` output.
+
+    Sums `dataSize` (logical backed-up bytes) across every data-file record and
+    takes each disk's largest `virtualSize`. The dump format is a Python-dict
+    repr, not a stable API — parse defensively and return None when nothing
+    usable parses (callers store NULL, never fail).
+    """
+    if not dump:
+        return None
+    logical = 0
+    virtual: dict[str, int] = {}
+    found = False
+    for rec in _iter_dict_literals(dump):
+        size = rec.get("dataSize")
+        disk = rec.get("diskName")
+        if not isinstance(size, int) or disk is None:
+            continue
+        found = True
+        logical += size
+        vsz = rec.get("virtualSize")
+        if isinstance(vsz, int):
+            virtual[str(disk)] = max(virtual.get(str(disk), 0), vsz)
+    if not found:
+        return None
+    return {"logical_bytes": logical, "virtual_bytes": sum(virtual.values())}
+
+
+def chain_stored_bytes(chain_dir: pathlib.Path | str) -> int | None:
+    """On-disk bytes of a chain's `.data` stream files (the compressed size).
+
+    Only the stream payload counts — checksums/config XML would skew the
+    compression ratio. None when the dir is unreadable or holds no data files.
+    """
+    total = 0
+    found = False
+    try:
+        for f in pathlib.Path(chain_dir).iterdir():
+            if f.name.endswith(".data") and f.is_file():
+                total += f.stat().st_size
+                found = True
+    except OSError:
+        return None
+    return total if found else None
+
+
 def delete_chain(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> bool:
     """Delete a whole chain folder; returns False if it doesn't exist."""
     if not _components_safe(uuid, rotation, chain):
@@ -396,16 +480,20 @@ def vm_report(
     uuid: str,
     *,
     size_cache: ChainSizeCache | None = None,
+    chains: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Storage summary for one VM in a single tree walk.
 
-    Chain count / restore points / newest timestamp plus total used bytes
-    (the chains, plus the `checkpoints/`/`logs/` overhead and `meta.json`).
-    Feeds the storage view, which needs all of this per VM — computing it
-    here avoids a second full stat-walk per VM (`storage.vm_usage`). Pass a
-    `size_cache` to reuse unchanged chains' listings across refreshes.
+    Chain count / restore points / oldest+newest timestamps plus total used
+    bytes (the chains, plus the `checkpoints/`/`logs/` overhead and
+    `meta.json`). Feeds the storage view, which needs all of this per VM —
+    computing it here avoids a second full stat-walk per VM
+    (`storage.vm_usage`). Pass a `size_cache` to reuse unchanged chains'
+    listings across refreshes, or `chains` when the caller already listed them
+    (skips the re-list entirely).
     """
-    chains = list_chains(backup_dir, uuid, size_cache=size_cache)
+    if chains is None:
+        chains = list_chains(backup_dir, uuid, size_cache=size_cache)
     root = pathlib.Path(backup_dir) / uuid
     used = sum(c["size_bytes"] for c in chains)
     for name in _RESERVED:
@@ -420,6 +508,8 @@ def vm_report(
         "chains": len(chains),
         "points": sum(c["points"] for c in chains),
         "newest": chains[0]["modified"] if chains else None,
+        # Oldest restore point still on disk: the oldest chain's start.
+        "oldest": _chain_start(chains[-1]).isoformat() if chains else None,
     }
 
 
@@ -662,6 +752,7 @@ def list_orphans(
     configured_uuids: set[str],
     *,
     repository: str | None = None,
+    size_cache: ChainSizeCache | None = None,
 ) -> list[dict[str, Any]]:
     """On-disk VM dirs in `backup_dir` whose uuid is in no cluster, enriched from
     meta.json. Each row is tagged with `repository` (which repo it lives in), so
@@ -670,7 +761,7 @@ def list_orphans(
     for uuid in vm_dirs(backup_dir):
         if uuid in configured_uuids:
             continue
-        chains = list_chains(backup_dir, uuid)
+        chains = list_chains(backup_dir, uuid, size_cache=size_cache)
         meta = read_meta(backup_dir, uuid) or {}
         orphans.append(
             {
@@ -684,6 +775,7 @@ def list_orphans(
                 "points": sum(c["points"] for c in chains),
                 "size_bytes": sum(c["size_bytes"] for c in chains),
                 "newest": chains[0]["modified"] if chains else None,
+                "oldest": _chain_start(chains[-1]).isoformat() if chains else None,
             }
         )
     orphans.sort(key=lambda o: o["newest"] or "", reverse=True)

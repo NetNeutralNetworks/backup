@@ -354,3 +354,60 @@ def test_apply_retention_all_keeps_overall_newest_functional(tmp_path):
     }
     assert not (a / "u1" / "r" / "20240101_000000").exists()  # older pruned across repos
     assert (b / "u1" / "r" / "20240201_000000").exists()      # newest functional kept
+
+
+# ---- dump parsing + stored bytes (authoritative sizes) -----------------------
+
+
+def test_parse_dump_stats_sums_data_sizes():
+    dump = (
+        "INFO some log line\n"
+        "{'checkpointName': 'virtnbdbackup.0', 'dataSize': 100,"
+        " 'diskName': 'vda', 'incremental': False, 'virtualSize': 1000}\n"
+        "{'checkpointName': 'virtnbdbackup.1', 'dataSize': 40,"
+        " 'diskName': 'vda', 'incremental': True, 'virtualSize': 1000}\n"
+        "{'dataSize': 60, 'diskName': 'vdb', 'virtualSize': 500}\n"
+        "trailing text\n"
+    )
+    stats = catalog.parse_dump_stats(dump)
+    assert stats == {"logical_bytes": 200, "virtual_bytes": 1500}
+
+
+def test_parse_dump_stats_multiline_and_garbage():
+    dump = "header\n{'dataSize': 10,\n 'diskName': 'vda',\n 'virtualSize': 100}\nx"
+    assert catalog.parse_dump_stats(dump)["logical_bytes"] == 10
+    # Nothing usable → None (never a fabricated zero).
+    assert catalog.parse_dump_stats("no dicts here") is None
+    assert catalog.parse_dump_stats("{'unbalanced': ") is None
+    assert catalog.parse_dump_stats("{'diskName': 'vda'}") is None  # no dataSize
+    assert catalog.parse_dump_stats(None) is None
+    assert catalog.parse_dump_stats("") is None
+
+
+def test_chain_stored_bytes_counts_only_data_files(tmp_path):
+    d = _seed(tmp_path, "u1", "r", "c",
+              files=("vda.full.data", "vda.inc.virtnbdbackup.1.data",
+                     "vmconfig.full.xml", "vda.full.data.chksum"))
+    # Two 10-byte .data files; the xml and chksum don't count.
+    assert catalog.chain_stored_bytes(d) == 20
+    empty = tmp_path / "u1" / "r2" / "c2"
+    empty.mkdir(parents=True)
+    assert catalog.chain_stored_bytes(empty) is None
+    assert catalog.chain_stored_bytes(tmp_path / "missing") is None
+
+
+def test_vm_report_includes_oldest_and_accepts_prelisted_chains(tmp_path):
+    _seed(tmp_path, "u1", "20260101_000000", "20260101_000000")
+    _seed(tmp_path, "u1", "20260301_000000", "20260301_000000")
+    report = catalog.vm_report(tmp_path, "u1")
+    assert report["chains"] == 2
+    assert report["oldest"] == "2026-01-01T00:00:00+00:00"
+    # Passing pre-listed chains skips the re-list and matches.
+    chains = catalog.list_chains(tmp_path, "u1")
+    assert catalog.vm_report(tmp_path, "u1", chains=chains) == report
+
+
+def test_list_chains_entries_carry_mtime(tmp_path):
+    d = _seed(tmp_path, "u1", "r", "c")
+    entry = catalog.list_chains(tmp_path, "u1")[0]
+    assert entry["mtime"] == d.stat().st_mtime

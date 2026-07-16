@@ -92,7 +92,180 @@ def read_proc_stat(pid: int) -> tuple[float, int] | None:
     return (utime + stime) / _CLK_TCK, rss_pages * _PAGE_SIZE
 
 
-# ---- host-wide (/proc/stat, /proc/meminfo) --------------------------------
+# ---- host-wide (/proc, /sys, statvfs) --------------------------------------
+
+# Block devices whose stats are noise for a backup server (pseudo/removable).
+_SKIP_BLOCK = ("loop", "ram", "zram", "fd", "sr")
+
+
+def read_stat_full() -> dict[str, object] | None:
+    """One /proc/stat pass: aggregate + per-core jiffies, ctxt, proc counts.
+
+    Returns {"total", "idle", "iowait", "cores": [(total, idle), ...],
+    "ctxt", "procs_running", "procs_blocked"}; idle excludes iowait here so
+    both busy% and iowait% can be derived from deltas. None on failure.
+    """
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+    out: dict[str, object] = {}
+    cores: list[tuple[int, int]] = []
+    for line in lines:
+        parts = line.split()
+        if not parts:
+            continue
+        key = parts[0]
+        if key == "cpu" or (key.startswith("cpu") and key[3:].isdigit()):
+            try:
+                vals = [int(x) for x in parts[1:]]
+            except ValueError:
+                continue
+            if len(vals) < 5:
+                continue
+            total, idle, iowait = sum(vals), vals[3], vals[4]
+            if key == "cpu":
+                out["total"], out["idle"], out["iowait"] = total, idle, iowait
+            else:
+                cores.append((total, idle + iowait))  # busy% treats iowait as idle
+        elif key == "ctxt" and len(parts) > 1 and parts[1].isdigit():
+            out["ctxt"] = int(parts[1])
+        elif key == "procs_running" and len(parts) > 1 and parts[1].isdigit():
+            out["procs_running"] = int(parts[1])
+        elif key == "procs_blocked" and len(parts) > 1 and parts[1].isdigit():
+            out["procs_blocked"] = int(parts[1])
+    out["cores"] = cores
+    return out if "total" in out else None
+
+
+def read_loadavg() -> tuple[float, float, float] | None:
+    """(load1, load5, load15) from /proc/loadavg, or None."""
+    try:
+        with open("/proc/loadavg", encoding="ascii") as f:
+            parts = f.read().split()
+        return float(parts[0]), float(parts[1]), float(parts[2])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def read_meminfo_full() -> dict[str, int] | None:
+    """Memory + swap detail from /proc/meminfo (bytes), or None.
+
+    Keys: mem_total, mem_available, mem_used, mem_cached, swap_total,
+    swap_used. Used = total − available (matches free(1)'s notion).
+    """
+    try:
+        info: dict[str, int] = {}
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                key, _, val = line.partition(":")
+                parts = val.split()
+                if parts:
+                    info[key.strip()] = int(parts[0]) * 1024  # kB → bytes
+    except (OSError, ValueError):
+        return None
+    total, avail = info.get("MemTotal"), info.get("MemAvailable")
+    if total is None or avail is None:
+        return None
+    swap_total = info.get("SwapTotal", 0)
+    return {
+        "mem_total": total,
+        "mem_available": avail,
+        "mem_used": max(0, total - avail),
+        "mem_cached": info.get("Cached", 0) + info.get("Buffers", 0),
+        "swap_total": swap_total,
+        "swap_used": max(0, swap_total - info.get("SwapFree", 0)),
+    }
+
+
+def read_diskstats() -> list[dict[str, int | str]]:
+    """Per-whole-device cumulative I/O counters from /proc/diskstats.
+
+    Only devices listed in /sys/block (whole disks, incl. dm-/md/nbd) and not
+    pseudo devices; sectors are converted to bytes (×512 — the /proc unit is
+    fixed regardless of the device's real sector size). Empty list on failure.
+    """
+    try:
+        wanted = {
+            name for name in os.listdir("/sys/block")
+            if not name.startswith(_SKIP_BLOCK)
+        }
+        with open("/proc/diskstats", encoding="ascii") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    out: list[dict[str, int | str]] = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 14 or parts[2] not in wanted:
+            continue
+        try:
+            v = [int(x) for x in parts[3:14]]
+        except ValueError:
+            continue
+        out.append({
+            "device": parts[2],
+            "reads": v[0], "read_bytes": v[2] * 512, "read_time_ms": v[3],
+            "writes": v[4], "write_bytes": v[6] * 512, "write_time_ms": v[7],
+            "in_flight": v[8], "io_time_ms": v[9], "weighted_io_time_ms": v[10],
+        })
+    return out
+
+
+def read_netdev() -> list[dict[str, int | str]]:
+    """Per-interface cumulative rx/tx counters from /proc/net/dev (no `lo`)."""
+    try:
+        with open("/proc/net/dev", encoding="ascii") as f:
+            lines = f.readlines()[2:]  # two header lines
+    except OSError:
+        return []
+    out: list[dict[str, int | str]] = []
+    for line in lines:
+        name, _, rest = line.partition(":")
+        iface = name.strip()
+        parts = rest.split()
+        if not iface or iface == "lo" or len(parts) < 12:
+            continue
+        try:
+            v = [int(x) for x in parts]
+        except ValueError:
+            continue
+        out.append({
+            "iface": iface,
+            "rx_bytes": v[0], "rx_packets": v[1], "rx_errs": v[2], "rx_drop": v[3],
+            "tx_bytes": v[8], "tx_packets": v[9], "tx_errs": v[10], "tx_drop": v[11],
+        })
+    return out
+
+
+def read_fs_usage(path: str | os.PathLike[str]) -> dict[str, int] | None:
+    """statvfs usage + inodes for `path` (df semantics), or None."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    frsize = st.f_frsize or st.f_bsize
+    return {
+        "total_bytes": st.f_blocks * frsize,
+        "used_bytes": (st.f_blocks - st.f_bfree) * frsize,
+        "free_bytes": st.f_bavail * frsize,
+        "inodes_total": st.f_files,
+        "inodes_free": st.f_ffree,
+    }
+
+
+def service_stats() -> dict[str, float | int] | None:
+    """This process's cumulative CPU seconds, RSS, and open fd count."""
+    pid = os.getpid()
+    stat = read_proc_stat(pid)
+    if stat is None:
+        return None
+    try:
+        fds = len(os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
+        fds = 0
+    return {"cpu_seconds": stat[0], "rss_bytes": stat[1], "fds": fds}
 
 
 def read_cpu_times() -> tuple[int, int] | None:

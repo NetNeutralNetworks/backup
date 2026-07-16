@@ -160,6 +160,26 @@ def build_verify_argv(
     return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", "verify"]
 
 
+def build_dump_argv(
+    command_template: str,
+    chain_dir: Path,
+    *,
+    backup_dir: Path = Path("/"),
+    ssh_dir: Path = Path("/"),
+    uuid: str = "",
+) -> list[str]:
+    """virtnbdrestore argv that dumps a chain's stream metadata (`-o dump`).
+
+    Dump reads the local sparsestream headers and reports, per data file, the
+    disk name, `dataSize` (logical backed-up bytes) and `virtualSize`. Local
+    like verify — no hypervisor URI, NBD endpoint, or SSH key.
+    """
+    prefix = command_template.format(
+        backup_dir=backup_dir, ssh_dir=ssh_dir, hostname="", uuid=uuid
+    )
+    return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", "dump"]
+
+
 def build_map_argv(
     command_template: str,
     data_files: list[Path],

@@ -117,3 +117,131 @@ def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):
     assert job.status == "failed"
     assert store.get_vm("u-1")["last_backup_status"] == "failed"
     assert store.get_summary(job.id) is None  # no summary for a failed backup
+
+
+# ---- authoritative chain sizes (dump + stat) + last-verify -------------------
+
+
+class _FakeDump:
+    """Stands in for subprocess.run: returns a canned `-o dump` output."""
+
+    def __init__(self, text, rc=0):
+        self.stdout, self.returncode = text, rc
+
+    def __call__(self, argv, **kwargs):
+        assert "dump" in argv  # sanity: only the dump probe runs here
+        return self
+
+
+def _chain_job(tmp_path, job_id="j1"):
+    out = tmp_path / "b" / "u1" / "20260101_000000" / "20260101_000000"
+    out.mkdir(parents=True, exist_ok=True)
+    job = Job(
+        id=job_id, uuid="u1", cluster="c1", kind="backup", level="full",
+        repository="r1", repository_dir=tmp_path / "b", output_dir=out,
+    )
+    job.ended_at = "2026-01-01T01:00:00+00:00"
+    return job, out
+
+
+def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
+    from nc_backup import jobs as jobs_mod
+
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
+    )
+    jm = JobManager(lambda: cfg, metrics=lambda: store)
+    job, out = _chain_job(tmp_path)
+    (out / "vda.full.data").write_bytes(b"x" * 100)
+
+    monkeypatch.setattr(jobs_mod.subprocess, "run", _FakeDump(
+        "{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}"
+    ))
+    first = jm._record_chain_sizes(store, job)
+    assert first == {"logical_bytes": 300, "stored_bytes": 100,
+                     "compression_ratio": 3.0}
+    row = store.get_chain("r1", "u1", "20260101_000000", "20260101_000000")
+    assert row["logical_bytes"] == 300 and row["stored_bytes"] == 100
+
+    # An increment lands: chain totals grow; the job's own numbers are the delta.
+    (out / "vda.inc.virtnbdbackup.1.data").write_bytes(b"x" * 20)
+    monkeypatch.setattr(jobs_mod.subprocess, "run", _FakeDump(
+        "{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}\n"
+        "{'dataSize': 80, 'diskName': 'vda', 'virtualSize': 1000}"
+    ))
+    job2, _ = _chain_job(tmp_path, job_id="j2")
+    second = jm._record_chain_sizes(store, job2)
+    assert second == {"logical_bytes": 80, "stored_bytes": 20,
+                      "compression_ratio": 4.0}
+    row = store.get_chain("r1", "u1", "20260101_000000", "20260101_000000")
+    assert row["logical_bytes"] == 380 and row["stored_bytes"] == 120
+
+
+def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
+    from nc_backup import jobs as jobs_mod
+
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
+    )
+    jm = JobManager(lambda: cfg, metrics=lambda: store)
+    job, out = _chain_job(tmp_path)
+    (out / "vda.full.data").write_bytes(b"x" * 100)
+    monkeypatch.setattr(jobs_mod.subprocess, "run", _FakeDump("garbage", rc=1))
+    result = jm._record_chain_sizes(store, job)
+    # No logical size, but the stored bytes are still authoritative.
+    assert result == {"logical_bytes": None, "stored_bytes": 100,
+                      "compression_ratio": None}
+
+
+def test_summary_carries_kind_and_chain_sizes(tmp_path, monkeypatch):
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
+    )
+    jm = JobManager(lambda: cfg, metrics=lambda: store)
+    job = Job(id="j9", uuid="u1", cluster="c1", kind="backup", level="inc",
+              repository="r1", repository_dir=tmp_path)
+    job.ended_at = "2026-01-01T00:00:00+00:00"
+    monkeypatch.setattr(
+        storage, "filesystem_info",
+        lambda p: storage.FilesystemInfo("ext4", True),
+    )
+    jm._record_summary(store, job, _SAMPLES, 10.0, {
+        "logical_bytes": 80, "stored_bytes": 20, "compression_ratio": 4.0,
+    })
+    s = store.get_summary("j9")
+    assert s["kind"] == "backup"
+    assert s["logical_bytes"] == 80 and s["stored_bytes"] == 20
+    assert s["compression_ratio"] == 4.0
+
+
+def test_last_verify_recorded_for_verify_and_backup_jobs(tmp_path):
+    store = MetricsStore(tmp_path / "m.db")
+
+    verify = Job(id="v1", uuid="u1", cluster="c1", kind="verify", level="verify")
+    verify.status, verify.ended_at = "failed", "2026-01-01T00:00:00+00:00"
+    JobManager._record_last_verify(store, verify)
+    assert store.get_vm("u1")["last_verify_status"] == "failed"
+
+    # A succeeded backup implies its inline verify passed.
+    backup = Job(id="b1", uuid="u1", cluster="c1", kind="backup", level="full")
+    backup.status, backup.ended_at = "succeeded", "2026-01-01T01:00:00+00:00"
+    JobManager._record_last_verify(store, backup)
+    vm = store.get_vm("u1")
+    assert vm["last_verify_status"] == "succeeded"
+    assert vm["last_verify_job_id"] == "b1"
+
+    # A clean backup whose verify failed marks the verify failed.
+    bad = Job(id="b2", uuid="u1", cluster="c1", kind="backup", level="full")
+    bad.status, bad.ended_at = "failed", "2026-01-01T02:00:00+00:00"
+    bad.verify_failed = True
+    JobManager._record_last_verify(store, bad)
+    assert store.get_vm("u1")["last_verify_status"] == "failed"
+
+    # Any other failed backup says nothing about verification.
+    other = Job(id="b3", uuid="u1", cluster="c1", kind="backup", level="full")
+    other.status, other.ended_at = "failed", "2026-01-01T03:00:00+00:00"
+    JobManager._record_last_verify(store, other)
+    assert store.get_vm("u1")["last_verify_job_id"] == "b2"  # unchanged

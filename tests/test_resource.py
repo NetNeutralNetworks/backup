@@ -95,3 +95,43 @@ def test_filesystem_info_unreadable_defaults_non_block(monkeypatch):
     monkeypatch.setattr("builtins.open", boom)
     info = storage.filesystem_info("/anything")
     assert info.fstype == "unknown" and info.block_io is False
+
+
+# ---- expanded host collectors (live /proc — shape + never-raise) -------------
+
+
+def test_read_stat_full_shape():
+    stat = resource.read_stat_full()
+    assert stat is not None
+    assert stat["total"] >= stat["idle"] >= 0
+    assert isinstance(stat["cores"], list) and stat["cores"]
+    assert all(t >= i for t, i in stat["cores"])
+
+
+def test_read_loadavg_and_meminfo_full():
+    load = resource.read_loadavg()
+    assert load is not None and all(v >= 0 for v in load)
+    mem = resource.read_meminfo_full()
+    assert mem is not None
+    assert mem["mem_total"] >= mem["mem_used"] >= 0
+    assert mem["swap_total"] >= mem["swap_used"] >= 0
+    assert mem["mem_cached"] >= 0
+
+
+def test_read_diskstats_and_netdev_shapes():
+    for row in resource.read_diskstats():
+        assert row["device"] and row["read_bytes"] >= 0 and row["write_bytes"] >= 0
+    nets = resource.read_netdev()
+    assert all(r["iface"] != "lo" for r in nets)
+    for row in nets:
+        assert row["rx_bytes"] >= 0 and row["tx_bytes"] >= 0
+
+
+def test_read_fs_usage_and_service_stats(tmp_path):
+    usage = resource.read_fs_usage("/")
+    assert usage is not None
+    assert usage["total_bytes"] >= usage["used_bytes"] >= 0
+    assert usage["inodes_total"] >= 0
+    assert resource.read_fs_usage(tmp_path / "missing") is None
+    svc = resource.service_stats()
+    assert svc is not None and svc["rss_bytes"] > 0 and svc["fds"] > 0

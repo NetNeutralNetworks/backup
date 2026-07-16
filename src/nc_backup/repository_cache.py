@@ -24,7 +24,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import json
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -42,6 +44,10 @@ _DEBOUNCE_SECONDS = 3.0
 # Re-record a usage sample even when unchanged if the last one is older than
 # this, so a flat series still has periodic points (keeps it sparse otherwise).
 _HEARTBEAT_SECONDS = 86400.0
+# Minimum spacing for per-device host detail rows (disk/net/fs — multi-row per
+# tick). Scalar host_samples follow metrics_sample_seconds; this bounds the
+# detail tables' growth on the fine retention tier.
+_DETAIL_SECONDS = 30.0
 
 # Returns the MetricsStore, or None when metrics are disabled/unavailable.
 MetricsGetter = Callable[[], Any]
@@ -87,12 +93,28 @@ class RepositoryCache:
         return {"repositories": [], "as_of": None}
 
     def _rehydrate(self) -> None:
-        """Load the newest recorded generation as the initial snapshot."""
+        """Load the newest recorded generation as the initial snapshot, and seed
+        the chain cache from `chain_stats` so the first walk after a restart
+        re-stats only chains whose dir mtime actually changed."""
         store = self._metrics()
         if store is None:
             return
         try:
             snapshot = store.latest_breakdown()
+            for row in store.chain_stats():
+                if row.get("mtime") is None:
+                    continue
+                self._chain_cache.put(
+                    (row["uuid"], row["rotation"], row["chain"]),
+                    row["mtime"],
+                    {
+                        "rotation": row["rotation"], "chain": row["chain"],
+                        "size_bytes": row["size_bytes"], "points": row["points"],
+                        "restore_points": row["restore_points"],
+                        "disks": row["disks"], "modified": row["modified"],
+                        "mtime": row["mtime"],
+                    },
+                )
         except Exception:  # a bad rehydrate must never block the first request
             logger.exception("repository cache rehydrate failed")
             return
@@ -122,37 +144,89 @@ class RepositoryCache:
         ts = _now()
         buckets: list[dict[str, Any]] = []
         rows: list[dict[str, Any]] = []  # candidate metrics rows (pre-dedupe)
+        chain_rows: list[dict[str, Any]] = []  # chain_stats write-through
+        seen: dict[str, set[tuple[str, str, str]]] = {}  # repo -> chains on disk
         for repo in cfg.repositories.repositories:
             vms: list[dict[str, Any]] = []
-            repo_used = 0
+            repo_seen = seen.setdefault(repo.name, set())
             for cluster in cfg.clusters:
                 for vm in cluster.vms:
-                    report = catalog.vm_report(
+                    chains = catalog.list_chains(
                         repo.dir, vm.uuid, size_cache=self._chain_cache
                     )
-                    if report["chains"]:  # only where the VM actually has data
-                        entry = {
-                            "uuid": vm.uuid, "name": vm.name, "cluster": cluster.name,
-                            "repository": repo.name, **report,
-                        }
-                        vms.append(entry)
-                        repo_used += report["used_bytes"]
-                        rows.append(self._vm_row(ts, repo.name, entry))
-            for orphan in catalog.list_orphans(repo.dir, configured, repository=repo.name):
+                    if not chains:  # only where the VM actually has data
+                        continue
+                    report = catalog.vm_report(repo.dir, vm.uuid, chains=chains)
+                    entry = {
+                        "uuid": vm.uuid, "name": vm.name, "cluster": cluster.name,
+                        "repository": repo.name, **report,
+                    }
+                    vms.append(entry)
+                    rows.append(self._vm_row(ts, repo.name, entry))
+                    self._collect_chains(
+                        repo.name, vm.uuid, chains, chain_rows, repo_seen
+                    )
+            for orphan in catalog.list_orphans(
+                repo.dir, configured, repository=repo.name,
+                size_cache=self._chain_cache,
+            ):
                 entry = {
                     "uuid": orphan["uuid"], "name": orphan["name"],
                     "cluster": orphan["cluster"], "repository": repo.name,
                     "orphan": True, "used_bytes": orphan["size_bytes"],
                     "chains": orphan["chains"], "points": orphan["points"],
-                    "newest": orphan["newest"],
+                    "newest": orphan["newest"], "oldest": orphan["oldest"],
                 }
                 vms.append(entry)
-                repo_used += orphan["size_bytes"]
                 rows.append(self._vm_row(ts, repo.name, entry))
+                # Repeat listing is cache-hits only (same generation).
+                self._collect_chains(
+                    repo.name, orphan["uuid"],
+                    catalog.list_chains(
+                        repo.dir, orphan["uuid"], size_cache=self._chain_cache
+                    ),
+                    chain_rows, repo_seen,
+                )
             buckets.append({"name": repo.name, "vms": vms})
             rows.append(self._repo_total_row(ts, repo))
         self._record(ts, rows)
+        self._record_chains(chain_rows, seen)
         return {"repositories": buckets, "as_of": ts}
+
+    @staticmethod
+    def _collect_chains(
+        repository: str,
+        uuid: str,
+        chains: list[dict[str, Any]],
+        chain_rows: list[dict[str, Any]],
+        repo_seen: set[tuple[str, str, str]],
+    ) -> None:
+        """Accumulate chain_stats write-through rows + the reconcile key set."""
+        for c in chains:
+            repo_seen.add((uuid, c["rotation"], c["chain"]))
+            chain_rows.append({
+                "repository": repository, "uuid": uuid,
+                "rotation": c["rotation"], "chain": c["chain"],
+                "mtime": c.get("mtime"), "size_bytes": c["size_bytes"],
+                "points": c["points"], "restore_points": c["restore_points"],
+                "disks": c["disks"], "modified": c["modified"],
+            })
+
+    def _record_chains(
+        self,
+        chain_rows: list[dict[str, Any]],
+        seen: dict[str, set[tuple[str, str, str]]],
+    ) -> None:
+        """Persist walk-owned chain_stats columns + drop rows for deleted chains."""
+        store = self._metrics()
+        if store is None:
+            return
+        try:
+            store.upsert_chain_walk(chain_rows)
+            for repository, repo_seen in seen.items():
+                store.reconcile_chains(repository, repo_seen)
+        except Exception:  # recording must never break the walk
+            logger.exception("chain stats recording failed")
 
     @staticmethod
     def _vm_row(ts: str, repository: str, entry: dict[str, Any]) -> dict[str, Any]:
@@ -161,6 +235,7 @@ class RepositoryCache:
             "name": entry.get("name"), "cluster": entry.get("cluster"),
             "used_bytes": entry["used_bytes"], "chains": entry.get("chains"),
             "points": entry.get("points"), "newest": entry.get("newest"),
+            "oldest": entry.get("oldest"),
             "orphan": 1 if entry.get("orphan") else 0,
         }
 
@@ -319,12 +394,14 @@ class DiscoveryCache:
 
 
 class HostSampler:
-    """Background sampler of backup-server CPU% and memory (local /proc only).
+    """Background sampler of backup-server load (local /proc, /sys, statvfs).
 
-    Reads `/proc/stat` + `/proc/meminfo` on a timer and records `host_samples`,
-    so the Metrics page can show the server's load over time. Local-only (no
-    network — unlike hypervisor discovery), and best-effort: a read/write failure
-    is logged and skipped, never disturbing anything else.
+    Scalars — CPU%/iowait%/per-core, memory+swap, load average, proc counts,
+    context switches, the service's own CPU/RSS/fds — are recorded to
+    `host_samples` every `metrics_sample_seconds`. Per-device disk/network/
+    filesystem detail is recorded at most every `_DETAIL_SECONDS` (multi-row
+    per tick — the spacing bounds DB growth). Local-only and best-effort: a
+    read/write failure is logged and skipped, never disturbing anything else.
     """
 
     def __init__(
@@ -332,11 +409,16 @@ class HostSampler:
         config_getter: Callable[[], AppConfig],
         *,
         metrics: MetricsGetter,
+        bus: Any | None = None,
     ) -> None:
         self._config = config_getter
         self._metrics = metrics
+        self._bus = bus  # live-sample fan-out (SSE /metrics/stream)
         self._task: asyncio.Task[None] | None = None
-        self._prev_cpu: tuple[int, int] | None = None
+        self._prev_stat: dict[str, Any] | None = None
+        self._prev_t = 0.0
+        self._prev_service: tuple[float, float] | None = None  # (cpu_s, mono_t)
+        self._last_detail = 0.0
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop(), name="host-sampler")
@@ -349,8 +431,8 @@ class HostSampler:
             self._task = None
 
     async def _loop(self) -> None:
-        # Prime the CPU delta so the first recorded point is a real percentage.
-        self._prev_cpu = await asyncio.to_thread(resource.read_cpu_times)
+        # Prime the deltas so the first recorded point has real percentages.
+        await asyncio.to_thread(self._prime)
         while True:
             await asyncio.sleep(self._config().config.system.metrics_sample_seconds)
             try:
@@ -358,26 +440,102 @@ class HostSampler:
             except Exception:  # a bad sample must never kill the loop
                 logger.exception("host sampler failed")
 
+    def _prime(self) -> None:
+        self._prev_stat = resource.read_stat_full()
+        self._prev_t = time.monotonic()
+        svc = resource.service_stats()
+        if svc is not None:
+            self._prev_service = (float(svc["cpu_seconds"]), self._prev_t)
+
     async def _sample(self) -> None:
         store = self._metrics()
         if store is None:
             return
-        cpu = await asyncio.to_thread(resource.read_cpu_times)
-        mem = await asyncio.to_thread(resource.read_meminfo)
-        cpu_pct: float | None = None
-        if cpu is not None and self._prev_cpu is not None:
-            d_total = cpu[0] - self._prev_cpu[0]
-            d_idle = cpu[1] - self._prev_cpu[1]
-            if d_total > 0:
-                cpu_pct = max(0.0, min(100.0, 100.0 * (d_total - d_idle) / d_total))
-        if cpu is not None:
-            self._prev_cpu = cpu
-        if cpu_pct is None and mem is None:
-            return
-        row = {
-            "ts": _now(),
-            "cpu_percent": cpu_pct,
-            "mem_used_bytes": mem[1] if mem else None,
-            "mem_total_bytes": mem[0] if mem else None,
-        }
-        await asyncio.to_thread(store.record_host, [row])
+        row, detail = await asyncio.to_thread(self._collect)
+        if row is not None:
+            await asyncio.to_thread(store.record_host, [row])
+            if self._bus is not None:
+                self._bus.publish("host", row)
+        if detail is not None:
+            await asyncio.to_thread(store.record_host_detail, *detail)
+            if self._bus is not None:
+                disks, nets, fs = detail
+                self._bus.publish(
+                    "host_detail", {"disks": disks, "nets": nets, "fs": fs}
+                )
+
+    def _collect(
+        self,
+    ) -> tuple[
+        dict[str, Any] | None,
+        tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None,
+    ]:
+        """One reading: the scalar host row + (spaced) per-device detail rows."""
+        now = time.monotonic()
+        ts = _now()
+        row: dict[str, Any] = {"ts": ts}
+        stat = resource.read_stat_full()
+        if stat is not None:
+            prev, dt_wall = self._prev_stat, now - self._prev_t
+            if prev is not None:
+                d_total = stat["total"] - prev["total"]
+                if d_total > 0:
+                    d_idle = stat["idle"] - prev["idle"]
+                    d_iowait = stat["iowait"] - prev["iowait"]
+                    row["cpu_percent"] = _pct(d_total - d_idle - d_iowait, d_total)
+                    row["iowait_percent"] = _pct(d_iowait, d_total)
+                    cores = [
+                        round(_pct((t1 - t0) - (i1 - i0), t1 - t0), 1)
+                        if t1 > t0 else 0.0
+                        for (t1, i1), (t0, i0) in zip(stat["cores"], prev["cores"])
+                    ]
+                    if cores:
+                        row["core_percents"] = json.dumps(cores)
+                if "ctxt" in stat and "ctxt" in prev and dt_wall > 0:
+                    row["ctxt_per_second"] = (stat["ctxt"] - prev["ctxt"]) / dt_wall
+            row["procs_running"] = stat.get("procs_running")
+            row["procs_blocked"] = stat.get("procs_blocked")
+            self._prev_stat = stat
+            self._prev_t = now
+        mem = resource.read_meminfo_full()
+        if mem is not None:
+            row.update({
+                "mem_total_bytes": mem["mem_total"], "mem_used_bytes": mem["mem_used"],
+                "mem_cached_bytes": mem["mem_cached"],
+                "swap_total_bytes": mem["swap_total"], "swap_used_bytes": mem["swap_used"],
+            })
+        load = resource.read_loadavg()
+        if load is not None:
+            row["load1"], row["load5"], row["load15"] = load
+        svc = resource.service_stats()
+        if svc is not None:
+            row["service_rss_bytes"] = svc["rss_bytes"]
+            row["service_fds"] = svc["fds"]
+            if self._prev_service is not None and now > self._prev_service[1]:
+                row["service_cpu_percent"] = _pct(
+                    float(svc["cpu_seconds"]) - self._prev_service[0],
+                    now - self._prev_service[1],
+                )
+            self._prev_service = (float(svc["cpu_seconds"]), now)
+        detail = None
+        if now - self._last_detail >= _DETAIL_SECONDS:
+            self._last_detail = now
+            disks = [{"ts": ts, **d} for d in resource.read_diskstats()]
+            nets = [{"ts": ts, **d} for d in resource.read_netdev()]
+            fs: list[dict[str, Any]] = []
+            mounts = {"/"} | {
+                str(r.dir) for r in self._config().repositories.repositories
+            }
+            for mount in sorted(mounts):
+                usage = resource.read_fs_usage(mount)
+                if usage is not None:
+                    fs.append({"ts": ts, "mount": mount, **usage})
+            detail = (disks, nets, fs)
+        return (row if len(row) > 1 else None), detail
+
+
+def _pct(part: float, whole: float) -> float:
+    """part/whole as a clamped 0–100 percentage."""
+    if whole <= 0:
+        return 0.0
+    return max(0.0, min(100.0, 100.0 * part / whole))

@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .config import AppConfig
 from .jobs import JobConflict, JobManager
-from .metrics import MetricsStore
+from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
 from .routers import ALL_ROUTERS
@@ -141,7 +141,11 @@ def create_api_app(
             return store
 
     app.state.metrics = get_metrics
-    app.state.jobs = JobManager(lambda: app.state.config, metrics=get_metrics)
+    # Live-sample fan-out for the SSE /metrics/stream endpoint.
+    app.state.metrics_bus = MetricsBus()
+    app.state.jobs = JobManager(
+        lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus
+    )
     app.state.scheduler = None  # set by lifespan when enabled
     app.state.repository_cache = RepositoryCache(
         lambda: app.state.config, app.state.jobs, metrics=get_metrics
@@ -150,7 +154,7 @@ def create_api_app(
         lambda: app.state.config, metrics=get_metrics
     )
     app.state.host_sampler = HostSampler(
-        lambda: app.state.config, metrics=get_metrics
+        lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus
     )
     app.state.mounts = MountManager(lambda: app.state.config, app.state.jobs)
 

@@ -155,8 +155,20 @@ def test_concurrent_refresh_coalesces_to_one_walk(tmp_path):
     sc = RepositoryCache(lambda: cfg, _FakeJobs())
 
     async def scenario():
+        # Hold the first compute open until every refresh() has captured its
+        # `before` snapshot, so the calls genuinely overlap — the event loop
+        # may otherwise run a tiny walk to completion before the next refresh
+        # task even starts (making the "coalesce" premise vacuous).
+        import threading
+
+        started = threading.Event()
         computes = _count_computes(sc)
-        await asyncio.gather(sc.refresh(), sc.refresh(), sc.refresh())
+        real = sc._compute_and_record
+        sc._compute_and_record = lambda: (started.wait(5), real())[1]
+        refreshes = asyncio.gather(sc.refresh(), sc.refresh(), sc.refresh())
+        await asyncio.sleep(0.05)  # let all three capture `before`
+        started.set()
+        await refreshes
         assert computes() == 1
 
     asyncio.run(scenario())
@@ -210,3 +222,65 @@ def _count_computes(sc):
 
     sc._compute_and_record = counting
     return lambda: calls
+
+
+# ---- chain_stats write-through, reconcile, restart seeding -------------------
+
+
+def test_walk_writes_chain_stats_and_reconciles(tmp_path):
+    cfg = _cfg(tmp_path)
+    store = MetricsStore(tmp_path / "m.db")
+    chain_dir = _seed_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
+    cache = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
+
+    asyncio.run(cache.refresh())
+    rows = store.chain_stats(uuid="u-1")
+    assert len(rows) == 1
+    assert rows[0]["size_bytes"] == 20 and rows[0]["repository"] == "default"
+    assert rows[0]["mtime"] == chain_dir.stat().st_mtime
+
+    # Deleting the chain on disk drops its row on the next walk (reconcile).
+    catalog.delete_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
+    asyncio.run(cache.refresh())
+    assert store.chain_stats(uuid="u-1") == []
+
+
+def test_restart_seeds_chain_cache_from_store(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = MetricsStore(tmp_path / "m.db")
+    chain_dir = _seed_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
+    first = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
+    asyncio.run(first.refresh())
+
+    # A fresh instance (restart): rehydrate seeds the mtime-keyed cache from
+    # chain_stats, so the next walk re-stats nothing for the unchanged chain.
+    second = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
+    second._rehydrate()
+    calls = []
+    real = catalog._scandir_files
+    monkeypatch.setattr(
+        catalog, "_scandir_files", lambda p: calls.append(p) or real(p)
+    )
+    asyncio.run(second.refresh())
+    assert calls == []  # cache hit — no per-file stat walk for the chain
+
+    # Touching the chain (mtime change) forces a real re-list.
+    (chain_dir / "vda.inc.virtnbdbackup.1.data").write_bytes(b"y" * 5)
+    os.utime(chain_dir, (chain_dir.stat().st_atime, chain_dir.stat().st_mtime + 5))
+    asyncio.run(second.refresh())
+    assert calls  # walked the changed chain
+    assert store.chain_stats(uuid="u-1")[0]["size_bytes"] == 25
+
+
+def test_walk_records_oldest_per_vm(tmp_path):
+    cfg = _cfg(tmp_path)
+    store = MetricsStore(tmp_path / "m.db")
+    _seed_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
+    _seed_chain(tmp_path / "b", "u-1", "20260301_000000", "20260301_000000")
+    cache = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
+    asyncio.run(cache.refresh())
+    snap = asyncio.run(cache.get())
+    vm = snap["repositories"][0]["vms"][0]
+    assert vm["oldest"] == "2026-01-01T00:00:00+00:00"
+    # Recorded on the sample row too (survives restart via latest_breakdown).
+    assert store.latest_breakdown()["repositories"][0]["vms"][0]["oldest"] == vm["oldest"]

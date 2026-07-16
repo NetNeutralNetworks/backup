@@ -167,6 +167,10 @@ h1 .crumb { color: var(--text-dim); font-weight: 400; }
 .bar-fill.warn { background: var(--warn); }
 .bar-fill.err { background: var(--err); }
 
+/* health status accents (dashboard tiles, ages) */
+.status-warn { color: var(--warn); }
+.status-err { color: var(--err); }
+
 /* tables */
 
 table { width: 100%; border-collapse: collapse; }

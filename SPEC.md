@@ -161,9 +161,15 @@ to stdout/stderr instead of logging.
   repository snapshot (timer + `job.finished` debounce), mtime-keyed
   `ChainSizeCache`, projected over the metrics store (recorded generations +
   restart rehydrate); `DiscoveryCache`: per-cluster VM discovery read-model.
-- `metrics.py` — `MetricsStore`: derived trends + the per-VM `vm_state`
-  read-model (repository usage, per-job resource series, backup summaries).
-- `resource.py` — per-process `/proc/<pid>/io` + `inet_diag` socket sampler.
+- `metrics.py` — `MetricsStore`: derived trends + read-models (per-VM
+  `vm_state` with last backup/verify, repository usage, per-job resource
+  series, backup summaries with authoritative logical/stored bytes +
+  compression, compute-once per-chain `chain_stats`, host scalar + per-device
+  series); `MetricsBus`: in-process fan-out of fresh samples to the SSE
+  `/metrics/stream`.
+- `resource.py` — per-process `/proc/<pid>/io` + `inet_diag` socket sampler,
+  plus host-wide collectors (`/proc/stat` incl. per-core, loadavg, meminfo
+  with swap/cache, diskstats, net/dev, `statvfs`, own-process stats).
 - `mount.py` — `MountManager`: read-only file-restore mounts. Maps a chain to a
   `/dev/nbdN` (from a device pool) with `virtnbdmap`, mounts its filesystems
   read-only, serves a path-guarded browse/download surface, and reaps idle
@@ -615,10 +621,12 @@ virtnbdbackup/libvirt failure signatures (`_FAILURE_CLASSES`, akin to how
 
 ### Executed-command visibility
 
-Each job records an ordered `commands` list (`{phase, argv}`, phase ∈
-`discovery`/`backup`/`verify`/`restore`/`recovery`). Secret flags (`--password`, and
-token/secret/key-ish flags) are scrubbed before storing/streaming. Exposed in
-`GET /jobs/{id}` and as distinct `command` events on the stream; suppressed by
+Each job records an ordered `commands` list (`{phase, argv, started_at,
+duration_seconds}`, phase ∈ `discovery`/`backup`/`verify`/`restore`/`recovery`;
+`duration_seconds` is stamped when the phase's subprocess exits — per-phase
+latency for free). Secret flags (`--password`, and token/secret/key-ish flags)
+are scrubbed before storing/streaming. Exposed in `GET /jobs/{id}` and as
+distinct `command` events on the stream; suppressed by
 `api.expose_commands: false` or the client `--no-commands` flag.
 
 ---
@@ -747,6 +755,56 @@ token/secret/key-ish flags) are scrubbed before storing/streaming. Exposed in
   `schedule`/`rotation` are cron-validated at config time and reject expressions
   that set both day-of-month and day-of-week (APScheduler ANDs; cron ORs).
 
+### Metrics
+
+All metrics are **derived and disposable** (`{state_dir}/metrics.db`, SQLite) —
+never source of truth; losing the DB costs only charts and last-known caches.
+Master switch: `system.metrics_enabled` (disabled → the `/metrics/*` routes
+return 503 and nothing records).
+
+**Recording.**
+- *Per-job:* while a backup/restore runs, its subprocess's `/proc` I/O, socket,
+  CPU and RSS counters are sampled every `metrics_sample_seconds` (fine
+  series); one coarse summary per succeeded job (avg/peak disk + network rates,
+  duration, byte totals) — recorded for backups, verifies and restores (`kind`).
+- *Authoritative sizes (compute-once):* after every successful backup the just-
+  written chain is measured exactly once — `virtnbdrestore -o dump` for the
+  logical (`dataSize`) bytes and an `os.stat` of the chain's `.data` files for
+  the stored bytes — yielding a true **compression ratio** (a per-run delta on
+  the summary; chain totals in `chain_stats`). Best-effort: a dump-parse
+  failure stores NULL and never affects the job.
+- *`chain_stats` read-model:* one row per chain, keyed
+  `(repository, uuid, rotation, chain)` — size/points/restore points/disks
+  (walk-owned) + logical/stored/compression (finalize-owned; disjoint columns).
+  The repository walk writes through, reconciles deleted chains, and seeds the
+  mtime-keyed `ChainSizeCache` on restart, so unchanged chains are never
+  re-stat'ed or re-dumped. Catalog routes stay filesystem-derived (§14).
+- *Host:* scalars every `metrics_sample_seconds` (CPU%/iowait/per-core, memory
+  + cache + swap, load average, proc counts, context switches, own-process
+  CPU/RSS/fds); per-device disk/network/filesystem detail rows at a fixed
+  ≥30 s spacing to bound growth. Local `/proc`//`/sys`/`statvfs` only.
+- *vm_state:* last backup **and** last verify per VM (a backup's inline verify
+  counts; `succeeded` is only set after it passes).
+- Retention: fine series (resource/host/detail) per
+  `metrics_fine_retention_days`; summaries/usage per `metrics_retention_days`;
+  `vm_state`/`chain_stats` are reconciled, not time-pruned.
+
+**Serving.**
+- JSON series under `/api/v1/metrics/*` (repository/VM usage, per-job series,
+  host + per-device series, per-chain stats, per-VM read-model, success-rate
+  aggregates, repository growth **forecast** — least-squares growth/day +
+  days-until-full over the recent window).
+- `GET /metrics/prometheus` — Prometheus/OpenMetrics text exposition of the
+  current state (`nc_backup_*` gauges/counters; bounded labels only). Behind
+  the same mTLS as every route: mint a scrape identity with
+  `nbctl pki issue --cn prometheus --authorize`. Alerting and long-horizon
+  forecasting (`predict_linear`) belong to the scraper. Running
+  `node_exporter` alongside is optional — nc-backup's host metrics keep the
+  built-in UI self-contained, and Grafana joins the two on `instance`.
+- `GET /metrics/stream` — SSE push of fresh samples (`host`, `host_detail`,
+  `resource` events) as they are recorded; the web UI's live charts redraw on
+  these instead of polling. Bounded per-subscriber queues, drop-oldest.
+
 ---
 
 ## 10. API surface (v1)
@@ -776,6 +834,9 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
 | `GET /jobs`, `GET /vms/{uuid}/jobs`, `GET /jobs/{id}` | history + detail |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /events` | log / SSE |
+| `GET /metrics/{repository,throughput,host,backups,…}` | JSON trend series (see §Metrics) |
+| `GET /metrics/prometheus` | Prometheus/OpenMetrics text exposition |
+| `GET /metrics/stream` | SSE push of fresh host/resource samples |
 | `POST /jobs/{id}/cancel` | request cancellation (202) |
 | `POST /cleanup?delete=` | apply retention (dry-run default) |
 | `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/{scan,confirm,reject}` | SSH host-key trust |
@@ -917,6 +978,16 @@ behaviour.
   enriches names/labels.
 - Per-job logs on disk and virtnbdbackup's own logfiles survive DB loss.
 - A running/interrupted job found at boot is marked `interrupted`.
+- **Schema versioning** (`jobs.db` + `metrics.db`, shared
+  `store.open_versioned`): `PRAGMA user_version`, no migration library. A
+  fresh DB executes the store's full current `_SCHEMA` directly; existing DBs
+  upgrade through a **bounded window** of `_MIGRATIONS` deltas (a
+  schema-equivalence test guards drift between the two). The window is kept
+  finite by squashing: old deltas fold into `_SCHEMA` and the baseline floor
+  rises — a DB older than the floor is recreated from `_SCHEMA` (it only holds
+  derived data, per the invariants above). A DB *newer* than the running build
+  is refused with a clear error (fail closed; a downgraded binary never runs
+  against an unknown schema).
 
 ---
 

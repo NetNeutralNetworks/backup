@@ -87,3 +87,128 @@ def test_unknown_job_is_404(tmp_path):
 def test_metrics_disabled_returns_503(tmp_path):
     app = _app(tmp_path, metrics_enabled=False)
     assert TestClient(app).get("/api/v1/metrics/repository").status_code == 503
+
+
+# ---- new endpoints: prometheus, host detail, chains, forecast, success, vms --
+
+
+def _seed_extended(store):
+    _seed(store)
+    store.record_repository([
+        {"ts": _T1, "repository": "default", "uuid": None, "used_bytes": 200,
+         "total_bytes": 1000, "free_bytes": 800},
+    ])
+    store.upsert_last_backup({
+        "uuid": "u1", "cluster": "c1", "name": "vm1",
+        "last_backup_at": _T1, "last_backup_status": "succeeded",
+        "last_backup_level": "full", "last_backup_job_id": "j1",
+    })
+    store.upsert_last_verify({
+        "uuid": "u1", "cluster": "c1", "name": "vm1",
+        "last_verify_at": _T1, "last_verify_status": "succeeded",
+        "last_verify_job_id": "j1",
+    })
+    store.upsert_chain_walk([{
+        "repository": "default", "uuid": "u1", "rotation": "20260101_000000",
+        "chain": "20260101_000000", "mtime": 1.0, "size_bytes": 100, "points": 2,
+        "restore_points": ["virtnbdbackup.0"], "disks": ["vda"], "modified": _T0,
+    }])
+    store.upsert_chain_sizes({
+        "repository": "default", "uuid": "u1", "rotation": "20260101_000000",
+        "chain": "20260101_000000", "logical_bytes": 300, "stored_bytes": 100,
+        "compression_ratio": 3.0, "computed_at": _T1,
+    })
+    store.record_host([{
+        "ts": _T1, "cpu_percent": 15.0, "mem_used_bytes": 100,
+        "mem_total_bytes": 400, "load1": 0.5, "core_percents": "[10.0, 20.0]",
+    }])
+    store.record_host_detail(
+        [{"ts": _T1, "device": "sda", "read_bytes": 1, "write_bytes": 2,
+          "reads": 1, "writes": 1, "read_time_ms": 0, "write_time_ms": 0,
+          "io_time_ms": 0, "weighted_io_time_ms": 0, "in_flight": 0}],
+        [{"ts": _T1, "iface": "eth0", "rx_bytes": 3, "tx_bytes": 4,
+          "rx_packets": 1, "tx_packets": 1, "rx_errs": 0, "tx_errs": 0,
+          "rx_drop": 0, "tx_drop": 0}],
+        [{"ts": _T1, "mount": "/", "total_bytes": 10, "used_bytes": 5,
+          "free_bytes": 5, "inodes_total": 10, "inodes_free": 9}],
+    )
+
+
+def test_prometheus_exposition(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app)
+    _seed_extended(app.state.metrics())
+
+    resp = client.get("/api/v1/metrics/prometheus")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/plain; version=0.0.4")
+    body = resp.text
+    assert "# TYPE nc_backup_up gauge\nnc_backup_up 1" in body
+    assert 'nc_backup_repository_used_bytes{repository="default"} 200' in body
+    assert 'nc_backup_vm_last_backup_success{uuid="u1"} 1' in body
+    assert 'nc_backup_vm_last_verify_success{uuid="u1"} 1' in body
+    assert 'nc_backup_vm_compression_ratio{uuid="u1",repository="default"} 3.0' in body
+    assert 'nc_backup_vm_restore_points{uuid="u1",repository="default"} 2' in body
+    assert "nc_backup_host_cpu_percent 15.0" in body
+    assert 'nc_backup_host_core_percent{core="1"} 20.0' in body
+    assert 'nc_backup_host_disk_written_bytes_total{device="sda"} 2' in body
+    assert 'nc_backup_host_fs_used_bytes{mount="/"} 5' in body
+    assert "nc_backup_jobs_running 0" in body
+    # Every HELP has a TYPE (loose format sanity, no stray label chars).
+    helps = [l.split()[2] for l in body.splitlines() if l.startswith("# HELP")]
+    types = [l.split()[2] for l in body.splitlines() if l.startswith("# TYPE")]
+    assert helps == types
+
+
+def test_prometheus_disabled_is_503(tmp_path):
+    app = _app(tmp_path, metrics_enabled=False)
+    assert TestClient(app).get("/api/v1/metrics/prometheus").status_code == 503
+    assert TestClient(app).get("/api/v1/metrics/success").status_code == 503
+
+
+def test_host_detail_chain_and_success_endpoints(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app)
+    _seed_extended(app.state.metrics())
+
+    disks = client.get("/api/v1/metrics/host/disks", params={"device": "sda"}).json()
+    assert disks["samples"][0]["write_bytes"] == 2
+    assert client.get("/api/v1/metrics/host/disks",
+                      params={"device": "none"}).json()["samples"] == []
+    nets = client.get("/api/v1/metrics/host/nets").json()
+    assert nets["samples"][0]["iface"] == "eth0"
+    fs = client.get("/api/v1/metrics/host/fs").json()
+    assert fs["samples"][0]["mount"] == "/"
+
+    chains = client.get("/api/v1/metrics/chains/u1").json()
+    assert chains["chains"][0]["restore_points"] == ["virtnbdbackup.0"]
+    assert chains["chains"][0]["compression_ratio"] == 3.0
+
+    success = client.get("/api/v1/metrics/success").json()
+    assert success["window"] == 20
+    assert "rates" in success and "counts" in success
+
+    vm = client.get("/api/v1/metrics/vms/u1").json()
+    assert vm["state"]["last_backup_status"] == "succeeded"
+    assert vm["chains"][0]["compression_ratio"] == 3.0
+
+
+def test_forecast_endpoint(tmp_path):
+    import datetime
+
+    app = _app(tmp_path)
+    client = TestClient(app)
+    store = app.state.metrics()
+    now = datetime.datetime.now(datetime.UTC)
+    day = datetime.timedelta(days=1)
+    store.record_repository([
+        {"ts": (now - 2 * day).isoformat(), "repository": "default", "uuid": None,
+         "used_bytes": 100, "total_bytes": 1000, "free_bytes": 900},
+        {"ts": now.isoformat(), "repository": "default", "uuid": None,
+         "used_bytes": 300, "total_bytes": 1000, "free_bytes": 700},
+    ])
+    f = client.get("/api/v1/metrics/repository/default/forecast").json()
+    assert round(f["growth_bytes_per_day"]) == 100
+    assert round(f["days_until_full"]) == 7
+    empty = client.get("/api/v1/metrics/repository/nothing/forecast").json()
+    assert empty["days_until_full"] is None

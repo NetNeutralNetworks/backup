@@ -9,10 +9,13 @@ evolves via a `PRAGMA user_version` migration runner (see `_MIGRATIONS`).
 from __future__ import annotations
 
 import datetime
+import logging
 import pathlib
 import sqlite3
 import threading
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Current columns, used for INSERT/UPDATE/SELECT DML. (The v1 schema below is
 # frozen; new columns are added by appending migrations, and listed here too.)
@@ -29,9 +32,31 @@ _UPSERT_SQL = (
     + ", ".join(f"{c}=excluded.{c}" for c in _COLUMNS if c != "id")
 )
 
-# Ordered schema migrations. The DB's `PRAGMA user_version` is the count of
-# migrations applied; on open we run any with an index >= that. Add a new step
-# by appending to this tuple (e.g. "ALTER TABLE jobs ADD COLUMN bytes INTEGER").
+# The CURRENT schema (version _VERSION), executed directly on a fresh DB — the
+# live schema stays readable in one block and never replays history. Existing
+# DBs upgrade through _MIGRATIONS instead, so the two must describe the same
+# end state (a schema-equivalence test guards the drift).
+_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS jobs (
+      id TEXT PRIMARY KEY,
+      uuid TEXT, cluster TEXT, hypervisor TEXT, kind TEXT, level TEXT, status TEXT,
+      created_at TEXT, started_at TEXT, ended_at TEXT, error TEXT,
+      exit_code INTEGER,
+      commands TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_jobs_uuid ON jobs(uuid);
+    CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
+"""
+_VERSION = 2  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_BASELINE = 0  # floor of the retained delta window (see open_versioned)
+
+# Ordered schema deltas for versions _BASELINE.._VERSION. The DB's
+# `PRAGMA user_version` is the count of migrations applied; on open, an
+# existing DB runs any with an index >= that. Add a step by appending here AND
+# folding the same change into _SCHEMA (+ bump _VERSION). Squash policy: when
+# this window gets long, fold old deltas into _SCHEMA, raise _BASELINE, and
+# delete them — pre-baseline DBs are recreated (disposable), so the tuple
+# stays bounded instead of growing forever.
 # Migration 1 uses IF NOT EXISTS so it also adopts a pre-migration jobs.db.
 _MIGRATIONS: tuple[str, ...] = (
     # 1 — initial jobs table. FROZEN: do not edit; add columns via a new migration.
@@ -59,6 +84,79 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
+def open_versioned(
+    conn: sqlite3.Connection,
+    *,
+    schema: str,
+    version: int,
+    migrations: tuple[str, ...],
+    floor: int = 0,
+    name: str = "database",
+) -> None:
+    """Bring an open SQLite connection to schema `version` (fail closed).
+
+    Versioning is `PRAGMA user_version`. A fresh DB executes `schema` (the
+    full current DDL) directly and jumps to `version` — no history replay. An
+    existing DB applies the `migrations` deltas (covering versions
+    `floor`..`version`), each with its version bump in one explicit
+    transaction, so a crash mid-migration rolls both back — never a bumped
+    version with a half-applied schema. Edge versions fail closed:
+
+    - newer than `version` → raise (a downgraded binary must not run against
+      an unknown schema);
+    - older than `floor` → the DB predates the retained delta window: it is
+      recreated from `schema` with a warning. Every store here is a disposable
+      read-model (SPEC §14), so this costs only history/charts — and it is
+      what makes squashing old deltas safe.
+    """
+    if len(migrations) != version - floor:
+        raise ValueError(
+            f"{name}: {len(migrations)} migrations cannot cover "
+            f"versions {floor}..{version}"
+        )
+    applied = conn.execute("PRAGMA user_version").fetchone()[0]
+    if applied == version:
+        return
+    if applied > version:
+        raise RuntimeError(
+            f"{name} is schema v{applied}, but this build knows only "
+            f"v{version} — it was created by a newer nc-backup; refusing to open"
+        )
+    empty = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master "
+        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchone()[0] == 0
+    if applied == 0 and empty:
+        conn.executescript(
+            f"BEGIN;\n{schema};\nPRAGMA user_version = {version};\nCOMMIT;"
+        )
+        return
+    # A non-empty v0 DB predates versioning: adopt it through the deltas when
+    # the window still starts at 0, else it's pre-baseline like any other.
+    if applied < floor:
+        logger.warning(
+            "%s is schema v%d, older than the retained migration window "
+            "(v%d+) — recreating it (derived data only)", name, applied, floor,
+        )
+        drops = "".join(
+            f'DROP {type_.upper()} IF EXISTS "{obj}";\n'
+            for type_, obj in conn.execute(
+                "SELECT type, name FROM sqlite_master "
+                "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        )
+        conn.executescript(
+            f"BEGIN;\n{drops}{schema};\nPRAGMA user_version = {version};\nCOMMIT;"
+        )
+        return
+    for v in range(applied, version):
+        # executescript commits any open tx first and ignores isolation_level,
+        # so drive the transaction explicitly here.
+        conn.executescript(
+            f"BEGIN;\n{migrations[v - floor]};\nPRAGMA user_version = {v + 1};\nCOMMIT;"
+        )
+
+
 class JobStore:
     def __init__(self, path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(path)
@@ -73,24 +171,11 @@ class JobStore:
         self._migrate()
 
     def _migrate(self) -> None:
-        """Apply any migrations beyond the DB's current `user_version`.
-
-        Each migration and its `user_version` bump run in one explicit
-        transaction (SQLite DDL is transactional), so a crash mid-migration
-        rolls both back — never leaving a bumped version with a half-applied
-        schema, nor a re-run of a non-idempotent ALTER that would wedge startup.
-        """
         with self._lock:
-            applied = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            for version in range(applied, len(_MIGRATIONS)):
-                # executescript commits any open tx first and ignores
-                # isolation_level, so drive the transaction explicitly here.
-                self._conn.executescript(
-                    "BEGIN;\n"
-                    f"{_MIGRATIONS[version]};\n"
-                    f"PRAGMA user_version = {version + 1};\n"
-                    "COMMIT;"
-                )
+            open_versioned(
+                self._conn, schema=_SCHEMA, version=_VERSION,
+                migrations=_MIGRATIONS, floor=_BASELINE, name="jobs.db",
+            )
 
     def upsert(self, row: dict[str, Any]) -> None:
         values = [row.get(c) for c in _COLUMNS]
@@ -152,6 +237,75 @@ class JobStore:
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def counts_by_status(self) -> list[dict[str, Any]]:
+        """Job counts grouped by (kind, status) — cheap aggregate for metrics."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT kind, status, COUNT(*) AS count FROM jobs "
+                "GROUP BY kind, status"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def vm_success_rates(
+        self, kind: str = "backup", window: int = 20
+    ) -> list[dict[str, Any]]:
+        """Per-VM success ratio over each VM's last `window` terminal jobs.
+
+        `skipped` is a clean no-op (threshold / already-busy), not an outcome —
+        excluded, as are non-terminal rows.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT uuid, COUNT(*) AS total,
+                       SUM(status = 'succeeded') AS succeeded
+                FROM (
+                  SELECT uuid, status,
+                         ROW_NUMBER() OVER (
+                           PARTITION BY uuid ORDER BY created_at DESC, id DESC
+                         ) AS rn
+                  FROM jobs
+                  WHERE kind = ? AND status IN
+                        ('succeeded', 'failed', 'cancelled', 'interrupted')
+                )
+                WHERE rn <= ? GROUP BY uuid ORDER BY uuid
+                """,
+                (kind, window),
+            ).fetchall()
+        return [
+            {
+                "uuid": r["uuid"], "total": r["total"], "succeeded": r["succeeded"],
+                "success_ratio": (
+                    r["succeeded"] / r["total"] if r["total"] else None
+                ),
+            }
+            for r in rows
+        ]
+
+    def queue_wait_seconds(
+        self, kind: str = "backup", limit: int = 100
+    ) -> dict[str, float] | None:
+        """Average/max queue wait (created→started) over the last `limit` runs."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT AVG(w) AS avg_wait, MAX(w) AS max_wait FROM (
+                  SELECT (julianday(started_at) - julianday(created_at)) * 86400.0
+                         AS w
+                  FROM jobs
+                  WHERE kind = ? AND started_at IS NOT NULL
+                  ORDER BY created_at DESC, id DESC LIMIT ?
+                )
+                """,
+                (kind, limit),
+            ).fetchone()
+        if row is None or row["avg_wait"] is None:
+            return None
+        return {
+            "avg_seconds": max(0.0, row["avg_wait"]),
+            "max_seconds": max(0.0, row["max_wait"]),
+        }
 
     def prune(self, before_ts: str) -> list[str]:
         """Delete job rows created before `before_ts`; return their ids.

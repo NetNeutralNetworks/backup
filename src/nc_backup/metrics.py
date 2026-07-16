@@ -10,18 +10,155 @@ Tables:
 - `vm_state`      — one row per VM: last-known discovery + last-backup.
 - `repository_samples` — per-VM and per-repository usage over time (change-deduped).
 - `resource_samples`   — per-job `/proc`-sourced disk/socket byte counters (fine series).
-- `backup_summary`     — one coarse aggregate per finished backup.
+- `backup_summary`     — one coarse aggregate per finished backup/verify/restore.
+- `host_samples`       — backup-server CPU/memory/load/swap scalars over time.
+- `host_disk_samples` / `host_net_samples` / `host_fs_samples` — per-device
+  host detail series (cumulative counters; rates derived at read time).
+- `chain_stats`   — compute-once per-chain facts (size/points/restore points +
+  authoritative logical/stored bytes and compression), keyed by
+  (repository, uuid, rotation, chain). Walk-owned and finalize-owned columns
+  are disjoint (like `vm_state`), so neither writer clobbers the other.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime
+import json
 import pathlib
 import sqlite3
 import threading
+from collections.abc import AsyncIterator
 from typing import Any
 
-# Ordered schema migrations (see store.py for the pattern). Append-only.
+from .store import open_versioned
+
+# The CURRENT schema (version _VERSION), executed directly on a fresh DB; the
+# deltas below upgrade existing DBs to the same end state (drift is guarded by
+# a schema-equivalence test). Squash policy: when the delta window gets long,
+# fold old deltas in here, raise _BASELINE, delete them — pre-baseline DBs are
+# recreated (this store is disposable), so _MIGRATIONS stays bounded.
+_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS vm_state (
+      uuid TEXT PRIMARY KEY,
+      cluster TEXT, name TEXT, hypervisor TEXT, state TEXT, discovered_at TEXT,
+      last_backup_at TEXT, last_backup_status TEXT, last_backup_level TEXT,
+      last_backup_job_id TEXT,
+      last_verify_at TEXT, last_verify_status TEXT, last_verify_job_id TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS repository_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      repository TEXT NOT NULL,
+      uuid TEXT,                 -- NULL = repository-total row
+      name TEXT, cluster TEXT,   -- per-VM rows (display), NULL on repo-total
+      used_bytes INTEGER NOT NULL,
+      total_bytes INTEGER, free_bytes INTEGER,   -- repo-total rows only
+      chains INTEGER, points INTEGER, newest TEXT, orphan INTEGER,  -- per-VM rows
+      oldest TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_repo_uuid_ts ON repository_samples(uuid, ts);
+    CREATE INDEX IF NOT EXISTS idx_repo_repo_ts ON repository_samples(repository, ts);
+    CREATE INDEX IF NOT EXISTS idx_repo_ts ON repository_samples(ts);
+
+    CREATE TABLE IF NOT EXISTS resource_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      job_id TEXT NOT NULL,
+      uuid TEXT,
+      kind TEXT,
+      rchar INTEGER, wchar INTEGER, read_bytes INTEGER, write_bytes INTEGER,
+      sock_rx INTEGER, sock_tx INTEGER,
+      cpu_seconds REAL, rss_bytes INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_res_job_ts ON resource_samples(job_id, ts);
+    CREATE INDEX IF NOT EXISTS idx_res_ts ON resource_samples(ts);
+
+    CREATE TABLE IF NOT EXISTS backup_summary (
+      job_id TEXT PRIMARY KEY,
+      uuid TEXT, repository TEXT, level TEXT, ts TEXT NOT NULL,
+      duration_seconds REAL, fstype TEXT, block_io INTEGER,
+      net_in_bytes INTEGER, net_out_bytes INTEGER,
+      disk_read_bytes INTEGER, disk_write_bytes INTEGER,
+      avg_disk_write_bps REAL, peak_disk_write_bps REAL,
+      avg_net_bps REAL, peak_net_bps REAL,
+      kind TEXT,
+      logical_bytes INTEGER, stored_bytes INTEGER, compression_ratio REAL
+    );
+    CREATE INDEX IF NOT EXISTS idx_summary_uuid_ts ON backup_summary(uuid, ts);
+    CREATE INDEX IF NOT EXISTS idx_summary_ts ON backup_summary(ts);
+
+    CREATE TABLE IF NOT EXISTS host_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      cpu_percent REAL,
+      mem_used_bytes INTEGER,
+      mem_total_bytes INTEGER,
+      load1 REAL, load5 REAL, load15 REAL,
+      iowait_percent REAL,
+      core_percents TEXT,        -- JSON list
+      mem_cached_bytes INTEGER,
+      swap_total_bytes INTEGER, swap_used_bytes INTEGER,
+      procs_running INTEGER, procs_blocked INTEGER,
+      ctxt_per_second REAL,
+      service_cpu_percent REAL, service_rss_bytes INTEGER, service_fds INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_host_ts ON host_samples(ts);
+
+    CREATE TABLE IF NOT EXISTS chain_stats (
+      repository TEXT NOT NULL,
+      uuid TEXT NOT NULL,
+      rotation TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      -- walk-owned (filesystem listing; refreshed when the dir mtime changes)
+      mtime REAL,
+      size_bytes INTEGER, points INTEGER,
+      restore_points TEXT, disks TEXT,          -- JSON lists
+      modified TEXT,
+      -- finalize-owned (dump + stat after a successful backup)
+      logical_bytes INTEGER, stored_bytes INTEGER, compression_ratio REAL,
+      computed_at TEXT,
+      PRIMARY KEY (repository, uuid, rotation, chain)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chain_uuid ON chain_stats(uuid);
+
+    CREATE TABLE IF NOT EXISTS host_disk_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, device TEXT NOT NULL,
+      read_bytes INTEGER, write_bytes INTEGER,
+      reads INTEGER, writes INTEGER,
+      read_time_ms INTEGER, write_time_ms INTEGER,
+      io_time_ms INTEGER, weighted_io_time_ms INTEGER, in_flight INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_hostdisk_ts ON host_disk_samples(ts);
+    CREATE INDEX IF NOT EXISTS idx_hostdisk_dev_ts ON host_disk_samples(device, ts);
+
+    CREATE TABLE IF NOT EXISTS host_net_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, iface TEXT NOT NULL,
+      rx_bytes INTEGER, tx_bytes INTEGER,
+      rx_packets INTEGER, tx_packets INTEGER,
+      rx_errs INTEGER, tx_errs INTEGER, rx_drop INTEGER, tx_drop INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_hostnet_ts ON host_net_samples(ts);
+    CREATE INDEX IF NOT EXISTS idx_hostnet_if_ts ON host_net_samples(iface, ts);
+
+    CREATE TABLE IF NOT EXISTS host_fs_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, mount TEXT NOT NULL,
+      total_bytes INTEGER, used_bytes INTEGER, free_bytes INTEGER,
+      inodes_total INTEGER, inodes_free INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_hostfs_ts ON host_fs_samples(ts);
+    CREATE INDEX IF NOT EXISTS idx_hostfs_mount_ts ON host_fs_samples(mount, ts);
+"""
+_VERSION = 3  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_BASELINE = 0  # floor of the retained delta window (see store.open_versioned)
+
+# Ordered schema deltas for versions _BASELINE.._VERSION (see store.py for the
+# runner and the squash policy above).
 _MIGRATIONS: tuple[str, ...] = (
     # 1 — initial tables.
     """
@@ -84,37 +221,179 @@ _MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX IF NOT EXISTS idx_host_ts ON host_samples(ts);
     """,
+    # 3 — compute-once chain stats, authoritative backup sizes on the summary,
+    #     richer host scalars, and per-device host detail series.
+    """
+    ALTER TABLE vm_state ADD COLUMN last_verify_at TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_verify_status TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_verify_job_id TEXT;
+
+    ALTER TABLE repository_samples ADD COLUMN oldest TEXT;
+
+    CREATE TABLE IF NOT EXISTS chain_stats (
+      repository TEXT NOT NULL,
+      uuid TEXT NOT NULL,
+      rotation TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      -- walk-owned (filesystem listing; refreshed when the dir mtime changes)
+      mtime REAL,
+      size_bytes INTEGER, points INTEGER,
+      restore_points TEXT, disks TEXT,          -- JSON lists
+      modified TEXT,
+      -- finalize-owned (dump + stat after a successful backup)
+      logical_bytes INTEGER, stored_bytes INTEGER, compression_ratio REAL,
+      computed_at TEXT,
+      PRIMARY KEY (repository, uuid, rotation, chain)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chain_uuid ON chain_stats(uuid);
+
+    ALTER TABLE backup_summary ADD COLUMN kind TEXT;
+    ALTER TABLE backup_summary ADD COLUMN logical_bytes INTEGER;
+    ALTER TABLE backup_summary ADD COLUMN stored_bytes INTEGER;
+    ALTER TABLE backup_summary ADD COLUMN compression_ratio REAL;
+
+    ALTER TABLE host_samples ADD COLUMN load1 REAL;
+    ALTER TABLE host_samples ADD COLUMN load5 REAL;
+    ALTER TABLE host_samples ADD COLUMN load15 REAL;
+    ALTER TABLE host_samples ADD COLUMN iowait_percent REAL;
+    ALTER TABLE host_samples ADD COLUMN core_percents TEXT;       -- JSON list
+    ALTER TABLE host_samples ADD COLUMN mem_cached_bytes INTEGER;
+    ALTER TABLE host_samples ADD COLUMN swap_total_bytes INTEGER;
+    ALTER TABLE host_samples ADD COLUMN swap_used_bytes INTEGER;
+    ALTER TABLE host_samples ADD COLUMN procs_running INTEGER;
+    ALTER TABLE host_samples ADD COLUMN procs_blocked INTEGER;
+    ALTER TABLE host_samples ADD COLUMN ctxt_per_second REAL;
+    ALTER TABLE host_samples ADD COLUMN service_cpu_percent REAL;
+    ALTER TABLE host_samples ADD COLUMN service_rss_bytes INTEGER;
+    ALTER TABLE host_samples ADD COLUMN service_fds INTEGER;
+
+    CREATE TABLE IF NOT EXISTS host_disk_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, device TEXT NOT NULL,
+      read_bytes INTEGER, write_bytes INTEGER,
+      reads INTEGER, writes INTEGER,
+      read_time_ms INTEGER, write_time_ms INTEGER,
+      io_time_ms INTEGER, weighted_io_time_ms INTEGER, in_flight INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_hostdisk_ts ON host_disk_samples(ts);
+    CREATE INDEX IF NOT EXISTS idx_hostdisk_dev_ts ON host_disk_samples(device, ts);
+
+    CREATE TABLE IF NOT EXISTS host_net_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, iface TEXT NOT NULL,
+      rx_bytes INTEGER, tx_bytes INTEGER,
+      rx_packets INTEGER, tx_packets INTEGER,
+      rx_errs INTEGER, tx_errs INTEGER, rx_drop INTEGER, tx_drop INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_hostnet_ts ON host_net_samples(ts);
+    CREATE INDEX IF NOT EXISTS idx_hostnet_if_ts ON host_net_samples(iface, ts);
+
+    CREATE TABLE IF NOT EXISTS host_fs_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, mount TEXT NOT NULL,
+      total_bytes INTEGER, used_bytes INTEGER, free_bytes INTEGER,
+      inodes_total INTEGER, inodes_free INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_hostfs_ts ON host_fs_samples(ts);
+    CREATE INDEX IF NOT EXISTS idx_hostfs_mount_ts ON host_fs_samples(mount, ts);
+    """,
 )
 
-# Discovery columns owned by the discovery writer; last-backup columns owned by
-# the job writer. Kept disjoint so neither upsert clobbers the other's data.
+# Discovery columns owned by the discovery writer; last-backup/last-verify
+# columns owned by the job writer. Kept disjoint so no upsert clobbers another's.
 _DISCOVERY_COLS = ("cluster", "name", "hypervisor", "state", "discovered_at")
 _LAST_BACKUP_COLS = (
     "last_backup_at", "last_backup_status", "last_backup_level", "last_backup_job_id",
 )
+_LAST_VERIFY_COLS = ("last_verify_at", "last_verify_status", "last_verify_job_id")
 
 _REPO_SAMPLE_COLS = (
     "ts", "repository", "uuid", "name", "cluster", "used_bytes",
-    "total_bytes", "free_bytes", "chains", "points", "newest", "orphan",
+    "total_bytes", "free_bytes", "chains", "points", "newest", "oldest", "orphan",
 )
 _RESOURCE_COLS = (
     "ts", "job_id", "uuid", "kind",
     "rchar", "wchar", "read_bytes", "write_bytes", "sock_rx", "sock_tx",
     "cpu_seconds", "rss_bytes",
 )
-_HOST_COLS = ("ts", "cpu_percent", "mem_used_bytes", "mem_total_bytes")
+_HOST_COLS = (
+    "ts", "cpu_percent", "mem_used_bytes", "mem_total_bytes",
+    "load1", "load5", "load15", "iowait_percent", "core_percents",
+    "mem_cached_bytes", "swap_total_bytes", "swap_used_bytes",
+    "procs_running", "procs_blocked", "ctxt_per_second",
+    "service_cpu_percent", "service_rss_bytes", "service_fds",
+)
 _SUMMARY_COLS = (
     "job_id", "uuid", "repository", "level", "ts", "duration_seconds",
     "fstype", "block_io", "net_in_bytes", "net_out_bytes",
     "disk_read_bytes", "disk_write_bytes", "avg_disk_write_bps",
     "peak_disk_write_bps", "avg_net_bps", "peak_net_bps",
+    "kind", "logical_bytes", "stored_bytes", "compression_ratio",
 )
+_HOST_DISK_COLS = (
+    "ts", "device", "read_bytes", "write_bytes", "reads", "writes",
+    "read_time_ms", "write_time_ms", "io_time_ms", "weighted_io_time_ms",
+    "in_flight",
+)
+_HOST_NET_COLS = (
+    "ts", "iface", "rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
+    "rx_errs", "tx_errs", "rx_drop", "tx_drop",
+)
+_HOST_FS_COLS = (
+    "ts", "mount", "total_bytes", "used_bytes", "free_bytes",
+    "inodes_total", "inodes_free",
+)
+# chain_stats column ownership (see the vm_state pattern above): the repository
+# walk owns the listing-derived columns; the backup-finalize writer owns the
+# authoritative size/compression columns. Kept disjoint so upserts can't clobber.
+_CHAIN_KEY_COLS = ("repository", "uuid", "rotation", "chain")
+_CHAIN_WALK_COLS = (
+    "mtime", "size_bytes", "points", "restore_points", "disks", "modified",
+)
+_CHAIN_SIZE_COLS = (
+    "logical_bytes", "stored_bytes", "compression_ratio", "computed_at",
+)
+# JSON-encoded list columns on chain_stats (decoded on read).
+_CHAIN_JSON_COLS = ("restore_points", "disks")
 
 _MAX_SERIES = 5000  # cap any single series query
 
 
 def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+class MetricsBus:
+    """In-process fan-out of freshly recorded samples to SSE subscribers.
+
+    Event-loop only. Per-subscriber queues are bounded; on overflow the oldest
+    event is dropped so a slow client never blocks sampling (same discipline as
+    the job event stream).
+    """
+
+    def __init__(self, maxsize: int = 256) -> None:
+        self._maxsize = maxsize
+        self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def publish(self, kind: str, data: dict[str, Any]) -> None:
+        event = {"type": kind, "data": data}
+        for queue in list(self._subs):
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()  # drop oldest
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(event)
+
+    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._maxsize)
+        self._subs.add(queue)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            self._subs.discard(queue)
 
 
 class MetricsStore:
@@ -130,14 +409,10 @@ class MetricsStore:
 
     def _migrate(self) -> None:
         with self._lock:
-            applied = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            for version in range(applied, len(_MIGRATIONS)):
-                self._conn.executescript(
-                    "BEGIN;\n"
-                    f"{_MIGRATIONS[version]};\n"
-                    f"PRAGMA user_version = {version + 1};\n"
-                    "COMMIT;"
-                )
+            open_versioned(
+                self._conn, schema=_SCHEMA, version=_VERSION,
+                migrations=_MIGRATIONS, floor=_BASELINE, name="metrics.db",
+            )
 
     # ---- vm_state ----------------------------------------------------------
 
@@ -171,6 +446,23 @@ class MetricsStore:
             f"VALUES ({', '.join('?' * len(cols))}) "
             "ON CONFLICT(uuid) DO UPDATE SET "
             + ", ".join(f"{c}=excluded.{c}" for c in _LAST_BACKUP_COLS)
+        )
+        with self._lock:
+            self._conn.execute(sql, [row.get(c) for c in cols])
+            self._conn.commit()
+
+    def upsert_last_verify(self, row: dict[str, Any]) -> None:
+        """Upsert last-verify columns for one VM (keyed by uuid).
+
+        Same disjoint-ownership discipline as `upsert_last_backup`: identity
+        columns are set on insert only.
+        """
+        cols = ("uuid", "cluster", "name", *_LAST_VERIFY_COLS)
+        sql = (
+            f"INSERT INTO vm_state ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))}) "
+            "ON CONFLICT(uuid) DO UPDATE SET "
+            + ", ".join(f"{c}=excluded.{c}" for c in _LAST_VERIFY_COLS)
         )
         with self._lock:
             self._conn.execute(sql, [row.get(c) for c in cols])
@@ -233,6 +525,7 @@ class MetricsStore:
                 "uuid": r["uuid"], "name": r["name"], "cluster": r["cluster"],
                 "repository": r["repository"], "used_bytes": r["used_bytes"],
                 "chains": r["chains"], "points": r["points"], "newest": r["newest"],
+                "oldest": r["oldest"],
             }
             if r["orphan"]:
                 vm["orphan"] = True
@@ -378,6 +671,310 @@ class MetricsStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def latest_summary_per_vm(self, kind: str = "backup") -> list[dict[str, Any]]:
+        """Newest summary per VM for one job kind.
+
+        Pre-migration-3 rows have a NULL `kind`; they were only ever written for
+        backups, so NULL counts as 'backup'.
+        """
+        cond = "(kind = ? OR (? = 'backup' AND kind IS NULL))"
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT b.* FROM backup_summary b
+                JOIN (
+                  SELECT uuid, MAX(ts) AS mts FROM backup_summary
+                  WHERE {cond} GROUP BY uuid
+                ) m ON b.uuid = m.uuid AND b.ts = m.mts
+                WHERE {cond}
+                ORDER BY b.uuid
+                """,
+                (kind, kind, kind, kind),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- chain_stats (compute-once per-chain facts) -------------------------
+
+    def upsert_chain_walk(self, rows: list[dict[str, Any]]) -> None:
+        """Upsert walk-owned columns for each chain (finalize columns preserved)."""
+        if not rows:
+            return
+        cols = (*_CHAIN_KEY_COLS, *_CHAIN_WALK_COLS)
+        sql = (
+            f"INSERT INTO chain_stats ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))}) "
+            "ON CONFLICT(repository, uuid, rotation, chain) DO UPDATE SET "
+            + ", ".join(f"{c}=excluded.{c}" for c in _CHAIN_WALK_COLS)
+        )
+        params = [
+            [
+                json.dumps(r.get(c)) if c in _CHAIN_JSON_COLS else r.get(c)
+                for c in cols
+            ]
+            for r in rows
+        ]
+        with self._lock:
+            self._conn.executemany(sql, params)
+            self._conn.commit()
+
+    def upsert_chain_sizes(self, row: dict[str, Any]) -> None:
+        """Upsert finalize-owned columns for one chain (walk columns preserved)."""
+        cols = (*_CHAIN_KEY_COLS, *_CHAIN_SIZE_COLS)
+        sql = (
+            f"INSERT INTO chain_stats ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))}) "
+            "ON CONFLICT(repository, uuid, rotation, chain) DO UPDATE SET "
+            + ", ".join(f"{c}=excluded.{c}" for c in _CHAIN_SIZE_COLS)
+        )
+        with self._lock:
+            self._conn.execute(sql, [row.get(c) for c in cols])
+            self._conn.commit()
+
+    def reconcile_chains(
+        self, repository: str, seen: set[tuple[str, str, str]]
+    ) -> None:
+        """Drop rows for chains no longer on disk in `repository`.
+
+        `seen` is the walk's full set of (uuid, rotation, chain) for that
+        repository — anything else is a deleted chain (retention/manual delete).
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT uuid, rotation, chain FROM chain_stats WHERE repository = ?",
+                (repository,),
+            ).fetchall()
+            gone = [
+                (repository, r["uuid"], r["rotation"], r["chain"])
+                for r in rows
+                if (r["uuid"], r["rotation"], r["chain"]) not in seen
+            ]
+            if gone:
+                self._conn.executemany(
+                    "DELETE FROM chain_stats WHERE repository = ? AND uuid = ? "
+                    "AND rotation = ? AND chain = ?",
+                    gone,
+                )
+                self._conn.commit()
+
+    def chain_stats(
+        self, uuid: str | None = None, repository: str | None = None
+    ) -> list[dict[str, Any]]:
+        """chain_stats rows (JSON columns decoded), newest chain first."""
+        clauses, params = [], []
+        for col, val in (("uuid", uuid), ("repository", repository)):
+            if val is not None:
+                clauses.append(f"{col} = ?")
+                params.append(val)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM chain_stats {where} "
+                "ORDER BY rotation DESC, chain DESC LIMIT ?",
+                (*params, _MAX_SERIES),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            for c in _CHAIN_JSON_COLS:
+                try:
+                    d[c] = json.loads(d[c]) if d[c] else []
+                except (TypeError, ValueError):
+                    d[c] = []
+            out.append(d)
+        return out
+
+    def get_chain(
+        self, repository: str, uuid: str, rotation: str, chain: str
+    ) -> dict[str, Any] | None:
+        """One chain_stats row by key (JSON columns decoded), or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM chain_stats WHERE repository = ? AND uuid = ? "
+                "AND rotation = ? AND chain = ?",
+                (repository, uuid, rotation, chain),
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        for c in _CHAIN_JSON_COLS:
+            try:
+                d[c] = json.loads(d[c]) if d[c] else []
+            except (TypeError, ValueError):
+                d[c] = []
+        return d
+
+    def chain_rollup(self) -> list[dict[str, Any]]:
+        """Per-(repository, uuid) chain aggregates for tiles/exposition.
+
+        `oldest_chain`/`newest_chain` are chain-folder names (the full's start
+        timestamp — they sort chronologically); compression is recomputed from
+        the summed byte totals, not averaged.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT repository, uuid, COUNT(*) AS chains,
+                       SUM(points) AS points, SUM(size_bytes) AS size_bytes,
+                       SUM(logical_bytes) AS logical_bytes,
+                       SUM(stored_bytes) AS stored_bytes,
+                       MIN(chain) AS oldest_chain, MAX(chain) AS newest_chain,
+                       MAX(modified) AS newest_modified
+                FROM chain_stats GROUP BY repository, uuid ORDER BY uuid
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            logical, stored = d.get("logical_bytes"), d.get("stored_bytes")
+            d["compression_ratio"] = (
+                logical / stored if logical and stored else None
+            )
+            out.append(d)
+        return out
+
+    # ---- host detail (per-device series) -------------------------------------
+
+    def record_host_detail(
+        self,
+        disks: list[dict[str, Any]],
+        nets: list[dict[str, Any]],
+        fs: list[dict[str, Any]],
+    ) -> None:
+        """Batch-insert per-device host rows (one commit for the whole tick)."""
+        if not disks and not nets and not fs:
+            return
+        with self._lock:
+            for table, cols, rows in (
+                ("host_disk_samples", _HOST_DISK_COLS, disks),
+                ("host_net_samples", _HOST_NET_COLS, nets),
+                ("host_fs_samples", _HOST_FS_COLS, fs),
+            ):
+                if rows:
+                    self._conn.executemany(
+                        f"INSERT INTO {table} ({', '.join(cols)}) "
+                        f"VALUES ({', '.join('?' * len(cols))})",
+                        [[r.get(c) for c in cols] for r in rows],
+                    )
+            self._conn.commit()
+
+    def host_disk_series(
+        self, device: str | None = None, *,
+        since: str | None = None, until: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._device_series(
+            "host_disk_samples", "device", device, since, until
+        )
+
+    def host_net_series(
+        self, iface: str | None = None, *,
+        since: str | None = None, until: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._device_series(
+            "host_net_samples", "iface", iface, since, until
+        )
+
+    def host_fs_series(
+        self, mount: str | None = None, *,
+        since: str | None = None, until: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._device_series(
+            "host_fs_samples", "mount", mount, since, until
+        )
+
+    def _device_series(
+        self, table: str, key: str, value: str | None,
+        since: str | None, until: str | None,
+    ) -> list[dict[str, Any]]:
+        sql = f"SELECT * FROM {table} WHERE 1=1"
+        params: list[Any] = []
+        if value is not None:
+            sql += f" AND {key} = ?"
+            params.append(value)
+        return self._series(sql, params, since, until)
+
+    def latest_host(self) -> dict[str, Any] | None:
+        """The newest host sample (core_percents decoded), for exposition."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM host_samples ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["core_percents"] = (
+                json.loads(d["core_percents"]) if d.get("core_percents") else None
+            )
+        except (TypeError, ValueError):
+            d["core_percents"] = None
+        return d
+
+    def latest_host_detail(self) -> dict[str, list[dict[str, Any]]]:
+        """Newest row per device/iface/mount from the detail tables."""
+        out: dict[str, list[dict[str, Any]]] = {}
+        with self._lock:
+            for name, table, key in (
+                ("disks", "host_disk_samples", "device"),
+                ("nets", "host_net_samples", "iface"),
+                ("fs", "host_fs_samples", "mount"),
+            ):
+                rows = self._conn.execute(
+                    f"""
+                    SELECT t.* FROM {table} t
+                    JOIN (SELECT {key}, MAX(id) AS mid FROM {table} GROUP BY {key}) m
+                    ON t.id = m.mid ORDER BY t.{key}
+                    """
+                ).fetchall()
+                out[name] = [dict(r) for r in rows]
+        return out
+
+    # ---- forecast ------------------------------------------------------------
+
+    def repository_forecast(
+        self, repository: str, *, window_days: int = 30
+    ) -> dict[str, Any] | None:
+        """Linear growth fit over the repo-total series → bytes/day + days-to-full.
+
+        Least squares over the last `window_days` of used-bytes points. Needs
+        ≥ 2 points spanning > 1 hour; a flat/shrinking trend yields
+        `days_until_full: null`. Purely derived — Prometheus users can prefer
+        `predict_linear` on the exposition instead.
+        """
+        cutoff = (
+            datetime.datetime.now(datetime.UTC)
+            - datetime.timedelta(days=window_days)
+        ).isoformat()
+        rows = self.repository_series(repository, since=cutoff)
+        points: list[tuple[float, int]] = []
+        for r in rows:
+            try:
+                t = datetime.datetime.fromisoformat(r["ts"]).timestamp()
+            except (TypeError, ValueError):
+                continue
+            if r.get("used_bytes") is not None:
+                points.append((t, r["used_bytes"]))
+        if len(points) < 2 or (points[-1][0] - points[0][0]) < 3600:
+            return None
+        n = len(points)
+        mean_t = sum(t for t, _ in points) / n
+        mean_u = sum(u for _, u in points) / n
+        var = sum((t - mean_t) ** 2 for t, _ in points)
+        if var <= 0:
+            return None
+        slope = sum((t - mean_t) * (u - mean_u) for t, u in points) / var  # B/s
+        growth_per_day = slope * 86400.0
+        last = rows[-1]
+        days_until_full = None
+        if growth_per_day > 0 and last.get("free_bytes") is not None:
+            days_until_full = last["free_bytes"] / growth_per_day
+        return {
+            "repository": repository,
+            "as_of": last["ts"],
+            "window_days": window_days,
+            "growth_bytes_per_day": growth_per_day,
+            "days_until_full": days_until_full,
+        }
+
     # ---- shared helpers ----------------------------------------------------
 
     def _series(
@@ -404,12 +1001,13 @@ class MetricsStore:
         cutoff disables pruning that tier (retention 'keep forever')."""
         with self._lock:
             if fine_before is not None:
-                self._conn.execute(
-                    "DELETE FROM resource_samples WHERE ts < ?", (fine_before,)
-                )
-                self._conn.execute(
-                    "DELETE FROM host_samples WHERE ts < ?", (fine_before,)
-                )
+                for table in (
+                    "resource_samples", "host_samples",
+                    "host_disk_samples", "host_net_samples", "host_fs_samples",
+                ):
+                    self._conn.execute(
+                        f"DELETE FROM {table} WHERE ts < ?", (fine_before,)
+                    )
             if meta_before is not None:
                 self._conn.execute(
                     "DELETE FROM repository_samples WHERE ts < ?", (meta_before,)

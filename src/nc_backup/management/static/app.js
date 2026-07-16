@@ -275,7 +275,7 @@ function rangedChart(parent, loader, opts = {}) {
     body.innerHTML = render(series, { fmtY: opts.fmtY, domainMin, domainMax, connectGaps: opts.connectGaps, zeroFill: opts.zeroFill });
   }
   sel.addEventListener("change", draw);
-  liveCharts.push({ draw, live: !!opts.live });
+  liveCharts.push({ draw, live: !!opts.live, kind: opts.kind });
   draw();
   return draw;
 }
@@ -791,12 +791,56 @@ function setConn(ok) {
   $("#conn-text").textContent = ok ? "connected" : "disconnected";
 }
 
-// Live chart refresh: `live` charts (throughput/CPU/mem/running job) redraw on a
-// 3s timer; every chart also redraws on any server event (e.g. a backup started
-// or finished changes storage/usage). Failures are swallowed per chart.
+/* Live metrics push (SSE /metrics/stream): live charts redraw when a fresh
+ * sample actually lands, at the server's own sampling cadence, instead of a
+ * blind poll. Events carry a type (host / host_detail / resource); a chart
+ * registered with a matching `kind` redraws on just that type, an unkinded
+ * live chart on any. A burst coalesces into one redraw. While the stream is
+ * down (metrics disabled, old server), a slow fallback timer takes over. */
+let metricsSource = null;
+let metricsStreamUp = false;
+const pendingRedraws = new Set();
+let redrawTimer = null;
+
+function scheduleLiveRedraw(kind) {
+  pendingRedraws.add(kind);
+  if (redrawTimer) return;
+  redrawTimer = setTimeout(() => {
+    redrawTimer = null;
+    const kinds = new Set(pendingRedraws);
+    pendingRedraws.clear();
+    for (const c of liveCharts) {
+      if (!c.live || (c.kind && !kinds.has(c.kind))) continue;
+      try { c.draw(); } catch { /* ignore */ }
+    }
+  }, 250);
+}
+
+function connectMetricsStream() {
+  disconnectMetricsStream();
+  const source = new EventSource(`${serverBase()}/api/v1/metrics/stream`);
+  metricsSource = source;
+  source.onopen = () => { metricsStreamUp = true; };
+  source.onerror = () => { metricsStreamUp = false; }; // auto-reconnects
+  source.onmessage = (msg) => {
+    let event;
+    try { event = JSON.parse(msg.data); } catch { return; }
+    metricsStreamUp = true;
+    scheduleLiveRedraw(event.type);
+  };
+}
+
+function disconnectMetricsStream() {
+  if (metricsSource) { metricsSource.close(); metricsSource = null; }
+  metricsStreamUp = false;
+}
+
+// Fallback poll, active only while the metrics stream is down; every chart
+// also redraws on any job lifecycle event (a backup finishing changes usage).
 setInterval(() => {
+  if (metricsStreamUp) return;
   for (const c of liveCharts) if (c.live) { try { c.draw(); } catch { /* ignore */ } }
-}, 3000);
+}, 15000);
 liveListeners.add(() => {
   for (const c of liveCharts) { try { c.draw(); } catch { /* ignore */ } }
 });
@@ -934,6 +978,16 @@ async function renderDashboard() {
         <div class="card-sub muted small">across all repositories</div>
       </div>
       <div class="card">
+        <div class="card-label">Backup success</div>
+        <div class="card-value" id="dash-success">—</div>
+        <div class="card-sub" id="dash-success-sub">recent runs per VM</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Days until full</div>
+        <div class="card-value" id="dash-days-full">—</div>
+        <div class="card-sub" id="dash-growth">from the recent growth trend</div>
+      </div>
+      <div class="card">
         <div class="card-label">Notifications</div>
         <div class="card-value">${status.notifications?.enabled ? "enabled" : "off"}</div>
         <div class="card-sub">alerts on failed backups</div>
@@ -978,17 +1032,54 @@ async function renderDashboard() {
   const winSel = $("#dash-window");
   winSel?.addEventListener("change", () => loadDashboardCharts(Number(winSel.value)));
   loadDashboardCharts(Number(winSel?.value || 3600));
-  liveCharts.push({ draw: () => loadDashboardCharts(Number(winSel?.value || 3600)), live: true });
+  liveCharts.push({ draw: () => loadDashboardCharts(Number(winSel?.value || 3600)), live: true, kind: "resource" });
 
   // CPU/memory gauges + repository totals refresh every fast interval.
   loadDashboardStats();
-  liveCharts.push({ draw: loadDashboardStats, live: true });
+  liveCharts.push({ draw: loadDashboardStats, live: true, kind: "host" });
+  loadDashboardHealth(repos);
 
   async function refreshRecentJobs() {
     const fresh = await api("/jobs?limit=8").catch(() => null);
     const panel = main.querySelectorAll(".panel")[0];
     if (fresh && panel) panel.innerHTML = jobsTable(fresh);
+    loadDashboardHealth(repos);  // a finished job moves the success tile
   }
+}
+
+/* Backup-success + capacity-forecast tiles (silent when metrics are off). */
+async function loadDashboardHealth(repos) {
+  const successEl = document.getElementById("dash-success");
+  if (!successEl) return;
+  try {
+    const { rates, counts } = await api("/metrics/success");
+    const total = (rates || []).reduce((a, r) => a + (r.total || 0), 0);
+    const ok = (rates || []).reduce((a, r) => a + (r.succeeded || 0), 0);
+    successEl.textContent = total ? `${Math.round((100 * ok) / total)}%` : "—";
+    successEl.className = `card-value ${total && ok < total ? (ok / total < 0.9 ? "status-err" : "status-warn") : ""}`;
+    const failed = (counts || [])
+      .filter((c) => c.kind === "backup" && (c.status === "failed" || c.status === "interrupted"))
+      .reduce((a, c) => a + c.count, 0);
+    const sub = document.getElementById("dash-success-sub");
+    if (sub) sub.textContent = total
+      ? `${ok}/${total} recent runs · ${failed} failed all-time`
+      : "no backups recorded yet";
+  } catch { /* metrics disabled */ }
+  try {
+    const fcs = await Promise.all((repos || []).map((r) =>
+      api(`/metrics/repository/${encodeURIComponent(r.name)}/forecast`).catch(() => null)));
+    const days = fcs.filter((f) => f && f.days_until_full != null).map((f) => f.days_until_full);
+    const el = document.getElementById("dash-days-full");
+    if (el) {
+      el.textContent = days.length ? `${Math.round(Math.min(...days))} days` : "∞";
+      el.className = `card-value ${days.length && Math.min(...days) < 30 ? "status-err" : days.length && Math.min(...days) < 90 ? "status-warn" : ""}`;
+    }
+    const growth = fcs.filter(Boolean).reduce((a, f) => a + (f.growth_bytes_per_day || 0), 0);
+    const growthEl = document.getElementById("dash-growth");
+    if (growthEl && fcs.some((f) => f && f.growth_bytes_per_day != null)) {
+      growthEl.textContent = `${fmtBytes(Math.max(0, growth))}/day growth`;
+    }
+  } catch { /* ignore */ }
 }
 
 function feedItem(event) {
@@ -1020,6 +1111,64 @@ function loadVmCharts(uuid) {
     const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
     return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
   }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`, defaultRange: 3600, fmtY: fmtRate, zeroFill: true });
+  rangedChart(el, async (since) => {
+    const d = await api(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    return [
+      { label: "restore points", points: (d.samples || []).filter((s) => s.points != null)
+        .map((s) => ({ x: Date.parse(s.ts), y: s.points })) },
+      { label: "chains", color: "#e2725b", points: (d.samples || []).filter((s) => s.chains != null)
+        .map((s) => ({ x: Date.parse(s.ts), y: s.chains })) },
+    ];
+  }, { title: "Restore points", defaultRange: 2592000, fmtY: (v) => String(Math.round(v)), connectGaps: true });
+  rangedChart(el, async (since) => {
+    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    return [{ points: (d.samples || []).filter((s) => s.duration_seconds != null)
+      .map((s) => ({ x: Date.parse(s.ts), y: s.duration_seconds })) }];
+  }, { title: `Duration <span class="muted small">(per backup)</span>`, defaultRange: 2592000, fmtY: (v) => `${Math.round(v)}s` });
+  rangedChart(el, async (since) => {
+    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    return [{ points: (d.samples || []).filter((s) => s.compression_ratio != null)
+      .map((s) => ({ x: Date.parse(s.ts), y: s.compression_ratio })) }];
+  }, { title: `Compression <span class="muted small">(per backup)</span>`, defaultRange: 2592000, fmtY: (v) => `${v.toFixed(2)}×` });
+}
+
+/* Age-based coloring for "last backup/verify" values: stale = attention. */
+function ageClass(iso) {
+  if (!iso) return "";
+  const days = (Date.now() - Date.parse(iso)) / 86400000;
+  return days > 2 ? "status-err" : days > 1 ? "status-warn" : "";
+}
+
+/* VM-page health header: last backup/verify, success rate, compression —
+ * one read-model call, no filesystem walk. Silent when metrics are off. */
+async function loadVmHealth(uuid) {
+  const d = await api(`/metrics/vms/${encodeURIComponent(uuid)}`).catch(() => null);
+  if (!d) return;
+  const s = d.state || {};
+  const backupEl = document.getElementById("vm-last-backup");
+  if (backupEl && s.last_backup_at) {
+    backupEl.className = ageClass(s.last_backup_at);
+    backupEl.innerHTML = `${pill(s.last_backup_status || "?")} ${fmtTime(s.last_backup_at)}
+      <span class="muted small">${esc(s.last_backup_level || "")}</span>`;
+  }
+  const verifyEl = document.getElementById("vm-last-verify");
+  if (verifyEl && s.last_verify_at) {
+    verifyEl.className = "";
+    verifyEl.innerHTML = `${pill(s.last_verify_status || "?")} ${fmtTime(s.last_verify_at)}`;
+  }
+  const successEl = document.getElementById("vm-success");
+  if (successEl && d.success && d.success.total) {
+    successEl.className = d.success.succeeded < d.success.total ? "status-warn" : "";
+    successEl.textContent =
+      `${Math.round((100 * d.success.succeeded) / d.success.total)}% (${d.success.succeeded}/${d.success.total} recent)`;
+  }
+  const compEl = document.getElementById("vm-compression");
+  const roll = (d.chains || [])[0];
+  if (compEl && roll?.compression_ratio) {
+    compEl.className = "";
+    compEl.textContent = `${roll.compression_ratio.toFixed(2)}× `
+      + `(${fmtBytes(roll.logical_bytes)} → ${fmtBytes(roll.stored_bytes)})`;
+  }
 }
 
 /* Repository usage over time as one line per VM (keyed by uuid so hovering a VM
@@ -1067,11 +1216,25 @@ async function loadJobCharts(jobId) {
                { points: ratePoints(s, "sock_tx"), label: "out", color: "#e2725b" }];
   const cpu = [{ points: ratePoints(s, "cpu_seconds") }];
   const mem = [{ points: s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes })) }];
-  el.innerHTML = `
+  const sum = data.summary;
+  const tile = (label, value) => value == null ? "" :
+    `<div class="card"><div class="card-label">${label}</div><div class="card-value">${value}</div></div>`;
+  const tiles = sum ? `
+    <div class="cards" style="margin-bottom:12px">
+      ${tile("Written", sum.disk_write_bytes != null ? fmtBytes(sum.disk_write_bytes) : null)}
+      ${tile("Avg write", sum.avg_disk_write_bps != null ? fmtRate(sum.avg_disk_write_bps) : null)}
+      ${tile("Peak write", sum.peak_disk_write_bps != null ? fmtRate(sum.peak_disk_write_bps) : null)}
+      ${tile("Network in", sum.net_in_bytes != null ? fmtBytes(sum.net_in_bytes) : null)}
+      ${tile("Compression", sum.compression_ratio ? `${sum.compression_ratio.toFixed(2)}×` : null)}
+      ${tile("Logical", sum.logical_bytes != null ? fmtBytes(sum.logical_bytes) : null)}
+    </div>` : "";
+  el.innerHTML = `${tiles}
+    <div class="chart-grid">
     <div class="metric"><h3>Disk throughput${data.block_io ? "" : " <span class='muted small'>(approx)</span>"}</h3>${svgChart(disk, { fmtY: fmtRate, zeroFill: true })}</div>
     <div class="metric"><h3>Network throughput</h3>${svgChart(net, { fmtY: fmtRate, zeroFill: true })}</div>
     <div class="metric"><h3>CPU</h3>${svgChart(cpu, { fmtY: fmtCores })}</div>
-    <div class="metric"><h3>Memory (RSS)</h3>${svgChart(mem, { fmtY: fmtBytes })}</div>`;
+    <div class="metric"><h3>Memory (RSS)</h3>${svgChart(mem, { fmtY: fmtBytes })}</div>
+    </div>`;
 }
 
 /* Live host CPU/memory gauges + aggregate repository totals on the dashboard. */
@@ -1144,6 +1307,9 @@ async function renderMetrics() {
     <h2>Backup server</h2>
     <div class="panel chart-grid" id="m-host"></div>
 
+    <h2>Disks, network &amp; filesystems</h2>
+    <div class="panel chart-grid" id="m-devices"></div>
+
     <h2>Backup throughput &amp; resources</h2>
     <div class="panel chart-grid" id="m-resources"></div>
 
@@ -1153,15 +1319,61 @@ async function renderMetrics() {
     <h2>Backup performance <span class="muted small">— last 20 backups</span></h2>
     <div class="panel" id="m-backups"><div class="empty">loading…</div></div>`;
 
-  // Host CPU% + memory (backup server) — 5-minute default, live.
+  // Host scalars (backup server) — 5-minute default, live via the SSE stream.
   const hostEl = $("#m-host");
-  const hostLoader = (field) => async (since) => {
+  const hostLoader = (fields) => async (since) => {
     const d = await api(`/metrics/host${sinceQ(since)}`);
-    return [{ points: (d.samples || []).filter((s) => s[field] != null)
-      .map((s) => ({ x: Date.parse(s.ts), y: s[field] })) }];
+    const list = Array.isArray(fields) ? fields : [{ field: fields }];
+    return list.map((f) => ({
+      label: f.label,
+      color: f.color,
+      points: (d.samples || []).filter((s) => s[f.field] != null)
+        .map((s) => ({ x: Date.parse(s.ts), y: s[f.field] })),
+    })).filter((s) => s.points.length);
   };
-  rangedChart(hostEl, hostLoader("cpu_percent"), { title: "Server CPU", defaultRange: 300, fmtY: fmtPct, live: true });
-  rangedChart(hostEl, hostLoader("mem_used_bytes"), { title: "Server memory (used)", defaultRange: 300, fmtY: fmtBytes, live: true });
+  const hostOpts = { defaultRange: 300, live: true, kind: "host" };
+  rangedChart(hostEl, hostLoader([
+    { field: "cpu_percent", label: "busy" },
+    { field: "iowait_percent", label: "iowait", color: "#e2725b" },
+  ]), { ...hostOpts, title: "Server CPU", fmtY: fmtPct });
+  rangedChart(hostEl, hostLoader([
+    { field: "mem_used_bytes", label: "used" },
+    { field: "mem_cached_bytes", label: "cache", color: "#c9a227" },
+  ]), { ...hostOpts, title: "Server memory", fmtY: fmtBytes });
+  rangedChart(hostEl, hostLoader([
+    { field: "load1", label: "1m" },
+    { field: "load5", label: "5m", color: "#e2725b" },
+    { field: "load15", label: "15m", color: "#5cb85c" },
+  ]), { ...hostOpts, title: "Load average", fmtY: (v) => v.toFixed(2) });
+  rangedChart(hostEl, hostLoader([{ field: "swap_used_bytes" }]),
+    { ...hostOpts, title: "Swap (used)", fmtY: fmtBytes });
+
+  // Per-device detail (recorded on a coarser cadence than the scalars).
+  const devEl = $("#m-devices");
+  const deviceLoader = (path, key, field, rate) => async (since) => {
+    const d = await api(`/metrics/host/${path}${sinceQ(since)}`);
+    const by = {};
+    for (const s of d.samples || []) (by[s[key]] ||= []).push(s);
+    return Object.entries(by).map(([name, arr]) => ({
+      label: name,
+      points: rate
+        ? ratePoints(arr, field)
+        : arr.filter((s) => s[field] != null)
+          .map((s) => ({ x: Date.parse(s.ts), y: s[field] })),
+    })).filter((s) => s.points.length);
+  };
+  const devOpts = { defaultRange: 3600, live: true, kind: "host_detail" };
+  rangedChart(devEl, deviceLoader("disks", "device", "write_bytes", true),
+    { ...devOpts, title: "Disk write (per device)", fmtY: fmtRate });
+  rangedChart(devEl, deviceLoader("disks", "device", "read_bytes", true),
+    { ...devOpts, title: "Disk read (per device)", fmtY: fmtRate });
+  rangedChart(devEl, deviceLoader("nets", "iface", "rx_bytes", true),
+    { ...devOpts, title: "Network in (per interface)", fmtY: fmtRate });
+  rangedChart(devEl, deviceLoader("nets", "iface", "tx_bytes", true),
+    { ...devOpts, title: "Network out (per interface)", fmtY: fmtRate });
+  rangedChart(devEl, deviceLoader("fs", "mount", "used_bytes", false),
+    { ...devOpts, defaultRange: 604800, title: "Filesystem used (per mount)",
+      fmtY: fmtBytes, connectGaps: true });
 
   // Per-job throughput + CPU + memory aggregated across jobs — 24-hour default, live.
   const resEl = $("#m-resources");
@@ -1179,20 +1391,20 @@ async function renderMetrics() {
     }
     write.sort((a, b) => a.x - b.x); net.sort((a, b) => a.x - b.x);
     return [{ points: write, label: "disk write" }, { points: net, label: "network", color: "#e2725b" }];
-  }, { title: "Throughput", defaultRange: 86400, fmtY: fmtRate, live: true, zeroFill: true });
+  }, { title: "Throughput", defaultRange: 86400, fmtY: fmtRate, live: true, zeroFill: true, kind: "resource" });
   rangedChart(resEl, async (since) => {
     let cpu = [];
     for (const arr of await byJobIn(since)) cpu = cpu.concat(ratePoints(arr, "cpu_seconds"));
     cpu.sort((a, b) => a.x - b.x);
     return [{ points: cpu }];
-  }, { title: "Backup CPU", defaultRange: 86400, fmtY: fmtCores, live: true });
+  }, { title: "Backup CPU", defaultRange: 86400, fmtY: fmtCores, live: true, kind: "resource" });
   rangedChart(resEl, async (since) => {
     const pts = [];
     for (const arr of await byJobIn(since))
       for (const s of arr) if (s.rss_bytes != null) pts.push({ x: Date.parse(s.ts), y: s.rss_bytes });
     pts.sort((a, b) => a.x - b.x);
     return [{ points: pts }];
-  }, { title: "Backup memory (RSS)", defaultRange: 86400, fmtY: fmtBytes, live: true });
+  }, { title: "Backup memory (RSS)", defaultRange: 86400, fmtY: fmtBytes, live: true, kind: "resource" });
 
   // Repository usage-over-time — 1-week default, one chart per repository.
   const reposEl = $("#m-repos");
@@ -1211,7 +1423,8 @@ async function renderMetrics() {
     if (!samples || !samples.length) { el.innerHTML = `<div class="empty">no backup metrics recorded yet</div>`; return; }
     el.innerHTML = `<table>
       <thead><tr><th>VM</th><th>When</th><th>Level</th><th>Written</th>
-        <th>Duration</th><th>Avg write</th><th>Avg net</th></tr></thead>
+        <th>Duration</th><th>Avg write</th><th>Peak write</th><th>Avg net</th>
+        <th>Compression</th></tr></thead>
       <tbody>${samples.map((s) => `
         <tr class="clickable" onclick="location.hash='#/vms/${esc(s.uuid)}'">
           <td>${vmCell(vmNames[s.uuid], s.uuid)}</td>
@@ -1220,7 +1433,9 @@ async function renderMetrics() {
           <td>${fmtBytes(s.disk_write_bytes)}</td>
           <td>${s.duration_seconds != null ? Math.round(s.duration_seconds) + "s" : "—"}</td>
           <td>${fmtRate(s.avg_disk_write_bps)}</td>
+          <td>${fmtRate(s.peak_disk_write_bps)}</td>
           <td>${fmtRate(s.avg_net_bps)}</td>
+          <td>${s.compression_ratio ? s.compression_ratio.toFixed(2) + "\u00d7" : "\u2014"}</td>
         </tr>`).join("")}</tbody></table>`;
   })();
 }
@@ -1918,10 +2133,12 @@ async function lastBackupByVm(clusterNames) {
   return map;
 }
 
-/* Last-backup status cell: outcome pill + when it ended. */
+/* Last-backup status cell: outcome pill + when it ended, colored by age. */
 function lastBackupCell(job) {
   if (!job) return `<span class="muted">never</span>`;
-  return `${pill(job.status)} <span class="muted small">${fmtTime(job.ended_at || job.started_at)}</span>`;
+  const at = job.ended_at || job.started_at;
+  const cls = ageClass(at) || "muted";
+  return `${pill(job.status)} <span class="${cls} small">${fmtTime(at)}</span>`;
 }
 
 async function renderVms() {
@@ -2063,6 +2280,10 @@ async function renderVmDetail(uuid) {
               ? `${esc(fmtRetention(backupCfg.retention))} <span class="muted small">(default)</span>`
               : "—"}</dd>`}
           <dt>Storage used</dt><dd>${fmtBytes(storage?.used_bytes)}</dd>
+          <dt>Last backup</dt><dd id="vm-last-backup" class="muted">—</dd>
+          <dt>Last verify</dt><dd id="vm-last-verify" class="muted">—</dd>
+          <dt>Success rate</dt><dd id="vm-success" class="muted">—</dd>
+          <dt>Compression</dt><dd id="vm-compression" class="muted">—</dd>
           ${orphan ? "" : `<dt>Location</dt><dd id="vm-location" class="muted">unknown — <a href="#" id="locate-link">locate</a></dd>`}
         </dl>
         <div class="actions" style="align-self:flex-start">
@@ -2101,6 +2322,7 @@ async function renderVmDetail(uuid) {
     <div class="panel">${jobsTable(jobs)}</div>`;
 
   loadVmCharts(uuid);
+  loadVmHealth(uuid);
   wireBackupButtons();
   $("#locate-link")?.addEventListener("click", async (e) => {
     e.preventDefault();
@@ -3212,7 +3434,7 @@ async function renderJobDetail(jobId) {
     <div class="log" id="job-log"></div>
     <div id="commands-section"></div>
     <h2>Resource usage</h2>
-    <div class="panel chart-grid" id="job-metrics"><div class="empty">loading…</div></div>`;
+    <div class="panel" id="job-metrics"><div class="empty">loading…</div></div>`;
 
   const kv = $("#job-kv");
   function renderKv(j) {
@@ -3238,12 +3460,12 @@ async function renderJobDetail(jobId) {
   function renderCommands(commands) {
     if (!commands?.length) return;
     $("#commands-section").innerHTML = `<h2>Executed commands</h2>
-      <div class="log">${commands.map((c) => `<div class="cmd">[${esc(c.phase)}] ${esc((c.argv || []).join(" "))}</div>`).join("")}</div>`;
+      <div class="log">${commands.map((c) => `<div class="cmd">[${esc(c.phase)}${c.duration_seconds != null ? ` · ${c.duration_seconds.toFixed(1)}s` : ""}] ${esc((c.argv || []).join(" "))}</div>`).join("")}</div>`;
   }
   renderCommands(job.commands);
   loadJobCharts(job.id);
   // Live-refresh the within-run charts while the job is still running.
-  if (isLive) liveCharts.push({ draw: () => loadJobCharts(job.id), live: true });
+  if (isLive) liveCharts.push({ draw: () => loadJobCharts(job.id), live: true, kind: "resource" });
 
   const logNode = $("#job-log");
   const nearBottom = () =>
@@ -3629,7 +3851,8 @@ function switchServer(id) {
   if (id === currentServer) return;
   currentServer = id;
   localStorage.setItem("nc-server", id);
-  connectEvents();   // close+reopen the stream against the new backend
+  connectEvents();   // close+reopen the streams against the new backend
+  connectMetricsStream();
   route();           // re-render the current view with the new server's data
 }
 
@@ -3657,11 +3880,13 @@ async function boot() {
   showAppChrome(true);
   populateServerPicker();
   connectEvents();
+  connectMetricsStream();
   route();
 }
 
 function renderLogin() {
   disconnectEvents();
+  disconnectMetricsStream();
   showAppChrome(false);
   // Fetch mode if we don't know it yet (first load lands here on 401).
   const modePromise = authMode !== "none"
