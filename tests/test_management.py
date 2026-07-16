@@ -240,6 +240,26 @@ def test_local_timeout_zero_disables_expiry(monkeypatch):
         assert client.get("/auth/me").status_code == 200
 
 
+def test_security_headers_present_on_every_response(app):
+    # Headers are stamped by outermost middleware, so they land on all responses
+    # regardless of route or status — the static SPA and a pre-auth 401 alike.
+    with TestClient(app, base_url="https://testserver") as client:
+        for resp in (client.get("/"), client.get("/auth/me")):
+            h = resp.headers
+            assert h["x-content-type-options"] == "nosniff"
+            assert h["x-frame-options"] == "DENY"
+            assert h["referrer-policy"] == "no-referrer"
+            assert h["cross-origin-opener-policy"] == "same-origin"
+            assert "geolocation=()" in h["permissions-policy"]
+            # HTTPS-only gateway → HSTS is unconditional.
+            assert "max-age=" in h["strict-transport-security"]
+            csp = h["content-security-policy"]
+            assert "default-src 'self'" in csp
+            assert "object-src 'none'" in csp
+            assert "frame-ancestors 'none'" in csp
+            assert "img-src 'self' data:" in csp  # inline data: favicon
+
+
 def test_login_works_against_a_hashed_stored_password(monkeypatch):
     from nc_backup.passwords import hash_password
 

@@ -53,6 +53,68 @@ _SKIP_RESPONSE_HEADERS = {"connection", "keep-alive", "transfer-encoding"}
 # upstream connection was closed by the backend and fails on reuse.
 _RETRIABLE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
+# Response security headers stamped on every gateway response. Kept as one block
+# so the policy is easy to review and tighten over time (revisit against current
+# browser guidance — this is the part that ages). The gateway is HTTPS-only, so
+# HSTS is unconditional. Keys are lowercase (ASGI raw-header convention).
+#
+# CSP note: `script-src`/`style-src` carry 'unsafe-inline' because the current
+# SPA uses an inline theme-bootstrap script, inline event handlers, and inline
+# `style=` attributes. Removing those (externalize the bootstrap, switch to
+# addEventListener + classes) lets us drop 'unsafe-inline' and reach a strict
+# `script-src 'self'`. Everything else is already locked to same-origin.
+_CSP = "; ".join(
+    (
+        "default-src 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "img-src 'self' data:",  # favicon is an inline data: SVG
+        "font-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "script-src 'self' 'unsafe-inline'",
+        "connect-src 'self'",  # API/SSE are all same-origin via the proxy
+        "form-action 'self'",
+    )
+)
+_SECURITY_HEADERS: dict[str, str] = {
+    "content-security-policy": _CSP,
+    "strict-transport-security": "max-age=63072000; includeSubDomains",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",  # redundant with frame-ancestors, kept for old UAs
+    "referrer-policy": "no-referrer",
+    "cross-origin-opener-policy": "same-origin",
+    "permissions-policy": "geolocation=(), camera=(), microphone=(), payment=()",
+}
+
+
+class SecurityHeadersMiddleware:
+    """Stamp fixed security headers on every HTTP response.
+
+    Pure-ASGI (not ``BaseHTTPMiddleware``) so it never buffers the proxy's
+    streamed SSE / downloads — it only rewrites the ``http.response.start``
+    headers. Skips any header a response already set, so it can't clobber an
+    upstream value.
+    """
+
+    def __init__(self, app: object, headers: dict[str, str]) -> None:
+        self.app = app
+        self._headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
+
+    async def __call__(self, scope: dict, receive: object, send: object) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                raw = message.setdefault("headers", [])
+                present = {k.lower() for k, _ in raw}
+                raw.extend((k, v) for k, v in self._headers if k not in present)
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
 
 def _ssl_context(cert: str, key: str, cacert: str) -> ssl.SSLContext:
     """One context carrying both the client identity and the server trust.
@@ -280,13 +342,16 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         )
     # Management is HTTPS-only, so the session cookie is always Secure — the
     # browser never sends it in cleartext.
+    # Security headers outermost so they cover every response (static, auth,
+    # proxied). Session cookie handling stays inside it.
     middleware = [
+        Middleware(SecurityHeadersMiddleware, headers=_SECURITY_HEADERS),
         Middleware(
             SessionMiddleware,
             secret_key=secret,
             same_site="lax",
             https_only=True,
-        )
+        ),
     ]
     app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.clients = clients  # exposed for tests / introspection

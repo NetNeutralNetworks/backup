@@ -150,6 +150,7 @@ def https_config(
         ssl_ca_certs=str(tls.cacert),
         ssl_cert_reqs=ssl.CERT_REQUIRED,  # reject any client without a CA-signed cert
         http=ClientCertProtocol,  # lift the peer cert into the ASGI scope
+        server_header=False,  # don't advertise the server software (least disclosure)
         # Open SSE streams would otherwise make a Ctrl+C/SIGTERM wait forever.
         timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
     )
@@ -292,6 +293,7 @@ def serve_management(
             log_level=log_level,
             loop="auto",  # use uvloop when installed (it is), else fall back to asyncio
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
+            server_header=False,  # don't advertise the server software (least disclosure)
             **ssl_kwargs,
         )
     )
