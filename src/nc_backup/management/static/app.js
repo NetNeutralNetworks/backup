@@ -113,7 +113,9 @@ function chartFrame(inner, { minX, maxX, minY, maxY, fmtY, legend, h = 130 }) {
  * sampling interval; opts.maxGap (ms) overrides it. */
 function splitSegments(points, opts = {}) {
   const p = points || [];
-  if (p.length < 2) return p.length ? [p] : [];
+  // Storage/usage is a persisting quantity — a gap means "unchanged", not
+  // "missing" — so those charts opt in to connectGaps and stay one segment.
+  if (opts.connectGaps || p.length < 2) return p.length ? [p] : [];
   const gaps = [];
   for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
   const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
@@ -128,11 +130,35 @@ function splitSegments(points, opts = {}) {
   return segs;
 }
 
+/* For rate/throughput series a gap means "no activity", so fill it with zeros
+ * instead of breaking or interpolating: drop to 0 right after the last sample,
+ * stay 0 across the gap, rise at the next. Gaps are detected like splitSegments
+ * (median spacing × maxGapRatio). With a fixed domain the leading/trailing edges
+ * are anchored at 0 too, so quiet periods — including "now" — read as a flat 0. */
+function zeroFillGaps(points, opts = {}) {
+  const p = points || [];
+  if (!p.length) return p;
+  const gaps = [];
+  for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
+  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
+  const max = Math.max(median * (opts.maxGapRatio || 4), 1);
+  const out = [];
+  if (opts.domainMin != null && p[0].x - opts.domainMin > max) out.push({ x: opts.domainMin, y: 0 }, { x: p[0].x, y: 0 });
+  for (let i = 0; i < p.length; i++) {
+    if (i > 0 && p[i].x - p[i - 1].x > max) out.push({ x: p[i - 1].x, y: 0 }, { x: p[i].x, y: 0 });
+    out.push(p[i]);
+  }
+  if (opts.domainMax != null && opts.domainMax - p[p.length - 1].x > max) out.push({ x: p[p.length - 1].x, y: 0 }, { x: opts.domainMax, y: 0 });
+  return out;
+}
+
 /* Minimal dependency-free line+area chart (inline SVG, theme-aware).
  * `series` is [{points:[{x:ms,y}], color, label, key}]; empty → a muted note.
  * The X domain is the selected range (opts.domainMin/Max) when given, so sparse
  * data is NOT stretched — periods with no data stay blank. Gaps within the data
- * (missing samples) break the line rather than interpolating across them. */
+ * (missing samples) break the line rather than interpolating across them, unless
+ * opts.connectGaps is set (for persisting quantities like storage usage) or
+ * opts.zeroFill is set (rate/throughput — gaps drop to 0 to show no activity). */
 function svgChart(series, opts = {}) {
   const h = opts.height || 130, w = 640, pad = 6;
   const all = (series || []).flatMap((s) => s.points || []);
@@ -145,13 +171,15 @@ function svgChart(series, opts = {}) {
   const ny = (y) => h - pad - ((y - minY) / ((maxY - minY) || 1)) * (h - 2 * pad);
   const baseY = ny(minY);
   const paths = (series || []).map((s, i) => {
-    const p = s.points || [];
-    if (!p.length) return "";
+    const raw = s.points || [];
+    if (!raw.length) return "";
+    const p = opts.zeroFill ? zeroFillGaps(raw, opts) : raw;
     const color = s.color || _CHART_PALETTE[i % _CHART_PALETTE.length];
     const key = s.key ? ` data-series="${esc(s.key)}"` : "";
     // One area+line per gap-free segment; an isolated point (segment of one)
-    // gets a dot so it stays visible without a line to draw it.
-    return splitSegments(p, opts).map((seg) => {
+    // gets a dot so it stays visible without a line to draw it. zeroFill already
+    // bridged the gaps with zeros, so render as one continuous segment.
+    return splitSegments(p, { ...opts, connectGaps: opts.connectGaps || opts.zeroFill }).map((seg) => {
       if (seg.length === 1) {
         return `<circle cx="${nx(seg[0].x).toFixed(1)}" cy="${ny(seg[0].y).toFixed(1)}" r="1.6" fill="${color}"${key}/>`;
       }
@@ -244,7 +272,7 @@ function rangedChart(parent, loader, opts = {}) {
     try { series = await loader(since); } catch { series = []; }
     if (my !== seq || !card.isConnected) return;  // superseded / unmounted
     const render = opts.stacked ? svgStackedArea : svgChart;
-    body.innerHTML = render(series, { fmtY: opts.fmtY, domainMin, domainMax });
+    body.innerHTML = render(series, { fmtY: opts.fmtY, domainMin, domainMax, connectGaps: opts.connectGaps, zeroFill: opts.zeroFill });
   }
   sel.addEventListener("change", draw);
   liveCharts.push({ draw, live: !!opts.live });
@@ -983,15 +1011,15 @@ function loadVmCharts(uuid) {
   rangedChart(el, async (since) => {
     const d = await api(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
     return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
-  }, { title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes });
+  }, { title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true });
   rangedChart(el, async (since) => {
     const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
     return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_disk_write_bps || 0 })) }];
-  }, { title: `Disk throughput <span class="muted small">(avg write / backup)</span>`, defaultRange: 3600, fmtY: fmtRate });
+  }, { title: `Disk throughput <span class="muted small">(avg write / backup)</span>`, defaultRange: 3600, fmtY: fmtRate, zeroFill: true });
   rangedChart(el, async (since) => {
     const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
     return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
-  }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`, defaultRange: 3600, fmtY: fmtRate });
+  }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`, defaultRange: 3600, fmtY: fmtRate, zeroFill: true });
 }
 
 /* Repository usage over time as one line per VM (keyed by uuid so hovering a VM
@@ -1040,8 +1068,8 @@ async function loadJobCharts(jobId) {
   const cpu = [{ points: ratePoints(s, "cpu_seconds") }];
   const mem = [{ points: s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes })) }];
   el.innerHTML = `
-    <div class="metric"><h3>Disk throughput${data.block_io ? "" : " <span class='muted small'>(approx)</span>"}</h3>${svgChart(disk, { fmtY: fmtRate })}</div>
-    <div class="metric"><h3>Network throughput</h3>${svgChart(net, { fmtY: fmtRate })}</div>
+    <div class="metric"><h3>Disk throughput${data.block_io ? "" : " <span class='muted small'>(approx)</span>"}</h3>${svgChart(disk, { fmtY: fmtRate, zeroFill: true })}</div>
+    <div class="metric"><h3>Network throughput</h3>${svgChart(net, { fmtY: fmtRate, zeroFill: true })}</div>
     <div class="metric"><h3>CPU</h3>${svgChart(cpu, { fmtY: fmtCores })}</div>
     <div class="metric"><h3>Memory (RSS)</h3>${svgChart(mem, { fmtY: fmtBytes })}</div>`;
 }
@@ -1095,7 +1123,7 @@ async function loadDashboardCharts(windowSec) {
     <td>${esc(r.repository)}</td><td>${fmtBytes(r.used_bytes)}</td>
     <td>${fmtBytes(r.free_bytes)} free</td></tr>`).join("");
   el.innerHTML = `
-    <div class="metric"><h3>Write throughput</h3>${svgChart([{ points: write }], { fmtY: fmtRate, domainMin: now - windowSec * 1000, domainMax: now })}</div>
+    <div class="metric"><h3>Write throughput</h3>${svgChart([{ points: write }], { fmtY: fmtRate, domainMin: now - windowSec * 1000, domainMax: now, zeroFill: true })}</div>
     <div class="metric"><h3>Repositories</h3>${repoRows
       ? `<table class="small"><tbody>${repoRows}</tbody></table>`
       : `<div class="empty">no data</div>`}</div>`;
@@ -1151,7 +1179,7 @@ async function renderMetrics() {
     }
     write.sort((a, b) => a.x - b.x); net.sort((a, b) => a.x - b.x);
     return [{ points: write, label: "disk write" }, { points: net, label: "network", color: "#e2725b" }];
-  }, { title: "Throughput", defaultRange: 86400, fmtY: fmtRate, live: true });
+  }, { title: "Throughput", defaultRange: 86400, fmtY: fmtRate, live: true, zeroFill: true });
   rangedChart(resEl, async (since) => {
     let cpu = [];
     for (const arr of await byJobIn(since)) cpu = cpu.concat(ratePoints(arr, "cpu_seconds"));
@@ -1173,7 +1201,7 @@ async function renderMetrics() {
     rangedChart(reposEl, async (since) => {
       const d = await api(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`);
       return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
-    }, { title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes });
+    }, { title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true });
   }
 
   // Backup performance — the last 20 backups across all VMs.
