@@ -20,9 +20,11 @@ import enum
 import logging
 import os
 import pathlib
+import re
 import secrets
 import tempfile
 from typing import Any, ClassVar, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from croniter import croniter
@@ -52,6 +54,11 @@ DEFAULT_QEMU_TLS_DIR = pathlib.Path("/etc/ncubed/backup/api/qemu-tls")
 # Where the management UI's client-cert bundle (to reach the API over mTLS)
 # defaults to.
 DEFAULT_MGMT_MTLS_DIR = pathlib.Path("/etc/ncubed/backup/management/mtls")
+# CN of the non-admin client cert minted for the management UI. A built-in
+# system identity (like the admin CN): always authorized by `require_client`,
+# independent of `api.allowed_clients`. Defined here (core) so both the CLI PKI
+# tooling and the server's authorization layer share one source of truth.
+UI_USER_CN = "nc-backup-ui"
 # Operational state (job/history DB), independent of the backup volumes.
 DEFAULT_STATE_DIR = pathlib.Path("/var/lib/nc-backup")
 
@@ -169,6 +176,17 @@ class Vm(_Model):
         return self
 
 
+# Libvirt transports the server will connect to (fail closed). Excludes
+# `qemu+ext` (runs an arbitrary local command) and plaintext/unverified ones.
+_ALLOWED_URI_SCHEMES = frozenset({"qemu", "qemu+ssh", "qemu+tls"})
+# A host/fqdn safe to pass to ssh/virsh as a positional argument: no leading '-'
+# (would be read as an option), no whitespace or shell metacharacters. Allows
+# DNS names, IPv4, and bracketed/bare IPv6.
+_SAFE_HOST_RE = re.compile(r"^(?!-)[A-Za-z0-9._:\[\]-]+$")
+# An ssh username: no leading '-', no whitespace or shell metacharacters.
+_SAFE_SSH_USER_RE = re.compile(r"^(?!-)[A-Za-z0-9._-]+$")
+
+
 class Hypervisor(_Model):
     name: str
     # Substituted into `uri`'s {fqdn}. Optional: a local URI (qemu:///system)
@@ -180,6 +198,40 @@ class Hypervisor(_Model):
     # Per-hypervisor override for the max simultaneous backups on this host;
     # None uses system.max_concurrent_backups_per_hypervisor.
     max_concurrent_backups: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_uri(self) -> Hypervisor:
+        """Fail closed on the connection target: the URI dictates what the
+        server runs (`virsh -c`, `ssh`), so allow-list the transport and reject
+        hosts/users that could be parsed as ssh options or carry shell payloads."""
+        if self.fqdn and not _SAFE_HOST_RE.match(self.fqdn):
+            raise ValueError(f"fqdn: invalid hostname {self.fqdn!r}")
+        resolved = self.uri.replace("{fqdn}", self.fqdn or "")
+        parts = urlsplit(resolved)
+        scheme = parts.scheme.lower()
+        if scheme not in _ALLOWED_URI_SCHEMES:
+            raise ValueError(
+                f"uri: transport {parts.scheme!r} is not allowed "
+                f"(use one of: {', '.join(sorted(_ALLOWED_URI_SCHEMES))})"
+            )
+        # The server pins its own known_hosts/keyfile/pkipath onto the connection
+        # URI at run time; a stored query would let a caller smuggle transport
+        # params (socket=, no_verify, command=). Forbid them outright.
+        if parts.query:
+            raise ValueError(
+                "uri: query parameters are not allowed (the server pins "
+                "known_hosts/keyfile/pkipath itself)"
+            )
+        if parts.fragment:
+            raise ValueError("uri: fragment is not allowed")
+        if parts.username is not None and not _SAFE_SSH_USER_RE.match(parts.username):
+            raise ValueError(f"uri: invalid username {parts.username!r}")
+        # Host may be empty (local qemu:///system) or still hold an unresolved
+        # {fqdn} when no fqdn is set yet; validate only a concrete host.
+        host = parts.hostname
+        if host and "{fqdn}" not in host and not _SAFE_HOST_RE.match(host):
+            raise ValueError(f"uri: invalid host {host!r}")
+        return self
 
 
 class Cluster(_Model):
@@ -224,6 +276,8 @@ class ApiConfig(_Model):
     host: str = DEFAULT_API_HOST  # HTTPS bind address
     port: int = DEFAULT_API_PORT
     admin_cn: str = "nc-backup-admin"  # CN of the cert allowed to issue client certs
+    # Extra client CN/SANs authorized beyond the built-in admin + ui-user
+    # identities. Empty = only the built-ins are accepted (fail closed).
     allowed_clients: list[str] = Field(default_factory=list)
     expose_commands: bool = True  # include executed commands in job detail/stream
 

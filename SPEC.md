@@ -78,6 +78,10 @@ clusters:
   `discovery` (via `virsh`) locates which hypervisor currently defines the UUID.
 - `fqdn` is optional: a local `qemu:///system` URI needs none. `{fqdn}` in a URI
   template substitutes empty (never the literal `"None"`) when unset.
+- The `uri` is validated (fail closed): its transport must be one of `qemu`,
+  `qemu+ssh`, `qemu+tls`; the host/fqdn/username must not start with `-` or carry
+  whitespace/shell metacharacters; and it may carry **no query parameters** (the
+  server pins `known_hosts`/`keyfile`/`pkipath` itself at connection time).
 - **Uniqueness (enforced at validation):** cluster name; hypervisor name within
   its cluster; VM `uuid` globally across all clusters.
 
@@ -247,7 +251,7 @@ backup_server:
       host: localhost                           # loopback only; "::" = all interfaces
       port: 8443
       admin_cn: nc-backup-admin                 # the admin identity (full config edits, host-key trust)
-      allowed_clients: []                       # CN/SAN allowlist; empty = any CA-signed cert
+      allowed_clients: []                       # CN/SAN allowlist; empty = built-in admin + ui-user only (fail closed)
       expose_commands: true                     # include executed commands in job detail/stream
   repositories:                                 # backup destinations (managed by /repositories, any client)
     repositories:
@@ -335,8 +339,10 @@ management:
 ### Authorization roles (`security.py`)
 
 - `require_client` (every route): the caller's cert identity (CN or any
-  DNS/URI/IP SAN) must be the admin CN, or in `api.allowed_clients`. An **empty
-  allowlist means any CA-signed cert** (the admin is always allowed).
+  DNS/URI/IP SAN) must be a built-in system identity (the admin CN or the
+  management-UI `ui-user` CN), or in `api.allowed_clients`. An **empty allowlist
+  authorizes only the built-ins** (fail closed) — a CA-signed cert with any
+  other CN is rejected.
 - `require_admin` (host-key trust): the caller must present the admin cert
   (`api.admin_cn`) from any address.
 - `is_admin` (non-raising): whether the caller presents the admin cert — used to
@@ -402,7 +408,8 @@ Trust is **review-then-confirm**:
 - `confirm` writes to `known_hosts` (a *changed* key also removes the stale one);
   `reject` drops without trusting.
 - `augment_uri` pins `known_hosts=` (and `keyfile=` when a key exists) onto every
-  `*+ssh` URI; explicit operator params win, and `no_verify` is never added.
+  `*+ssh` URI; explicit operator params win, but a caller-supplied `no_verify` is
+  stripped so host-key verification is always pinned.
 
 ### SSH authentication for the data path
 
@@ -417,8 +424,8 @@ same augmentation as `known_hosts=` for `*+ssh`, applied to every discovery,
 backup, restore and recovery URI (virsh + virtnbdbackup both read the client
 certs from there). Populate that dir with `clientcert.pem`/`clientkey.pem`/
 `cacert.pem` (e.g. `cmk issueCertificate provider=root domain=$(hostname -f)`).
-An explicit `pkipath` in the operator's `uri` wins, and `no_verify` is never
-overridden.
+An explicit `pkipath` in the operator's `uri` wins, but a caller-supplied
+`no_verify` is stripped so TLS peer verification is always on.
 
 ### Web UI authentication
 

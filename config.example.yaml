@@ -84,7 +84,7 @@ backup_server:
       host: localhost             # loopback only (safe default); "::" = all interfaces (remote access)
       port: 8443
       admin_cn: nc-backup-admin   # the ONLY cert allowed to issue client certs (localhost only)
-      allowed_clients: []         # CN/SAN allowlist; empty = any CA-signed cert (admin always allowed)
+      allowed_clients: []         # CN/SAN allowlist; empty = only built-in admin + ui-user certs (fail closed)
 
   # Where backups live. Storage is keyed by VM UUID within a repository:
   # {repository.dir}/{uuid}/...  Managed by the /repositories API (any client).

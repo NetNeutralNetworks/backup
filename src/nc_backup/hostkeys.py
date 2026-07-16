@@ -438,9 +438,9 @@ def augment_uri(uri: str, ssh_dir: Path | None) -> str:
     """Pin an ssh-transport libvirt URI to `{ssh_dir}/known_hosts`.
 
     Adds `known_hosts=` (and `keyfile=` when a private key exists in ssh_dir)
-    to `*+ssh` URIs, preserving any query params already present — explicit
-    operator params always win, and `no_verify` is never added. Non-ssh URIs
-    pass through untouched.
+    to `*+ssh` URIs, preserving any other query params already present. A
+    caller-supplied `no_verify` is stripped, never honored — host-key
+    verification is always pinned. Non-ssh URIs pass through untouched.
     """
     if ssh_dir is None:
         return uri
@@ -448,28 +448,18 @@ def augment_uri(uri: str, ssh_dir: Path | None) -> str:
     if not parts.scheme.endswith("+ssh"):
         return uri
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
-    no_verify = params.get("no_verify")
-    if no_verify is not None:
-        # libvirt parses no_verify as an int: nonzero disables host-key
-        # checking, 0 keeps it on. Only skip our known_hosts pinning when it is
-        # truly disabled; 0 / blank / unparseable falls through and is pinned
-        # (fail closed — a `no_verify=0` URI must still be verified).
-        try:
-            disabled = int(no_verify) != 0
-        except ValueError:
-            disabled = False
-        if disabled:  # operator explicitly disabled verification
-            return uri
-    added = False
+    # Drop any no_verify: letting a caller disable host-key checking would
+    # defeat the known_hosts trust store (fail closed).
+    changed = params.pop("no_verify", None) is not None
     if "known_hosts" not in params:
         params["known_hosts"] = str(ssh_dir / KNOWN_HOSTS_NAME)
-        added = True
+        changed = True
     if "keyfile" not in params:
         keyfile = private_key(ssh_dir)
         if keyfile is not None:
             params["keyfile"] = str(keyfile)
-            added = True
-    if not added:
+            changed = True
+    if not changed:
         return uri
     # safe="/" keeps paths readable in logs; libvirt unescapes the rest.
     query = urlencode(params, safe="/", quote_via=quote)

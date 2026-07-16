@@ -72,7 +72,7 @@ def test_ssh_target_variants():
     )
     # non-ssh transports are not scannable
     assert ssh_target(_hv(uri="qemu:///system")) is None
-    assert ssh_target(_hv(uri="qemu+tcp://{fqdn}/system")) is None
+    assert ssh_target(_hv(uri="qemu+tls://{fqdn}/system")) is None
 
 
 def test_known_hosts_host_field():
@@ -328,27 +328,19 @@ def test_augment_uri_preserves_existing_params_and_overrides(tmp_path):
     # existing params survive
     uri = augment_uri("qemu+ssh://root@h1/system?socket=/run/x", tmp_path)
     assert "socket=" in uri and "known_hosts=" in uri
-    # an explicit known_hosts (or no_verify) wins — URI is left alone
+    # an explicit known_hosts wins — URI is left alone
     assert augment_uri(
         "qemu+ssh://root@h1/system?known_hosts=/custom", tmp_path
     ) == "qemu+ssh://root@h1/system?known_hosts=/custom"
-    assert augment_uri(
-        "qemu+ssh://root@h1/system?no_verify=1", tmp_path
-    ) == "qemu+ssh://root@h1/system?no_verify=1"
 
 
-def test_augment_uri_no_verify_zero_still_pins(tmp_path):
-    # libvirt reads no_verify as an int: 0 means DO verify, so pinning must
-    # still be added (and a non-integer value fails closed to pinning too).
-    out = augment_uri("qemu+ssh://root@h1/system?no_verify=0", tmp_path)
-    assert "known_hosts=" in out and "no_verify=0" in out
-    assert "known_hosts=" in augment_uri(
-        "qemu+ssh://root@h1/system?no_verify=maybe", tmp_path
-    )
-    # only a truthy integer disables it
-    assert augment_uri(
-        "qemu+ssh://root@h1/system?no_verify=2", tmp_path
-    ) == "qemu+ssh://root@h1/system?no_verify=2"
+def test_augment_uri_always_strips_no_verify(tmp_path):
+    # A caller-supplied no_verify is never honored: it is stripped and host-key
+    # checking is pinned, whatever its value.
+    for val in ("0", "1", "2", "maybe"):
+        out = augment_uri(f"qemu+ssh://root@h1/system?no_verify={val}", tmp_path)
+        assert "no_verify" not in out
+        assert "known_hosts=" in out
 
 
 def test_augment_uri_keyfile_only_when_present(tmp_path):

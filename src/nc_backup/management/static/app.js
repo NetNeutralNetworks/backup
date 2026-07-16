@@ -32,6 +32,29 @@ function resolveUri(hv) {
   return (hv.uri || "").replace("{fqdn}", hv.fqdn || "");
 }
 
+/* Best-effort client-side mirror of the server's Hypervisor.uri validation
+ * (config.py _validate_uri) — catches the common mistakes before submit. The
+ * server's 422 stays authoritative and renders inline if anything slips past. */
+const HV_URI_SCHEMES = ["qemu", "qemu+ssh", "qemu+tls"];
+function hypervisorUriError(uri, fqdn) {
+  if (!uri) return "libvirt URI is required";
+  if (uri.includes("?")) return "query parameters are not allowed in the URI";
+  if (uri.includes("#")) return "a URI fragment is not allowed";
+  const scheme = uri.split("://", 1)[0].toLowerCase();
+  if (!HV_URI_SCHEMES.includes(scheme)) {
+    return `transport '${scheme}' is not allowed (use ${HV_URI_SCHEMES.join(", ")})`;
+  }
+  const resolved = uri.replace("{fqdn}", fqdn || "");
+  if (/\s/.test(resolved)) return "the URI must not contain whitespace";
+  // A host/user beginning with '-' would be read by ssh as an option.
+  const authority = (resolved.split("://")[1] || "").split("/")[0];
+  const host = authority.includes("@") ? authority.split("@").pop() : authority;
+  const user = authority.includes("@") ? authority.split("@")[0] : "";
+  if (host.startsWith("-")) return `invalid host '${host}'`;
+  if (user.startsWith("-")) return `invalid username '${user}'`;
+  return null;
+}
+
 /* ---------------- helpers ---------------- */
 
 function esc(value) {
@@ -735,7 +758,7 @@ async function renderServers() {
         <dt>Notifications</dt><dd>${st.notifications?.enabled ? "enabled" : "off"}</dd>
         <dt>mTLS listener</dt><dd class="mono small">${esc(st.listeners?.https?.host || "?")}:${esc(st.listeners?.https?.port || "?")}</dd>
         <dt>Admin CN</dt><dd class="mono small">${esc(st.listeners?.admin_cn || "—")}</dd>
-        <dt>Allowed clients</dt><dd class="small">${(st.listeners?.allowed_clients || []).map(esc).join(", ") || "any CA-signed cert"}</dd>`
+        <dt>Allowed clients</dt><dd class="small">${(st.listeners?.allowed_clients || []).map(esc).join(", ") || "built-in admin + ui-user only"}</dd>`
         : `<dt>Status</dt><dd style="color:var(--err)">${esc(st?._error || "unreachable")}</dd>`}
       </dl>
     </div>`;
@@ -1275,7 +1298,7 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
       : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(hv.name)}</span></label>`}
     <label class="field"><span>FQDN</span>
       <input type="text" id="h-fqdn" class="mono" value="${esc(hv.fqdn || "")}"></label>
-    <label class="field"><span>Libvirt URI ({fqdn} substituted)</span>
+    <label class="field"><span>Libvirt URI ({fqdn} substituted; no query params; qemu, qemu+ssh, qemu+tls)</span>
       <input type="text" id="h-uri" class="mono" value="${esc(hv.uri)}"></label>
     <label class="field"><span>NBD IP (empty = use fqdn)</span>
       <input type="text" id="h-nbd-ip" class="mono" value="${esc(hv.nbd_ip || "")}"></label>
@@ -1289,10 +1312,14 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
   $("[data-go]", backdrop).onclick = async () => {
     const name = isNew ? $("#h-name", backdrop).value.trim() : hv.name;
     if (!name) { $("#h-error", backdrop).textContent = "name is required"; return; }
+    const fqdn = $("#h-fqdn", backdrop).value.trim();
+    const uri = $("#h-uri", backdrop).value.trim();
+    const uriError = hypervisorUriError(uri, fqdn);
+    if (uriError) { $("#h-error", backdrop).textContent = uriError; return; }
     const body = {
       name,
-      fqdn: $("#h-fqdn", backdrop).value.trim(),
-      uri: $("#h-uri", backdrop).value.trim(),
+      fqdn,
+      uri,
       nbd_ip: $("#h-nbd-ip", backdrop).value.trim() || null,
       nbd_tls: $("#h-nbd-tls", backdrop).checked,
     };

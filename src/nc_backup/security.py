@@ -5,8 +5,9 @@ is configured with ``ssl_cert_reqs=CERT_REQUIRED`` so the TLS handshake rejects
 any client without a CA-signed certificate (the authentication boundary). This
 module adds *identity* and *authorization*:
 
-* ``require_client`` — every route: the caller's cert identity must be the admin
-  (``api.admin_cn``), or in ``api.allowed_clients`` (empty = any CA-signed cert).
+* ``require_client`` — every route: the caller's cert identity must be a built-in
+  system identity (the admin ``api.admin_cn`` or the management-UI ``ui-user`` CN)
+  or listed in ``api.allowed_clients`` (empty = only the built-ins; fail closed).
 * ``require_admin`` — host-key trust decisions: the caller must present the admin
   cert. Certificate issuance is a CLI action: the CLI mints certs from the
   local CA (``nbctl pki issue``).
@@ -26,6 +27,8 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 from uvicorn.protocols.http.h11_impl import H11Protocol
+
+from .config import UI_USER_CN
 
 logger = logging.getLogger(__name__)
 
@@ -129,10 +132,13 @@ def require_client(request: Request) -> str | None:
       in-process caller (Starlette TestClient). Trusted: no network listener can
       produce such a request (mTLS is mandatory).
     - Otherwise it came through the listener. Under CERT_REQUIRED it carries a
-      CA-verified cert; allowed if it's the admin, or its CN/SAN is in
-      `allowed_clients` (empty allowlist = any CA-signed cert). A listener request
-      with no usable identity is rejected (can't happen under CERT_REQUIRED —
-      defensive, so it fails safe if a plaintext transport is ever added).
+      CA-verified cert; allowed only if it presents a built-in system identity
+      (the admin CN, or the management-UI `ui-user` CN) or its CN/SAN is listed
+      in `allowed_clients`. An empty `allowed_clients` authorizes *no* extra
+      identities — the server accepts only the two built-ins (fail closed). A
+      listener request with no usable identity is rejected (can't happen under
+      CERT_REQUIRED — defensive, so it fails safe if a plaintext transport is
+      ever added).
     """
     if not _came_through_listener(request):
         return None  # in-process — trusted
@@ -144,14 +150,15 @@ def require_client(request: Request) -> str | None:
     api = request.app.state.config.config.api
     if api.admin_cn in identities:
         return api.admin_cn
-    if not api.allowed_clients:
-        # CA trust is the boundary; no allowlist configured → any CA-signed cert.
-        return identities[0]
+    # ui-user is a built-in, system-minted non-admin identity (the UI proxy);
+    # always authorized, independent of the operator-managed allowlist.
+    if UI_USER_CN in identities:
+        return UI_USER_CN
     for identity in identities:
         if identity in api.allowed_clients:
             return identity
     logger.warning(
-        "rejected client cert %s: none of its identities are in allowed_clients",
+        "rejected client cert %s: not a built-in identity nor in allowed_clients",
         identities,
     )
     raise HTTPException(

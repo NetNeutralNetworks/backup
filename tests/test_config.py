@@ -4,12 +4,48 @@ from pydantic import ValidationError
 from nc_backup.config import (
     AppConfig,
     BackupRepository,
+    Hypervisor,
     ServiceConfig,
     Vm,
     load_service_config,
     redacted_dict,
     save_service_config,
 )
+
+
+# ---- hypervisor URI validation ---------------------------------------------
+
+
+def test_hypervisor_accepts_supported_transports():
+    Hypervisor(name="ssh", fqdn="h.example.com")  # default qemu+ssh template
+    Hypervisor(name="tls", fqdn="h.example.com", uri="qemu+tls://{fqdn}/system")
+    Hypervisor(name="local", uri="qemu:///system")  # no host/user
+    Hypervisor(name="v6", fqdn="::1", uri="qemu+ssh://root@[{fqdn}]:2222/system")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # qemu+ext runs an arbitrary local command — refused
+        {"name": "x", "fqdn": "h", "uri": "qemu+ext:///system"},
+        # plaintext/other transports are not allow-listed
+        {"name": "x", "fqdn": "h", "uri": "qemu+tcp://{fqdn}/system"},
+        # leading-dash host would be parsed by ssh as an option
+        {"name": "x", "fqdn": "-oProxyCommand=touch pwned"},
+        # leading-dash username, same option-injection risk
+        {"name": "x", "fqdn": "h", "uri": "qemu+ssh://-oProxyCommand=x@{fqdn}/system"},
+        # whitespace / shell metacharacters in the host
+        {"name": "x", "fqdn": "h;touch pwned"},
+        # query params are forbidden (server pins known_hosts/keyfile/pkipath)
+        {"name": "x", "fqdn": "h", "uri": "qemu+ssh://root@{fqdn}/system?socket=/run/x"},
+        {"name": "x", "fqdn": "h", "uri": "qemu+tls://{fqdn}/system?no_verify=1"},
+        # fragment is forbidden too
+        {"name": "x", "fqdn": "h", "uri": "qemu+ssh://root@{fqdn}/system#frag"},
+    ],
+)
+def test_hypervisor_uri_validation_rejects(kwargs):
+    with pytest.raises(ValidationError):
+        Hypervisor(**kwargs)
 
 
 # ---- backup repositories ---------------------------------------------------

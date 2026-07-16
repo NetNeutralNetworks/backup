@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from nc_backup.config import ApiConfig, AppConfig, CoreConfig
+from nc_backup.config import UI_USER_CN, ApiConfig, AppConfig, CoreConfig
 from nc_backup.routers.common import authorize_config_change
 from nc_backup.security import (
     _TLS_CERT_EXT,
@@ -54,8 +54,12 @@ def test_require_client_variants():
     assert require_client(_req(peer_cn=None)) is None
     # admin always allowed, even with a restrictive allowlist
     assert require_client(_req(peer_cn=ADMIN, allowed=["other"])) == ADMIN
-    # empty allowlist → any CA-signed cert
-    assert require_client(_req(peer_cn="dash", allowed=[])) == "dash"
+    # ui-user is a built-in identity: always allowed, even with an empty allowlist
+    assert require_client(_req(peer_cn=UI_USER_CN, allowed=[])) == UI_USER_CN
+    # empty allowlist → any non-built-in CA-signed cert is rejected (fail closed)
+    with pytest.raises(HTTPException) as e0:
+        require_client(_req(peer_cn="dash", allowed=[]))
+    assert e0.value.status_code == 403
     # allowlisted CN ok
     assert require_client(_req(peer_cn="dash", allowed=["dash"])) == "dash"
     # not in allowlist → 403

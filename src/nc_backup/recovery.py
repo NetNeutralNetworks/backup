@@ -373,7 +373,7 @@ def _qemu_img_prefix(hv: Hypervisor, ssh_dir: Path | None) -> list[str] | None:
         "-o", f"UserKnownHostsFile={ssh_dir / hostkeys.KNOWN_HOSTS_NAME}",
         "-o", "StrictHostKeyChecking=yes",
         "-o", "BatchMode=yes",
-        dest,
+        "--", dest,  # stop option parsing: dest is never read as a flag
     ]
 
 

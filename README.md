@@ -101,8 +101,9 @@ Hypervisors are reached over `qemu+ssh://`, and every connection (discovery,
 backups, restores, recovery) verifies the host against
 `{system.qemu_ssh}/known_hosts` — the service appends libvirt's
 `known_hosts=`/`keyfile=` ssh parameters to the URI, so the trust store is
-exactly the one you manage here (an explicit param or `no_verify` in your own
-`uri` template still wins). Trust is **review-then-confirm**, never automatic:
+exactly the one you manage here (an explicit `known_hosts=` param wins, but a
+`no_verify` in the `uri` is stripped — verification is always pinned). Trust is
+**review-then-confirm**, never automatic:
 
 ```bash
 nbctl hostkeys scan [--cluster C [--hypervisor H]]  # collect keys (trusts nothing)

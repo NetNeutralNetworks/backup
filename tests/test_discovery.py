@@ -189,13 +189,17 @@ def test_resolve_uri_pins_pkipath_for_tls(tmp_path):
     assert "pkipath" not in discovery.resolve_uri(ssh, None, tmp_path / "qemu-tls")
 
 
-def test_resolve_uri_tls_respects_operator_params(tmp_path):
+def test_augment_tls_uri_respects_operator_params(tmp_path):
+    # The stored Hypervisor.uri may carry no query params (config validation),
+    # so exercise the augment function directly on raw strings.
     tls = tmp_path / "qemu-tls"
-    # an explicit pkipath is kept; no_verify disables augmentation entirely
-    hv = Hypervisor(name="a", fqdn="h", uri="qemu+tls://h/system?pkipath=/custom")
-    assert discovery.resolve_uri(hv, None, tls).endswith("pkipath=/custom")
-    hv2 = Hypervisor(name="a", fqdn="h", uri="qemu+tls://h/system?no_verify=1")
-    assert "pkipath" not in discovery.resolve_uri(hv2, None, tls)
+    # an explicit pkipath is kept
+    assert discovery._augment_tls_uri(
+        "qemu+tls://h/system?pkipath=/custom", tls
+    ).endswith("pkipath=/custom")
+    # a caller-supplied no_verify is stripped and pkipath is still pinned
+    out = discovery._augment_tls_uri("qemu+tls://h/system?no_verify=1", tls)
+    assert "no_verify" not in out and "pkipath=" in out
 
 
 def _hostkey_failure(argv):

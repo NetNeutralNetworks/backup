@@ -95,11 +95,21 @@ def _serve_https(app, certs):
 
 
 def test_https_valid_client_cert_ok(certs):
-    server, port = _serve_https(_app(), certs)
+    server, port = _serve_https(_app(allowed=["dashboard.ncubed.internal"]), certs)
     with server:
         with httpx.Client(verify=_ctx(certs, "client")) as c:
             r = c.get(f"https://127.0.0.1:{port}/health")
     assert r.status_code == 200
+
+
+def test_https_empty_allowlist_rejects_non_builtin(certs):
+    # Fail closed: an empty allowlist authorizes only the built-in admin/ui-user
+    # identities, so a valid CA-signed cert with any other CN is refused.
+    server, port = _serve_https(_app(allowed=[]), certs)
+    with server:
+        with httpx.Client(verify=_ctx(certs, "client")) as c:
+            r = c.get(f"https://127.0.0.1:{port}/health")
+    assert r.status_code == 403
 
 
 def test_https_without_client_cert_refused(certs):
@@ -141,9 +151,11 @@ def test_admin_cert_always_allowed_even_with_allowlist(certs):
 def _rw_app(tmp_path):
     """A servable app whose config persists to a real file (so PUTs succeed)."""
     cfg = AppConfig(
-        config=CoreConfig(api=ApiConfig(allowed_clients=[])),
+        config=CoreConfig(
+            api=ApiConfig(allowed_clients=["dashboard.ncubed.internal"])
+        ),
         repositories=RepositoriesConfig(
-            repositories=[BackupRepository(name="default", dir=tmp_path / "backups")]
+            repositories=[BackupRepository(name="primary", dir=tmp_path / "backups")]
         ),
     )
     return create_api_app(
@@ -196,6 +208,36 @@ def test_non_admin_cannot_edit_api_section(certs, tmp_path):
         )
     assert r.status_code == 403
     assert "api.expose_commands" in r.json()["detail"]["fields"]
+
+
+# ---- cluster / repository mutations by an authorized non-admin (over mTLS) ---
+
+
+def test_authorized_non_admin_may_mutate_clusters(certs, tmp_path):
+    # Clusters/hypervisors/repositories are managed by the (non-admin) UI, so an
+    # authorized client may create them. The hypervisor-URI injection surface is
+    # closed by config validation; host-key *trust* stays admin-only.
+    server, port = _serve_https(_rw_app(tmp_path), certs)
+    with server:
+        with httpx.Client(verify=_ctx(certs, "client")) as c:
+            r = c.post(f"https://127.0.0.1:{port}/api/v1/clusters", json={"name": "c1"})
+    assert r.status_code == 201
+
+
+def test_authorized_non_admin_may_edit_repository(certs, tmp_path):
+    server, port = _serve_https(_rw_app(tmp_path), certs)
+    with server:
+        with httpx.Client(verify=_ctx(certs, "client")) as c:
+            r = c.put(
+                f"https://127.0.0.1:{port}/api/v1/repositories/primary",
+                json={
+                    "name": "primary",
+                    "dir": str(tmp_path / "backups"),
+                    "max_concurrent": 8,
+                },
+            )
+    assert r.status_code == 200
+    assert r.json()["max_concurrent"] == 8
 
 
 def test_admin_may_edit_admin_only_section(certs, tmp_path):

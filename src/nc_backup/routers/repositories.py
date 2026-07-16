@@ -70,7 +70,7 @@ async def list_repositories(
     With `?vms=true`, each repository carries a per-VM breakdown (used bytes,
     chains, points, newest) served from a background-refreshed snapshot (see
     `StorageCache`) plus its `vms_as_of` timestamp; `?refresh=true` forces a
-    fresh walk. Read-only; edit with the POST/PUT/DELETE endpoints (admin only).
+    fresh walk. Read-only; edit with the POST/PUT/DELETE endpoints.
     """
     return await _usage_buckets(request, None, vms, refresh)
 

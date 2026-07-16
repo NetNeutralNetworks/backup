@@ -15,9 +15,9 @@ bundles aren't distributed alongside the server-facing cert:
     admin.pem / admin.key    the admin client cert (the only identity allowed to
                              issue further certs, and only from localhost)
     ui-user.pem / ui-user.key  a non-admin client cert for the management UI to
-                             authenticate to the API over mTLS (any CA-signed
-                             cert is accepted unless ``api.allowed_clients``
-                             restricts it)
+                             authenticate to the API over mTLS (a built-in
+                             identity, always authorized like the admin CN,
+                             independent of ``api.allowed_clients``)
 
   ``tls_dir`` (server-facing, presented by both listeners):
     server.pem / server.key  the HTTPS server cert (serverAuth; key is 0600)
@@ -35,12 +35,10 @@ import os
 import pathlib
 import shutil
 
+from ..config import UI_USER_CN as UI_USER_CN  # re-export: the UI's non-admin CN
 from . import ca
 
 logger = logging.getLogger(__name__)
-
-# CN of the client cert minted for the management UI (non-admin identity).
-UI_USER_CN = "nc-backup-ui"
 
 
 @dataclasses.dataclass(frozen=True)

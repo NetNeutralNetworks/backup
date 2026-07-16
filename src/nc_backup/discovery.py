@@ -91,9 +91,10 @@ def _augment_tls_uri(uri: str, tls_dir: pathlib.Path | None) -> str:
 
     libvirt (and virtnbdbackup, which connects through it) reads the client
     key/cert + CA from `pkipath` for TLS transports. We always point it at
-    `tls_dir` (`system.qemu_tls`), preserving any query params already present —
-    an explicit operator `pkipath` wins, and `no_verify` is never overridden.
-    Non-tls URIs pass through untouched.
+    `tls_dir` (`system.qemu_tls`), preserving any other query params already
+    present — an explicit operator `pkipath` wins. A caller-supplied `no_verify`
+    is stripped, never honored, so TLS peer verification is always on. Non-tls
+    URIs pass through untouched.
     """
     if tls_dir is None:
         return uri
@@ -101,9 +102,12 @@ def _augment_tls_uri(uri: str, tls_dir: pathlib.Path | None) -> str:
     if not parts.scheme.endswith("+tls"):
         return uri
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
-    if "no_verify" in params or "pkipath" in params:
-        return uri  # operator explicitly configured verification/paths
-    params["pkipath"] = str(tls_dir)
+    changed = params.pop("no_verify", None) is not None
+    if "pkipath" not in params:
+        params["pkipath"] = str(tls_dir)
+        changed = True
+    if not changed:
+        return uri  # operator supplied pkipath and no no_verify — leave it
     query = urlencode(params, safe="/", quote_via=quote)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
