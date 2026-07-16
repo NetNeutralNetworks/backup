@@ -186,9 +186,8 @@ def require_admin(request: Request) -> str | None:
 
     Like `require_client`, a genuine in-process caller (request never went through
     the mTLS listener — Starlette TestClient) is trusted. Any network caller must
-    present the admin certificate; unlike `require_admin_local` there is no loopback
-    requirement, so a remote admin (or the management UI's admin bundle) can
-    confirm keys.
+    present the admin certificate; there is no loopback requirement, so a remote
+    admin (or the management UI's admin bundle) can confirm keys.
     """
     if not _came_through_listener(request):
         return None  # in-process — trusted
