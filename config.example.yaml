@@ -1,6 +1,6 @@
 # nc-backup unified configuration (YAML is the source of truth).
 #
-# One file, two independently-enabled parts started as SEPARATE processes:
+# One file, two parts started as SEPARATE processes (run whichever you need):
 #   nc-backup serve-api  → the backup control-plane API
 #   nc-backup serve-ui   → the management web UI
 # The CLI (`nbctl ...`) reads this file's `management.servers` for
@@ -21,10 +21,8 @@ tls:
   # key: /etc/ncubed/backup/tls/server.key
   # cacert: /etc/ncubed/backup/tls/cacert.pem
 
-# ---- the backup control-plane API service -----------------------------------
+# ---- the backup control-plane API service (runs when `serve-api` starts) ----
 backup_server:
-  enabled: true
-
   # Tunable settings edited through the `/config` API (admin-enforced). The
   # `repositories` and `clusters` data resources live outside it, below.
   config:
@@ -82,7 +80,6 @@ backup_server:
       #   region: us                # us | eu
 
     # Control-plane API — HTTPS with MANDATORY mTLS (uses the shared `tls` above).
-    # (Whether the API runs is `backup_server.enabled` above.)
     api:
       host: localhost             # loopback only (safe default); "::" = all interfaces (remote access)
       port: 8443
@@ -128,9 +125,8 @@ backup_server:
           rotation: "0 0 1 * *"
           retention: { count: 12, unit: rotations }   # optional per-VM override
 
-# ---- the management web UI service ------------------------------------------
+# ---- the management web UI service (runs when `serve-ui` starts) ------------
 management:
-  enabled: false
   host: localhost                 # loopback only (safe default); "::" = all interfaces (remote access)
   port: 9443                      # always HTTPS over the shared `tls` cert (no plain HTTP)
   # Signs the session cookie. Leave unset and one is generated + written back on

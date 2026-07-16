@@ -1368,9 +1368,6 @@ def test_cluster_crud_with_backup_server_config(tmp_path):
     resp = client.delete("/api/v1/clusters/c1/vms/u-1")
     assert resp.status_code == 204, resp.text
 
-    # `enabled` survives the round-trip to disk.
-    assert load_service_config(tmp_path / "config.yaml").backup_server.enabled is True
-
 
 def test_put_config_section_with_backup_server_config(tmp_path):
     client = TestClient(_server_app(tmp_path))
@@ -1387,16 +1384,6 @@ def test_get_put_config_roundtrip_with_backup_server_config(tmp_path):
     resp = client.put("/api/v1/config", json=body)
     assert resp.status_code == 200, resp.json()
     assert resp.json()["api"]["port"] == 9000
-
-
-def test_enabled_is_not_settable_over_the_api(tmp_path):
-    client = TestClient(_server_app(tmp_path))
-    # `enabled` lives at backup_server level, outside the /config block; a config
-    # edit never touches it.
-    body = client.get("/api/v1/config").json()
-    body["api"]["port"] = 9000
-    assert client.put("/api/v1/config", json=body).status_code == 200
-    assert load_service_config(tmp_path / "config.yaml").backup_server.enabled is True
 
 
 # ---- SSH host keys (hostkeys router + hypervisor auto-scan) -----------------

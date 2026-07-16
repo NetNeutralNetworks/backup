@@ -220,7 +220,7 @@ class TlsConfig(_Model):
 
 class ApiConfig(_Model):
     # Server TLS is shared at the service level (ServiceConfig.tls), not here.
-    # Whether to run the API is `backup_server.enabled`, not a field here.
+    # The API runs whenever `serve-api` is started.
     host: str = DEFAULT_API_HOST  # HTTPS bind address
     port: int = DEFAULT_API_PORT
     admin_cn: str = "nc-backup-admin"  # CN of the cert allowed to issue client certs
@@ -472,13 +472,12 @@ class AppConfig(_Model):
 
 
 class BackupServerConfig(AppConfig):
-    """The backup API config, plus a service-level enable flag.
+    """The backup API config as it appears under `backup_server`.
 
-    Subclasses AppConfig so every consumer (api.py, scheduler.py, jobs.py) keeps
-    receiving an AppConfig-compatible object — only `serve-api` reads `enabled`.
+    A thin alias of AppConfig (kept as its own type so config plumbing and tests
+    can name the `backup_server` section explicitly); the API runs whenever
+    `serve-api` is started.
     """
-
-    enabled: bool = True
 
 
 class AuthMode(enum.StrEnum):
@@ -539,9 +538,8 @@ class ManagedServer(_Model):
 
 
 class ManagementConfig(_Model):
-    """The web UI / management gateway."""
+    """The web UI / management gateway (runs whenever `serve-ui` is started)."""
 
-    enabled: bool = False
     host: str = DEFAULT_UI_HOST
     port: int = DEFAULT_UI_PORT
     # Always served over the shared TLS cert — there is no plain-HTTP transport
@@ -623,10 +621,8 @@ def save_service_config(config: ServiceConfig, path: pathlib.Path | str) -> None
 def _harden_management(service: ServiceConfig, path: pathlib.Path) -> None:
     """Hash a plaintext local password and generate a missing session secret,
     persisting both so the plaintext never lingers and sessions survive a
-    restart. Only runs when management is enabled; best-effort on write."""
+    restart. Best-effort on write."""
     mgmt = service.management
-    if not mgmt.enabled:
-        return
     changed = False
     local = mgmt.auth.local
     if (

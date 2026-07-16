@@ -211,17 +211,11 @@ def resolve_chain_repo(
 def validated_config(state: State, data: dict[str, Any]) -> AppConfig:
     """Validate a full config dump against the *runtime* config type.
 
-    At runtime `state.config` is a `BackupServerConfig` (an `AppConfig` plus
-    the service-level `enabled` flag), so validating against bare `AppConfig`
-    (extra="forbid") would reject every mutation. `enabled` is not settable
-    over the API: whatever the body says, it is pinned to its current value.
-    Raises 422 on validation failure.
+    At runtime `state.config` is a `BackupServerConfig`; validating against that
+    exact type keeps its `extra="forbid"` guarantees. Raises 422 on failure.
     """
     cls = type(state.config)
     data = dict(data)
-    data.pop("enabled", None)
-    if "enabled" in cls.model_fields:
-        data["enabled"] = getattr(state.config, "enabled", True)
     try:
         validated = cls.model_validate(data)
     except ValidationError as exc:
@@ -268,10 +262,7 @@ def persist_config(state: State, new_config: AppConfig) -> None:
     try:
         # Write only the backup_server section so the shared `tls` and the
         # `management` section (owned by the config file) are preserved.
-        section = new_config.model_dump(mode="json")
-        if "enabled" not in section:
-            section["enabled"] = getattr(state.config, "enabled", True)
-        save_service_section(path, "backup_server", section)
+        save_service_section(path, "backup_server", new_config.model_dump(mode="json"))
     except OSError as exc:
         raise HTTPException(500, f"Failed to write config to {path}: {exc}")
     # Every config mutation over the API funnels through here — one audit line.

@@ -93,15 +93,6 @@ def _service_file(tmp_path, mgmt):
     return p
 
 
-def test_serve_ui_noop_when_disabled(tmp_path, monkeypatch):
-    from nc_backup import serve as serve_mod
-    from nc_backup.serve import serve_management
-    started = []
-    monkeypatch.setattr(serve_mod, "_listen_sockets", lambda h, p: started.append((h, p)))
-    serve_management(_service_file(tmp_path, {"enabled": False}))
-    assert started == []  # disabled → never binds a socket
-
-
 def test_listen_sockets_ipv6_wildcard_is_dual_stack():
     """An IPv6 wildcard ('::') binds one dual-stack socket (IPV6_V6ONLY=0) so it
     also accepts IPv4, so remote IPv4 UI clients can connect."""
@@ -121,7 +112,7 @@ def test_listen_sockets_ipv6_wildcard_is_dual_stack():
 
 def test_serve_ui_without_cert_exits(tmp_path):
     from nc_backup.serve import serve_management
-    p = _service_file(tmp_path, {"enabled": True})  # HTTPS-only, but no tls cert
+    p = _service_file(tmp_path, {})  # HTTPS-only, but no tls cert
     with pytest.raises(SystemExit):
         serve_management(p)
 
@@ -138,7 +129,7 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
         "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
-        "management": {"enabled": True,
+        "management": {
                       "servers": [{"id": "s", "label": "S", "url": "https://x",
                                    "cert": "/c", "key": "/k", "cacert": "/ca"}]},
     })
@@ -164,7 +155,7 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({
         "tls": {"cert": str(cert), "key": str(key)},
-        "management": {"enabled": True,  # plaintext pw, no session_secret
+        "management": {  # plaintext pw, no session_secret
                       "auth": {"mode": "local", "local": {"username": "admin", "password": "changeme"}}},
     })
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
@@ -196,7 +187,7 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     svc = ServiceConfig.model_validate({
         "tls": {"cert": str(cert), "key": str(key), "server_names": ["keep.example"]},
         "backup_server": {"repositories": {"repositories": [{"name": "default", "dir": "/keep-backup"}]}},
-        "management": {"enabled": True,
+        "management": {
                       "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}},
     })
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))

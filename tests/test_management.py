@@ -18,7 +18,6 @@ from nc_backup.management import app as mgmt
 def _cfg(mode="local"):
     return ManagementConfig.model_validate(
         {
-            "enabled": True,
             "session_secret": "test-secret",
             "auth": {"mode": mode, "local": {"username": "admin", "password": "pw"}},
             "servers": [

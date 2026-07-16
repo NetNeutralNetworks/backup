@@ -359,10 +359,9 @@ def test_service_config_roundtrip(tmp_path):
     service = ServiceConfig.model_validate(
         {
             "tls": {"server_names": ["s.example"]},
-            "backup_server": {"enabled": True, "repositories": {"repositories": [{"name": "default", "dir": "/b"}]},
+            "backup_server": {"repositories": {"repositories": [{"name": "default", "dir": "/b"}]},
                               "config": {"api": {"port": 9443}}},
-            "management": {"enabled": True,
-                          "auth": {"mode": "local", "local": {"username": "a", "password": "p"}},
+            "management": {"auth": {"mode": "local", "local": {"username": "a", "password": "p"}},
                           "servers": [{"id": "local", "label": "L", "url": "https://x",
                                        "cert": "/c", "key": "/k", "cacert": "/ca", "default": True}]},
         }
@@ -401,7 +400,7 @@ def test_save_service_section_preserves_others(tmp_path):
     p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
         "tls": {"server_names": ["s.example"]},
         "backup_server": {"repositories": {"repositories": [{"name": "default", "dir": "/old"}]}},
-        "management": {"enabled": True, "session_secret": "SECRET",
+        "management": {"session_secret": "SECRET",
                       "servers": [{"id": "s", "label": "S", "url": "https://x",
                                    "cert": "/c", "key": "/k", "cacert": "/ca"}]},
     }).model_dump(mode="json")))
@@ -427,7 +426,7 @@ def test_load_service_config_initialize_writes_default(tmp_path):
     # initialize=True → a default config file is written.
     svc = load_service_config(p, initialize=True)
     assert p.exists()
-    assert svc.backup_server.enabled is True and svc.management.enabled is False
+    assert svc.backup_server.config.api.port == 8443  # defaults populated
 
 
 def test_load_service_config_initialize_hardens_management(tmp_path):
@@ -437,8 +436,8 @@ def test_load_service_config_initialize_hardens_management(tmp_path):
 
     p = tmp_path / "config.yaml"
     p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
-        "management": {"enabled": True,
-                      "auth": {"mode": "local", "local": {"username": "a", "password": "changeme"}}},
+        "management": {
+            "auth": {"mode": "local", "local": {"username": "a", "password": "changeme"}}},
     }).model_dump(mode="json")))
     svc = load_service_config(p, initialize=True)   # hashes pw + generates secret, persists
     assert passwords.is_hashed(svc.management.auth.local.password)
@@ -447,26 +446,10 @@ def test_load_service_config_initialize_hardens_management(tmp_path):
     assert passwords.is_hashed(load_service_config(p).management.auth.local.password)
 
 
-def test_load_service_config_no_harden_when_management_disabled(tmp_path):
-    import yaml
-    from nc_backup.config import ServiceConfig, load_service_config
-
-    p = tmp_path / "config.yaml"
-    p.write_text(yaml.safe_dump(ServiceConfig.model_validate({
-        "management": {"enabled": False, "session_secret": None,
-                      "auth": {"mode": "local", "local": {"username": "a", "password": "plain"}}},
-    }).model_dump(mode="json")))
-    svc = load_service_config(p, initialize=True)
-    # disabled → untouched (no hashing, no secret)
-    assert svc.management.auth.local.password == "plain"
-    assert svc.management.session_secret is None
-
-
 def test_redaction_covers_management_secrets():
     # Generic: every model's secret_fields is honored, wherever it nests.
     service = ServiceConfig(
         management={
-            "enabled": True,
             "session_secret": "top-secret",
             "auth": {
                 "mode": "local",

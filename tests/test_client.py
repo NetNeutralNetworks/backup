@@ -300,7 +300,7 @@ def _write_service(tmp_path, servers, default_idx=None):
         srvs.append({"id": sid, "label": sid, "url": url,
                      "cert": f"/certs/{sid}.crt", "key": f"/certs/{sid}.key",
                      "cacert": "/certs/ca.crt", "default": (i == default_idx)})
-    data = {"management": {"enabled": True, "servers": srvs}}
+    data = {"management": {"servers": srvs}}
     p = tmp_path / "config.yaml"
     p.write_text(yaml.safe_dump(data))
     return p

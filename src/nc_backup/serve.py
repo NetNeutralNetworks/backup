@@ -214,10 +214,6 @@ def serve_api(
         raise SystemExit(1)
 
     config = service.backup_server
-    if not config.enabled:
-        logger.warning("backup_server.enabled is false; nothing to serve.")
-        return
-
     _require_tls_present(service.tls)
 
     app = create_api_app(config=config, config_path=path)
@@ -262,10 +258,6 @@ def serve_management(
         raise SystemExit(1)
 
     mgmt: ManagementConfig = service.management
-    if not mgmt.enabled:
-        logger.warning("management.enabled is false; nothing to serve.")
-        return
-
     app = create_ui_app(mgmt)
     bind_host = host or mgmt.host
     bind_port = port or mgmt.port

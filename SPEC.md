@@ -180,8 +180,7 @@ source of truth. Complete field shape:
 
 ```yaml
 tls: { server_names, cert, key, cacert }   # server TLS; the CA lives in system.pki
-backup_server:          # the API service (an AppConfig + `enabled`)
-  enabled: true
+backup_server:          # the API service (runs when `serve-api` starts)
   config:                 # tunable settings edited through the /config API
     system:   { pki, qemu_ssh, qemu_tls, max_workers,
                 max_concurrent_backups_per_hypervisor, storage_refresh_seconds,
@@ -196,8 +195,8 @@ backup_server:          # the API service (an AppConfig + `enabled`)
                                      max_concurrent_backups}],
                 vms:[{uuid, name, type, compress, raw, disks, schedule,
                       rotation, retention, threshold}] } ]
-management:             # the web UI (independently enabled)
-  { enabled, host, port, https, session_secret, session_idle_timeout_minutes,
+management:             # the web UI (runs when `serve-ui` starts)
+  { host, port, https, session_secret, session_idle_timeout_minutes,
     auth: { mode, local, oauth }, servers: [{id, label, url, cert, key, cacert, default}] }
 ```
 
@@ -220,7 +219,6 @@ tls:
 
 # ---- the backup control-plane API service -----------------------------------
 backup_server:
-  enabled: true
   config:                                       # tunable settings edited via the /config API
     system:
       pki:      /etc/ncubed/backup/api/pki      # CA key + admin/ui-user client certs
@@ -278,7 +276,6 @@ backup_server:
 
 # ---- the management web UI service ------------------------------------------
 management:
-  enabled: false
   host: localhost                               # loopback only; "::" = all interfaces
   port: 9443
   https: true                                   # serve over the shared tls cert (else plain HTTP)
@@ -449,7 +446,7 @@ pointed at the admin bundle. The UI simply presents those fields read-only.
 **Session.** A signed cookie via Starlette `SessionMiddleware`
 (`same_site=lax`, `https_only=false`), keyed by `management.session_secret`. If
 unset, a random secret is generated on startup (logins don't survive a restart)
-and, when management is enabled, persisted back to the config so they do.
+and persisted back to the config so they do.
 Authentication state is a `user` value stored in the session.
 
 **Idle timeout.** `management.session_idle_timeout_minutes` (default 30, 0
@@ -463,9 +460,8 @@ SPA maps that to the login screen.
 
 **Local passwords.** Stored as `pbkdf2_sha256$iterations$salt$hash`
 (PBKDF2-HMAC-SHA256, 200 000 iterations, 16-byte salt). A plaintext `password`
-in the config is accepted and **hashed in place on first `serve-ui` startup**
-(when management is enabled). Verification is constant-time and accepts either a
-hash or plaintext.
+in the config is accepted and **hashed in place on first `serve-ui` startup**.
+Verification is constant-time and accepts either a hash or plaintext.
 
 **Endpoints** (served by the UI process, not the backup API):
 
