@@ -23,14 +23,16 @@ import sqlite3
 import signal
 import subprocess
 import threading
+import time
 import uuid as uuidlib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, TextIO
 from urllib.parse import urlsplit
 
-from . import catalog, discovery, hostkeys, recovery, storage
+from . import catalog, discovery, hostkeys, recovery, resource, storage
 from .config import AppConfig, BackupRepository, BackupType, Cluster, Hypervisor, Vm
+from .metrics import MetricsStore
 from .engine import (
     BackupSpec,
     RestoreSpec,
@@ -297,6 +299,68 @@ class Job:
         return data
 
 
+class _ResourceSampler:
+    """Samples a running job's process resource counters into the metrics store.
+
+    While the data-moving subprocess (`job.proc`) runs, reads `/proc/<pid>/io`
+    and the process's socket byte totals every `interval` seconds, appending each
+    reading to `resource_samples` and keeping them in memory for the per-job
+    summary. `/proc` counters are cumulative from process start, so the last
+    reading holds the run's totals. Best-effort: a failed read is skipped.
+    """
+
+    def __init__(
+        self, job: "Job", metrics: MetricsStore, interval: float, kind: str
+    ) -> None:
+        self._job = job
+        self._metrics = metrics
+        self._interval = max(1.0, interval)
+        self._kind = kind
+        self._task: asyncio.Task[None] | None = None
+        self._t0 = time.monotonic()
+        self.duration = 0.0
+        self.samples: list[tuple[float, resource.Sample]] = []
+
+    def start(self) -> None:
+        self._t0 = time.monotonic()
+        self._task = asyncio.create_task(
+            self._loop(), name=f"resource-{self._job.id}"
+        )
+
+    async def _loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._interval)
+            proc = self._job.proc
+            pid = proc.pid if proc is not None and proc.returncode is None else None
+            if pid is None:
+                continue
+            s = await asyncio.to_thread(resource.sample, pid)
+            if s is None:
+                continue
+            self.samples.append((time.monotonic(), s))
+            row = {
+                "ts": _now(), "job_id": self._job.id, "uuid": self._job.uuid,
+                "kind": self._kind, "rchar": s.rchar, "wchar": s.wchar,
+                "read_bytes": s.read_bytes, "write_bytes": s.write_bytes,
+                "sock_rx": s.sock_rx, "sock_tx": s.sock_tx,
+                "cpu_seconds": s.cpu_seconds, "rss_bytes": s.rss_bytes,
+            }
+            try:
+                await asyncio.to_thread(self._metrics.append_resource, [row])
+            except Exception:  # a write failure must never disturb the job
+                logger.exception(
+                    "job %s: resource sample write failed", self._job.id
+                )
+
+    async def stop(self) -> None:
+        self.duration = time.monotonic() - self._t0
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
+
 class JobManager:
     def __init__(
         self,
@@ -304,6 +368,7 @@ class JobManager:
         *,
         notifier: Notifier | None = None,
         recover: Callable[..., recovery.RecoveryResult] | None = None,
+        metrics: Callable[[], MetricsStore | None] | None = None,
     ) -> None:
         self._config = config_getter
         self._jobs: dict[str, Job] = {}  # live jobs (this process)
@@ -319,6 +384,10 @@ class JobManager:
         # injectable so tests can substitute mocks.
         self.notifier = notifier if notifier is not None else Notifier(config_getter)
         self._recover = recover if recover is not None else recovery.recover
+        # Metrics store getter (lazy; None when metrics are disabled/unavailable).
+        # Used for resource sampling, per-backup summaries, and the vm_state
+        # read-model. All writes are best-effort and never fail a job.
+        self._metrics = metrics if metrics is not None else (lambda: None)
         workers = config_getter().config.system.max_workers or (os.cpu_count() or 4)
         self._sem = asyncio.Semaphore(workers)
         # Per-hypervisor concurrent-backup cap. One semaphore per hypervisor
@@ -518,6 +587,7 @@ class JobManager:
                 timeout=cfg.config.runner.discovery_timeout, record=probes.append,
                 ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
             )
+            self._record_discovery(cluster.name, vm.uuid, location)
             # "Back up only these disks" → exclude the complement (virtnbdbackup
             # --include is single-disk; --exclude takes a list).
             exclude_disks: list[str] = []
@@ -1156,6 +1226,162 @@ class JobManager:
                 chain["rotation"], chain["chain"], chain.get("repository"),
             )
 
+    # ---- metrics -----------------------------------------------------------
+
+    def _start_sampler(self, job: Job, kind: str) -> "_ResourceSampler | None":
+        """Start a resource sampler for this job's process, or None if disabled."""
+        if not self._config().config.system.metrics_enabled:
+            return None
+        metrics = self._metrics()
+        if metrics is None:
+            return None
+        interval = self._config().config.system.resource_sample_seconds
+        sampler = _ResourceSampler(job, metrics, interval, kind)
+        sampler.start()
+        return sampler
+
+    async def _finalize_job_metrics(
+        self, job: Job, sampler: "_ResourceSampler | None"
+    ) -> None:
+        """Best-effort: update vm_state last-backup + record the backup summary."""
+        metrics = self._metrics()
+        if metrics is None:
+            return
+        try:
+            if job.kind == "backup":
+                await asyncio.to_thread(self._record_last_backup, metrics, job)
+            if (
+                sampler is not None
+                and job.kind == "backup"
+                and job.status == "succeeded"
+            ):
+                await asyncio.to_thread(
+                    self._record_summary, metrics, job, sampler.samples, sampler.duration
+                )
+        except Exception:  # metrics must never affect the job outcome
+            logger.exception("job %s: metrics finalize failed", job.id)
+
+    def _record_discovery(
+        self, cluster_name: str, uuid: str, location: "discovery.DomainLocation"
+    ) -> None:
+        """Best-effort: freshen vm_state discovery cols for a just-located VM."""
+        metrics = self._metrics()
+        if metrics is None:
+            return
+        try:
+            metrics.upsert_discovery([{
+                "uuid": uuid, "cluster": cluster_name, "name": location.name,
+                "hypervisor": location.hypervisor.name, "state": location.state,
+                "discovered_at": _now(),
+            }])
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("could not record discovery for %s", uuid)
+
+    @staticmethod
+    def _record_last_backup(metrics: MetricsStore, job: Job) -> None:
+        metrics.upsert_last_backup({
+            "uuid": job.uuid, "cluster": job.cluster, "name": job.name,
+            "last_backup_at": job.ended_at, "last_backup_status": job.status,
+            "last_backup_level": job.level, "last_backup_job_id": job.id,
+        })
+
+    @staticmethod
+    def _record_summary(
+        metrics: MetricsStore,
+        job: Job,
+        samples: "list[tuple[float, resource.Sample]]",
+        duration: float,
+    ) -> None:
+        """Compute + store one coarse per-backup aggregate from the fine samples.
+
+        Disk bytes are physical block counters on a local repo, or the
+        syscall-minus-socket approximation on a network share. Byte totals come
+        from the last (cumulative) sample; peak from the max inter-sample rate.
+        """
+        fs = storage.filesystem_info(job.repository_dir or "/")
+        net_in = net_out = disk_read = disk_write = 0
+        peak_disk_write = peak_net = 0.0
+        if samples:
+            _, last = samples[-1]
+            net_in, net_out = last.sock_rx, last.sock_tx
+            if fs.block_io:
+                disk_read, disk_write = last.read_bytes, last.write_bytes
+            else:
+                disk_read = max(0, last.rchar - last.sock_rx)
+                disk_write = max(0, last.wchar - last.sock_tx)
+            prev: tuple[float, resource.Sample] | None = None
+            for cur in samples:
+                if prev is not None:
+                    dt = cur[0] - prev[0]
+                    if dt > 0:
+                        if fs.block_io:
+                            dw = cur[1].write_bytes - prev[1].write_bytes
+                        else:
+                            dw = (cur[1].wchar - cur[1].sock_tx) - (
+                                prev[1].wchar - prev[1].sock_tx
+                            )
+                        dn = (cur[1].sock_rx + cur[1].sock_tx) - (
+                            prev[1].sock_rx + prev[1].sock_tx
+                        )
+                        peak_disk_write = max(peak_disk_write, max(0.0, dw) / dt)
+                        peak_net = max(peak_net, max(0.0, dn) / dt)
+                prev = cur
+        avg_disk_write = disk_write / duration if duration > 0 else 0.0
+        avg_net = (net_in + net_out) / duration if duration > 0 else 0.0
+        metrics.record_summary({
+            "job_id": job.id, "uuid": job.uuid, "repository": job.repository,
+            "level": job.level, "ts": job.ended_at, "duration_seconds": duration,
+            "fstype": fs.fstype, "block_io": 1 if fs.block_io else 0,
+            "net_in_bytes": net_in, "net_out_bytes": net_out,
+            "disk_read_bytes": disk_read, "disk_write_bytes": disk_write,
+            "avg_disk_write_bps": avg_disk_write, "peak_disk_write_bps": peak_disk_write,
+            "avg_net_bps": avg_net, "peak_net_bps": peak_net,
+        })
+
+    def backfill_last_backup(self) -> int:
+        """Seed vm_state last-backup from job history for VMs missing it.
+
+        Makes the VMs list correct on a fresh metrics DB without waiting for the
+        next backup. Only fills VMs that have no last-backup recorded yet.
+        """
+        metrics = self._metrics()
+        store = self._job_store()
+        if metrics is None or store is None:
+            return 0
+        count = 0
+        for cluster in self._config().clusters:
+            for vm in cluster.vms:
+                existing = metrics.get_vm(vm.uuid)
+                if existing and existing.get("last_backup_at"):
+                    continue
+                rows = store.query(uuid=vm.uuid, kind="backup", limit=1)
+                if not rows:
+                    continue
+                r = rows[0]
+                metrics.upsert_last_backup({
+                    "uuid": vm.uuid, "cluster": cluster.name, "name": vm.name,
+                    "last_backup_at": r.get("ended_at") or r.get("created_at"),
+                    "last_backup_status": r.get("status"),
+                    "last_backup_level": r.get("level"),
+                    "last_backup_job_id": r.get("id"),
+                })
+                count += 1
+        return count
+
+    def prune_history(self, before_ts: str) -> int:
+        """Prune job rows older than `before_ts` and remove their on-disk logs."""
+        store = self._job_store()
+        if store is None:
+            return 0
+        ids = store.prune(before_ts)
+        for job_id in ids:
+            # The log path is keyed by uuid+job_id; the row is gone, so glob the
+            # per-uuid log dirs for this id and unlink any match.
+            log_root = self._config().config.system.state_dir / "logs"
+            for path in log_root.glob(f"*/{job_id}.log"):
+                path.unlink(missing_ok=True)
+        return len(ids)
+
     # ---- free-space guard --------------------------------------------------
 
     async def _estimate_backup_size(
@@ -1448,6 +1674,7 @@ class JobManager:
         extra_phases: list[list[str]] | None = None,
     ) -> None:
         log_file = None
+        sampler: _ResourceSampler | None = None
         try:
             # Prepare the job workspace *inside* the try: creating the per-VM log
             # dir/file can fail (e.g. the backup dir isn't writable by the service
@@ -1497,7 +1724,13 @@ class JobManager:
                 if phase == "backup":
                     # Checked here (slot acquired), against all live reservations.
                     self._check_free_space(job)
+                # Sample the data-moving process's disk/network counters for the
+                # duration of this phase only (excludes the later verify phase).
+                if phase in ("backup", "restore"):
+                    sampler = self._start_sampler(job, phase)
                 rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
+                if sampler is not None:
+                    await sampler.stop()
                 # A backup that failed on a recoverable condition gets one
                 # automatic recovery + in-place retry, so a crashed prior run (or
                 # a stranded bitmap) doesn't force the operator to wait for the
@@ -1626,6 +1859,7 @@ class JobManager:
                 except Exception:  # pragma: no cover - defensive
                     logger.exception("job %s: could not persist final state", job.id)
                 self._emit_event("job.finished", job)
+                await self._finalize_job_metrics(job, sampler)
                 job.done.set()
                 self._evict_finished()
 

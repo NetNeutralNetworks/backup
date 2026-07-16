@@ -6,7 +6,80 @@ import os
 import pathlib
 import shutil
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
+
+# Filesystem types whose I/O never reaches the local block layer, so
+# /proc/<pid>/io read_bytes/write_bytes stay ~0 for them (see filesystem_info).
+_NETWORK_FS = frozenset(
+    {"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "afs", "ncpfs", "glusterfs"}
+)
+
+
+@dataclass(frozen=True)
+class FilesystemInfo:
+    fstype: str
+    # True when the mount is backed by a local block device (source is a /dev/*
+    # node and not a network fs), so physical read_bytes/write_bytes are
+    # meaningful. False for NFS/CIFS/fuse/tmpfs/… where only syscall-level
+    # counters (rchar/wchar) can approximate disk I/O.
+    block_io: bool
+
+
+def _unescape_mountinfo(field: str) -> str:
+    """Decode mountinfo's octal escapes (\\040 space, \\011 tab, \\012 nl, \\134 \\)."""
+    if "\\" not in field:
+        return field
+    out: list[str] = []
+    i = 0
+    while i < len(field):
+        c = field[i]
+        if c == "\\" and i + 3 < len(field) and field[i + 1 : i + 4].isdigit():
+            out.append(chr(int(field[i + 1 : i + 4], 8)))
+            i += 4
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def filesystem_info(path: str | os.PathLike[str]) -> FilesystemInfo:
+    """Classify the filesystem backing `path` (via /proc/self/mountinfo).
+
+    Finds the mount whose mount point is the longest prefix of the resolved
+    path, and reports its fstype plus whether it is block-backed (local disk)
+    versus a network share. On any read/parse failure, degrades to a non-block
+    ('unknown') classification so callers fall back to the syscall-level
+    approximation rather than trusting physical counters that may be wrong.
+    """
+    target = os.path.realpath(path)
+    best_len = -1
+    best = FilesystemInfo("unknown", False)
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as f:
+            for line in f:
+                left, sep, right = line.partition(" - ")
+                if not sep:
+                    continue
+                lf = left.split()
+                rf = right.split()
+                if len(lf) < 5 or len(rf) < 2:
+                    continue
+                mountpoint = _unescape_mountinfo(lf[4])
+                if target == mountpoint or (
+                    target.startswith(mountpoint.rstrip("/") + "/")
+                    if mountpoint != "/"
+                    else True
+                ):
+                    if len(mountpoint) > best_len:
+                        fstype = rf[0]
+                        source = rf[1]
+                        block = source.startswith("/dev/") and fstype not in _NETWORK_FS
+                        best_len = len(mountpoint)
+                        best = FilesystemInfo(fstype, block)
+    except OSError:
+        return FilesystemInfo("unknown", False)
+    return best
 
 
 def volume_usage(backup_dir: pathlib.Path) -> dict[str, int]:

@@ -73,6 +73,181 @@ function fmtBytes(n) {
   return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+function fmtRate(bps) {
+  if (bps == null) return "—";
+  return `${fmtBytes(bps)}/s`;
+}
+
+const _CHART_PALETTE = ["#4a90d9", "#e2725b", "#5cb85c", "#c9a227"];
+
+/* X-axis end labels (24-hour). Spans under a day show time only; longer spans
+ * add the date. */
+function timeLabels(minX, maxX) {
+  const span = maxX - minX;
+  const o = span < 86400000
+    ? { hour: "2-digit", minute: "2-digit", hour12: false }
+    : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
+  const f = (ms) => (Number.isFinite(ms) ? new Date(ms).toLocaleString([], o) : "");
+  return [f(minX), f(maxX)];
+}
+
+/* Wrap chart SVG inner content in the Y-axis (value) + X-axis (time) frame. */
+function chartFrame(inner, { minX, maxX, minY, maxY, fmtY, legend, h = 130 }) {
+  const [x0, x1] = timeLabels(minX, maxX);
+  const fy = fmtY || ((v) => String(v));
+  return `<div class="chart">
+    ${legend ? `<div class="chart-legend">${legend}</div>` : ""}
+    <div class="chart-plot">
+      <div class="chart-yaxis"><span>${esc(fy(maxY))}</span><span>${esc(fy(minY))}</span></div>
+      <svg viewBox="0 0 640 ${h}" preserveAspectRatio="none" class="chart-svg">${inner}</svg>
+    </div>
+    <div class="chart-xaxis"><span>${esc(x0)}</span><span>${esc(x1)}</span></div>
+  </div>`;
+}
+
+/* Minimal dependency-free line+area chart (inline SVG, theme-aware).
+ * `series` is [{points:[{x:ms,y}], color, label, key}]; empty → a muted note.
+ * The X domain is the selected range (opts.domainMin/Max) when given, so sparse
+ * data is NOT stretched — periods with no data stay blank. */
+function svgChart(series, opts = {}) {
+  const h = opts.height || 130, w = 640, pad = 6;
+  const all = (series || []).flatMap((s) => s.points || []);
+  if (!all.length) return `<div class="empty">no data yet</div>`;
+  const xs = all.map((p) => p.x), ys = all.map((p) => p.y);
+  const minX = opts.domainMin != null ? opts.domainMin : Math.min(...xs);
+  const maxX = opts.domainMax != null ? opts.domainMax : Math.max(...xs);
+  const maxY = Math.max(...ys, 1), minY = Math.min(...ys, 0);
+  const nx = (x) => (maxX === minX ? w / 2 : pad + ((x - minX) / (maxX - minX)) * (w - 2 * pad));
+  const ny = (y) => h - pad - ((y - minY) / ((maxY - minY) || 1)) * (h - 2 * pad);
+  const baseY = ny(minY);
+  const paths = (series || []).map((s, i) => {
+    const p = s.points || [];
+    if (!p.length) return "";
+    const color = s.color || _CHART_PALETTE[i % _CHART_PALETTE.length];
+    const key = s.key ? ` data-series="${esc(s.key)}"` : "";
+    const line = p.map((pt) => `${nx(pt.x).toFixed(1)},${ny(pt.y).toFixed(1)}`).join(" ");
+    const area = `${nx(p[0].x).toFixed(1)},${baseY.toFixed(1)} ${line} ${nx(p[p.length - 1].x).toFixed(1)},${baseY.toFixed(1)}`;
+    return `<polygon points="${area}" fill="${color}" opacity="0.14"${key}/>`
+      + `<polyline points="${line}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"${key}/>`;
+  }).join("");
+  const legend = (series || []).filter((s) => s.label).map((s, i) =>
+    `<span class="chart-key"><i style="background:${s.color || _CHART_PALETTE[i % _CHART_PALETTE.length]}"></i>${esc(s.label)}</span>`).join("");
+  return chartFrame(paths, { minX, maxX, minY, maxY, fmtY: opts.fmtY, legend, h });
+}
+
+/* Stacked area chart for multi-series storage-over-time. Series are aligned on
+ * the union of their sample times with carry-forward (usage is a step function)
+ * and stacked into filled bands; each band carries data-series for hover
+ * highlight. X domain is the selected range (no stretching of sparse data). */
+function svgStackedArea(series, opts = {}) {
+  const h = 130, w = 640, pad = 6;
+  const live = (series || []).filter((s) => s.points && s.points.length);
+  if (!live.length) return `<div class="empty">no data yet</div>`;
+  const xs = [...new Set(live.flatMap((s) => s.points.map((p) => p.x)))].sort((a, b) => a - b);
+  const cols = live.map((s) => {
+    const sorted = [...s.points].sort((a, b) => a.x - b.x);
+    let i = 0, last = 0; const vals = [];
+    for (const x of xs) { while (i < sorted.length && sorted[i].x <= x) { last = sorted[i].y; i++; } vals.push(last); }
+    return vals;
+  });
+  const totals = xs.map((_, c) => cols.reduce((a, col) => a + col[c], 0));
+  const maxY = Math.max(1, ...totals);
+  const minX = opts.domainMin != null ? opts.domainMin : xs[0];
+  const maxX = opts.domainMax != null ? opts.domainMax : xs[xs.length - 1];
+  const nx = (x) => (maxX === minX ? w / 2 : pad + ((x - minX) / (maxX - minX)) * (w - 2 * pad));
+  const ny = (y) => h - pad - (y / maxY) * (h - 2 * pad);
+  const lower = xs.map(() => 0);
+  let bands = "";
+  live.forEach((s, si) => {
+    const color = s.color || _CHART_PALETTE[si % _CHART_PALETTE.length];
+    const key = s.key ? ` data-series="${esc(s.key)}"` : "";
+    const up = xs.map((x, c) => `${nx(x).toFixed(1)},${ny(lower[c] + cols[si][c]).toFixed(1)}`);
+    const down = xs.map((x, c) => `${nx(x).toFixed(1)},${ny(lower[c]).toFixed(1)}`).reverse();
+    bands += `<polygon points="${up.concat(down).join(" ")}" fill="${color}" opacity="0.85"
+      stroke="${color}" stroke-width="0.75" vector-effect="non-scaling-stroke"${key}/>`;
+    xs.forEach((x, c) => { lower[c] += cols[si][c]; });
+  });
+  const legend = live.filter((s) => s.label).map((s, i) =>
+    `<span class="chart-key"><i style="background:${s.color || _CHART_PALETTE[i % _CHART_PALETTE.length]}"></i>${esc(s.label)}</span>`).join("");
+  return chartFrame(bands, { minX, maxX, minY: 0, maxY, fmtY: opts.fmtY, legend });
+}
+
+// Independent per-chart time ranges (seconds; null = all time).
+const RANGE_OPTS = [
+  ["1h", 3600], ["6h", 21600], ["24h", 86400], ["7d", 604800],
+  ["30d", 2592000], ["90d", 7776000], ["1y", 31536000], ["all", null],
+];
+
+function sinceQ(since) { return since ? `?since=${encodeURIComponent(since)}` : ""; }
+function fmtPct(v) { return `${Math.round(v)}%`; }
+function fmtCores(v) { return `${v.toFixed(2)} cores`; }
+
+/* Mount a chart with its own independent range selector into `parent`.
+ *   loader(sinceISO|null) -> Promise<series[]>  (series for svgChart)
+ *   opts: {title, defaultRange (seconds|null), fmtY, live}
+ * Registers with liveCharts so it refreshes live; returns its draw() fn. */
+function rangedChart(parent, loader, opts = {}) {
+  const def = opts.defaultRange === undefined ? 86400 : opts.defaultRange;
+  const card = document.createElement("div");
+  card.className = "metric";
+  card.innerHTML = `
+    <div class="metric-head">
+      <h3>${opts.title || ""}</h3>
+      <select class="slim metric-range">${RANGE_OPTS.map(([l, s]) =>
+        `<option value="${s == null ? "" : s}"${s === def ? " selected" : ""}>${l}</option>`).join("")}</select>
+    </div>
+    <div class="metric-body"><div class="empty">loading…</div></div>`;
+  parent.appendChild(card);
+  const sel = card.querySelector(".metric-range");
+  const body = card.querySelector(".metric-body");
+  let seq = 0;
+  async function draw() {
+    const my = ++seq;
+    const secs = sel.value ? Number(sel.value) : null;
+    const now = Date.now();
+    const since = secs ? new Date(now - secs * 1000).toISOString() : null;
+    // Fix the X domain to the selected window so sparse data isn't stretched.
+    const domainMin = secs ? now - secs * 1000 : null;
+    const domainMax = secs ? now : null;
+    let series = [];
+    try { series = await loader(since); } catch { series = []; }
+    if (my !== seq || !card.isConnected) return;  // superseded / unmounted
+    const render = opts.stacked ? svgStackedArea : svgChart;
+    body.innerHTML = render(series, { fmtY: opts.fmtY, domainMin, domainMax });
+  }
+  sel.addEventListener("change", draw);
+  liveCharts.push({ draw, live: !!opts.live });
+  draw();
+  return draw;
+}
+
+/* A donut gauge showing 0–100%. `center` overrides the middle label. */
+function svgGauge(percent, opts = {}) {
+  const p = Math.max(0, Math.min(100, percent || 0));
+  const r = 42, circ = 2 * Math.PI * r, off = circ * (1 - p / 100);
+  const color = opts.color || (p > 90 ? "#e05a4e" : p > 75 ? "#c9a227" : "#4a90d9");
+  return `<svg viewBox="0 0 100 100" class="gauge">
+    <circle cx="50" cy="50" r="${r}" class="gauge-track" fill="none" stroke-width="9"/>
+    <circle cx="50" cy="50" r="${r}" fill="none" stroke="${color}" stroke-width="9"
+      stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"
+      stroke-linecap="round" transform="rotate(-90 50 50)"/>
+    <text x="50" y="50" class="gauge-text">${esc(opts.center != null ? opts.center : Math.round(p) + "%")}</text>
+  </svg>`;
+}
+
+/* Cumulative-counter samples → per-interval rate points (for /proc series). */
+function ratePoints(samples, field) {
+  const pts = [];
+  for (let i = 1; i < samples.length; i++) {
+    const dt = (Date.parse(samples[i].ts) - Date.parse(samples[i - 1].ts)) / 1000;
+    if (dt > 0) {
+      const d = (samples[i][field] || 0) - (samples[i - 1][field] || 0);
+      pts.push({ x: Date.parse(samples[i].ts), y: Math.max(0, d) / dt });
+    }
+  }
+  return pts;
+}
+
 // Inverse of fmtBytes: "1MB"/"2.3GiB"/"500K"/"1024" → bytes. The API is
 // bytes-only, so forms convert before sending. Returns null for empty input
 // (field unset) and NaN for anything unparseable (caller shows an error).
@@ -526,6 +701,10 @@ function openModal(title, bodyHtml) {
 const liveListeners = new Set(); // callbacks fed every /events message
 let recentEvents = [];           // last 50, for the dashboard feed
 let eventSource = null;          // the current server's global stream
+// Charts currently mounted on the page, each {draw, live}. `live` charts redraw
+// on a short timer (activity views); all charts redraw on any live event.
+// Reset on navigation (see route()); charts register via rangedChart().
+const liveCharts = [];
 
 function connectEvents() {
   disconnectEvents();
@@ -553,6 +732,16 @@ function setConn(ok) {
   $("#conn-text").textContent = ok ? "connected" : "disconnected";
 }
 
+// Live chart refresh: `live` charts (throughput/CPU/mem/running job) redraw on a
+// 3s timer; every chart also redraws on any server event (e.g. a backup started
+// or finished changes storage/usage). Failures are swallowed per chart.
+setInterval(() => {
+  for (const c of liveCharts) if (c.live) { try { c.draw(); } catch { /* ignore */ } }
+}, 3000);
+liveListeners.add(() => {
+  for (const c of liveCharts) { try { c.draw(); } catch { /* ignore */ } }
+});
+
 /* ---------------- routing ---------------- */
 
 let viewCleanups = [];
@@ -565,6 +754,7 @@ const routes = {
   vms: renderVms,
   repositories: renderRepositories,
   jobs: renderJobs,
+  metrics: renderMetrics,
   config: renderConfig,
 };
 
@@ -579,6 +769,7 @@ async function apiServer(serverId, path) {
 
 async function route() {
   for (const fn of viewCleanups.splice(0)) { try { fn(); } catch { /* ignore */ } }
+  liveCharts.length = 0;  // drop the previous page's chart handles
   const [view = "dashboard", arg, arg2] = location.hash.replace(/^#\//, "").split("/");
   document.querySelectorAll(".nav-item").forEach((n) =>
     n.classList.toggle("active", n.dataset.view === view));
@@ -669,10 +860,19 @@ async function renderDashboard() {
         <div class="card-sub">${nextRuns.length} scheduled VM${nextRuns.length === 1 ? "" : "s"}</div>
       </div>
       <div class="card">
-        <div class="card-label">Storage</div>
-        <div class="card-value">${storage ? `${usedPct}% used` : "—"}</div>
-        ${storage ? `<div class="bar" style="width:180px"><div class="bar-fill ${barClass}" style="width:${usedPct}%"></div></div>
-        <div class="card-sub">${fmtBytes(storage.free_bytes)} free of ${fmtBytes(storage.total_bytes)}</div>` : `<div class="card-sub">backup dir not configured</div>`}
+        <div class="card-label">CPU</div>
+        <div class="gauge-wrap" id="g-cpu">${svgGauge(0)}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Memory</div>
+        <div class="gauge-wrap" id="g-mem">${svgGauge(0)}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Repository</div>
+        <div class="card-value" id="repo-pct">${usedPct != null ? `${usedPct}% used` : "—"}</div>
+        <div class="bar" style="width:180px"><div class="bar-fill ${barClass}" id="repo-bar" style="width:${usedPct || 0}%"></div></div>
+        <div class="card-sub" id="repo-free">${storage ? `${fmtBytes(storage.free_bytes)} free of ${fmtBytes(storage.total_bytes)}` : "backup dir not configured"}</div>
+        <div class="card-sub muted small">across all repositories</div>
       </div>
       <div class="card">
         <div class="card-label">Notifications</div>
@@ -683,6 +883,16 @@ async function renderDashboard() {
 
     <h2>Recent jobs</h2>
     <div class="panel">${jobsTable(jobs)}</div>
+
+    <div class="toolbar"><h2 style="margin:0">Trends</h2><span class="spacer"></span>
+      <select id="dash-window" class="slim">
+        <option value="300">5m</option><option value="900">15m</option>
+        <option value="1800">30m</option><option value="3600" selected>1h</option>
+        <option value="10800">3h</option><option value="21600">6h</option>
+        <option value="43200">12h</option><option value="86400">24h</option>
+      </select>
+    </div>
+    <div class="panel chart-grid" id="dash-metrics"><div class="empty">loading…</div></div>
 
     <div style="display:flex; gap:16px; flex-wrap:wrap;">
       <div class="panel" style="flex:1; min-width:320px;">
@@ -706,6 +916,15 @@ async function renderDashboard() {
   liveListeners.add(listener);
   onCleanup(() => liveListeners.delete(listener));
 
+  const winSel = $("#dash-window");
+  winSel?.addEventListener("change", () => loadDashboardCharts(Number(winSel.value)));
+  loadDashboardCharts(Number(winSel?.value || 3600));
+  liveCharts.push({ draw: () => loadDashboardCharts(Number(winSel?.value || 3600)), live: true });
+
+  // CPU/memory gauges + repository totals refresh every fast interval.
+  loadDashboardStats();
+  liveCharts.push({ draw: loadDashboardStats, live: true });
+
   async function refreshRecentJobs() {
     const fresh = await api("/jobs?limit=8").catch(() => null);
     const panel = main.querySelectorAll(".panel")[0];
@@ -720,6 +939,231 @@ function feedItem(event) {
     <span>${esc(event.type)} — ${esc(job.kind || "")} <a href="#/jobs/${esc(job.id)}" class="mono">${esc((job.id || "").slice(0, 8))}</a>
     ${pill(job.status || "?")} <span class="muted mono small">${esc(job.uuid || "")}</span></span>
   </div>`;
+}
+
+/* ---------------- metrics chart loaders ---------------- */
+/* Each fills a placeholder after its page renders; a metrics failure (or metrics
+ * disabled → 503) just leaves an empty note, never breaking the page. */
+
+function loadVmCharts(uuid) {
+  const el = document.getElementById("vm-metrics");
+  if (!el) return;
+  el.innerHTML = "";
+  rangedChart(el, async (since) => {
+    const d = await api(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
+  }, { title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes });
+  rangedChart(el, async (since) => {
+    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_disk_write_bps || 0 })) }];
+  }, { title: `Disk throughput <span class="muted small">(avg write / backup)</span>`, defaultRange: 3600, fmtY: fmtRate });
+  rangedChart(el, async (since) => {
+    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
+  }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`, defaultRange: 3600, fmtY: fmtRate });
+}
+
+/* Repository usage over time as one line per VM (keyed by uuid so hovering a VM
+ * row can highlight its band — see highlightRepoSeries). 1-week default. */
+function loadRepoChart(name, vms) {
+  const el = document.getElementById("repo-metrics");
+  if (!el) return;
+  el.innerHTML = "";
+  const list = vms || [];
+  rangedChart(el, async (since) => {
+    const s = since ? `&since=${encodeURIComponent(since)}` : "";
+    const results = await Promise.all(list.map((v) =>
+      api(`/metrics/repository/vms/${encodeURIComponent(v.uuid)}?repository=${encodeURIComponent(name)}${s}`)
+        .catch(() => ({ samples: [] }))));
+    return list
+      .map((v, i) => ({
+        key: v.uuid,
+        points: (results[i].samples || []).map((p) => ({ x: Date.parse(p.ts), y: p.used_bytes })),
+      }))
+      .filter((series) => series.points.length);
+  }, { title: "Usage over time (per VM)", defaultRange: 604800, fmtY: fmtBytes, stacked: true });
+}
+
+/* Emphasize one VM's line in the repository usage chart (null = clear). */
+function highlightRepoSeries(uuid) {
+  const svg = document.querySelector("#repo-metrics .chart-svg");
+  if (!svg) return;
+  svg.classList.toggle("chart-dim", !!uuid);
+  svg.querySelectorAll("polygon, polyline").forEach((p) =>
+    p.classList.toggle("chart-hi", !!uuid && p.dataset.series === uuid));
+}
+
+async function loadJobCharts(jobId) {
+  const el = document.getElementById("job-metrics");
+  if (!el) return;
+  const data = await api(`/metrics/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
+  const s = data?.samples || [];
+  if (s.length < 2) { el.innerHTML = `<div class="empty">no resource samples for this run</div>`; return; }
+  const disk = data.block_io
+    ? [{ points: ratePoints(s, "write_bytes"), label: "write" },
+       { points: ratePoints(s, "read_bytes"), label: "read", color: "#e2725b" }]
+    : [{ points: ratePoints(s.map((x) => ({ ts: x.ts, w: x.wchar - x.sock_tx })), "w"), label: "write" },
+       { points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r"), label: "read", color: "#e2725b" }];
+  const net = [{ points: ratePoints(s, "sock_rx"), label: "in" },
+               { points: ratePoints(s, "sock_tx"), label: "out", color: "#e2725b" }];
+  const cpu = [{ points: ratePoints(s, "cpu_seconds") }];
+  const mem = [{ points: s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes })) }];
+  el.innerHTML = `
+    <div class="metric"><h3>Disk throughput${data.block_io ? "" : " <span class='muted small'>(approx)</span>"}</h3>${svgChart(disk, { fmtY: fmtRate })}</div>
+    <div class="metric"><h3>Network throughput</h3>${svgChart(net, { fmtY: fmtRate })}</div>
+    <div class="metric"><h3>CPU</h3>${svgChart(cpu, { fmtY: fmtCores })}</div>
+    <div class="metric"><h3>Memory (RSS)</h3>${svgChart(mem, { fmtY: fmtBytes })}</div>`;
+}
+
+/* Live host CPU/memory gauges + aggregate repository totals on the dashboard. */
+async function loadDashboardStats() {
+  if (!document.getElementById("g-cpu")) return;
+  const since = new Date(Date.now() - 600000).toISOString();
+  const [host, repos] = await Promise.all([
+    api(`/metrics/host?since=${encodeURIComponent(since)}`).catch(() => ({ samples: [] })),
+    api("/repositories").catch(() => []),
+  ]);
+  const last = (host.samples || []).slice(-1)[0];
+  const cpuEl = document.getElementById("g-cpu");
+  const memEl = document.getElementById("g-mem");
+  if (last && cpuEl && last.cpu_percent != null) cpuEl.innerHTML = svgGauge(last.cpu_percent);
+  if (last && memEl && last.mem_total_bytes) {
+    memEl.innerHTML = svgGauge(100 * last.mem_used_bytes / last.mem_total_bytes,
+      { center: fmtBytes(last.mem_used_bytes) });
+  }
+  const agg = (repos || []).reduce(
+    (a, r) => ({ t: a.t + (r.total_bytes || 0), u: a.u + (r.used_bytes || 0), f: a.f + (r.free_bytes || 0) }),
+    { t: 0, u: 0, f: 0 });
+  const pct = agg.t ? Math.round(100 * agg.u / agg.t) : null;
+  const pctEl = document.getElementById("repo-pct");
+  const barEl = document.getElementById("repo-bar");
+  const freeEl = document.getElementById("repo-free");
+  if (pctEl) pctEl.textContent = pct != null ? `${pct}% used` : "—";
+  if (barEl) {
+    barEl.style.width = `${pct || 0}%`;
+    barEl.className = `bar-fill ${pct > 90 ? "err" : pct > 75 ? "warn" : ""}`;
+  }
+  if (freeEl) freeEl.textContent = agg.t ? `${fmtBytes(agg.f)} free of ${fmtBytes(agg.t)}` : "backup dir not configured";
+}
+
+async function loadDashboardCharts(windowSec) {
+  const el = document.getElementById("dash-metrics");
+  if (!el) return;
+  const now = Date.now();
+  const since = new Date(now - windowSec * 1000).toISOString();
+  const [tp, repos] = await Promise.all([
+    api(`/metrics/throughput?since=${encodeURIComponent(since)}`).catch(() => ({ samples: [] })),
+    api(`/metrics/repository`).catch(() => []),
+  ]);
+  const byJob = {};
+  for (const s of tp.samples || []) (byJob[s.job_id] ||= []).push(s);
+  let write = [];
+  for (const arr of Object.values(byJob)) write = write.concat(ratePoints(arr, "wchar"));
+  write.sort((a, b) => a.x - b.x);
+  const repoRows = (repos || []).map((r) => `<tr>
+    <td>${esc(r.repository)}</td><td>${fmtBytes(r.used_bytes)}</td>
+    <td>${fmtBytes(r.free_bytes)} free</td></tr>`).join("");
+  el.innerHTML = `
+    <div class="metric"><h3>Write throughput</h3>${svgChart([{ points: write }], { fmtY: fmtRate, domainMin: now - windowSec * 1000, domainMax: now })}</div>
+    <div class="metric"><h3>Repositories</h3>${repoRows
+      ? `<table class="small"><tbody>${repoRows}</tbody></table>`
+      : `<div class="empty">no data</div>`}</div>`;
+}
+
+/* ---------------- metrics / reports page ---------------- */
+
+async function renderMetrics() {
+  const [repos] = await Promise.all([
+    api("/repositories").catch(() => []),
+    loadVmNames(),  // so the backup table can label VMs by name
+  ]);
+
+  main.innerHTML = `
+    <h1>Metrics</h1>
+    <p class="muted small">Each graph has its own time range and updates live.</p>
+
+    <h2>Backup server</h2>
+    <div class="panel chart-grid" id="m-host"></div>
+
+    <h2>Backup throughput &amp; resources</h2>
+    <div class="panel chart-grid" id="m-resources"></div>
+
+    <h2>Repository usage over time</h2>
+    <div class="panel chart-grid" id="m-repos"></div>
+
+    <h2>Backup performance <span class="muted small">— last 20 backups</span></h2>
+    <div class="panel" id="m-backups"><div class="empty">loading…</div></div>`;
+
+  // Host CPU% + memory (backup server) — 5-minute default, live.
+  const hostEl = $("#m-host");
+  const hostLoader = (field) => async (since) => {
+    const d = await api(`/metrics/host${sinceQ(since)}`);
+    return [{ points: (d.samples || []).filter((s) => s[field] != null)
+      .map((s) => ({ x: Date.parse(s.ts), y: s[field] })) }];
+  };
+  rangedChart(hostEl, hostLoader("cpu_percent"), { title: "Server CPU", defaultRange: 300, fmtY: fmtPct, live: true });
+  rangedChart(hostEl, hostLoader("mem_used_bytes"), { title: "Server memory (used)", defaultRange: 300, fmtY: fmtBytes, live: true });
+
+  // Per-job throughput + CPU + memory aggregated across jobs — 24-hour default, live.
+  const resEl = $("#m-resources");
+  const byJobIn = async (since) => {
+    const d = await api(`/metrics/throughput${sinceQ(since)}`);
+    const byJob = {};
+    for (const s of d.samples || []) (byJob[s.job_id] ||= []).push(s);
+    return Object.values(byJob);
+  };
+  rangedChart(resEl, async (since) => {
+    let write = [], net = [];
+    for (const arr of await byJobIn(since)) {
+      write = write.concat(ratePoints(arr, "wchar"));
+      net = net.concat(ratePoints(arr.map((x) => ({ ts: x.ts, n: (x.sock_rx || 0) + (x.sock_tx || 0) })), "n"));
+    }
+    write.sort((a, b) => a.x - b.x); net.sort((a, b) => a.x - b.x);
+    return [{ points: write, label: "disk write" }, { points: net, label: "network", color: "#e2725b" }];
+  }, { title: "Throughput", defaultRange: 86400, fmtY: fmtRate, live: true });
+  rangedChart(resEl, async (since) => {
+    let cpu = [];
+    for (const arr of await byJobIn(since)) cpu = cpu.concat(ratePoints(arr, "cpu_seconds"));
+    cpu.sort((a, b) => a.x - b.x);
+    return [{ points: cpu }];
+  }, { title: "Backup CPU", defaultRange: 86400, fmtY: fmtCores, live: true });
+  rangedChart(resEl, async (since) => {
+    const pts = [];
+    for (const arr of await byJobIn(since))
+      for (const s of arr) if (s.rss_bytes != null) pts.push({ x: Date.parse(s.ts), y: s.rss_bytes });
+    pts.sort((a, b) => a.x - b.x);
+    return [{ points: pts }];
+  }, { title: "Backup memory (RSS)", defaultRange: 86400, fmtY: fmtBytes, live: true });
+
+  // Repository usage-over-time — 1-week default, one chart per repository.
+  const reposEl = $("#m-repos");
+  if (!repos.length) reposEl.innerHTML = `<div class="empty">no repositories configured</div>`;
+  for (const r of repos) {
+    rangedChart(reposEl, async (since) => {
+      const d = await api(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`);
+      return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
+    }, { title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes });
+  }
+
+  // Backup performance — the last 20 backups across all VMs.
+  (async () => {
+    const el = $("#m-backups");
+    const { samples } = await api("/metrics/backups?limit=20").catch(() => ({ samples: [] }));
+    if (!samples || !samples.length) { el.innerHTML = `<div class="empty">no backup metrics recorded yet</div>`; return; }
+    el.innerHTML = `<table>
+      <thead><tr><th>VM</th><th>When</th><th>Level</th><th>Written</th>
+        <th>Duration</th><th>Avg write</th><th>Avg net</th></tr></thead>
+      <tbody>${samples.map((s) => `
+        <tr class="clickable" onclick="location.hash='#/vms/${esc(s.uuid)}'">
+          <td>${vmCell(vmNames[s.uuid], s.uuid)}</td>
+          <td class="small">${fmtTime(s.ts)}</td>
+          <td>${esc(s.level || "—")}</td>
+          <td>${fmtBytes(s.disk_write_bytes)}</td>
+          <td>${s.duration_seconds != null ? Math.round(s.duration_seconds) + "s" : "—"}</td>
+          <td>${fmtRate(s.avg_disk_write_bps)}</td>
+          <td>${fmtRate(s.avg_net_bps)}</td>
+        </tr>`).join("")}</tbody></table>`;
+  })();
 }
 
 /* ---------------- servers ---------------- */
@@ -1371,12 +1815,19 @@ function hypervisorRemoveDialog(clusterName, hvName) {
   };
 }
 
-/* uuid -> most recent backup job, from a newest-first history slice. Best-effort
- * display hint (like vmNames): a VM whose last backup predates the slice reads as
- * "never". */
-function lastBackupByVm(jobs) {
+/* uuid -> {status, ended_at} for the last backup, from the vm_state read-model
+ * (per-cluster /domains). Correct regardless of history depth. */
+async function lastBackupByVm(clusterNames) {
+  const lists = await Promise.all(
+    clusterNames.map((n) =>
+      api(`/clusters/${encodeURIComponent(n)}/domains`).catch(() => ({ domains: [] }))
+    )
+  );
   const map = {};
-  for (const j of jobs || []) if (!map[j.uuid]) map[j.uuid] = j;
+  for (const dl of lists)
+    for (const d of dl.domains || [])
+      if (d.last_backup_status)
+        map[d.uuid] = { status: d.last_backup_status, ended_at: d.last_backup_at };
   return map;
 }
 
@@ -1387,14 +1838,14 @@ function lastBackupCell(job) {
 }
 
 async function renderVms() {
-  const [{ clusters, vms }, orphans, status, backupJobs] = await Promise.all([
+  const [{ clusters, vms }, orphans, status] = await Promise.all([
     fetchAllVms(),
     api("/orphans").catch(() => []),
     api("/status").catch(() => null),
-    api("/jobs?type=backup&limit=500").catch(() => []),
   ]);
   const nextRuns = status?.scheduler?.next_runs || {};
-  const lastBackup = lastBackupByVm(backupJobs);
+  const clusterNames = [...new Set(vms.map((v) => v.cluster))];
+  const lastBackup = await lastBackupByVm(clusterNames);
   const simple = vmView === "simple";
   const actions = (vm) => `<td class="row-actions" onclick="event.stopPropagation()">
     <div class="actions">
@@ -1556,9 +2007,13 @@ async function renderVmDetail(uuid) {
       ${chains.length ? chains.map((c) => chainRow(uuid, c)).join("") : `<div class="empty">no backups on disk</div>`}
     </div>
 
+    <h2>Trends</h2>
+    <div class="panel chart-grid" id="vm-metrics"><div class="empty">loading…</div></div>
+
     <h2>Jobs</h2>
     <div class="panel">${jobsTable(jobs)}</div>`;
 
+  loadVmCharts(uuid);
   wireBackupButtons();
   $("#locate-link")?.addEventListener("click", async (e) => {
     e.preventDefault();
@@ -2332,7 +2787,7 @@ function repoVmTable(r) {
   return `<div class="panel">${rows.length ? `<table>
     <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
     <tbody>${rows.map((v) => `
-      <tr class="clickable" onclick="location.hash='#/vms/${esc(v.uuid)}'">
+      <tr class="clickable" data-vm="${esc(v.uuid)}" onclick="location.hash='#/vms/${esc(v.uuid)}'">
         <td>${vmCell(v.name, v.uuid)}</td>
         <td>${esc(clusterCell(v))}</td>
         <td>${v.chains}</td>
@@ -2417,8 +2872,15 @@ async function renderRepositoryDetail(name) {
       <div class="card-sub mono small">${esc(r.dir)}</div>
       <div class="card-sub">max concurrent backups: ${r.max_concurrent}</div>
     </div></div>
-    <h2>VMs</h2>
+    <h2>Trends</h2>
+    <div class="panel chart-grid" id="repo-metrics"><div class="empty">loading…</div></div>
+    <h2>VMs <span class="muted small">— hover a row to highlight its usage above</span></h2>
     ${repoVmTable(r)}`;
+  loadRepoChart(r.name, r.vms);
+  main.querySelectorAll("[data-vm]").forEach((row) => {
+    row.addEventListener("mouseenter", () => highlightRepoSeries(row.dataset.vm));
+    row.addEventListener("mouseleave", () => highlightRepoSeries(null));
+  });
   $("#repo-edit-btn")?.addEventListener("click", () => repositoryEditDialog(r));
   $("#repo-remove-btn")?.addEventListener("click", () => repositoryRemoveDialog(r));
   $("#repo-default-btn")?.addEventListener("click", () => setDefaultRepository(r.name));
@@ -2661,7 +3123,9 @@ async function renderJobDetail(jobId) {
     </div>
     <h2>Output ${isLive ? '<span class="pill pill-running">live</span>' : ""}</h2>
     <div class="log" id="job-log"></div>
-    <div id="commands-section"></div>`;
+    <div id="commands-section"></div>
+    <h2>Resource usage</h2>
+    <div class="panel chart-grid" id="job-metrics"><div class="empty">loading…</div></div>`;
 
   const kv = $("#job-kv");
   function renderKv(j) {
@@ -2690,6 +3154,9 @@ async function renderJobDetail(jobId) {
       <div class="log">${commands.map((c) => `<div class="cmd">[${esc(c.phase)}] ${esc((c.argv || []).join(" "))}</div>`).join("")}</div>`;
   }
   renderCommands(job.commands);
+  loadJobCharts(job.id);
+  // Live-refresh the within-run charts while the job is still running.
+  if (isLive) liveCharts.push({ draw: () => loadJobCharts(job.id), live: true });
 
   const logNode = $("#job-log");
   const nearBottom = () =>

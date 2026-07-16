@@ -1,4 +1,5 @@
-"""StorageCache: background-refreshed per-VM storage snapshot + mtime cache."""
+"""RepositoryCache: background per-VM repository snapshot, projected over the
+metrics store (sample recording, change-dedupe, restart rehydrate)."""
 
 import asyncio
 import os
@@ -6,7 +7,8 @@ import pathlib
 
 from nc_backup import catalog
 from nc_backup.config import AppConfig
-from nc_backup.storage_cache import StorageCache
+from nc_backup.metrics import MetricsStore
+from nc_backup.repository_cache import RepositoryCache
 
 
 def _seed_chain(backup_dir, uuid, rotation, chain):
@@ -30,7 +32,7 @@ def _cfg(tmp_path):
 
 
 class _FakeJobs:
-    """Minimal jobs stub exposing the events() async generator StorageCache uses."""
+    """Minimal jobs stub exposing the events() async generator the cache uses."""
 
     def __init__(self):
         self._q: asyncio.Queue = asyncio.Queue()
@@ -81,7 +83,6 @@ def test_list_chains_skips_rewalk_when_dir_unchanged(tmp_path, monkeypatch):
     catalog.list_chains(backup_dir, "u-1", size_cache=cache)
     assert len(walks) == 1  # dir unchanged -> served from cache, no re-stat
 
-    # Bump the chain dir's mtime -> the next walk must re-stat it.
     chain_dir = backup_dir / "u-1" / "r" / "c"
     st = chain_dir.stat()
     os.utime(chain_dir, (st.st_atime, st.st_mtime + 10))
@@ -90,22 +91,22 @@ def test_list_chains_skips_rewalk_when_dir_unchanged(tmp_path, monkeypatch):
     assert len(walks) == 2
 
 
-# ---- StorageCache ----------------------------------------------------------
+# ---- RepositoryCache -------------------------------------------------------
 
 
 def test_get_computes_cold_then_serves_cached(tmp_path):
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
     cfg = _cfg(tmp_path)
-    sc = StorageCache(lambda: cfg, _FakeJobs())
+    sc = RepositoryCache(lambda: cfg, _FakeJobs())
 
     async def scenario():
         computes = _count_computes(sc)
         snap = await sc.get()
-        bucket = snap["repositories"][0]  # the single default repository
+        bucket = snap["repositories"][0]
         assert bucket["name"] == "default"
         assert bucket["vms"][0]["uuid"] == "u-1"
         assert bucket["vms"][0]["used_bytes"] > 0 and snap["as_of"]
-        again = await sc.get()  # cached
+        again = await sc.get()
         assert again["as_of"] == snap["as_of"]
         assert computes() == 1  # only the cold walk ran
 
@@ -115,7 +116,7 @@ def test_get_computes_cold_then_serves_cached(tmp_path):
 def test_refresh_true_recomputes(tmp_path):
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
     cfg = _cfg(tmp_path)
-    sc = StorageCache(lambda: cfg, _FakeJobs())
+    sc = RepositoryCache(lambda: cfg, _FakeJobs())
 
     async def scenario():
         computes = _count_computes(sc)
@@ -130,48 +131,82 @@ def test_finished_event_triggers_single_debounced_refresh(tmp_path):
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
     cfg = _cfg(tmp_path)
     jobs = _FakeJobs()
-    sc = StorageCache(lambda: cfg, jobs, debounce_seconds=0.02)
+    sc = RepositoryCache(lambda: cfg, jobs, debounce_seconds=0.02)
 
     async def scenario():
         computes = _count_computes(sc)
         sc.start()
-        await asyncio.sleep(0.05)  # let the startup warm-up run
+        await asyncio.sleep(0.05)
         base = computes()
         jobs.emit({"type": "job.started"})  # non-terminal -> ignored
         jobs.emit({"type": "job.finished"})
-        jobs.emit({"type": "job.finished"})  # burst -> coalesced by the debounce
+        jobs.emit({"type": "job.finished"})  # burst -> coalesced
         await asyncio.sleep(0.1)
         await sc.stop()
-        assert base >= 1  # warmed at startup
-        assert computes() == base + 1  # the burst produced exactly one refresh
+        assert base >= 1
+        assert computes() == base + 1
 
     asyncio.run(scenario())
 
 
 def test_concurrent_refresh_coalesces_to_one_walk(tmp_path):
-    """Callers that arrive together (before any walk acquires the lock) must
-    share a single volume walk, not each run their own."""
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
     cfg = _cfg(tmp_path)
-    sc = StorageCache(lambda: cfg, _FakeJobs())
+    sc = RepositoryCache(lambda: cfg, _FakeJobs())
 
     async def scenario():
         computes = _count_computes(sc)
         await asyncio.gather(sc.refresh(), sc.refresh(), sc.refresh())
-        assert computes() == 1  # three concurrent callers, one walk
+        assert computes() == 1
+
+    asyncio.run(scenario())
+
+
+def test_refresh_records_deduped_samples(tmp_path):
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    cfg = _cfg(tmp_path)
+    store = MetricsStore(tmp_path / "m.db")
+    sc = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
+
+    async def scenario():
+        await sc.get()  # first walk -> one per-VM row
+        vm_rows = store.vm_repository_series("u-1")
+        assert len(vm_rows) == 1 and vm_rows[0]["used_bytes"] == 20
+        assert store.latest_repository()[0]["repository"] == "default"
+        await sc.get(refresh=True)  # unchanged usage -> deduped, no new row
+        assert len(store.vm_repository_series("u-1")) == 1
+
+    asyncio.run(scenario())
+
+
+def test_rehydrates_from_store_without_walking(tmp_path):
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    cfg = _cfg(tmp_path)
+    store = MetricsStore(tmp_path / "m.db")
+
+    async def scenario():
+        warm = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
+        await warm.get()  # records a generation
+
+        cold = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
+        computes = _count_computes(cold)
+        snap = await cold.get()  # should rehydrate from the store, no walk
+        assert computes() == 0
+        assert snap["repositories"][0]["vms"][0]["uuid"] == "u-1"
+        assert snap["repositories"][0]["vms"][0]["used_bytes"] == 20
 
     asyncio.run(scenario())
 
 
 def _count_computes(sc):
-    """Wrap sc._compute to count invocations; returns a getter for the count."""
+    """Wrap sc._compute_and_record to count invocations; returns a count getter."""
     calls = 0
-    real = sc._compute
+    real = sc._compute_and_record
 
     def counting():
         nonlocal calls
         calls += 1
         return real()
 
-    sc._compute = counting
+    sc._compute_and_record = counting
     return lambda: calls

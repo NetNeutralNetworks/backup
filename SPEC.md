@@ -157,8 +157,13 @@ to stdout/stderr instead of logging.
 - `catalog.py` — filesystem-derived chain listing, chain detail
   (`virtnbdrestore -o dump`), delete, retention, orphan handling.
 - `storage.py` — volume `disk_usage`; per-VM used bytes (single-stat scandir walk).
-- `storage_cache.py` — `StorageCache`: background-refreshed per-VM storage
-  snapshot (timer + `job.finished` debounce), mtime-keyed `ChainSizeCache`.
+- `repository_cache.py` — `RepositoryCache`: background-refreshed per-VM
+  repository snapshot (timer + `job.finished` debounce), mtime-keyed
+  `ChainSizeCache`, projected over the metrics store (recorded generations +
+  restart rehydrate); `DiscoveryCache`: per-cluster VM discovery read-model.
+- `metrics.py` — `MetricsStore`: derived trends + the per-VM `vm_state`
+  read-model (repository usage, per-job resource series, backup summaries).
+- `resource.py` — per-process `/proc/<pid>/io` + `inet_diag` socket sampler.
 - `mount.py` — `MountManager`: read-only file-restore mounts. Maps a chain to a
   `/dev/nbdN` (from a device pool) with `virtnbdmap`, mounts its filesystems
   read-only, serves a path-guarded browse/download surface, and reaps idle
@@ -187,7 +192,9 @@ tls: { server_names, cert, key, cacert }   # server TLS; the CA lives in system.
 backup_server:          # the API service (runs when `serve-api` starts)
   config:                 # tunable settings edited through the /config API
     system:   { pki, qemu_ssh, qemu_tls, max_workers,
-                max_concurrent_backups_per_hypervisor, storage_refresh_seconds,
+                max_concurrent_backups_per_hypervisor, repository_refresh_seconds,
+                metrics_enabled, resource_sample_seconds, host_sample_seconds,
+                metrics_fine_retention_days, metrics_retention_days, job_retention_days,
                 mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
     backup:   { retention, min_free_percent, misfire_grace_time }
     runner:   { backup_command, restore_command, map_command, virsh_command,
@@ -230,7 +237,13 @@ backup_server:
       qemu_tls: /etc/ncubed/backup/api/qemu-tls # client certs for qemu+tls (?pkipath=)
       max_workers: 4                            # max simultaneous backups (default: CPU count)
       max_concurrent_backups_per_hypervisor: 2  # per-hv cap; excess backups queue
-      storage_refresh_seconds: 900              # background storage-snapshot interval
+      repository_refresh_seconds: 900           # background repository-snapshot interval
+      metrics_enabled: true                     # record trends (repository/resource/summary)
+      resource_sample_seconds: 3                # per-job /proc disk+net+cpu+mem cadence during a run
+      host_sample_seconds: 5                    # backup-server CPU%/memory cadence (always-on)
+      metrics_fine_retention_days: 183          # fine resource series (≈6 months)
+      metrics_retention_days: 365               # repository usage + backup summaries
+      job_retention_days: 1095                  # job rows + logs (≈3 years); 0 = keep forever
     backup:
       retention: { count: 2, unit: months }     # omit → 2 months; null → keep forever
       min_free_percent: 10                      # refuse a backup that would breach this; 0 disables
@@ -367,7 +380,8 @@ this enforcement — any authorized client may edit them.
 Non-admin-editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to the `config` block):
 
 - `system`: `max_workers`, `max_concurrent_backups_per_hypervisor`,
-  `storage_refresh_seconds`, `mount_idle_timeout_seconds`, `mount_ready_timeout_seconds`
+  `repository_refresh_seconds`, `resource_sample_seconds`, `host_sample_seconds`,
+  `mount_idle_timeout_seconds`, `mount_ready_timeout_seconds`
 - `backup`: `retention`, `misfire_grace_time`
 - `runner`: `discovery_timeout`, `job_timeout`
 - `notifications` (whole section)
@@ -713,12 +727,12 @@ token/secret/key-ish flags) are scrubbed before storing/streaming. Exposed in
 - **Storage:** `GET /repositories` (per-repository volume total/used/free,
   computed on-demand; `?vms=true` adds a per-VM breakdown of used
   bytes/chains/points/newest), `GET /vms/{uuid}/storage`. The per-VM breakdown is **not** walked in-band — it
-  is served from a background-refreshed snapshot (`StorageCache`), because
+  is served from a background-refreshed snapshot (`RepositoryCache`), because
   stat-walking the whole backup volume on every open is slow on NFS and, run
   in-band, starves the asyncio event loop (many stat-churning threads vs the one
   loop thread under a single GIL) and the running backups' IOPS. One
   single-threaded walker recomputes the snapshot on a timer
-  (`system.storage_refresh_seconds`, default 900) and, debounced, whenever a
+  (`system.repository_refresh_seconds`, default 900) and, debounced, whenever a
   backup finishes (`job.finished`); a `ChainSizeCache` keyed on each chain dir's
   mtime skips re-stat'ing unchanged (immutable, completed) chains. The response
   carries `vms_as_of`; `?refresh=true` forces a fresh walk. The cache is
@@ -824,7 +838,7 @@ behaviour.
   threads doesn't save you, because many stat-churning threads still starve the
   single asyncio event-loop thread under the GIL (the SSE feed and async
   endpoints stall) and flood the volume's IOPS against running backups.
-- Hence: one single-threaded background walker (`StorageCache`) serves a cached
+- Hence: one single-threaded background walker (`RepositoryCache`) serves a cached
   snapshot; an mtime-keyed cache skips re-`stat`ing completed (immutable) chains;
   a walk is triggered on a timer + (debounced) on `job.finished`. The view is
   slightly stale (`vms_as_of`); `?refresh=true` forces a walk.

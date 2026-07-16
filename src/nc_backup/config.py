@@ -337,11 +337,25 @@ class SystemConfig(_Model):
     # Max simultaneous backups per hypervisor; excess backups queue (they are
     # not skipped). A per-hypervisor override wins (Hypervisor.max_concurrent_backups).
     max_concurrent_backups_per_hypervisor: int = Field(default=2, ge=1)
-    # How often (seconds) the per-VM storage breakdown is recomputed in the
-    # background. The Storage view serves the last snapshot instantly instead of
-    # walking the whole backup volume on every open; a walk is also triggered
+    # How often (seconds) the per-VM repository breakdown is recomputed in the
+    # background. The Repositories view serves the last snapshot instantly instead
+    # of walking the whole backup volume on every open; a walk is also triggered
     # (debounced) whenever a backup finishes. Default 15 min.
-    storage_refresh_seconds: int = Field(default=900, ge=10)
+    repository_refresh_seconds: int = Field(default=900, ge=10)
+    # Metrics (trends) — all derived/disposable, never source of truth.
+    metrics_enabled: bool = True  # master off-switch for recording
+    # How often (seconds) a running backup/restore's /proc resource counters are
+    # sampled into the fine time-series. Cheap (a few small file reads); default 3s.
+    resource_sample_seconds: int = Field(default=3, ge=1)
+    # How often (seconds) the backup server's own CPU%/memory is sampled (local
+    # /proc, no network). Always-on while the service runs; default 5s.
+    host_sample_seconds: int = Field(default=5, ge=1)
+    # Retention: fine per-sample resource series (default 6 months); coarse
+    # per-backup summaries + repository usage samples (default 1 year); job rows
+    # + their logs (default 3 years). 0 = keep forever.
+    metrics_fine_retention_days: int = Field(default=183, ge=0)
+    metrics_retention_days: int = Field(default=365, ge=0)
+    job_retention_days: int = Field(default=1095, ge=0)
     # Read-only file-restore mounts (see MountManager): where a mapped backup's
     # filesystems are mounted, and the pool of /dev/nbdN device indices the mapper
     # may claim. The nbd kernel module must be loaded on the host with partition

@@ -10,6 +10,9 @@ jobs, catalog). Routers reach the shared state via `request.app.state` — see
 
 from __future__ import annotations
 
+import asyncio
+import datetime
+import logging
 import pathlib
 import threading
 from collections.abc import AsyncIterator
@@ -22,12 +25,47 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .config import AppConfig
 from .jobs import JobConflict, JobManager
+from .metrics import MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
+from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
 from .routers import ALL_ROUTERS
 from .routers.common import NON_ADMIN_CONFIG_PATHS
 from .scheduler import BackupScheduler
 from .security import require_client
-from .storage_cache import StorageCache
+
+logger = logging.getLogger(__name__)
+
+
+def _cutoff(now: datetime.datetime, days: int) -> str | None:
+    """ISO cutoff `days` before `now`, or None to disable that pruning tier."""
+    if days <= 0:
+        return None
+    return (now - datetime.timedelta(days=days)).isoformat()
+
+
+def _run_prune(app: FastAPI) -> None:
+    """Enforce the metrics + job-history retention tiers (called daily)."""
+    syscfg = app.state.config.config.system
+    now = datetime.datetime.now(datetime.UTC)
+    store: MetricsStore | None = app.state.metrics()
+    if store is not None:
+        store.prune(
+            fine_before=_cutoff(now, syscfg.metrics_fine_retention_days),
+            meta_before=_cutoff(now, syscfg.metrics_retention_days),
+        )
+    job_cut = _cutoff(now, syscfg.job_retention_days)
+    if job_cut is not None:
+        app.state.jobs.prune_history(job_cut)
+
+
+async def _prune_loop(app: FastAPI) -> None:
+    """Run the retention prune once a day for the life of the process."""
+    while True:
+        await asyncio.sleep(86400)
+        try:
+            await asyncio.to_thread(_run_prune, app)
+        except Exception:  # a prune failure must never take the loop down
+            logger.exception("metrics/history prune failed")
 
 
 def create_api_app(
@@ -40,16 +78,29 @@ def create_api_app(
         scheduler = BackupScheduler(app.state.jobs, lambda: app.state.config)
         scheduler.start()
         app.state.scheduler = scheduler
-        # Background-refresh the Storage view off the request path (needs the
-        # running loop for its tasks).
-        app.state.storage_cache.start()
+        # Background-refresh the Repositories view off the request path (needs the
+        # running loop for its tasks). VM discovery is refreshed on demand only —
+        # the service never probes hypervisors in the background.
+        app.state.repository_cache.start()
+        # Sample the backup server's own CPU/memory over time (local /proc only).
+        if app.state.config.config.system.metrics_enabled:
+            app.state.host_sampler.start()
+        # Seed the vm_state last-backup read-model from job history (best-effort).
+        try:
+            await asyncio.to_thread(app.state.jobs.backfill_last_backup)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("vm_state last-backup backfill failed")
+        # Daily retention prune of metrics + old job rows.
+        prune_task = asyncio.create_task(_prune_loop(app), name="metrics-prune")
         # Reap idle file-restore mounts; also tears every mount down on shutdown.
         app.state.mounts.start()
         try:
             yield
         finally:
+            prune_task.cancel()
             await app.state.mounts.stop()
-            await app.state.storage_cache.stop()
+            await app.state.host_sampler.stop()
+            await app.state.repository_cache.stop()
             if app.state.scheduler is not None:
                 app.state.scheduler.shutdown()
 
@@ -68,9 +119,39 @@ def create_api_app(
     # two concurrent writes would otherwise both splice the same old config
     # and one update would be silently lost.
     app.state.config_lock = threading.Lock()
-    app.state.jobs = JobManager(lambda: app.state.config)
+
+    # Lazy metrics store: created on first use (once state_dir exists), so merely
+    # constructing the app never touches the filesystem; None when disabled.
+    # The lock makes first-access safe — the cache, job finalizers and request
+    # threads can all call this concurrently, and two connections opening the
+    # same WAL db at once would otherwise collide ("database is locked").
+    _metrics_box: dict[str, MetricsStore] = {}
+    _metrics_lock = threading.Lock()
+
+    def get_metrics() -> MetricsStore | None:
+        if not app.state.config.config.system.metrics_enabled:
+            return None
+        with _metrics_lock:
+            store = _metrics_box.get("store")
+            if store is None:
+                store = MetricsStore(
+                    app.state.config.config.system.state_dir / "metrics.db"
+                )
+                _metrics_box["store"] = store
+            return store
+
+    app.state.metrics = get_metrics
+    app.state.jobs = JobManager(lambda: app.state.config, metrics=get_metrics)
     app.state.scheduler = None  # set by lifespan when enabled
-    app.state.storage_cache = StorageCache(lambda: app.state.config, app.state.jobs)
+    app.state.repository_cache = RepositoryCache(
+        lambda: app.state.config, app.state.jobs, metrics=get_metrics
+    )
+    app.state.discovery_cache = DiscoveryCache(
+        lambda: app.state.config, metrics=get_metrics
+    )
+    app.state.host_sampler = HostSampler(
+        lambda: app.state.config, metrics=get_metrics
+    )
     app.state.mounts = MountManager(lambda: app.state.config, app.state.jobs)
 
     @app.exception_handler(JobConflict)

@@ -413,11 +413,16 @@ def test_cluster_domains_discovery(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(discovery, "list_domains", fake_list_domains)
-    data = client.get("/api/v1/clusters/c1/domains").json()
+    # ?refresh=true forces a live virsh fan-out and surfaces per-hypervisor errors;
+    # the result is persisted to the vm_state read-model.
+    data = client.get("/api/v1/clusters/c1/domains?refresh=true").json()
     assert data["errors"] == ["hv2: unreachable"]
     by_uuid = {d["uuid"]: d for d in data["domains"]}
     assert by_uuid["u-1"]["configured"] is True  # already a configured VM
     assert by_uuid["u-2"]["configured"] is False  # available to add
+    # A second read without refresh serves the persisted snapshot (no live probe).
+    cached = client.get("/api/v1/clusters/c1/domains").json()
+    assert {d["uuid"] for d in cached["domains"]} == {"u-1", "u-2"}
     assert client.get("/api/v1/clusters/nope/domains").status_code == 404
 
 

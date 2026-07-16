@@ -153,6 +153,27 @@ class JobStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def prune(self, before_ts: str) -> list[str]:
+        """Delete job rows created before `before_ts`; return their ids.
+
+        The caller uses the returned ids to remove each pruned job's on-disk log.
+        Job history is disposable (the catalog is filesystem-derived), so this
+        bounds long-term growth without touching anything authoritative.
+        """
+        with self._lock:
+            ids = [
+                r["id"]
+                for r in self._conn.execute(
+                    "SELECT id FROM jobs WHERE created_at < ?", (before_ts,)
+                ).fetchall()
+            ]
+            if ids:
+                self._conn.execute(
+                    "DELETE FROM jobs WHERE created_at < ?", (before_ts,)
+                )
+                self._conn.commit()
+        return ids
+
     def recover_orphans(self) -> int:
         """Mark jobs left active by a previous (crashed) process as interrupted."""
         placeholders = ", ".join("?" * len(_ACTIVE))

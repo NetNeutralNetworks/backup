@@ -48,7 +48,9 @@ CONFIG_SECTIONS = tuple(CoreConfig.model_fields)
 NON_ADMIN_CONFIG_PATHS: tuple[str, ...] = (
     "system.max_workers",
     "system.max_concurrent_backups_per_hypervisor",
-    "system.storage_refresh_seconds",
+    "system.repository_refresh_seconds",
+    "system.resource_sample_seconds",
+    "system.host_sample_seconds",
     "system.mount_idle_timeout_seconds",
     "system.mount_ready_timeout_seconds",
     "backup.retention",

@@ -39,7 +39,7 @@ async def _usage_buckets(
     vms_by_repo: dict[str, Any] = {}
     as_of = None
     if vms:
-        snapshot = await state.storage_cache.get(refresh=refresh)
+        snapshot = await state.repository_cache.get(refresh=refresh)
         as_of = snapshot["as_of"]
         vms_by_repo = {b["name"]: b["vms"] for b in snapshot["repositories"]}
     default = state.config.repositories.default_repo()
@@ -69,7 +69,7 @@ async def list_repositories(
 
     With `?vms=true`, each repository carries a per-VM breakdown (used bytes,
     chains, points, newest) served from a background-refreshed snapshot (see
-    `StorageCache`) plus its `vms_as_of` timestamp; `?refresh=true` forces a
+    `RepositoryCache`) plus its `vms_as_of` timestamp; `?refresh=true` forces a
     fresh walk. Read-only; edit with the POST/PUT/DELETE endpoints.
     """
     return await _usage_buckets(request, None, vms, refresh)

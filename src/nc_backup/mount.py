@@ -14,7 +14,7 @@ needs the `nbd` kernel module loaded on the host with partition support
 (`modprobe nbd max_part=16`), `/dev/nbd*` exposed to the container, `nbdkit`
 installed (virtnbdmap's backend), and CAP_SYS_ADMIN to mount — see the deploy docs.
 
-Modeled on `StorageCache` (background task lifecycle) and the `RecoveryResult`
+Modeled on `RepositoryCache` (background task lifecycle) and the `RecoveryResult`
 best-effort-teardown idiom in `recovery.py`.
 """
 

@@ -7,7 +7,6 @@ Every mutation splices into the current config, re-validates the whole
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 from collections import Counter
@@ -16,7 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .. import discovery, hostkeys
+from .. import hostkeys
 from ..config import Cluster, Hypervisor, Vm
 from .common import (
     all_vm_uuids,
@@ -223,36 +222,39 @@ def add_vm(request: Request, cluster: str, vm: Vm | list[Vm]) -> Any:
 
 
 @router.get("/clusters/{cluster}/domains")
-async def list_cluster_domains(request: Request, cluster: str) -> Any:
-    """Discover all libvirt domains on the cluster's hypervisors (virsh).
+async def list_cluster_domains(
+    request: Request, cluster: str, refresh: bool = False
+) -> Any:
+    """The cluster's VMs from the persisted discovery read-model (`vm_state`).
 
-    Each domain is flagged `configured` when its uuid is already a VM in any
-    cluster; an unreachable hypervisor lands in `errors` instead of failing
-    the listing.
+    Served instantly from the last-known snapshot (survives a restart) with its
+    `as_of` timestamp; each domain is flagged `configured` when its uuid is a VM
+    in any cluster. `?refresh=true` forces a live `virsh` fan-out first and
+    updates the snapshot. A cold snapshot is computed inline on first read.
     """
     state = request.app.state
-    _, c = cluster_or_404(state, cluster)
-    runner_cfg = state.config.config.runner
-    domains, errors = await asyncio.to_thread(
-        discovery.list_domains,
-        c.hypervisors,
-        runner_cfg.virsh_command,
-        timeout=runner_cfg.discovery_timeout,
-        ssh_dir=state.config.config.system.qemu_ssh,
-        tls_dir=state.config.config.system.qemu_tls,
-    )
+    _, _c = cluster_or_404(state, cluster)
+    errors: list[str] = []
+    if refresh:
+        errors = await state.discovery_cache.refresh_cluster(cluster)
+    snapshot = await state.discovery_cache.get(cluster)
     configured = all_vm_uuids(state.config.clusters)
     return {
         "domains": [
             {
-                "uuid": d.uuid,
-                "name": d.name,
-                "state": d.state,
-                "hypervisor": d.hypervisor,
-                "configured": d.uuid in configured,
+                "uuid": r["uuid"],
+                "name": r["name"],
+                "state": r["state"],
+                "hypervisor": r["hypervisor"],
+                "configured": r["uuid"] in configured,
+                "last_backup_at": r.get("last_backup_at"),
+                "last_backup_status": r.get("last_backup_status"),
+                "last_backup_level": r.get("last_backup_level"),
+                "last_backup_job_id": r.get("last_backup_job_id"),
             }
-            for d in domains
+            for r in snapshot["domains"]
         ],
+        "as_of": snapshot["as_of"],
         "errors": errors,
     }
 
