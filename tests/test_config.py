@@ -162,6 +162,17 @@ def test_copy_vm_rejects_a_rotation():
     assert Vm(uuid="u", type="auto").rotation == "0 0 1 * *"
 
 
+def test_compress_level_requires_compress():
+    # A level is only meaningful with compression on; range is 1-16.
+    assert Vm(uuid="u", compress=True, compress_level=3).compress_level == 3
+    assert Vm(uuid="u", compress=True).compress_level is None
+    with pytest.raises(ValidationError):
+        Vm(uuid="u", compress=False, compress_level=3)
+    for bad in (0, 17):
+        with pytest.raises(ValidationError):
+            Vm(uuid="u", compress=True, compress_level=bad)
+
+
 def test_invalid_unknown_key_raises(tmp_path):
     path = tmp_path / "c.yaml"
     path.write_text("nonsense_key: 1\n")

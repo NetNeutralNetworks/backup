@@ -132,6 +132,11 @@ class Vm(_Model):
     name: str | None = None  # last-known display name (informational)
     type: BackupType = BackupType.AUTO
     compress: bool = False
+    # lz4 compression level (virtnbdbackup --compress=<level>); higher = smaller
+    # but slower. Only meaningful when compress is true; None applies the default
+    # (8) at backup time. Rejected when compress is false so stale settings can't
+    # linger silently.
+    compress_level: int | None = Field(default=None, ge=1, le=16)
     raw: bool = False  # also back up raw (non-qcow2) disks (virtnbdbackup --raw)
     disks: list[str] = Field(
         default_factory=list
@@ -159,6 +164,10 @@ class Vm(_Model):
 
     @model_validator(mode="after")
     def _validate_crons(self) -> Vm:
+        if self.compress_level is not None and not self.compress:
+            raise ValueError(
+                "compress_level: only valid when compress is true"
+            )
         if self.schedule is not None:
             _validate_cron(self.schedule, "schedule")
         if self.type == BackupType.COPY:
@@ -344,12 +353,10 @@ class SystemConfig(_Model):
     repository_refresh_seconds: int = Field(default=900, ge=10)
     # Metrics (trends) — all derived/disposable, never source of truth.
     metrics_enabled: bool = True  # master off-switch for recording
-    # How often (seconds) a running backup/restore's /proc resource counters are
-    # sampled into the fine time-series. Cheap (a few small file reads); default 3s.
-    resource_sample_seconds: int = Field(default=3, ge=1)
-    # How often (seconds) the backup server's own CPU%/memory is sampled (local
-    # /proc, no network). Always-on while the service runs; default 5s.
-    host_sample_seconds: int = Field(default=5, ge=1)
+    # How often (seconds) metrics are sampled into the fine time-series — both a
+    # running backup/restore's /proc resource counters and the backup server's own
+    # CPU%/memory. One cadence for all metrics. Cheap (small /proc reads); default 3s.
+    metrics_sample_seconds: int = Field(default=3, ge=1)
     # Retention: fine per-sample resource series (default 6 months); coarse
     # per-backup summaries + repository usage samples (default 1 year); job rows
     # + their logs (default 3 years). 0 = keep forever.

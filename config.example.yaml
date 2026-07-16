@@ -119,6 +119,7 @@ backup_server:
           name: FW02
           type: auto                             # auto (full+incremental) | copy
           compress: true
+          compress_level: 8                      # optional lz4 level 1-16 (default 8); needs compress: true
           raw: false
           disks: []                              # empty = all
           schedule: "* * 2,15 * *"

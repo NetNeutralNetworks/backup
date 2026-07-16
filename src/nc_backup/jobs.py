@@ -1084,6 +1084,7 @@ class JobManager:
                 else backup_dir / vm.uuid / "checkpoints"
             ),
             compress=vm.compress,
+            compress_level=vm.compress_level,
             start_domain=cfg.config.runner.start_domain,
             scratch_dir=cfg.config.runner.scratch_dir,
             backup_dir=backup_dir,
@@ -1235,7 +1236,7 @@ class JobManager:
         metrics = self._metrics()
         if metrics is None:
             return None
-        interval = self._config().config.system.resource_sample_seconds
+        interval = self._config().config.system.metrics_sample_seconds
         sampler = _ResourceSampler(job, metrics, interval, kind)
         sampler.start()
         return sampler

@@ -193,7 +193,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
   config:                 # tunable settings edited through the /config API
     system:   { pki, qemu_ssh, qemu_tls, max_workers,
                 max_concurrent_backups_per_hypervisor, repository_refresh_seconds,
-                metrics_enabled, resource_sample_seconds, host_sample_seconds,
+                metrics_enabled, metrics_sample_seconds,
                 metrics_fine_retention_days, metrics_retention_days, job_retention_days,
                 mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
     backup:   { retention, min_free_percent, misfire_grace_time }
@@ -204,8 +204,8 @@ backup_server:          # the API service (runs when `serve-api` starts)
   repositories: { repositories:[{name, dir, max_concurrent}], default_repository }
   clusters: [ { name, hypervisors:[{name, fqdn, uri, nbd_ip, nbd_tls,
                                      max_concurrent_backups}],
-                vms:[{uuid, name, type, compress, raw, disks, schedule,
-                      rotation, retention, threshold}] } ]
+                vms:[{uuid, name, type, compress, compress_level, raw, disks,
+                      schedule, rotation, retention, threshold}] } ]
 management:             # the web UI (runs when `serve-ui` starts)
   { host, port, https, session_secret, session_idle_timeout_minutes,
     auth: { mode, local, oauth }, servers: [{id, label, url, cert, key, cacert, default}] }
@@ -239,8 +239,7 @@ backup_server:
       max_concurrent_backups_per_hypervisor: 2  # per-hv cap; excess backups queue
       repository_refresh_seconds: 900           # background repository-snapshot interval
       metrics_enabled: true                     # record trends (repository/resource/summary)
-      resource_sample_seconds: 3                # per-job /proc disk+net+cpu+mem cadence during a run
-      host_sample_seconds: 5                    # backup-server CPU%/memory cadence (always-on)
+      metrics_sample_seconds: 3                 # one cadence for all metrics (per-job /proc + host CPU/mem)
       metrics_fine_retention_days: 183          # fine resource series (≈6 months)
       metrics_retention_days: 365               # repository usage + backup summaries
       job_retention_days: 1095                  # job rows + logs (≈3 years); 0 = keep forever
@@ -380,7 +379,7 @@ this enforcement — any authorized client may edit them.
 Non-admin-editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to the `config` block):
 
 - `system`: `max_workers`, `max_concurrent_backups_per_hypervisor`,
-  `repository_refresh_seconds`, `resource_sample_seconds`, `host_sample_seconds`,
+  `repository_refresh_seconds`, `metrics_sample_seconds`,
   `mount_idle_timeout_seconds`, `mount_ready_timeout_seconds`
 - `backup`: `retention`, `misfire_grace_time`
 - `runner`: `discovery_timeout`, `job_timeout`

@@ -352,7 +352,7 @@ class HostSampler:
         # Prime the CPU delta so the first recorded point is a real percentage.
         self._prev_cpu = await asyncio.to_thread(resource.read_cpu_times)
         while True:
-            await asyncio.sleep(self._config().config.system.host_sample_seconds)
+            await asyncio.sleep(self._config().config.system.metrics_sample_seconds)
             try:
                 await self._sample()
             except Exception:  # a bad sample must never kill the loop

@@ -93,6 +93,14 @@ def test_argv_optional_flags():
     assert "--compress=8" in argv and "--tls" in argv and "--start-domain" in argv
 
 
+def test_argv_compress_level():
+    # An explicit per-VM level overrides the default (8)...
+    argv = build_backup_argv(_spec(compress=True, compress_level=3))
+    assert "--compress=3" in argv and "--compress=8" not in argv
+    # ...and a level with compress off emits nothing.
+    assert not any(a.startswith("--compress") for a in build_backup_argv(_spec(compress_level=3)))
+
+
 def test_argv_raw_and_disk_selection():
     argv = build_backup_argv(_spec(raw=True, exclude_disks=["vdb", "vdc"]))
     assert "--raw" in argv

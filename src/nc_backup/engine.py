@@ -79,6 +79,7 @@ class BackupSpec:
     raw: bool = False  # --raw (include raw disks)
     exclude_disks: list[str] | None = None  # --exclude (target dev names)
     threshold: int | None = None  # --threshold: min changed bytes to run an inc/diff
+    compress_level: int | None = None  # lz4 level for --compress; None → default (8)
     # SSH key for virtnbdbackup's own (paramiko) session → --ssh-private-key.
     ssh_private_key: str | None = None
 
@@ -239,7 +240,7 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         "--scratchdir", str(spec.scratch_dir),
     ]
     if spec.compress:
-        argv.append("--compress=8")
+        argv.append(f"--compress={spec.compress_level or 8}")
     if spec.nbd_tls:
         argv.append("--tls")
     if spec.start_domain:

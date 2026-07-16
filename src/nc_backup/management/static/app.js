@@ -105,10 +105,34 @@ function chartFrame(inner, { minX, maxX, minY, maxY, fmtY, legend, h = 130 }) {
   </div>`;
 }
 
+/* Split points into contiguous segments, breaking wherever the time gap between
+ * consecutive samples is far larger than the typical spacing. A data gap (e.g.
+ * server downtime — no samples recorded) must render as a break, not a straight
+ * interpolated line across the missing period. The threshold is derived from the
+ * data's own median spacing (× opts.maxGapRatio, default 4), so it adapts to the
+ * sampling interval; opts.maxGap (ms) overrides it. */
+function splitSegments(points, opts = {}) {
+  const p = points || [];
+  if (p.length < 2) return p.length ? [p] : [];
+  const gaps = [];
+  for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
+  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
+  const max = opts.maxGap != null ? opts.maxGap : Math.max(median * (opts.maxGapRatio || 4), 1);
+  const segs = [];
+  let cur = [p[0]];
+  for (let i = 1; i < p.length; i++) {
+    if (p[i].x - p[i - 1].x > max) { segs.push(cur); cur = []; }
+    cur.push(p[i]);
+  }
+  if (cur.length) segs.push(cur);
+  return segs;
+}
+
 /* Minimal dependency-free line+area chart (inline SVG, theme-aware).
  * `series` is [{points:[{x:ms,y}], color, label, key}]; empty → a muted note.
  * The X domain is the selected range (opts.domainMin/Max) when given, so sparse
- * data is NOT stretched — periods with no data stay blank. */
+ * data is NOT stretched — periods with no data stay blank. Gaps within the data
+ * (missing samples) break the line rather than interpolating across them. */
 function svgChart(series, opts = {}) {
   const h = opts.height || 130, w = 640, pad = 6;
   const all = (series || []).flatMap((s) => s.points || []);
@@ -125,10 +149,17 @@ function svgChart(series, opts = {}) {
     if (!p.length) return "";
     const color = s.color || _CHART_PALETTE[i % _CHART_PALETTE.length];
     const key = s.key ? ` data-series="${esc(s.key)}"` : "";
-    const line = p.map((pt) => `${nx(pt.x).toFixed(1)},${ny(pt.y).toFixed(1)}`).join(" ");
-    const area = `${nx(p[0].x).toFixed(1)},${baseY.toFixed(1)} ${line} ${nx(p[p.length - 1].x).toFixed(1)},${baseY.toFixed(1)}`;
-    return `<polygon points="${area}" fill="${color}" opacity="0.14"${key}/>`
-      + `<polyline points="${line}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"${key}/>`;
+    // One area+line per gap-free segment; an isolated point (segment of one)
+    // gets a dot so it stays visible without a line to draw it.
+    return splitSegments(p, opts).map((seg) => {
+      if (seg.length === 1) {
+        return `<circle cx="${nx(seg[0].x).toFixed(1)}" cy="${ny(seg[0].y).toFixed(1)}" r="1.6" fill="${color}"${key}/>`;
+      }
+      const line = seg.map((pt) => `${nx(pt.x).toFixed(1)},${ny(pt.y).toFixed(1)}`).join(" ");
+      const area = `${nx(seg[0].x).toFixed(1)},${baseY.toFixed(1)} ${line} ${nx(seg[seg.length - 1].x).toFixed(1)},${baseY.toFixed(1)}`;
+      return `<polygon points="${area}" fill="${color}" opacity="0.14"${key}/>`
+        + `<polyline points="${line}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"${key}/>`;
+    }).join("");
   }).join("");
   const legend = (series || []).filter((s) => s.label).map((s, i) =>
     `<span class="chart-key"><i style="background:${s.color || _CHART_PALETTE[i % _CHART_PALETTE.length]}"></i>${esc(s.label)}</span>`).join("");
@@ -1524,6 +1555,28 @@ function collectRetention(backdrop, prefix) {
   };
 }
 
+/* lz4 compression-level picker (virtnbdbackup --compress=<level>). Only
+ * meaningful when the VM's compress checkbox is on; default level is 8. */
+function compressLevelFieldHtml(prefix, current) {
+  const lvl = current != null ? current : 8;
+  const opts = Array.from({ length: 16 }, (_, i) => {
+    const v = i + 1;
+    const label = v === 1 ? "1 (fastest)" : v === 8 ? "8 (default)" : v === 16 ? "16 (smallest)" : String(v);
+    return `<option value="${v}" ${v === lvl ? "selected" : ""}>${label}</option>`;
+  }).join("");
+  return `<label class="field" id="${prefix}-clevel-row"><span>Compression level (lz4; higher = smaller but slower)</span>
+    <select id="${prefix}-clevel">${opts}</select></label>`;
+}
+
+/* Show the compression-level row only while the compress checkbox is checked. */
+function wireCompressToggle(backdrop, prefix) {
+  const cb = $(`#${prefix}-compress`, backdrop);
+  const row = $(`#${prefix}-clevel-row`, backdrop);
+  const toggle = () => { row.hidden = !cb.checked; };
+  cb.addEventListener("change", toggle);
+  toggle();
+}
+
 /* Edit a VM's backup settings — PUT /clusters/{cluster}/vms/{uuid} (full
  * replace; uuid is fixed, the injected `cluster` key is stripped). */
 function wireVmEditButtons(vms, root = main) {
@@ -1565,6 +1618,7 @@ async function vmEditDialog(vm) {
       <input type="text" id="e-threshold" value="${vm.threshold != null ? vm.threshold : ""}"></label>
     ${retentionFieldHtml("e", vm.retention, backupCfg?.retention, units)}
     <label class="check"><input type="checkbox" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
+    ${compressLevelFieldHtml("e", vm.compress_level)}
     <label class="check"><input type="checkbox" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
     <div class="form-error" id="e-error"></div>
     <div class="modal-actions">
@@ -1579,6 +1633,7 @@ async function vmEditDialog(vm) {
   const eRotToggle = () => { $("#e-rotation-row", backdrop).hidden = eType.value === "copy"; };
   eType.addEventListener("change", eRotToggle);
   eRotToggle();
+  wireCompressToggle(backdrop, "e");
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
     const { cluster, ...body } = vm; // model forbids unknown keys
@@ -1591,6 +1646,7 @@ async function vmEditDialog(vm) {
     body.rotation = body.type === "copy" ? null : ($("#e-rotation", backdrop).value.trim() || null);
     body.disks = $("#e-disks", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
     body.compress = $("#e-compress", backdrop).checked;
+    body.compress_level = body.compress ? Number($("#e-clevel", backdrop).value) : null;
     body.raw = $("#e-raw", backdrop).checked;
     const threshold = parseSize($("#e-threshold", backdrop).value);
     if (Number.isNaN(threshold)) {
@@ -1656,6 +1712,7 @@ async function vmAddDialog(clusterName) {
       <input type="text" id="a-threshold"></label>
     ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
     <label class="check"><input type="checkbox" id="a-compress"> compress</label>
+    ${compressLevelFieldHtml("a", null)}
     <label class="check"><input type="checkbox" id="a-raw"> include raw (non-qcow2) disks</label>
     <div class="form-error" id="a-error"></div>
     <div class="modal-actions">
@@ -1670,6 +1727,7 @@ async function vmAddDialog(clusterName) {
   const aRotToggle = () => { $("#a-rotation-row", backdrop).hidden = aType.value === "copy"; };
   aType.addEventListener("change", aRotToggle);
   aRotToggle();
+  wireCompressToggle(backdrop, "a");
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
     const threshold = parseSize($("#a-threshold", backdrop).value);
@@ -1683,6 +1741,7 @@ async function vmAddDialog(clusterName) {
       schedule: $("#a-schedule", backdrop).value.trim() || null,
       rotation: addType === "copy" ? null : ($("#a-rotation", backdrop).value.trim() || null),
       compress: $("#a-compress", backdrop).checked,
+      compress_level: $("#a-compress", backdrop).checked ? Number($("#a-clevel", backdrop).value) : null,
       raw: $("#a-raw", backdrop).checked,
       disks: [],
       threshold,
