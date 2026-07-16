@@ -116,9 +116,9 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     try:
         result = hostkeys.scan(
             [hv],
-            cfg.system.qemu_ssh,
-            keyscan_command=cfg.runner.keyscan_command,
-            timeout=cfg.runner.discovery_timeout,
+            cfg.config.system.qemu_ssh,
+            keyscan_command=cfg.config.runner.keyscan_command,
+            timeout=cfg.config.runner.discovery_timeout,
             now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
         )[0]
     except Exception as exc:  # never let a trust-scan break config CRUD
@@ -232,14 +232,14 @@ async def list_cluster_domains(request: Request, cluster: str) -> Any:
     """
     state = request.app.state
     _, c = cluster_or_404(state, cluster)
-    runner_cfg = state.config.runner
+    runner_cfg = state.config.config.runner
     domains, errors = await asyncio.to_thread(
         discovery.list_domains,
         c.hypervisors,
         runner_cfg.virsh_command,
         timeout=runner_cfg.discovery_timeout,
-        ssh_dir=state.config.system.qemu_ssh,
-        tls_dir=state.config.system.qemu_tls,
+        ssh_dir=state.config.config.system.qemu_ssh,
+        tls_dir=state.config.config.system.qemu_tls,
     )
     configured = all_vm_uuids(state.config.clusters)
     return {

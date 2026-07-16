@@ -1,4 +1,9 @@
-"""Config read/replace — whole (`/config`) or a single section (`/config/{section}`)."""
+"""Read/replace the tunable settings block `backup_server.config` — whole
+(`/config`) or one section (`/config/{section}`).
+
+`repositories` and `clusters` are data resources with their own endpoints; they
+are not part of `/config` and are never touched here.
+"""
 
 from __future__ import annotations
 
@@ -21,13 +26,13 @@ router = APIRouter(prefix="/api/v1")
 
 @router.get("/config")
 def get_config(request: Request) -> dict[str, Any]:
-    """Return the whole config, secrets redacted."""
-    return redacted_dict(request.app.state.config)
+    """Return the config block (system/backup/runner/…), secrets redacted."""
+    return redacted_dict(request.app.state.config)["config"]
 
 
 @router.put("/config")
 def put_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    """Replace the whole config (validated, atomic write).
+    """Replace the whole config block (validated, atomic write).
 
     A full replacement: the body must carry real secrets, not the redaction
     mask from `GET /config` (that is rejected with 422). To edit part of the
@@ -35,15 +40,17 @@ def put_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, 
     """
     state = request.app.state
     with state.config_lock:
-        new_config = validated_config(state, body)
+        data = state.config.model_dump(mode="json")
+        data["config"] = body
+        new_config = validated_config(state, data)
         authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)
-    return redacted_dict(new_config)
+    return redacted_dict(new_config)["config"]
 
 
 @router.patch("/config")
 def patch_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    """Partially update the config via JSON Merge Patch (RFC 7386).
+    """Partially update the config block via JSON Merge Patch (RFC 7386).
 
     The body carries only the fields to change, merged over the current config;
     omitted fields (including secrets) keep their stored values, so no secret is
@@ -51,19 +58,20 @@ def patch_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str
     """
     state = request.app.state
     with state.config_lock:
-        merged = merge_patch(state.config.model_dump(mode="json"), body)
-        new_config = validated_config(state, merged)
+        data = state.config.model_dump(mode="json")
+        data["config"] = merge_patch(data["config"], body)
+        new_config = validated_config(state, data)
         authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)
-    return redacted_dict(new_config)
+    return redacted_dict(new_config)["config"]
 
 
 @router.get("/config/{section}")
 def get_config_section(request: Request, section: str) -> Any:
-    """Return one top-level config section (redacted); 404 if unknown."""
+    """Return one config section (redacted); 404 if unknown."""
     if section not in CONFIG_SECTIONS:
         raise HTTPException(404, unknown_section(section))
-    return redacted_dict(request.app.state.config)[section]
+    return redacted_dict(request.app.state.config)["config"][section]
 
 
 @router.put("/config/{section}")
@@ -76,11 +84,11 @@ def put_config_section(request: Request, section: str, value: Any = Body(...)) -
     state = request.app.state
     with state.config_lock:
         data = state.config.model_dump(mode="json")
-        data[section] = value
+        data["config"][section] = value
         new_config = validated_config(state, data)
         authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)
-    return redacted_dict(new_config)[section]
+    return redacted_dict(new_config)["config"][section]
 
 
 @router.patch("/config/{section}")
@@ -93,8 +101,8 @@ def patch_config_section(
     state = request.app.state
     with state.config_lock:
         data = state.config.model_dump(mode="json")
-        data[section] = merge_patch(data.get(section), body)
+        data["config"][section] = merge_patch(data["config"].get(section), body)
         new_config = validated_config(state, data)
         authorize_config_change(request, state.config, new_config)
         persist_config(state, new_config)
-    return redacted_dict(new_config)[section]
+    return redacted_dict(new_config)["config"][section]

@@ -35,10 +35,12 @@ def _locate_by_map(mapping):
 def _cfg(tmp_path, hvs, vms, *, per_hv=2):
     return AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        backup={"min_free_percent": 0},
-        runner={"backup_command": str(_slow_stub(tmp_path))},
-        # High global cap so the per-hypervisor cap is the only limiter.
-        system={"max_workers": 10, "max_concurrent_backups_per_hypervisor": per_hv},
+        config={
+            "backup": {"min_free_percent": 0},
+            "runner": {"backup_command": str(_slow_stub(tmp_path))},
+            # High global cap so the per-hypervisor cap is the only limiter.
+            "system": {"max_workers": 10, "max_concurrent_backups_per_hypervisor": per_hv},
+        },
         clusters=[{"name": "c1", "hypervisors": hvs, "vms": vms}],
     )
 
@@ -154,9 +156,11 @@ def test_per_hypervisor_override_is_honored(tmp_path, monkeypatch):
 
 def _cfg_repos(tmp_path):
     return AppConfig(
-        runner={"backup_command": str(_slow_stub(tmp_path))},
-        system={"max_workers": 10, "max_concurrent_backups_per_hypervisor": 10},
-        backup={"min_free_percent": 0},
+        config={
+            "runner": {"backup_command": str(_slow_stub(tmp_path))},
+            "system": {"max_workers": 10, "max_concurrent_backups_per_hypervisor": 10},
+            "backup": {"min_free_percent": 0},
+        },
         repositories={"default_repository": "A", "repositories": [
             {"name": "A", "dir": str(tmp_path / "A"), "max_concurrent": 1},
             {"name": "B", "dir": str(tmp_path / "B"), "max_concurrent": 1},

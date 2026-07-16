@@ -46,7 +46,7 @@ class BackupScheduler:
         """(Re)build one cron trigger per scheduled VM from the current config."""
         self._scheduler.remove_all_jobs()
         cfg = self._config()
-        grace = cfg.scheduler.misfire_grace_time
+        grace = cfg.config.backup.misfire_grace_time
         for cluster in cfg.clusters:
             for vm in cluster.vms:
                 if not vm.schedule:

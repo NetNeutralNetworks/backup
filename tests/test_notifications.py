@@ -46,13 +46,15 @@ def _patch_httpx(monkeypatch, calls, status=200):
 
 def _enabled_config():
     return AppConfig(
-        notifications={
-            "enabled": True,
-            "provider": {
-                "type": "jira_service_management",
-                "api_key": "secret-key",
-                "region": "eu",
-            },
+        config={
+            "notifications": {
+                "enabled": True,
+                "provider": {
+                    "type": "jira_service_management",
+                    "api_key": "secret-key",
+                    "region": "eu",
+                },
+            }
         }
     )
 

@@ -25,8 +25,8 @@ from nc_backup.config import (
     ApiConfig,
     AppConfig,
     BackupRepository,
+    CoreConfig,
     RepositoriesConfig,
-    SchedulerConfig,
     TlsConfig,
 )
 from nc_backup.serve import https_config
@@ -56,10 +56,7 @@ class _ServerThread:
 
 
 def _app(allowed=None):
-    cfg = AppConfig(
-        api=ApiConfig(allowed_clients=allowed or []),
-        scheduler=SchedulerConfig(enabled=False),
-    )
+    cfg = AppConfig(config=CoreConfig(api=ApiConfig(allowed_clients=allowed or [])))
     return create_api_app(config=cfg)
 
 
@@ -144,11 +141,10 @@ def test_admin_cert_always_allowed_even_with_allowlist(certs):
 def _rw_app(tmp_path):
     """A servable app whose config persists to a real file (so PUTs succeed)."""
     cfg = AppConfig(
+        config=CoreConfig(api=ApiConfig(allowed_clients=[])),
         repositories=RepositoriesConfig(
             repositories=[BackupRepository(name="default", dir=tmp_path / "backups")]
         ),
-        api=ApiConfig(allowed_clients=[]),
-        scheduler=SchedulerConfig(enabled=False),
     )
     return create_api_app(
         config=cfg, config_path=tmp_path / "service.yaml"
@@ -168,18 +164,18 @@ def test_non_admin_may_edit_whitelisted_config(certs, tmp_path):
     assert r.json()["max_workers"] == 3
 
 
-def test_non_admin_may_edit_whole_scheduler_section(certs, tmp_path):
+def test_non_admin_may_edit_whole_notifications_section(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
         r = _put(
             certs,
             port,
-            "/api/v1/config/scheduler",
-            {"enabled": True, "misfire_grace_time": 60},
+            "/api/v1/config/notifications",
+            {"enabled": False},
             "client",
         )
     assert r.status_code == 200
-    assert r.json()["misfire_grace_time"] == 60
+    assert r.json()["enabled"] is False
 
 
 def test_non_admin_cannot_edit_admin_only_field(certs, tmp_path):

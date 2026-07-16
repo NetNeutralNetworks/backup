@@ -252,8 +252,8 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
     from . import pki  # lazy: pulls in cryptography only for pki commands
 
     _, service = _load_service_for_pki(args)
-    api = service.backup_server.api
-    system = service.backup_server.system
+    api = service.backup_server.config.api
+    system = service.backup_server.config.system
     # Server certs land beside the configured server cert (default DEFAULT_TLS_DIR);
     # the CA + client bundles live in system.pki. Both honor config overrides.
     resolved = pki.bootstrap(
@@ -284,8 +284,8 @@ def _cmd_pki_issue(args: argparse.Namespace) -> int:
     from ..config import save_service_section
 
     cfg_path, service = _load_service_for_pki(args)
-    api = service.backup_server.api
-    system = service.backup_server.system
+    api = service.backup_server.config.api
+    system = service.backup_server.config.system
     cn, sans = args.cn, (args.san or [])
 
     # Never let `pki issue` mint the privileged admin identity or the

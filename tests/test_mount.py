@@ -43,7 +43,7 @@ class FakeJobs:
 
 
 def make_manager(tmp_path, jobs=None, **system):
-    cfg = AppConfig(system={"mount_dir": str(tmp_path / "mnt"), **system})
+    cfg = AppConfig(config={"system": {"mount_dir": str(tmp_path / "mnt"), **system}})
     return MountManager(lambda: cfg, jobs or FakeJobs())
 
 
@@ -176,7 +176,7 @@ def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatc
     assert any("nbdkit" in line for line in detail["log"])
     assert detail["commands"]
     # The device was released, so the pool can hand it back out.
-    assert mgr._alloc_device() == mgr._config().system.mount_nbd_first
+    assert mgr._alloc_device() == mgr._config().config.system.mount_nbd_first
     # A mount is a job row across its whole life: persisted from open (mapping)
     # through to the terminal state, kind "mount". The terminal row is the last.
     statuses = [r["status"] for r in mgr._jobs.rows if r["id"] == summary["id"]]

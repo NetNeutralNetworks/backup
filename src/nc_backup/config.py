@@ -228,11 +228,6 @@ class ApiConfig(_Model):
     expose_commands: bool = True  # include executed commands in job detail/stream
 
 
-class SchedulerConfig(_Model):
-    enabled: bool = True
-    misfire_grace_time: int = 3600  # seconds a missed run may still fire (coalesced)
-
-
 class JiraServiceManagementConfig(_Model):
     """Jira Service Management (Cloud) notification provider."""
 
@@ -390,6 +385,8 @@ class BackupConfig(_Model):
     # every running/queued backup completes; a backup that would breach it is
     # refused at start time. 0 disables the check.
     min_free_percent: float = Field(default=10, ge=0, le=100)
+    # Seconds a missed scheduled run may still fire late (coalesced into one).
+    misfire_grace_time: int = Field(default=3600, ge=0)
 
 
 class RunnerConfig(_Model):
@@ -417,14 +414,24 @@ class RunnerConfig(_Model):
     job_timeout: float | None = Field(default=None, gt=0)
 
 
-class AppConfig(_Model):
+class CoreConfig(_Model):
+    """The tunable backup-server settings edited through the `/config` API.
+
+    Grouped under `backup_server.config`; the `repositories` and `clusters`
+    data resources live outside it (their own API endpoints), so config edits
+    and repository/cluster edits are separate concerns.
+    """
+
     system: SystemConfig = Field(default_factory=SystemConfig)
-    repositories: RepositoriesConfig = Field(default_factory=RepositoriesConfig)
     backup: BackupConfig = Field(default_factory=BackupConfig)
     runner: RunnerConfig = Field(default_factory=RunnerConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
-    scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
+
+
+class AppConfig(_Model):
+    config: CoreConfig = Field(default_factory=CoreConfig)
+    repositories: RepositoriesConfig = Field(default_factory=RepositoriesConfig)
     clusters: list[Cluster] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -448,7 +455,7 @@ class AppConfig(_Model):
 
     def retention_for(self, vm: Vm) -> RetentionPolicy | None:
         """Effective retention for a VM: its override, else the backup default."""
-        return vm.retention if vm.retention is not None else self.backup.retention
+        return vm.retention if vm.retention is not None else self.config.backup.retention
 
     def repository_for(self, vm: Vm) -> BackupRepository | None:
         """The repository a VM's NEW backups go to: its named one, else default."""
@@ -577,28 +584,25 @@ class ServiceConfig(_Model):
 
 # Top-level keys that mark a file as using the nested schema.
 _SERVICE_KEYS = {"tls", "backup_server", "management"}
-# Top-level keys of the legacy flat AppConfig layout.
+# Top-level keys of a flat AppConfig layout (no service wrapper).
 _LEGACY_KEYS = {
-    "system",
-    "backup",
-    "runner",
-    "notifications",
-    "api",
-    "scheduler",
+    "config",
+    "repositories",
     "clusters",
 }
 
 
 def _migrate_legacy(data: dict[str, Any]) -> dict[str, Any]:
-    """Wrap a legacy flat AppConfig dict as `backup_server`, lifting api.tls to
+    """Wrap a flat AppConfig dict as `backup_server`, lifting config.api.tls to
     the shared top-level `tls`. A file already in the nested schema is returned
     unchanged."""
     if not data or _SERVICE_KEYS & data.keys() or not (_LEGACY_KEYS & data.keys()):
         return data
     backup = copy.deepcopy(data)  # never mutate the caller's (nested) dict
+    core = backup.get("config")
     tls = (
-        (backup.get("api") or {}).pop("tls", None)
-        if isinstance(backup.get("api"), dict)
+        (core.get("api") or {}).pop("tls", None)
+        if isinstance(core, dict) and isinstance(core.get("api"), dict)
         else None
     )
     migrated: dict[str, Any] = {"backup_server": backup}

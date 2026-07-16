@@ -46,7 +46,7 @@ def backup_detail(
     state = request.app.state
     repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
     detail = catalog.chain_detail(
-        backup_dir, uuid, rotation, chain, state.config.runner.restore_command
+        backup_dir, uuid, rotation, chain, state.config.config.runner.restore_command
     )
     if detail is None:  # resolve_chain_repo confirmed it exists; race → 404
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")

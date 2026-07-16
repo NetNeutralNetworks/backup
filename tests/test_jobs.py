@@ -22,7 +22,7 @@ def _mgr(tmp_path):
 
 def _repo_cfg(tmp_path, state=None):
     return AppConfig(
-        system={"state_dir": str(state or tmp_path / "state")},
+        config={"system": {"state_dir": str(state or tmp_path / "state")}},
         repositories={"repositories": [
             {"name": "p", "dir": str(tmp_path / "repo")}]},
     )
@@ -199,7 +199,7 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
     verify_stub.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": str(stub), "restore_command": str(verify_stub)},
+        config={"runner": {"backup_command": str(stub), "restore_command": str(verify_stub)}},
         clusters=[
             {
                 "name": "c1",
@@ -283,7 +283,7 @@ def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
     import nc_backup.jobs as jobs_mod
     from nc_backup.jobs import Job
 
-    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, backup={"min_free_percent": 0})
+    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"backup": {"min_free_percent": 0}})
     jm = JobManager(lambda: cfg)
 
     def boom(d):  # must not even be consulted when disabled
@@ -314,7 +314,7 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
 
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(backup_dir)}]},
-        runner={"backup_command": "true"},
+        config={"runner": {"backup_command": "true"}},
         clusters=[
             {
                 "name": "c1",
@@ -354,7 +354,7 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     stub.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": str(stub), "job_timeout": 0.3},
+        config={"runner": {"backup_command": str(stub), "job_timeout": 0.3}},
         clusters=[
             {
                 "name": "c1",
@@ -381,7 +381,7 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()
     (ssh / "id_ed25519").write_text("k")
-    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, system={"qemu_ssh": str(ssh)})
+    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"system": {"qemu_ssh": str(ssh)}})
     jm = JobManager(lambda: cfg)
     # ssh URI → the discovered key; non-ssh URIs get nothing.
     assert jm._ssh_private_key("qemu+ssh://root@h/system") == str(ssh / "id_ed25519")
@@ -392,7 +392,7 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
 def test_ssh_private_key_none_when_no_key_in_qemu_ssh(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()  # empty — no id_* key
-    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, system={"qemu_ssh": str(ssh)})
+    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"system": {"qemu_ssh": str(ssh)}})
     jm = JobManager(lambda: cfg)
     assert jm._ssh_private_key("qemu+ssh://root@h/system") is None
 

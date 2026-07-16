@@ -26,6 +26,7 @@ from ..config import (
     AppConfig,
     BackupRepository,
     Cluster,
+    CoreConfig,
     Vm,
     masked_secret_fields,
     save_service_section,
@@ -34,14 +35,16 @@ from ..security import is_admin
 
 logger = logging.getLogger(__name__)
 
-# Top-level config sections (system, backup, runner, notifications, api,
-# scheduler, clusters) — each viewable/replaceable on its own.
-CONFIG_SECTIONS = tuple(AppConfig.model_fields)
+# The `/config` API manages `backup_server.config` — these sections
+# (system, backup, runner, notifications, api), each viewable and replaceable on
+# its own. `repositories` and `clusters` have their own resources and are edited
+# outside `/config`.
+CONFIG_SECTIONS = tuple(CoreConfig.model_fields)
 
 # Config paths a non-admin client may modify (everything else is admin-only).
-# Each entry matches that exact leaf OR any path beneath it (prefix match), so
-# e.g. `backup.retention` also covers `backup.retention.count`, and the whole
-# `notifications`/`scheduler`/`clusters` subtrees are editable.
+# Paths are relative to the `config` block. Each entry matches that exact leaf
+# OR any path beneath it (prefix match), so e.g. `backup.retention` also covers
+# `backup.retention.count`, and the whole `notifications` subtree is editable.
 NON_ADMIN_CONFIG_PATHS: tuple[str, ...] = (
     "system.max_workers",
     "system.max_concurrent_backups_per_hypervisor",
@@ -49,11 +52,10 @@ NON_ADMIN_CONFIG_PATHS: tuple[str, ...] = (
     "system.mount_idle_timeout_seconds",
     "system.mount_ready_timeout_seconds",
     "backup.retention",
+    "backup.misfire_grace_time",
     "runner.discovery_timeout",
     "runner.job_timeout",
     "notifications",
-    "scheduler",
-    "clusters",
 )
 
 
@@ -86,14 +88,16 @@ def authorize_config_change(
     """Reject a non-admin's config edit that touches any admin-only field.
 
     The admin (and in-process callers) may change anything. For everyone else,
-    every leaf that differs between the current and proposed config must be
-    covered by `NON_ADMIN_CONFIG_PATHS`; otherwise 403. A no-op write (nothing
-    changed) is always allowed.
+    every leaf that differs between the current and proposed `config` block must
+    be covered by `NON_ADMIN_CONFIG_PATHS`; otherwise 403. A no-op write (nothing
+    changed) is always allowed. Only the `config` block is diffed — `repositories`
+    and `clusters` are edited through their own resources, not `/config`.
     """
     if is_admin(request):
         return
     changed = _changed_leaf_paths(
-        old_config.model_dump(mode="json"), new_config.model_dump(mode="json")
+        old_config.config.model_dump(mode="json"),
+        new_config.config.model_dump(mode="json"),
     )
     forbidden = sorted({p for p in changed if not _non_admin_may_change(p)})
     if forbidden:

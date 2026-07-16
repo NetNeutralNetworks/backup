@@ -75,7 +75,7 @@ async def vm_location(request: Request, uuid: str) -> Any:
     if found is None:
         raise HTTPException(404, f"unknown VM '{uuid}'")
     cluster, _ = found
-    runner_cfg = state.config.runner
+    runner_cfg = state.config.config.runner
     try:
         loc = await asyncio.to_thread(
             discovery.locate,
@@ -83,8 +83,8 @@ async def vm_location(request: Request, uuid: str) -> Any:
             uuid,
             runner_cfg.virsh_command,
             timeout=runner_cfg.discovery_timeout,
-            ssh_dir=state.config.system.qemu_ssh,
-            tls_dir=state.config.system.qemu_tls,
+            ssh_dir=state.config.config.system.qemu_ssh,
+            tls_dir=state.config.config.system.qemu_tls,
         )
     except DomainNotFound as exc:
         raise HTTPException(404, str(exc))
@@ -312,7 +312,7 @@ def get_job(request: Request, job_id: str) -> Any:
     record = state.jobs.record(job_id)
     if record is None:
         raise HTTPException(404, f"unknown job '{job_id}'")
-    if not state.config.api.expose_commands:
+    if not state.config.config.api.expose_commands:
         record.pop("commands", None)
     return record
 
@@ -347,7 +347,7 @@ async def stream_job(request: Request, job_id: str) -> Any:
     """
     state = request.app.state
     job = state.jobs.get(job_id)
-    expose_commands = state.config.api.expose_commands
+    expose_commands = state.config.config.api.expose_commands
     source = (
         state.jobs.event_stream(job)
         if job is not None

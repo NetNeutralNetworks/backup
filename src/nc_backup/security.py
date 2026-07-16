@@ -141,7 +141,7 @@ def require_client(request: Request) -> str | None:
     if not identities:
         logger.warning("rejected mTLS request presenting no client-cert identity")
         raise HTTPException(status_code=403, detail="client certificate required")
-    api = request.app.state.config.api
+    api = request.app.state.config.config.api
     if api.admin_cn in identities:
         return api.admin_cn
     if not api.allowed_clients:
@@ -170,7 +170,7 @@ def is_admin(request: Request) -> bool:
     """
     if not _came_through_listener(request):
         return True  # in-process — trusted
-    admin_cn = request.app.state.config.api.admin_cn
+    admin_cn = request.app.state.config.config.api.admin_cn
     return admin_cn in cert_identities(peer_cert_from_scope(request))
 
 
@@ -185,7 +185,7 @@ def require_admin(request: Request) -> str | None:
     """
     if not _came_through_listener(request):
         return None  # in-process — trusted
-    admin_cn = request.app.state.config.api.admin_cn
+    admin_cn = request.app.state.config.config.api.admin_cn
     identities = cert_identities(peer_cert_from_scope(request))
     if admin_cn not in identities:
         logger.warning(

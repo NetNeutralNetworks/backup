@@ -1,10 +1,11 @@
 """Backup repositories — a first-class resource (list/get with usage + CRUD).
 
-Repositories are the backup destinations (`config.repositories`). Reads report
-per-repository volume usage (and, with `?vms=true`, a per-VM breakdown from the
-background storage cache). Mutations are admin-only and re-validate the whole
-config, so unique names, the default-repository rule, and VM references are all
-enforced before anything is persisted.
+Repositories are the backup destinations (`backup_server.repositories`). Reads
+report per-repository volume usage (and, with `?vms=true`, a per-VM breakdown
+from the background storage cache). Any authenticated client may mutate them
+(they are outside the `/config` admin-enforcement); every write re-validates the
+whole config, so unique names, the default-repository rule, and VM references
+are all enforced before anything is persisted.
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ from fastapi import APIRouter, Body, HTTPException, Request
 
 from .. import storage
 from ..config import BackupRepository
-from ..security import is_admin
 from .common import (
     dump,
     index_by,
@@ -25,11 +25,6 @@ from .common import (
 )
 
 router = APIRouter(prefix="/api/v1")
-
-
-def _require_admin(request: Request) -> None:
-    if not is_admin(request):
-        raise HTTPException(403, "only the admin may change backup repositories")
 
 
 async def _usage_buckets(
@@ -93,8 +88,7 @@ async def get_repository(
 
 @router.post("/repositories", status_code=201)
 def add_repository(request: Request, repository: BackupRepository) -> Any:
-    """Add a repository (admin only). 409 if the name already exists."""
-    _require_admin(request)
+    """Add a repository. 409 if the name already exists."""
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
@@ -110,8 +104,7 @@ def add_repository(request: Request, repository: BackupRepository) -> Any:
 
 @router.put("/repositories/default")
 def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -> Any:
-    """Set the default repository by name (admin only)."""
-    _require_admin(request)
+    """Set the default repository by name."""
     name = body.get("name")
     if not name:
         raise HTTPException(422, "body must be {\"name\": <repository>}")
@@ -128,9 +121,8 @@ def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -
 def put_repository(
     request: Request, name: str, body: BackupRepository
 ) -> Any:
-    """Replace a repository's settings (admin only). The name is the URL key and
-    must match the body; edit `dir`/`max_concurrent`. 404 if absent."""
-    _require_admin(request)
+    """Replace a repository's settings. The name is the URL key and must match
+    the body; edit `dir`/`max_concurrent`. 404 if absent."""
     require_body_matches(body.name, name, "repository name")
     state = request.app.state
     with state.config_lock:
@@ -146,14 +138,13 @@ def put_repository(
 
 @router.delete("/repositories/{name}", status_code=204)
 def delete_repository(request: Request, name: str) -> None:
-    """Remove a repository (admin only).
+    """Remove a repository.
 
     Refused (409) while a VM still names it (reassign those VMs first) or while
     it is the default and other repositories remain (set another default first).
     On-disk backups are not touched; dropping the config entry leaves that data
     unmanaged.
     """
-    _require_admin(request)
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories

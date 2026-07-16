@@ -319,7 +319,7 @@ class JobManager:
         # injectable so tests can substitute mocks.
         self.notifier = notifier if notifier is not None else Notifier(config_getter)
         self._recover = recover if recover is not None else recovery.recover
-        workers = config_getter().system.max_workers or (os.cpu_count() or 4)
+        workers = config_getter().config.system.max_workers or (os.cpu_count() or 4)
         self._sem = asyncio.Semaphore(workers)
         # Per-hypervisor concurrent-backup cap. One semaphore per hypervisor
         # name, created lazily at that hv's effective limit and fixed for the
@@ -344,7 +344,7 @@ class JobManager:
             if not self._store_initialized:
                 self._store_initialized = True
                 cfg = self._config()
-                db_path = cfg.system.state_dir / "jobs.db"
+                db_path = cfg.config.system.state_dir / "jobs.db"
                 try:
                     db_path.parent.mkdir(parents=True, exist_ok=True)
                     self._maybe_import_legacy_db(cfg, db_path)
@@ -439,7 +439,7 @@ class JobManager:
         # Logs are operational artifacts kept under state_dir (like the job DB),
         # so a historical read locates them by uuid+job_id without knowing which
         # repository the job wrote to.
-        return self._config().system.state_dir / "logs" / uuid / f"{job_id}.log"
+        return self._config().config.system.state_dir / "logs" / uuid / f"{job_id}.log"
 
     async def _persist_job(self, job: Job) -> None:
         """Write the job's current state to the store, off the event loop.
@@ -514,9 +514,9 @@ class JobManager:
         allocated_port: int | None = None
         try:
             location = await asyncio.to_thread(
-                discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
-                timeout=cfg.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
+                discovery.locate, cluster.hypervisors, vm.uuid, cfg.config.runner.virsh_command,
+                timeout=cfg.config.runner.discovery_timeout, record=probes.append,
+                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
             )
             # "Back up only these disks" → exclude the complement (virtnbdbackup
             # --include is single-disk; --exclude takes a list).
@@ -526,11 +526,11 @@ class JobManager:
                     discovery.list_disks,
                     location.hypervisor,
                     vm.uuid,
-                    cfg.runner.virsh_command,
-                    timeout=cfg.runner.discovery_timeout,
+                    cfg.config.runner.virsh_command,
+                    timeout=cfg.config.runner.discovery_timeout,
                     record=probes.append,
-                    ssh_dir=cfg.system.qemu_ssh,
-                    tls_dir=cfg.system.qemu_tls,
+                    ssh_dir=cfg.config.system.qemu_ssh,
+                    tls_dir=cfg.config.system.qemu_tls,
                 )
                 wanted = set(vm.disks)
                 exclude_disks = [d for d in all_disks if d not in wanted]
@@ -698,10 +698,10 @@ class JobManager:
                 raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
             pool_path = await asyncio.to_thread(
                 discovery.resolve_pool_path,
-                hv, pool, cfg.runner.virsh_command,
-                timeout=cfg.runner.discovery_timeout,
+                hv, pool, cfg.config.runner.virsh_command,
+                timeout=cfg.config.runner.discovery_timeout,
                 record=probes.append,
-                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
+                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
             )
             output_dir = pool_path / vm.uuid
             define = mode == "define"
@@ -709,10 +709,10 @@ class JobManager:
             if define:
                 base = vm.name or vm.uuid
                 name = base if redefine else f"{base}-restored"  # isolated by default
-            uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh, cfg.system.qemu_tls)
+            uri = discovery.resolve_uri(hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls)
             allocated_port = self._alloc_port()
             rspec = RestoreSpec(
-                command_template=cfg.runner.restore_command,
+                command_template=cfg.config.runner.restore_command,
                 uri=uri,
                 input_dir=catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
                 output_dir=output_dir,
@@ -724,7 +724,7 @@ class JobManager:
                 name=name,
                 raw=vm.raw,
                 backup_dir=src_repo.dir,
-                ssh_dir=cfg.system.qemu_ssh,
+                ssh_dir=cfg.config.system.qemu_ssh,
                 hostname=platform.node(),
                 uuid=vm.uuid,
                 ssh_private_key=self._ssh_private_key(uri),
@@ -794,10 +794,10 @@ class JobManager:
                 self._resolve_restore_target, vm.uuid, rotation, chain, repository
             )
             argv = build_verify_argv(
-                cfg.runner.restore_command,
+                cfg.config.runner.restore_command,
                 catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
                 backup_dir=src_repo.dir,
-                ssh_dir=cfg.system.qemu_ssh,
+                ssh_dir=cfg.config.system.qemu_ssh,
                 uuid=vm.uuid,
             )
         except BaseException:
@@ -834,9 +834,9 @@ class JobManager:
         hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, [])
         return await asyncio.to_thread(
             discovery.list_pools,
-            hv, cfg.runner.virsh_command,
-            timeout=cfg.runner.discovery_timeout,
-            ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
+            hv, cfg.config.runner.virsh_command,
+            timeout=cfg.config.runner.discovery_timeout,
+            ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
         )
 
     async def _restore_target(
@@ -858,9 +858,9 @@ class JobManager:
         # anywhere, so fall back to the first hypervisor.
         try:
             location = await asyncio.to_thread(
-                discovery.locate, cluster.hypervisors, vm.uuid, cfg.runner.virsh_command,
-                timeout=cfg.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
+                discovery.locate, cluster.hypervisors, vm.uuid, cfg.config.runner.virsh_command,
+                timeout=cfg.config.runner.discovery_timeout, record=probes.append,
+                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
             )
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
@@ -992,9 +992,9 @@ class JobManager:
         # anywhere in this build releases it — see submit_backup. backup_dir is
         # the VM's repository dir (checkpoints/backup_dir template derive from it).
         cfg = self._config()
-        uri = discovery.resolve_uri(hv, cfg.system.qemu_ssh, cfg.system.qemu_tls)
+        uri = discovery.resolve_uri(hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls)
         return BackupSpec(
-            command_template=cfg.runner.backup_command,
+            command_template=cfg.config.runner.backup_command,
             uri=uri,
             domain=domain,
             level=level,
@@ -1014,10 +1014,10 @@ class JobManager:
                 else backup_dir / vm.uuid / "checkpoints"
             ),
             compress=vm.compress,
-            start_domain=cfg.runner.start_domain,
-            scratch_dir=cfg.runner.scratch_dir,
+            start_domain=cfg.config.runner.start_domain,
+            scratch_dir=cfg.config.runner.scratch_dir,
             backup_dir=backup_dir,
-            ssh_dir=cfg.system.qemu_ssh,
+            ssh_dir=cfg.config.system.qemu_ssh,
             hostname=platform.node(),
             uuid=vm.uuid,
             raw=vm.raw,
@@ -1036,7 +1036,7 @@ class JobManager:
         """
         if not urlsplit(uri).scheme.endswith("+ssh"):
             return None
-        key = hostkeys.private_key(self._config().system.qemu_ssh)
+        key = hostkeys.private_key(self._config().config.system.qemu_ssh)
         return str(key) if key is not None else None
 
     # ---- recovery & notifications -----------------------------------------
@@ -1086,15 +1086,15 @@ class JobManager:
                 self._recover,
                 hypervisors,
                 job.uuid,
-                virsh_command=cfg.runner.virsh_command,
-                scratch_dir=None if others_active else cfg.runner.scratch_dir,
+                virsh_command=cfg.config.runner.virsh_command,
+                scratch_dir=None if others_active else cfg.config.runner.scratch_dir,
                 output_dir=output_dir,
                 checkpoint_dir=checkpoint_dir,
                 checkpoints=checkpoints,
                 record=probes.append,
-                timeout=cfg.runner.discovery_timeout,
-                ssh_dir=cfg.system.qemu_ssh,
-                tls_dir=cfg.system.qemu_tls,
+                timeout=cfg.config.runner.discovery_timeout,
+                ssh_dir=cfg.config.system.qemu_ssh,
+                tls_dir=cfg.config.system.qemu_tls,
             )
         except Exception:  # recovery is best-effort; never mask the real outcome
             logger.exception("job %s: recovery failed", job.id)
@@ -1174,7 +1174,7 @@ class JobManager:
         disks' on-disk sizes. Best-effort — a failure returns 0 (this job then
         reserves nothing, but the floor still holds against known reservations).
         """
-        if self._config().backup.min_free_percent <= 0:
+        if self._config().config.backup.min_free_percent <= 0:
             return 0  # guard disabled → skip the (subprocess) estimate entirely
         if level in ("inc", "diff"):
             size = await asyncio.to_thread(self._printonly_estimate, spec)
@@ -1186,7 +1186,7 @@ class JobManager:
 
     def _printonly_estimate(self, spec: BackupSpec) -> int | None:
         argv = build_backup_argv(spec) + ["--printonly"]
-        timeout = self._config().runner.discovery_timeout
+        timeout = self._config().config.runner.discovery_timeout
         try:
             result = subprocess.run(
                 argv, capture_output=True, text=True, timeout=timeout, check=False
@@ -1210,9 +1210,9 @@ class JobManager:
         cfg = self._config()
         try:
             sizes = discovery.disk_sizes(
-                hv, uuid, cfg.runner.virsh_command,
-                record=probes.append, timeout=cfg.runner.discovery_timeout,
-                ssh_dir=cfg.system.qemu_ssh, tls_dir=cfg.system.qemu_tls,
+                hv, uuid, cfg.config.runner.virsh_command,
+                record=probes.append, timeout=cfg.config.runner.discovery_timeout,
+                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
             )
         except Exception as exc:  # best-effort: never block a backup on estimation
             logger.warning("disk size estimate for %s failed: %s", uuid, exc)
@@ -1230,7 +1230,7 @@ class JobManager:
         """
         cfg = self._config()
         backup_dir = job.repository_dir
-        min_pct = cfg.backup.min_free_percent
+        min_pct = cfg.config.backup.min_free_percent
         if backup_dir is None or min_pct <= 0:
             return
         try:
@@ -1318,7 +1318,7 @@ class JobManager:
             return await proc.wait()
 
         consume_task = asyncio.create_task(consume())
-        timeout = self._config().runner.job_timeout
+        timeout = self._config().config.runner.job_timeout
         timed_out = False
         if timeout is not None:
             # asyncio.wait does NOT cancel the task on timeout, so we keep
@@ -1417,10 +1417,10 @@ class JobManager:
             return
         cfg = self._config()
         argv = build_verify_argv(
-            cfg.runner.restore_command,
+            cfg.config.runner.restore_command,
             chain_dir,
             backup_dir=job.repository_dir or pathlib.Path("/"),
-            ssh_dir=cfg.system.qemu_ssh,
+            ssh_dir=cfg.config.system.qemu_ssh,
             uuid=job.uuid,
         )
         # The "verify" command event marks the phase boundary in the stream/UI;
@@ -1700,8 +1700,8 @@ class JobManager:
         """Best-effort `docker kill nc-backup-{uuid}` for a docker-runner job."""
         cfg = self._config()
         template = (
-            cfg.runner.backup_command if job.kind == "backup"
-            else cfg.runner.restore_command
+            cfg.config.runner.backup_command if job.kind == "backup"
+            else cfg.config.runner.restore_command
         )
         if "docker" not in template:
             return
@@ -1842,7 +1842,7 @@ class JobManager:
             for hv in cluster.hypervisors:
                 if hv.name == hv_name and hv.max_concurrent_backups is not None:
                     return hv.max_concurrent_backups
-        return cfg.system.max_concurrent_backups_per_hypervisor
+        return cfg.config.system.max_concurrent_backups_per_hypervisor
 
     def _hv_gate(self, job: Job) -> "contextlib.AbstractAsyncContextManager[Any]":
         """Per-hypervisor concurrent-backup gate (a no-op for non-backups).

@@ -85,9 +85,9 @@ def _load(path):
 
 def test_missing_file_returns_defaults(tmp_path):
     config = _load(tmp_path / "does-not-exist.yaml")
-    assert config.api.host == "localhost"
-    assert config.api.port == 8443
-    assert config.api.admin_cn == "nc-backup-admin"
+    assert config.config.api.host == "localhost"
+    assert config.config.api.port == 8443
+    assert config.config.api.admin_cn == "nc-backup-admin"
     assert config.clusters == []
 
 
@@ -144,7 +144,7 @@ def test_invalid_vm_type_raises(tmp_path):
 
 def test_per_vm_retention_override():
     config = AppConfig(
-        backup={"retention": {"count": 6, "unit": "months"}},
+        config={"backup": {"retention": {"count": 6, "unit": "months"}}},
         clusters=[
             {
                 "name": "c1",
@@ -173,7 +173,7 @@ def test_retention_defaults_to_two_months():
 
 def test_retention_explicit_none_means_forever():
     config = AppConfig(
-        backup={"retention": None},
+        config={"backup": {"retention": None}},
         clusters=[{"name": "c1", "vms": [{"uuid": "u"}]}],
     )
     assert config.retention_for(config.clusters[0].vms[0]) is None
@@ -246,8 +246,8 @@ def test_schedule_six_field_month_and_seconds_ok():
     )
 
 
-def test_scheduler_config_defaults():
-    assert AppConfig().scheduler.misfire_grace_time == 3600
+def test_misfire_grace_time_default():
+    assert AppConfig().config.backup.misfire_grace_time == 3600
 
 
 def test_rejects_duplicate_cluster_name():
@@ -285,9 +285,11 @@ def test_save_load_roundtrip(tmp_path):
     service = ServiceConfig(
         backup_server={
             "repositories": {"repositories": [{"name": "default", "dir": "/data"}]},
-            "notifications": {
-                "enabled": True,
-                "provider": {"type": "jira_service_management", "api_key": "secret"},
+            "config": {
+                "notifications": {
+                    "enabled": True,
+                    "provider": {"type": "jira_service_management", "api_key": "secret"},
+                },
             },
             "clusters": [{"name": "c1", "vms": [{"uuid": "u-1"}]}],
         }
@@ -300,21 +302,23 @@ def test_save_load_roundtrip(tmp_path):
 
 def test_notifications_default_disabled():
     config = AppConfig()
-    assert config.notifications.enabled is False
-    assert config.notifications.provider is None
+    assert config.config.notifications.enabled is False
+    assert config.config.notifications.provider is None
 
 
 def test_notifications_require_provider_when_enabled():
     with pytest.raises(ValidationError):
-        AppConfig(notifications={"enabled": True})
+        AppConfig(config={"notifications": {"enabled": True}})
 
 
 def test_notifications_reject_unknown_provider():
     with pytest.raises(ValidationError):
         AppConfig(
-            notifications={
-                "enabled": True,
-                "provider": {"type": "pagerduty", "api_key": "x"},
+            config={
+                "notifications": {
+                    "enabled": True,
+                    "provider": {"type": "pagerduty", "api_key": "x"},
+                }
             }
         )
 
@@ -322,24 +326,26 @@ def test_notifications_reject_unknown_provider():
 def test_redaction_masks_provider_secret():
     config = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": "/b"}]},
-        notifications={
-            "enabled": True,
-            "provider": {
-                "type": "jira_service_management",
-                "api_key": "supersecret",
-                "region": "eu",
+        config={
+            "notifications": {
+                "enabled": True,
+                "provider": {
+                    "type": "jira_service_management",
+                    "api_key": "supersecret",
+                    "region": "eu",
+                },
             },
         },
     )
     data = redacted_dict(config)
-    assert data["notifications"]["provider"]["api_key"] == "***"
-    assert data["notifications"]["provider"]["region"] == "eu"  # not a secret
+    assert data["config"]["notifications"]["provider"]["api_key"] == "***"
+    assert data["config"]["notifications"]["provider"]["region"] == "eu"  # not a secret
     assert data["repositories"]["repositories"][0]["dir"] == "/b"
 
 
 def test_redaction_without_provider_is_noop():
     data = redacted_dict(AppConfig())
-    assert data["notifications"]["provider"] is None
+    assert data["config"]["notifications"]["provider"] is None
 
 
 # ---- unified service config -------------------------------------------------
@@ -354,7 +360,7 @@ def test_service_config_roundtrip(tmp_path):
         {
             "tls": {"server_names": ["s.example"]},
             "backup_server": {"enabled": True, "repositories": {"repositories": [{"name": "default", "dir": "/b"}]},
-                              "api": {"port": 9443}},
+                              "config": {"api": {"port": 9443}}},
             "management": {"enabled": True,
                           "auth": {"mode": "local", "local": {"username": "a", "password": "p"}},
                           "servers": [{"id": "local", "label": "L", "url": "https://x",
@@ -363,8 +369,8 @@ def test_service_config_roundtrip(tmp_path):
     )
     p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
     got = load_service_config(p)
-    assert got.backup_server.api.port == 9443
-    assert not hasattr(got.backup_server.api, "tls")  # tls promoted to top level
+    assert got.backup_server.config.api.port == 9443
+    assert not hasattr(got.backup_server.config.api, "tls")  # tls promoted to top level
     assert got.tls.server_names == ["s.example"]
     assert got.management.default_server().id == "local"
 
@@ -374,15 +380,15 @@ def test_legacy_flat_config_autowraps(tmp_path):
     import yaml
 
     p = tmp_path / "config.yaml"
-    # A flat AppConfig file with api.tls (auto-wrapped on load).
+    # A flat AppConfig file with config.api.tls (auto-wrapped on load).
     p.write_text(yaml.safe_dump({
         "repositories": {"repositories": [{"name": "default", "dir": "/b"}]},
-        "api": {"port": 7443, "tls": {"server_names": ["legacy.example"]}},
+        "config": {"api": {"port": 7443, "tls": {"server_names": ["legacy.example"]}}},
         "clusters": [],
     }))
     service = load_service_config(p)
-    assert service.backup_server.api.port == 7443
-    assert service.tls.server_names == ["legacy.example"]  # api.tls lifted to shared tls
+    assert service.backup_server.config.api.port == 7443
+    assert service.tls.server_names == ["legacy.example"]  # config.api.tls lifted to shared tls
 
 
 def test_save_service_section_preserves_others(tmp_path):

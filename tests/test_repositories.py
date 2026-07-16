@@ -1,7 +1,8 @@
-"""The repositories REST resource: usage-augmented reads + admin-only CRUD."""
+"""The repositories REST resource: usage-augmented reads + CRUD (any client)."""
 
 from __future__ import annotations
 
+import threading
 import types
 
 import pytest
@@ -10,7 +11,7 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from nc_backup.api import create_api_app
-from nc_backup.config import AppConfig, ApiConfig, BackupRepository
+from nc_backup.config import ApiConfig, AppConfig, BackupRepository, CoreConfig
 from nc_backup.routers import repositories as repo_router
 from nc_backup.security import _TLS_CERT_EXT
 
@@ -138,13 +139,19 @@ def test_delete_last_repository_clears_default(tmp_path):
     assert c.get("/api/v1/repositories").json() == []
 
 
-# ---- admin gating -----------------------------------------------------------
+# ---- authorization ----------------------------------------------------------
 
 
-def _non_admin_request(tmp_path):
-    """A request that reached the mTLS listener with a non-admin cert."""
+def test_mutations_allowed_for_non_admin_client(tmp_path):
+    """Repositories are editable by any authenticated client (they are outside
+    the /config admin-enforcement). A non-admin listener request may add one."""
     app = types.SimpleNamespace(
-        state=types.SimpleNamespace(config=AppConfig(api=ApiConfig(admin_cn=ADMIN)))
+        state=types.SimpleNamespace(
+            config=AppConfig(config=CoreConfig(api=ApiConfig(admin_cn=ADMIN))),
+            config_lock=threading.Lock(),
+            config_path=None,
+            scheduler=None,
+        )
     )
     scope = {
         "type": "http",
@@ -153,18 +160,9 @@ def _non_admin_request(tmp_path):
         "client": ("10.0.0.9", 1),
         "extensions": {_TLS_CERT_EXT: {"subject": ((("commonName", "dash"),),)}},
     }
-    return Request(scope)
-
-
-def test_mutations_require_admin(tmp_path):
-    req = _non_admin_request(tmp_path)
-    repo = BackupRepository(name="x", dir=tmp_path / "x")
-    for call in (
-        lambda: repo_router.add_repository(req, repo),
-        lambda: repo_router.put_repository(req, "x", repo),
-        lambda: repo_router.set_default_repository(req, {"name": "x"}),
-        lambda: repo_router.delete_repository(req, "x"),
-    ):
-        with pytest.raises(HTTPException) as e:
-            call()
-        assert e.value.status_code == 403
+    req = Request(scope)
+    # config_path=None makes persist_config raise 400 (not a 403): the write is
+    # authorized for the non-admin, it just has nowhere to persist.
+    with pytest.raises(HTTPException) as e:
+        repo_router.add_repository(req, BackupRepository(name="x", dir=tmp_path / "x"))
+    assert e.value.status_code == 400

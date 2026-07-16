@@ -57,7 +57,7 @@ def _selection(body: SelectRequest) -> dict[str, Any]:
 @router.get("/hostkeys")
 def list_trusted(request: Request) -> Any:
     """Host keys currently trusted (known_hosts), without the key blobs."""
-    ssh_dir = request.app.state.config.system.qemu_ssh
+    ssh_dir = request.app.state.config.config.system.qemu_ssh
     return [
         {"host": k.host, "key_type": k.key_type, "fingerprint": k.fingerprint}
         for k in hostkeys.list_trusted(ssh_dir)
@@ -67,7 +67,7 @@ def list_trusted(request: Request) -> Any:
 @router.get("/hostkeys/pending")
 def list_pending(request: Request) -> Any:
     """Scanned keys awaiting review; `status: changed` = possible MITM."""
-    ssh_dir = request.app.state.config.system.qemu_ssh
+    ssh_dir = request.app.state.config.config.system.qemu_ssh
     return [asdict(e) for e in hostkeys.list_pending(ssh_dir)]
 
 
@@ -97,9 +97,9 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     results = await asyncio.to_thread(
         hostkeys.scan,
         hvs,
-        cfg.system.qemu_ssh,
-        keyscan_command=cfg.runner.keyscan_command,
-        timeout=cfg.runner.discovery_timeout,
+        cfg.config.system.qemu_ssh,
+        keyscan_command=cfg.config.runner.keyscan_command,
+        timeout=cfg.config.runner.discovery_timeout,
         now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
     )
     pending = [p for r in results for p in r.pending]
@@ -113,7 +113,7 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
 @router.post("/hostkeys/confirm", dependencies=[Depends(require_admin)])
 def confirm(request: Request, body: SelectRequest) -> Any:
     """Trust selected pending keys (admin only): write them to known_hosts."""
-    ssh_dir = request.app.state.config.system.qemu_ssh
+    ssh_dir = request.app.state.config.config.system.qemu_ssh
     try:
         confirmed = hostkeys.confirm(ssh_dir, **_selection(body))
     except ValueError as exc:
@@ -129,7 +129,7 @@ def confirm(request: Request, body: SelectRequest) -> Any:
 @router.post("/hostkeys/reject", dependencies=[Depends(require_admin)])
 def reject(request: Request, body: SelectRequest) -> Any:
     """Drop selected pending keys without trusting them (admin only)."""
-    ssh_dir = request.app.state.config.system.qemu_ssh
+    ssh_dir = request.app.state.config.config.system.qemu_ssh
     try:
         rejected = hostkeys.reject(ssh_dir, **_selection(body))
     except ValueError as exc:

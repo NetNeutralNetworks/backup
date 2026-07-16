@@ -512,7 +512,7 @@ class MountManager:
                 disk=disk,
                 point=point,
                 device_index=index,
-                mount_root=self._config().system.mount_dir / mount_id,
+                mount_root=self._config().config.system.mount_dir / mount_id,
                 created_at=_now(),
             )
             self._sessions[session.id] = session
@@ -572,7 +572,7 @@ class MountManager:
                 "(modprobe nbd max_part=16) and /dev/nbd* exposed to the container?"
             )
         argv = engine.build_map_argv(
-            self._config().runner.map_command,
+            self._config().config.runner.map_command,
             data_files,
             str(requested),
             listen_port=_MAP_PORT_BASE + session.device_index,
@@ -651,7 +651,7 @@ class MountManager:
         the cause (nbdkit error, wrong/absent device, bad flag) is visible without
         digging — and the full log is kept on the session for the mount page.
         """
-        timeout = self._config().system.mount_ready_timeout_seconds
+        timeout = self._config().config.system.mount_ready_timeout_seconds
         deadline = time.monotonic() + timeout if timeout > 0 else None
         while deadline is None or time.monotonic() < deadline:
             if session.ready_event.is_set():
@@ -809,7 +809,7 @@ class MountManager:
     # ---- device pool -------------------------------------------------------
 
     def _alloc_device(self) -> int:
-        cfg = self._config().system
+        cfg = self._config().config.system
         # A released (torn-down) session no longer holds its device, so exclude it.
         used = {s.device_index for s in self._sessions.values() if not s.released}
         for n in range(cfg.mount_nbd_first, cfg.mount_nbd_last + 1):
@@ -824,7 +824,7 @@ class MountManager:
     async def _reap_loop(self) -> None:
         while True:
             await asyncio.sleep(60)
-            timeout = self._config().system.mount_idle_timeout_seconds
+            timeout = self._config().config.system.mount_idle_timeout_seconds
             if timeout <= 0:
                 continue
             now = time.monotonic()

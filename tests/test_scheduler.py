@@ -105,8 +105,8 @@ def test_no_internal_jobs_scheduled(tmp_path):
     from nc_backup.config import JiraServiceManagementConfig
 
     cfg = _cfg(tmp_path)
-    cfg.notifications.enabled = True
-    cfg.notifications.provider = JiraServiceManagementConfig(api_key="k")
+    cfg.config.notifications.enabled = True
+    cfg.config.notifications.provider = JiraServiceManagementConfig(api_key="k")
     sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)
     sched.reload()
     assert {j.id for j in sched._scheduler.get_jobs()} == {"u-1"}

@@ -222,8 +222,8 @@ def serve_api(
 
     app = create_api_app(config=config, config_path=path)
 
-    bind_host = host or config.api.host
-    bind_port = port or config.api.port
+    bind_host = host or config.config.api.host
+    bind_port = port or config.config.api.port
     logger.info(
         "listening on https://%s:%s (mTLS required, CA=%s)",
         bind_host,

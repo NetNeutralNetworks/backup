@@ -66,7 +66,7 @@ def test_serve_api_exits_when_tls_material_missing(tmp_path):
     # hint) when the cert/key/cacert aren't present.
     config_path = tmp_path / "config.yaml"
     service = cfgmod.ServiceConfig(
-        backup_server={"system": {"pki": str(tmp_path / "pki")}},
+        backup_server={"config": {"system": {"pki": str(tmp_path / "pki")}}},
         tls={
             "cert": str(tmp_path / "tls" / "server.pem"),
             "key": str(tmp_path / "tls" / "server.key"),

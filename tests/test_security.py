@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from nc_backup.config import ApiConfig, AppConfig, BackupRepository
+from nc_backup.config import ApiConfig, AppConfig, CoreConfig
 from nc_backup.routers.common import authorize_config_change
 from nc_backup.security import (
     _TLS_CERT_EXT,
@@ -33,7 +33,9 @@ def _req(peer_cn=None, client=("127.0.0.1", 5000), *, admin_cn=ADMIN, allowed=No
     app = types.SimpleNamespace(
         state=types.SimpleNamespace(
             config=AppConfig(
-                api=ApiConfig(admin_cn=admin_cn, allowed_clients=allowed or [])
+                config=CoreConfig(
+                    api=ApiConfig(admin_cn=admin_cn, allowed_clients=allowed or [])
+                )
             )
         )
     )
@@ -124,7 +126,7 @@ def test_client_cert_protocol_captures_and_injects_cert(monkeypatch):
 
 
 def _cfg(**overrides) -> AppConfig:
-    return AppConfig(**overrides)
+    return AppConfig(config=CoreConfig(**overrides))
 
 
 def test_authorize_config_admin_may_change_anything():
@@ -139,9 +141,9 @@ def test_authorize_config_admin_may_change_anything():
 def test_authorize_config_non_admin_whitelisted_ok():
     old = _cfg()
     new = old.model_copy(deep=True)
-    new.system.max_workers = 4
-    new.runner.discovery_timeout = 5
-    new.system.mount_ready_timeout_seconds = 1200  # non-admins tune the mount wait
+    new.config.system.max_workers = 4
+    new.config.runner.discovery_timeout = 5
+    new.config.system.mount_ready_timeout_seconds = 1200  # non-admins tune the mount wait
     # no exception: all are on the non-admin whitelist
     authorize_config_change(_req(peer_cn="dash"), old, new)
 
@@ -155,13 +157,10 @@ def test_authorize_config_non_admin_noop_ok():
 def test_authorize_config_non_admin_forbidden_fields():
     old = _cfg()
     new = old.model_copy(deep=True)
-    new.system.pki = old.system.pki.parent / "other-pki"  # admin-only
-    new.repositories.repositories = [                      # admin-only (defines destinations)
-        BackupRepository(name="r", dir=old.system.pki.parent / "backups")
-    ]
-    new.api.expose_commands = False                        # whole api is admin-only
+    new.config.system.pki = old.config.system.pki.parent / "other-pki"  # admin-only
+    new.config.api.expose_commands = False                 # whole api is admin-only
     with pytest.raises(HTTPException) as e:
         authorize_config_change(_req(peer_cn="dash"), old, new)
     assert e.value.status_code == 403
     fields = set(e.value.detail["fields"])
-    assert fields == {"system.pki", "repositories.repositories", "api.expose_commands"}
+    assert fields == {"system.pki", "api.expose_commands"}

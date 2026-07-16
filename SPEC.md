@@ -182,16 +182,16 @@ source of truth. Complete field shape:
 tls: { server_names, cert, key, cacert }   # server TLS; the CA lives in system.pki
 backup_server:          # the API service (an AppConfig + `enabled`)
   enabled: true
-  system:   { pki, qemu_ssh, qemu_tls, max_workers,
-              max_concurrent_backups_per_hypervisor, storage_refresh_seconds,
-              mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
+  config:                 # tunable settings edited through the /config API
+    system:   { pki, qemu_ssh, qemu_tls, max_workers,
+                max_concurrent_backups_per_hypervisor, storage_refresh_seconds,
+                mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
+    backup:   { retention, min_free_percent, misfire_grace_time }
+    runner:   { backup_command, restore_command, map_command, virsh_command,
+                keyscan_command, start_domain, scratch_dir, discovery_timeout, job_timeout }
+    notifications: { enabled, provider }
+    api:      { host, port, admin_cn, allowed_clients, expose_commands }
   repositories: { repositories:[{name, dir, max_concurrent}], default_repository }
-  backup:   { retention, min_free_percent }
-  runner:   { backup_command, restore_command, map_command, virsh_command,
-              keyscan_command, start_domain, scratch_dir, discovery_timeout, job_timeout }
-  notifications: { enabled, provider }
-  api:      { host, port, admin_cn, allowed_clients, expose_commands }
-  scheduler:{ enabled, misfire_grace_time }
   clusters: [ { name, hypervisors:[{name, fqdn, uri, nbd_ip, nbd_tls,
                                      max_concurrent_backups}],
                 vms:[{uuid, name, type, compress, raw, disks, schedule,
@@ -221,38 +221,40 @@ tls:
 # ---- the backup control-plane API service -----------------------------------
 backup_server:
   enabled: true
-  system:
-    pki:      /etc/ncubed/backup/api/pki        # CA key + admin/ui-user client certs
-    qemu_ssh: /etc/ncubed/backup/api/qemu-ssh   # ssh key + known_hosts for qemu+ssh
-    qemu_tls: /etc/ncubed/backup/api/qemu-tls   # client certs for qemu+tls (?pkipath=)
-    max_workers: 4                              # max simultaneous backups (default: CPU count)
-    max_concurrent_backups_per_hypervisor: 2    # per-hv cap; excess backups queue
-    storage_refresh_seconds: 900                # background storage-snapshot interval
-  backup:
-    dir: /mnt/backup                            # backup volume; storage keyed by {dir}/{uuid}/...
-    retention: { count: 2, unit: months }       # omit → 2 months; null → keep forever
-    min_free_percent: 10                        # refuse a backup that would breach this; 0 disables
-  runner:
-    backup_command: virtnbdbackup               # may be a `docker run …` template
-    restore_command: virtnbdrestore
-    virsh_command: virsh                        # discovery + recovery (same privilege)
-    keyscan_command: ssh-keyscan                # collects hypervisor SSH host keys
-    start_domain: true                          # append --start-domain
-    scratch_dir: /var/tmp                       # --scratchdir (fleecing data)
-    discovery_timeout: 30                       # seconds per virsh probe
-    job_timeout:                                # optional wall-clock ceiling (s) per run
-  notifications:
-    enabled: false
-    # provider: { type: jira_service_management, api_key: "<secret>", region: us }  # us | eu
-  api:
-    host: localhost                             # loopback only; "::" = all interfaces
-    port: 8443
-    admin_cn: nc-backup-admin                   # the admin identity (full config edits, host-key trust)
-    allowed_clients: []                         # CN/SAN allowlist; empty = any CA-signed cert
-    expose_commands: true                       # include executed commands in job detail/stream
-  scheduler:
-    enabled: true
-    misfire_grace_time: 3600                    # seconds a missed run may still fire (coalesced)
+  config:                                       # tunable settings edited via the /config API
+    system:
+      pki:      /etc/ncubed/backup/api/pki      # CA key + admin/ui-user client certs
+      qemu_ssh: /etc/ncubed/backup/api/qemu-ssh # ssh key + known_hosts for qemu+ssh
+      qemu_tls: /etc/ncubed/backup/api/qemu-tls # client certs for qemu+tls (?pkipath=)
+      max_workers: 4                            # max simultaneous backups (default: CPU count)
+      max_concurrent_backups_per_hypervisor: 2  # per-hv cap; excess backups queue
+      storage_refresh_seconds: 900              # background storage-snapshot interval
+    backup:
+      retention: { count: 2, unit: months }     # omit → 2 months; null → keep forever
+      min_free_percent: 10                      # refuse a backup that would breach this; 0 disables
+      misfire_grace_time: 3600                  # seconds a missed scheduled run may still fire (coalesced)
+    runner:
+      backup_command: virtnbdbackup             # may be a `docker run …` template
+      restore_command: virtnbdrestore
+      virsh_command: virsh                      # discovery + recovery (same privilege)
+      keyscan_command: ssh-keyscan              # collects hypervisor SSH host keys
+      start_domain: true                        # append --start-domain
+      scratch_dir: /var/tmp                     # --scratchdir (fleecing data)
+      discovery_timeout: 30                     # seconds per virsh probe
+      job_timeout:                              # optional wall-clock ceiling (s) per run
+    notifications:
+      enabled: false
+      # provider: { type: jira_service_management, api_key: "<secret>", region: us }  # us | eu
+    api:
+      host: localhost                           # loopback only; "::" = all interfaces
+      port: 8443
+      admin_cn: nc-backup-admin                 # the admin identity (full config edits, host-key trust)
+      allowed_clients: []                       # CN/SAN allowlist; empty = any CA-signed cert
+      expose_commands: true                     # include executed commands in job detail/stream
+  repositories:                                 # backup destinations (managed by /repositories, any client)
+    repositories:
+      - { name: primary, dir: /mnt/backup, max_concurrent: 4 }
+    default_repository: primary
   clusters:
     - name: cluster-a
       hypervisors:
@@ -346,24 +348,26 @@ management:
 
 ### Admin-only configuration & backups
 
-Editing server configuration is restricted to the admin cert. A non-admin (any
-authorized `allowed_clients` identity — including the web UI's shared `ui-user`
-bundle) may change only an operational whitelist; anything else is admin-only.
-Enforced in the backup API on every config write (`PUT /config` and
-`PUT /config/{section}`, `routers/config.py` → `authorize_config_change` in
-`routers/common.py`) by diffing the current vs. proposed config: every changed
-leaf must be covered by `NON_ADMIN_CONFIG_PATHS`, else **403** with the offending
-`fields`. A no-op resubmission (nothing changed) always passes, so a non-admin's
-full-section save succeeds as long as it only alters whitelisted fields.
+Editing the server config block (`backup_server.config`) is restricted to the
+admin cert. A non-admin (any authorized `allowed_clients` identity — including
+the web UI's shared `ui-user` bundle) may change only an operational whitelist;
+anything else is admin-only. Enforced in the backup API on every config write
+(`PUT /config` and `PUT /config/{section}`, `routers/config.py` →
+`authorize_config_change` in `routers/common.py`) by diffing the current vs.
+proposed `config` block: every changed leaf must be covered by
+`NON_ADMIN_CONFIG_PATHS`, else **403** with the offending `fields`. A no-op
+resubmission (nothing changed) always passes, so a non-admin's full-section save
+succeeds as long as it only alters whitelisted fields. `repositories` and
+`clusters` are data resources with their own endpoints, outside `/config` and
+this enforcement — any authorized client may edit them.
 
-Non-admin-editable paths (`NON_ADMIN_CONFIG_PATHS`):
+Non-admin-editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to the `config` block):
 
 - `system`: `max_workers`, `max_concurrent_backups_per_hypervisor`,
-  `storage_refresh_seconds`, `mount_idle_timeout_seconds`
-- `backup`: `retention`
+  `storage_refresh_seconds`, `mount_idle_timeout_seconds`, `mount_ready_timeout_seconds`
+- `backup`: `retention`, `misfire_grace_time`
 - `runner`: `discovery_timeout`, `job_timeout`
-- `notifications`, `scheduler`, `clusters` (whole sections — cluster/hypervisor/VM
-  management stays open to non-admins, as do the dedicated `clusters.py` routes)
+- `notifications` (whole section)
 
 Everything else in `system`/`backup`/`runner`, and the **entire `api` section**,
 is admin-only. Backup deletion is likewise guarded: a non-admin may not delete a

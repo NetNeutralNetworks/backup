@@ -26,7 +26,7 @@ def test_status_defaults():
     assert data["service"] == "nc-backup"
     assert "version" in data
     assert data["backup_dir"] is None
-    assert data["scheduler"] == {"enabled": True, "running": False, "next_runs": {}}
+    assert data["scheduler"] == {"running": False, "next_runs": {}}
     # Single transport: HTTPS with mandatory mTLS.
     assert data["listeners"]["mtls"] is True
     assert data["listeners"]["https"] == {"host": "localhost", "port": 8443}
@@ -48,7 +48,7 @@ def test_status_shows_scheduler_running(tmp_path):
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
         s = c.get("/api/v1/status").json()["scheduler"]
-        assert s["enabled"] is True and s["running"] is True
+        assert s["running"] is True
         assert "u-1" in s["next_runs"]
 
 
@@ -66,18 +66,21 @@ def test_get_config_redacts_secrets():
     app = create_api_app(
         config=AppConfig(
             repositories={"repositories": [{"name": "default", "dir": "/b"}]},
-            notifications={
-                "enabled": True,
-                "provider": {
-                    "type": "jira_service_management",
-                    "api_key": "super-secret",
+            config={
+                "notifications": {
+                    "enabled": True,
+                    "provider": {
+                        "type": "jira_service_management",
+                        "api_key": "super-secret",
+                    },
                 },
             },
         )
     )
     data = TestClient(app).get("/api/v1/config").json()
+    # /config returns the config block (system/backup/runner/notifications/api).
     assert data["notifications"]["provider"]["api_key"] == "***"
-    assert data["repositories"]["repositories"][0]["dir"] == "/b"
+    assert "repositories" not in data  # repositories are a separate resource
 
 
 def test_put_config_persists_and_reloads(tmp_path):
@@ -85,29 +88,22 @@ def test_put_config_persists_and_reloads(tmp_path):
     app = create_api_app(config=AppConfig(), config_path=cfg_path)
     client = TestClient(app)
 
-    new = {
-        "repositories": {"repositories": [{"name": "default", "dir": "/data/backups"}]},
-        "clusters": [
-            {
-                "name": "c1",
-                "hypervisors": [{"name": "hv1", "fqdn": "hv1.example.com"}],
-                "vms": [{"uuid": "u-1", "schedule": "0 0 * * *"}],
-            }
-        ],
-    }
+    # A full write of the config block.
+    new = client.get("/api/v1/config").json()
+    new["api"]["port"] = 9000
+    new["backup"]["min_free_percent"] = 5
     resp = client.put("/api/v1/config", json=new)
     assert resp.status_code == 200
-    assert resp.json()["repositories"]["repositories"][0]["dir"] == "/data/backups"
+    assert resp.json()["api"]["port"] == 9000
 
     # Written to disk and reloadable.
     assert cfg_path.exists()
     reloaded = load_config(cfg_path)
-    assert str(reloaded.repositories.default_repo().dir) == "/data/backups"  # default-repo mirror
-    assert reloaded.clusters[0].vms[0].uuid == "u-1"
+    assert reloaded.config.api.port == 9000
+    assert reloaded.config.backup.min_free_percent == 5
 
     # Reflected on subsequent GET.
-    got = client.get("/api/v1/config").json()
-    assert got["repositories"]["repositories"][0]["dir"] == "/data/backups"
+    assert client.get("/api/v1/config").json()["api"]["port"] == 9000
 
 
 def test_put_config_rejects_invalid(tmp_path):
@@ -118,15 +114,15 @@ def test_put_config_rejects_invalid(tmp_path):
 
 def test_put_config_without_path_is_400():
     app = create_api_app(config=AppConfig(), config_path=None)
-    resp = TestClient(app).put("/api/v1/config", json={"repositories": {"repositories": [{"name": "default", "dir": "/x"}]}})
+    resp = TestClient(app).put("/api/v1/config", json={"api": {"port": 9000}})
     assert resp.status_code == 400
 
 
 def test_get_config_section():
-    app = create_api_app(config=AppConfig(repositories={"repositories": [{"name": "default", "dir": "/b"}]}))
-    resp = TestClient(app).get("/api/v1/config/repositories")
+    app = create_api_app(config=AppConfig(config={"api": {"port": 9443}}))
+    resp = TestClient(app).get("/api/v1/config/api")
     assert resp.status_code == 200
-    assert resp.json()["repositories"][0]["dir"] == "/b"
+    assert resp.json()["port"] == 9443
 
 
 def test_get_config_section_unknown_is_404():
@@ -138,27 +134,29 @@ def test_put_config_section_full_write_preserves_others(tmp_path):
     cfg_path = tmp_path / "config.yaml"
     app = create_api_app(
         config=AppConfig(
-            notifications={
-                "enabled": True,
-                "provider": {"type": "jira_service_management", "api_key": "keepme"},
+            config={
+                "notifications": {
+                    "enabled": True,
+                    "provider": {"type": "jira_service_management", "api_key": "keepme"},
+                }
             }
         ),
         config_path=cfg_path,
     )
     client = TestClient(app)
 
-    # Replace only the `repositories` section.
+    # Replace only the `backup` section.
     resp = client.put(
-        "/api/v1/config/repositories",
-        json={"repositories": [{"name": "default", "dir": "/data"}]},
+        "/api/v1/config/backup",
+        json={"retention": {"count": 3, "unit": "weeks"}, "min_free_percent": 5},
     )
     assert resp.status_code == 200
-    assert resp.json()["repositories"][0]["dir"] == "/data"
+    assert resp.json()["min_free_percent"] == 5
 
     reloaded = load_config(cfg_path)
-    assert str(reloaded.repositories.default_repo().dir) == "/data"
+    assert reloaded.config.backup.retention.unit == "weeks"
     # The untouched notifications secret is preserved on disk.
-    assert reloaded.notifications.provider.api_key == "keepme"
+    assert reloaded.config.notifications.provider.api_key == "keepme"
 
 
 def _app_with_secret(tmp_path, key="SUPER-SECRET"):
@@ -166,9 +164,11 @@ def _app_with_secret(tmp_path, key="SUPER-SECRET"):
     app = create_api_app(
         config=AppConfig(
             repositories={"repositories": [{"name": "default", "dir": "/mnt/backup"}]},
-            notifications={
-                "enabled": True,
-                "provider": {"type": "jira_service_management", "api_key": key},
+            config={
+                "notifications": {
+                    "enabled": True,
+                    "provider": {"type": "jira_service_management", "api_key": key},
+                },
             },
         ),
         config_path=cfg_path,
@@ -182,9 +182,9 @@ def test_patch_config_preserves_omitted_secret(tmp_path):
     resp = client.patch("/api/v1/config", json={"backup": {"min_free_percent": 20}})
     assert resp.status_code == 200
     reloaded = load_config(cfg_path)
-    assert reloaded.backup.min_free_percent == 20
+    assert reloaded.config.backup.min_free_percent == 20
     # The untouched secret keeps its stored value (not clobbered).
-    assert reloaded.notifications.provider.api_key == "SUPER-SECRET"
+    assert reloaded.config.notifications.provider.api_key == "SUPER-SECRET"
 
 
 def test_patch_config_sets_new_secret(tmp_path):
@@ -193,7 +193,7 @@ def test_patch_config_sets_new_secret(tmp_path):
         "/api/v1/config", json={"notifications": {"provider": {"api_key": "NEW-KEY"}}}
     )
     assert resp.status_code == 200
-    assert load_config(cfg_path).notifications.provider.api_key == "NEW-KEY"
+    assert load_config(cfg_path).config.notifications.provider.api_key == "NEW-KEY"
 
 
 def test_patch_config_merges_without_dropping_siblings(tmp_path):
@@ -201,7 +201,7 @@ def test_patch_config_merges_without_dropping_siblings(tmp_path):
     # Patch only `enabled` inside notifications; provider must survive the merge.
     resp = client.patch("/api/v1/config", json={"notifications": {"enabled": False}})
     assert resp.status_code == 200
-    nf = load_config(cfg_path).notifications
+    nf = load_config(cfg_path).config.notifications
     assert nf.enabled is False
     assert nf.provider is not None and nf.provider.api_key == "SUPER-SECRET"
 
@@ -211,7 +211,7 @@ def test_patch_config_null_removes_field(tmp_path):
     # notifications.enabled defaults to False; provider defaults to None.
     resp = client.patch("/api/v1/config", json={"notifications": None})
     assert resp.status_code == 200
-    nf = load_config(cfg_path).notifications
+    nf = load_config(cfg_path).config.notifications
     assert nf.enabled is False and nf.provider is None
 
 
@@ -219,7 +219,7 @@ def test_patch_config_section_merges(tmp_path):
     client, cfg_path = _app_with_secret(tmp_path)
     resp = client.patch("/api/v1/config/notifications", json={"enabled": False})
     assert resp.status_code == 200
-    nf = load_config(cfg_path).notifications
+    nf = load_config(cfg_path).config.notifications
     assert nf.enabled is False and nf.provider.api_key == "SUPER-SECRET"
 
 
@@ -243,16 +243,6 @@ def test_patch_config_rejects_redaction_mask(tmp_path):
     )
     assert resp.status_code == 422
     assert client.get("/api/v1/config").json()["notifications"]["provider"]["api_key"] == "***"
-
-
-def test_put_config_section_clusters_list(tmp_path):
-    app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
-    resp = TestClient(app).put(
-        "/api/v1/config/clusters",
-        json=[{"name": "c1", "vms": [{"uuid": "u-1"}]}],
-    )
-    assert resp.status_code == 200
-    assert resp.json()[0]["name"] == "c1"
 
 
 def test_put_config_section_notifications_redacts(tmp_path):
@@ -457,7 +447,7 @@ def _backup_client(tmp_path, command: str, monkeypatch) -> TestClient:
     verify_stub.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": command, "restore_command": str(verify_stub)},
+        config={"runner": {"backup_command": command, "restore_command": str(verify_stub)}},
         clusters=[
             {
                 "name": "c1",
@@ -599,7 +589,7 @@ def test_job_history_persists_across_restart(tmp_path, monkeypatch):
     # A fresh app on the same backup dir reads the same SQLite history.
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": stub},
+        config={"runner": {"backup_command": stub}},
         clusters=[
             {
                 "name": "c1",
@@ -643,8 +633,8 @@ def test_backup_writes_to_assigned_repository(tmp_path, monkeypatch):
             {"name": "primary", "dir": str(primary)},
             {"name": "archive", "dir": str(archive)},
         ], "default_repository": "primary"},
-        runner={"backup_command": _stub(tmp_path, "echo ok\nexit 0\n"),
-                "restore_command": str(verify)},
+        config={"runner": {"backup_command": _stub(tmp_path, "echo ok\nexit 0\n"),
+                           "restore_command": str(verify)}},
         clusters=[{"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}],
                    "vms": [{"uuid": "u-1", "type": "copy", "repository": "archive"}]}],
     )
@@ -670,7 +660,7 @@ def _seed_chain(backup_dir, uuid, rotation, chain):
 def _catalog_app(tmp_path, restore_cmd="true"):
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"restore_command": restore_cmd},
+        config={"runner": {"restore_command": restore_cmd}},
         clusters=[
             {
                 "name": "c1",
@@ -704,7 +694,7 @@ def test_backups_aggregate_across_repositories(tmp_path):
             {"name": "primary", "dir": str(a)},
             {"name": "archive", "dir": str(b)},
         ], "default_repository": "primary"},
-        runner={"restore_command": "true"},
+        config={"runner": {"restore_command": "true"}},
         clusters=[{"name": "c1", "vms": [{"uuid": "u-1", "type": "copy"}]}],
     )
     c = TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
@@ -774,7 +764,7 @@ def test_restore_runs(tmp_path, monkeypatch):
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"restore_command": stub},
+        config={"runner": {"restore_command": stub}},
         clusters=[
             {
                 "name": "c1",
@@ -813,7 +803,7 @@ def test_restore_onto_different_cluster(tmp_path, monkeypatch):
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"restore_command": stub},
+        config={"runner": {"restore_command": stub}},
         clusters=[
             {
                 "name": "c1",
@@ -854,7 +844,7 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
     stub = _stub(tmp_path, 'echo "$@"\nexit 0\n')
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"restore_command": stub},
+        config={"runner": {"restore_command": stub}},
         clusters=[
             {
                 "name": "c1",
@@ -922,7 +912,7 @@ def test_restore_rejects_unknown_pool(tmp_path, monkeypatch):
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"restore_command": stub},
+        config={"runner": {"restore_command": stub}},
         clusters=[
             {
                 "name": "c1",
@@ -988,7 +978,7 @@ def test_cleanup_dry_run_then_delete(tmp_path):
 def test_cleanup_keep_forever_and_busy_skip(tmp_path, monkeypatch):
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        backup={"retention": None},  # keep forever
+        config={"backup": {"retention": None}},  # keep forever
         clusters=[
             {
                 "name": "c1",
@@ -1027,7 +1017,7 @@ def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
     verify_stub.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": stub, "restore_command": str(verify_stub)},
+        config={"runner": {"backup_command": stub, "restore_command": str(verify_stub)}},
         clusters=[
             {
                 "name": "c1",
@@ -1160,7 +1150,7 @@ def _two_repo_app(tmp_path, clusters=None):
             {"name": "primary", "dir": str(tmp_path / "a")},
             {"name": "archive", "dir": str(tmp_path / "b")},
         ], "default_repository": "primary"},
-        runner={"restore_command": "true"},
+        config={"runner": {"restore_command": "true"}},
         clusters=clusters or [],
     )
     return create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
@@ -1215,7 +1205,7 @@ def test_orphan_restore(tmp_path, monkeypatch):
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"restore_command": stub},
+        config={"runner": {"restore_command": stub}},
         clusters=[
             {
                 "name": "c1",
@@ -1278,8 +1268,10 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
     verify.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": stub, "restore_command": str(verify)},
-        api={"expose_commands": False},
+        config={
+            "runner": {"backup_command": stub, "restore_command": str(verify)},
+            "api": {"expose_commands": False},
+        },
         clusters=[
             {
                 "name": "c1",
@@ -1304,7 +1296,7 @@ def _app_with_fake_mount(tmp_path, expose):
     from types import SimpleNamespace
 
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, api={"expose_commands": expose}
+        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"api": {"expose_commands": expose}}
     )
     app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
 
@@ -1382,29 +1374,28 @@ def test_cluster_crud_with_backup_server_config(tmp_path):
 
 def test_put_config_section_with_backup_server_config(tmp_path):
     client = TestClient(_server_app(tmp_path))
-    resp = client.put("/api/v1/config/repositories",
-                      json={"repositories": [{"name": "default", "dir": "/data/backups"}]})
+    resp = client.put("/api/v1/config/api", json={"port": 9000})
     assert resp.status_code == 200, resp.json()
-    assert resp.json()["repositories"][0]["dir"] == "/data/backups"
+    assert resp.json()["port"] == 9000
 
 
 def test_get_put_config_roundtrip_with_backup_server_config(tmp_path):
     client = TestClient(_server_app(tmp_path))
-    body = client.get("/api/v1/config").json()
-    assert body["enabled"] is True  # the dump carries the service-level flag
-    body["repositories"] = {"repositories": [{"name": "default", "dir": "/data/backups"}]}
+    body = client.get("/api/v1/config").json()  # the config block
+    assert "enabled" not in body  # the service-level flag is not part of /config
+    body["api"]["port"] = 9000
     resp = client.put("/api/v1/config", json=body)
     assert resp.status_code == 200, resp.json()
-    assert resp.json()["repositories"]["repositories"][0]["dir"] == "/data/backups"
+    assert resp.json()["api"]["port"] == 9000
 
 
 def test_enabled_is_not_settable_over_the_api(tmp_path):
     client = TestClient(_server_app(tmp_path))
+    # `enabled` lives at backup_server level, outside the /config block; a config
+    # edit never touches it.
     body = client.get("/api/v1/config").json()
-    body["enabled"] = False
+    body["api"]["port"] = 9000
     assert client.put("/api/v1/config", json=body).status_code == 200
-    # Pinned to its current value, in memory and on disk.
-    assert client.get("/api/v1/config").json()["enabled"] is True
     assert load_service_config(tmp_path / "config.yaml").backup_server.enabled is True
 
 
@@ -1414,7 +1405,7 @@ def test_enabled_is_not_settable_over_the_api(tmp_path):
 def _hostkeys_client(tmp_path, clusters=None):
     """API client whose qemu_ssh is a tmp dir (never the real default)."""
     cfg = AppConfig(
-        system={"qemu_ssh": str(tmp_path / "ssh")},
+        config={"system": {"qemu_ssh": str(tmp_path / "ssh")}},
         clusters=clusters or [],
     )
     client = TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml"))

@@ -25,29 +25,72 @@ tls:
 backup_server:
   enabled: true
 
-  # How the backup server runs and connects to hypervisors.
-  system:
-    # The API's private PKI dir: CA key + admin/ui-user client certs are
-    # bootstrapped here on first 'serve-api' (default /etc/ncubed/backup/api/pki).
-    pki: /etc/ncubed/backup/api/pki
-    # SSH identity + trust store for qemu+ssh:// connections (default
-    # /etc/ncubed/backup/api/qemu-ssh). Connections are pinned to
-    # {qemu_ssh}/known_hosts — populate it via the hostkeys API/CLI: scan a
-    # hypervisor's keys, review the fingerprints, confirm. Unconfirmed hosts are refused.
-    qemu_ssh: /etc/ncubed/backup/api/qemu-ssh
-    # Client certs for qemu+tls:// connections (default /etc/ncubed/backup/api/qemu-tls).
-    # Drop clientcert.pem/clientkey.pem/cacert.pem here (e.g. from
-    # `cmk issueCertificate provider=root domain=$(hostname -f)`). Every qemu+tls
-    # URI is automatically given ?pkipath=<this dir>, so virsh and virtnbdbackup
-    # read the certs from here — no need to add pkipath to the uri yourself.
-    qemu_tls: /etc/ncubed/backup/api/qemu-tls
-    max_workers: 4                               # max simultaneous backups (default: CPU count)
-    # Operational state (job/history DB), kept off the backup volumes so it
-    # survives independently of any repository. (default: /var/lib/nc-backup)
-    state_dir: /var/lib/nc-backup
+  # Tunable settings edited through the `/config` API (admin-enforced). The
+  # `repositories` and `clusters` data resources live outside it, below.
+  config:
+    # How the backup server runs and connects to hypervisors.
+    system:
+      # The API's private PKI dir: CA key + admin/ui-user client certs are
+      # bootstrapped here on first 'serve-api' (default /etc/ncubed/backup/api/pki).
+      pki: /etc/ncubed/backup/api/pki
+      # SSH identity + trust store for qemu+ssh:// connections (default
+      # /etc/ncubed/backup/api/qemu-ssh). Connections are pinned to
+      # {qemu_ssh}/known_hosts — populate it via the hostkeys API/CLI: scan a
+      # hypervisor's keys, review the fingerprints, confirm. Unconfirmed hosts are refused.
+      qemu_ssh: /etc/ncubed/backup/api/qemu-ssh
+      # Client certs for qemu+tls:// connections (default /etc/ncubed/backup/api/qemu-tls).
+      # Drop clientcert.pem/clientkey.pem/cacert.pem here (e.g. from
+      # `cmk issueCertificate provider=root domain=$(hostname -f)`). Every qemu+tls
+      # URI is automatically given ?pkipath=<this dir>, so virsh and virtnbdbackup
+      # read the certs from here — no need to add pkipath to the uri yourself.
+      qemu_tls: /etc/ncubed/backup/api/qemu-tls
+      max_workers: 4                             # max simultaneous backups (default: CPU count)
+      # Operational state (job/history DB), kept off the backup volumes so it
+      # survives independently of any repository. (default: /var/lib/nc-backup)
+      state_dir: /var/lib/nc-backup
+
+    # How backups behave.
+    backup:
+      # Default retention (omit → 2 months; null → keep forever).
+      # unit: rotations | days | weeks | months
+      retention:
+        count: 2
+        unit: months
+      # Free space (% of the backup volume) that must remain after this and every
+      # running/queued backup completes; a backup that would breach it is refused
+      # at start time. 0 disables the check. (default: 10)
+      min_free_percent: 10
+      misfire_grace_time: 3600    # seconds a missed scheduled run may still fire late (coalesced)
+
+    # How virtnbdbackup/virtnbdrestore are invoked (global).
+    runner:
+      backup_command: virtnbdbackup
+      restore_command: virtnbdrestore
+      virsh_command: virsh          # discovery + recovery (same privilege)
+      keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
+      start_domain: true            # append --start-domain to backups (default)
+      scratch_dir: /var/tmp         # --scratchdir (fleecing data)
+      discovery_timeout: 30         # seconds per virsh probe (unreachable-host bound)
+      job_timeout:                  # optional wall-clock ceiling (s) per backup/restore run
+
+    # Optional: an alert is sent when a backup fails. Secrets are redacted in API responses.
+    notifications:
+      enabled: false
+      # provider:
+      #   type: jira_service_management
+      #   api_key: "<jsm-integration-api-key>"
+      #   region: us                # us | eu
+
+    # Control-plane API — HTTPS with MANDATORY mTLS (uses the shared `tls` above).
+    # (Whether the API runs is `backup_server.enabled` above.)
+    api:
+      host: localhost             # loopback only (safe default); "::" = all interfaces (remote access)
+      port: 8443
+      admin_cn: nc-backup-admin   # the ONLY cert allowed to issue client certs (localhost only)
+      allowed_clients: []         # CN/SAN allowlist; empty = any CA-signed cert (admin always allowed)
 
   # Where backups live. Storage is keyed by VM UUID within a repository:
-  # {repository.dir}/{uuid}/...
+  # {repository.dir}/{uuid}/...  Managed by the /repositories API (any client).
   repositories:
     # Backup destinations. Each VM writes its NEW backups to its assigned
     # repository (see clusters[].vms[].repository), else `default_repository`.
@@ -63,49 +106,6 @@ backup_server:
     # Which repository VMs default to. Optional with a single repository (it's
     # the default); required when several are configured. Must name one above.
     default_repository: primary
-
-  # How backups behave.
-  backup:
-    # Default retention (omit → 2 months; null → keep forever).
-    # unit: rotations | days | weeks | months
-    retention:
-      count: 2
-      unit: months
-    # Free space (% of the backup volume) that must remain after this and every
-    # running/queued backup completes; a backup that would breach it is refused
-    # at start time. 0 disables the check. (default: 10)
-    min_free_percent: 10
-
-  # How virtnbdbackup/virtnbdrestore are invoked (global).
-  runner:
-    backup_command: virtnbdbackup
-    restore_command: virtnbdrestore
-    virsh_command: virsh          # discovery + recovery (same privilege)
-    keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
-    start_domain: true            # append --start-domain to backups (default)
-    scratch_dir: /var/tmp         # --scratchdir (fleecing data)
-    discovery_timeout: 30         # seconds per virsh probe (unreachable-host bound)
-    job_timeout:                  # optional wall-clock ceiling (s) per backup/restore run
-
-  # Optional: an alert is sent when a backup fails. Secrets are redacted in API responses.
-  notifications:
-    enabled: false
-    # provider:
-    #   type: jira_service_management
-    #   api_key: "<jsm-integration-api-key>"
-    #   region: us                # us | eu
-
-  # Control-plane API — HTTPS with MANDATORY mTLS (uses the shared `tls` above).
-  # (Whether the API runs is `backup_server.enabled` above.)
-  api:
-    host: localhost               # loopback only (safe default); "::" = all interfaces (remote access)
-    port: 8443
-    admin_cn: nc-backup-admin     # the ONLY cert allowed to issue client certs (localhost only)
-    allowed_clients: []           # CN/SAN allowlist; empty = any CA-signed cert (admin always allowed)
-
-  scheduler:
-    enabled: true
-    misfire_grace_time: 3600      # seconds a missed run may still fire late (coalesced)
 
   # KVM/QEMU clusters. A VM is defined on the cluster (not pinned to a host) and
   # identified by its libvirt domain UUID.

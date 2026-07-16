@@ -539,10 +539,11 @@ def _pki_cfg(tmp_path):
         f"  key: {tmp_path}/tls/server.key\n"
         f"  cacert: {tmp_path}/tls/cacert.pem\n"
         f"backup_server:\n"
-        f"  system:\n"
-        f"    pki: {tmp_path}/pki\n"
-        f"  api:\n"
-        f"    admin_cn: nc-backup-admin\n"
+        f"  config:\n"
+        f"    system:\n"
+        f"      pki: {tmp_path}/pki\n"
+        f"    api:\n"
+        f"      admin_cn: nc-backup-admin\n"
     )
     return cfg
 
@@ -588,7 +589,7 @@ def test_pki_issue_writes_bundle_and_authorizes(tmp_path, monkeypatch):
     assert key.is_file()
     import stat
     assert stat.S_IMODE(key.stat().st_mode) == 0o600  # private key locked down
-    allowed = yaml.safe_load(cfg.read_text())["backup_server"]["api"]["allowed_clients"]
+    allowed = yaml.safe_load(cfg.read_text())["backup_server"]["config"]["api"]["allowed_clients"]
     assert allowed == ["dash.internal"]
 
 

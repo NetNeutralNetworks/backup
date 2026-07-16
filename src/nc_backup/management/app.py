@@ -34,7 +34,7 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from ..config import AppConfig, AuthMode, ManagementConfig
+from ..config import AuthMode, CoreConfig, ManagementConfig
 from ..passwords import verify_password
 
 logger = logging.getLogger(__name__)
@@ -198,7 +198,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
 
     # ---- /ui (proxy-local, gated) ----
 
-    config_schema = AppConfig.model_json_schema()
+    config_schema = CoreConfig.model_json_schema()
 
     async def schema(request: Request) -> Response:
         if not _authed(request):

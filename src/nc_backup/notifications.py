@@ -43,9 +43,9 @@ class Notifier:
 
     def _provider(self) -> NotificationProvider | None:
         cfg = self._config()
-        if not cfg.notifications.enabled:
+        if not cfg.config.notifications.enabled:
             return None
-        return cfg.notifications.provider
+        return cfg.config.notifications.provider
 
     @property
     def enabled(self) -> bool:

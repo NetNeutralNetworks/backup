@@ -144,7 +144,7 @@ class StorageCache:
     async def _timer_loop(self) -> None:
         await self._safe_refresh()  # warm the cache at startup
         while True:
-            await asyncio.sleep(self._config().system.storage_refresh_seconds)
+            await asyncio.sleep(self._config().config.system.storage_refresh_seconds)
             await self._safe_refresh()
 
     async def _event_loop(self) -> None:

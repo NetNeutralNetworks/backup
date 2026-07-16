@@ -77,7 +77,7 @@ def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
     _owned_mount_or_404(request, uuid, mount_id)
     state = request.app.state
     record = state.mounts.detail(mount_id)
-    if not state.config.api.expose_commands:
+    if not state.config.config.api.expose_commands:
         record.pop("commands", None)
     return record
 
@@ -94,7 +94,7 @@ async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
     Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
     ownership/existence is checked by the dependency before streaming."""
     state = request.app.state
-    expose_commands = state.config.api.expose_commands
+    expose_commands = state.config.config.api.expose_commands
     async for kind, data in state.mounts.stream(mount_id):
         if kind == "command" and not expose_commands:
             continue

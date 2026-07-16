@@ -53,7 +53,7 @@ def _fake_locate(
 def _config(tmp_path, command):
     return AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": command},
+        config={"runner": {"backup_command": command}},
         clusters=[
             {
                 "name": "c1",
@@ -128,7 +128,7 @@ def _verify_cfg_from_backup(tmp_path, backup_stub):
     verify.chmod(0o755)
     return AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": str(backup_stub), "restore_command": str(verify)},
+        config={"runner": {"backup_command": str(backup_stub), "restore_command": str(verify)}},
         clusters=[
             {
                 "name": "c1",
@@ -343,7 +343,7 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
     stub.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": str(stub)},
+        config={"runner": {"backup_command": str(stub)}},
         clusters=[
             {
                 "name": "c1",
@@ -413,7 +413,7 @@ def test_timeout_escalation_recovers_only_once(tmp_path, monkeypatch):
     stub.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": str(stub), "job_timeout": 0.3},
+        config={"runner": {"backup_command": str(stub), "job_timeout": 0.3}},
         clusters=[
             {
                 "name": "c1",
@@ -447,7 +447,7 @@ def _verify_cfg(tmp_path, backup_body, verify_body):
     verify.chmod(0o755)
     return AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        runner={"backup_command": str(backup), "restore_command": str(verify)},
+        config={"runner": {"backup_command": str(backup), "restore_command": str(verify)}},
         clusters=[
             {
                 "name": "c1",
@@ -498,9 +498,11 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     verify.chmod(0o755)
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        backup={"min_free_percent": 0},
-        system={"qemu_tls": "/etc/ncubed/backup/api/qemu-tls"},
-        runner={"backup_command": str(backup), "restore_command": str(verify)},
+        config={
+            "backup": {"min_free_percent": 0},
+            "system": {"qemu_tls": "/etc/ncubed/backup/api/qemu-tls"},
+            "runner": {"backup_command": str(backup), "restore_command": str(verify)},
+        },
         clusters=[
             {
                 "name": "c1",

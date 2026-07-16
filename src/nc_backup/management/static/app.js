@@ -641,7 +641,7 @@ async function renderDashboard() {
       </div>
       <div class="card">
         <div class="card-label">Scheduler</div>
-        <div class="card-value">${status.scheduler?.running ? "running" : status.scheduler?.enabled ? "stopped" : "disabled"}</div>
+        <div class="card-value">${status.scheduler?.running ? "running" : "stopped"}</div>
         <div class="card-sub">${nextRuns.length} scheduled VM${nextRuns.length === 1 ? "" : "s"}</div>
       </div>
       <div class="card">
@@ -731,7 +731,7 @@ async function renderServers() {
         <dt>Service</dt><dd>${esc(st.service)} <span class="muted small">v${esc(st.version)}</span></dd>
         <dt>Config file</dt><dd class="mono small">${esc(st.config_file || "—")}</dd>
         <dt>Backup dir</dt><dd class="mono small">${esc(st.backup_dir || "—")}</dd>
-        <dt>Scheduler</dt><dd>${st.scheduler?.running ? "running" : st.scheduler?.enabled ? "stopped" : "disabled"} · ${nextRuns} scheduled VM${nextRuns === 1 ? "" : "s"}</dd>
+        <dt>Scheduler</dt><dd>${st.scheduler?.running ? "running" : "stopped"} · ${nextRuns} scheduled VM${nextRuns === 1 ? "" : "s"}</dd>
         <dt>Notifications</dt><dd>${st.notifications?.enabled ? "enabled" : "off"}</dd>
         <dt>mTLS listener</dt><dd class="mono small">${esc(st.listeners?.https?.host || "?")}:${esc(st.listeners?.https?.port || "?")}</dd>
         <dt>Admin CN</dt><dd class="mono small">${esc(st.listeners?.admin_cn || "—")}</dd>
@@ -2269,28 +2269,28 @@ function repoVmTable(r) {
 }
 
 async function renderRepositories(opts = {}) {
-  const [repos, perms] = await Promise.all([
-    api(`/repositories${opts.refresh ? "?refresh=true" : ""}`).catch(() => []),
-    callerPerms(),
-  ]);
+  const repos = await api(
+    `/repositories${opts.refresh ? "?refresh=true" : ""}`
+  ).catch(() => []);
 
-  // Admins get per-repo Edit/Remove and the Add button; the default is marked
-  // with a checkmark. Clicking a block opens its detail page.
+  // Per-repo Edit/Remove and the Add button are available to any logged-in
+  // user; the default is marked with a checkmark. Clicking a block opens its
+  // detail page.
   const repoCard = (r) => `<div class="card clickable repo-card" data-repo="${esc(r.name)}">
     <div class="card-label">${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</div>
     ${repoUsage(r)}
     <div class="card-sub mono small">${esc(r.dir)}</div>
-    ${perms.admin ? `<div class="card-actions">
+    <div class="card-actions">
       <button data-action="edit" data-repo="${esc(r.name)}">Edit</button>
       <button class="danger" data-action="remove" data-repo="${esc(r.name)}">Remove</button>
-    </div>` : ""}
+    </div>
   </div>`;
 
   main.innerHTML = `
     <div class="toolbar"><h1 style="margin:0">Repositories</h1><span class="spacer"></span>
       <button id="repo-refresh-btn">Refresh</button>
       <button id="cleanup-btn">Retention cleanup…</button>
-      ${perms.admin ? `<button class="primary" id="repo-add-btn">Add repository</button>` : ""}</div>
+      <button class="primary" id="repo-add-btn">Add repository</button></div>
     ${repos.length ? `<div class="cards">${repos.map(repoCard).join("")}</div>`
       : `<div class="empty">no backup repository configured</div>`}`;
 
@@ -2317,25 +2317,24 @@ async function renderRepositories(opts = {}) {
 }
 
 async function renderRepositoryDetail(name) {
-  const [r, perms] = await Promise.all([
-    api(`/repositories/${encodeURIComponent(name)}?vms=true`).catch(() => null),
-    callerPerms(),
-  ]);
+  const r = await api(
+    `/repositories/${encodeURIComponent(name)}?vms=true`
+  ).catch(() => null);
   if (!r) {
     main.innerHTML = `<div class="toolbar"><a href="#/repositories" class="muted">← Repositories</a></div>
       <div class="empty">unknown repository '${esc(name)}'</div>`;
     return;
   }
-  const adminActions = perms.admin ? `
+  const actions = `
     <button id="repo-edit-btn">Edit</button>
     ${r.default ? "" : `<button id="repo-default-btn">Set as default</button>`}
-    <button class="danger" id="repo-remove-btn">Remove</button>` : "";
+    <button class="danger" id="repo-remove-btn">Remove</button>`;
   main.innerHTML = `
     <div class="toolbar">
       <a href="#/repositories" class="muted" style="margin-right:12px">← Repositories</a>
       <h1 style="margin:0">${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</h1>
       ${r.vms_as_of ? `<span class="muted small" style="margin-left:12px">per-VM as of ${fmtTime(r.vms_as_of)}</span>` : ""}
-      <span class="spacer"></span>${adminActions}</div>
+      <span class="spacer"></span>${actions}</div>
     <div class="cards"><div class="card">
       ${repoUsage(r)}
       <div class="card-sub mono small">${esc(r.dir)}</div>

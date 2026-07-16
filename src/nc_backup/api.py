@@ -36,11 +36,10 @@ def create_api_app(
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Start the cron scheduler on the running loop (if enabled).
-        if app.state.config.scheduler.enabled:
-            scheduler = BackupScheduler(app.state.jobs, lambda: app.state.config)
-            scheduler.start()
-            app.state.scheduler = scheduler
+        # Start the cron scheduler on the running loop (always enabled).
+        scheduler = BackupScheduler(app.state.jobs, lambda: app.state.config)
+        scheduler.start()
+        app.state.scheduler = scheduler
         # Background-refresh the Storage view off the request path (needs the
         # running loop for its tasks).
         app.state.storage_cache.start()
@@ -118,7 +117,6 @@ def create_api_app(
                 str(d.dir) if (d := config.repositories.default_repo()) else None
             ),
             "scheduler": {
-                "enabled": config.scheduler.enabled,
                 "running": bool(app.state.scheduler and app.state.scheduler.running),
                 "next_runs": app.state.scheduler.next_runs()
                 if app.state.scheduler
@@ -128,21 +126,21 @@ def create_api_app(
                 "enabled": app.state.jobs.notifier.enabled,
             },
             "listeners": {
-                "https": {"host": config.api.host, "port": config.api.port},
+                "https": {"host": config.config.api.host, "port": config.config.api.port},
                 "mtls": True,
             },
         }
         # `identity` is None for in-process callers (TestClient / the local
         # CLI over the admin bundle resolves to the admin CN).
-        is_admin = identity is None or identity == config.api.admin_cn
+        is_admin = identity is None or identity == config.config.api.admin_cn
         # Tells the UI who it is and which config paths a non-admin may edit, so
         # the config form can gate fields instead of failing the save with a 403.
         # `config_editable_paths` is the same whitelist the backend enforces.
         data["caller"] = {"admin": is_admin}
         data["config_editable_paths"] = list(NON_ADMIN_CONFIG_PATHS)
         if is_admin:
-            data["listeners"]["admin_cn"] = config.api.admin_cn
-            data["listeners"]["allowed_clients"] = config.api.allowed_clients
+            data["listeners"]["admin_cn"] = config.config.api.admin_cn
+            data["listeners"]["allowed_clients"] = config.config.api.allowed_clients
         return data
 
     for router in ALL_ROUTERS:
