@@ -2128,11 +2128,17 @@ function compressLevelFieldHtml(prefix, current) {
     <select id="${prefix}-clevel">${opts}</select></label>`;
 }
 
-/* Show the compression-level row only while the compress checkbox is checked. */
-function wireCompressToggle(backdrop, prefix) {
+/* Show the compression-level row only while the compress toggle is on, and (when
+ * editing an existing VM) warn that flipping compression starts a new full chain.
+ * `originalCompress` is the VM's saved value; omit it to skip the warning (add). */
+function wireCompressToggle(backdrop, prefix, originalCompress) {
   const cb = $(`#${prefix}-compress`, backdrop);
   const row = $(`#${prefix}-clevel-row`, backdrop);
-  const toggle = () => { row.hidden = !cb.checked; };
+  const warn = $(`#${prefix}-compress-warning`, backdrop);
+  const toggle = () => {
+    row.hidden = !cb.checked;
+    if (warn) warn.hidden = cb.checked === !!originalCompress;
+  };
   cb.addEventListener("change", toggle);
   toggle();
 }
@@ -2177,9 +2183,10 @@ async function vmEditDialog(vm) {
     <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
       <input type="text" id="e-threshold" value="${vm.threshold != null ? vm.threshold : ""}"></label>
     ${retentionFieldHtml("e", vm.retention, backupCfg?.retention, units)}
-    <label class="check"><input type="checkbox" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
+    <label class="check"><input type="checkbox" class="toggle" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
+    <div class="form-warning" id="e-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data.</div>
     ${compressLevelFieldHtml("e", vm.compress_level)}
-    <label class="check"><input type="checkbox" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
+    <label class="check"><input type="checkbox" class="toggle" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
     <div class="form-error" id="e-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -2193,7 +2200,7 @@ async function vmEditDialog(vm) {
   const eRotToggle = () => { $("#e-rotation-row", backdrop).hidden = eType.value === "copy"; };
   eType.addEventListener("change", eRotToggle);
   eRotToggle();
-  wireCompressToggle(backdrop, "e");
+  wireCompressToggle(backdrop, "e", vm.compress);
   $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
   $("[data-go]", backdrop).onclick = async () => {
     const { cluster, ...body } = vm; // model forbids unknown keys
@@ -2271,9 +2278,9 @@ async function vmAddDialog(clusterName) {
     <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
       <input type="text" id="a-threshold"></label>
     ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
-    <label class="check"><input type="checkbox" id="a-compress"> compress</label>
+    <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
     ${compressLevelFieldHtml("a", null)}
-    <label class="check"><input type="checkbox" id="a-raw"> include raw (non-qcow2) disks</label>
+    <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
     <div class="form-error" id="a-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -2366,7 +2373,7 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
       <input type="text" id="h-uri" class="mono" value="${esc(hv.uri)}"></label>
     <label class="field"><span>NBD IP (empty = use fqdn)</span>
       <input type="text" id="h-nbd-ip" class="mono" value="${esc(hv.nbd_ip || "")}"></label>
-    <label class="check"><input type="checkbox" id="h-nbd-tls" ${hv.nbd_tls ? "checked" : ""}> NBD over TLS</label>
+    <label class="check"><input type="checkbox" class="toggle" id="h-nbd-tls" ${hv.nbd_tls ? "checked" : ""}> NBD over TLS</label>
     <div class="form-error" id="h-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -3266,7 +3273,7 @@ function restoreDialog(uuid, chains, opts = {}) {
         <option value="files_only">files only</option>
       </select>
     </label>
-    <label class="check"><input type="checkbox" id="r-redefine"> redefine over the original domain name</label>
+    <label class="check"><input type="checkbox" class="toggle" id="r-redefine"> redefine over the original domain name</label>
     <div class="field" id="r-disks-field">
       <span>Disks to restore (files-only; none checked = all)</span>
       <div id="r-disks" class="domain-list"></div>
@@ -3955,7 +3962,7 @@ function schemaFieldHtml(key, rawNode, value, path) {
       </select></label>`;
   }
   if (node.type === "boolean") {
-    return `<label class="check"><input type="checkbox" id="${esc(id)}" ${(value ?? node.default) ? "checked" : ""}> ${esc(key)}</label>`;
+    return `<label class="check"><input type="checkbox" class="toggle" id="${esc(id)}" ${(value ?? node.default) ? "checked" : ""}> ${esc(key)}</label>`;
   }
   if (node.type === "integer" || node.type === "number") {
     return `<label class="field"><span>${esc(key)}${nullable ? ' <span class="muted">(empty = null/default)</span>' : ""}</span>
@@ -3978,8 +3985,8 @@ function schemaFieldHtml(key, rawNode, value, path) {
     if (nullable) {
       const on = value != null;
       return `<div class="subform">
-        <label class="check"><input type="checkbox" data-null-toggle="${esc(path)}" ${on ? "checked" : ""}>
-          ${esc(key)} <span class="muted small">(unchecked = null)</span></label>
+        <label class="check"><input type="checkbox" class="toggle" data-null-toggle="${esc(path)}" ${on ? "checked" : ""}>
+          ${esc(key)} <span class="muted small">(off = null)</span></label>
         <fieldset class="nested" data-fields-for="${esc(path)}" ${on ? "" : "hidden"}>${body}</fieldset>
       </div>`;
     }

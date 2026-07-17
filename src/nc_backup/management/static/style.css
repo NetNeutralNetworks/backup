@@ -237,6 +237,27 @@ label.field > span { display: block; color: var(--text-dim); font-size: 12px; ma
 label.field input[type=text], label.field input[type=password], label.field select { width: 100%; }
 label.check { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
 
+/* Toggle switch: a checkbox rendered as a sliding on/off switch. Add class
+   "toggle" to an <input type=checkbox> (the surrounding label.check is unchanged). */
+input[type=checkbox].toggle {
+  appearance: none; -webkit-appearance: none;
+  position: relative; flex: 0 0 auto; margin: 0;
+  width: 36px; height: 20px; border-radius: 999px;
+  background: var(--border); border: 1px solid var(--border);
+  cursor: pointer; transition: background .15s ease, border-color .15s ease;
+}
+input[type=checkbox].toggle::before {
+  content: ""; position: absolute; top: 2px; left: 2px;
+  width: 16px; height: 16px; border-radius: 50%;
+  background: var(--text-dim); transition: transform .15s ease, background .15s ease;
+}
+input[type=checkbox].toggle:checked { background: var(--accent); border-color: var(--accent); }
+input[type=checkbox].toggle:checked::before { transform: translateX(16px); background: var(--on-accent); }
+input[type=checkbox].toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input[type=checkbox].toggle:disabled { cursor: not-allowed; opacity: .6; }
+
+.form-warning { color: var(--warn); font-size: 12.5px; margin: -2px 0 10px; white-space: pre-wrap; }
+
 /* admin-only config fields (disabled for non-admin callers) */
 .admin-only { opacity: 0.55; }
 label.field.admin-only > span::after,
