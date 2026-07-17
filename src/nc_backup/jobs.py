@@ -286,6 +286,11 @@ class Job:
     # The chain dir a backup writes into ({repo}/{uuid}/{rotation}/{chain}),
     # kept so metrics finalize can dump+stat the chain without re-resolving.
     output_dir: pathlib.Path | None = None
+    # The compression this backup was submitted with — recorded into the chain's
+    # marker when it starts a new chain (full/copy), so mounts of compressed
+    # chains can be denied and a compression toggle can force a fresh chain.
+    compress: bool = False
+    compress_level: int | None = None
     lines: list[str] = field(default_factory=list)
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
@@ -719,6 +724,8 @@ class JobManager:
             nbd_port=spec.nbd_port,
             reserved_bytes=reserved,
             output_dir=output_dir,
+            compress=vm.compress,
+            compress_level=vm.compress_level,
         )
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
@@ -1108,6 +1115,15 @@ class JobManager:
             or latest is None
             or last_broken
         )
+        # Toggling compression on↔off makes the existing chain unmappable (an inc
+        # of a different compression state than its base), so start a fresh chain.
+        # A missing marker (unmarked legacy chain) is "unknown" → leave it be; it
+        # self-heals when the chain next rotates to a full. Level-only changes are
+        # mappability-neutral, so we compare the on/off state only.
+        if latest is not None and not new_full:
+            prev = catalog.chain_is_compressed(latest)
+            if prev is not None and prev != bool(vm.compress):
+                new_full = True
         if latest is None or new_full:
             output = period / chain_dir_name(now)
             level = requested if requested in ("full", "copy") else (
@@ -2020,6 +2036,15 @@ class JobManager:
                 elif job.status == "failed":
                     self._remove_partial(job)
                 elif job.status == "succeeded" and job.kind == "backup":
+                    # A new chain's base (full/copy) records the compression it
+                    # was written with, so mounts of a compressed chain can be
+                    # denied and a later compression toggle forces a fresh chain.
+                    # inc/diff continue an existing chain and must not overwrite.
+                    if job.level in ("full", "copy") and job.output_dir is not None:
+                        await asyncio.to_thread(
+                            catalog.write_chain_meta,
+                            job.output_dir, job.compress, job.compress_level,
+                        )
                     # Retention runs while the per-VM lock is still held, so
                     # it can never race another job for this VM.
                     await asyncio.to_thread(self._apply_retention, job)

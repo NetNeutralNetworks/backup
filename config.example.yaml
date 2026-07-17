@@ -118,7 +118,7 @@ backup_server:
         - uuid: 550e8400-e29b-41d4-a716-446655440000
           name: FW02
           type: auto                             # auto (full+incremental) | copy
-          compress: true
+          compress: true                         # toggling on/off starts a new chain; compressed chains can't be file-mounted (restore only)
           compress_level: 8                      # optional lz4 level 1-16 (default 8); needs compress: true
           raw: false
           disks: []                              # empty = all

@@ -40,6 +40,10 @@ _RESERVED = {"checkpoints", "logs"}
 _TOP_RESERVED = {"state"}
 # Last-known VM metadata, written when the VM is deleted from config.
 _META = "meta.json"
+# Per-chain compression marker (records what --compress the chain's base was
+# written with). A non-.data name, so chain parsing ignores it; see
+# `write_chain_meta` / `chain_is_compressed`.
+_CHAIN_META = ".nc_chain_meta.json"
 
 
 def _components_safe(*names: str) -> bool:
@@ -157,6 +161,61 @@ class ChainSizeCache:
 
 def chain_path(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> pathlib.Path:
     return pathlib.Path(backup_dir) / uuid / rotation / chain
+
+
+def write_chain_meta(
+    chain_dir: pathlib.Path | str, compress: bool, compress_level: int | None
+) -> None:
+    """Record a chain's compression in its `.nc_chain_meta.json` (best-effort).
+
+    Written when the chain's base full/copy is created. Read back by
+    `chain_is_compressed` to deny mounts of compressed chains and to force a new
+    chain when compression is toggled. Atomic (tmp + rename); never raises — a
+    marker is an optimisation over virtnbdmap's own compressed-image guard, not a
+    correctness dependency, so a write hiccup must not fail the backup.
+    """
+    chain_dir = pathlib.Path(chain_dir)
+    if not chain_dir.is_dir():
+        return
+    payload = {"compress": bool(compress), "compress_level": compress_level}
+    try:
+        fd, tmp = tempfile.mkstemp(dir=chain_dir, prefix=".chainmeta-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(tmp, chain_dir / _CHAIN_META)
+        except BaseException:
+            pathlib.Path(tmp).unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        logger.warning("could not write chain meta in %s: %s", chain_dir, exc)
+
+
+def read_chain_meta(chain_dir: pathlib.Path | str) -> dict[str, Any] | None:
+    """A chain's compression marker, or None if absent/unreadable."""
+    path = pathlib.Path(chain_dir) / _CHAIN_META
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None  # unmarked chain (pre-feature or a failed marker write)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("unreadable %s in %s: %s", _CHAIN_META, chain_dir, exc)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def chain_is_compressed(chain_dir: pathlib.Path | str) -> bool | None:
+    """Whether a chain's base was compressed: True/False, or None when unknown.
+
+    None means no readable marker (an unmarked legacy chain) — callers treat it
+    as "don't know", never as "not compressed": the mount path falls back to
+    virtnbdmap's own guard, and chain resolution leaves the chain unchanged.
+    """
+    meta = read_chain_meta(chain_dir)
+    if meta is None:
+        return None
+    val = meta.get("compress")
+    return bool(val) if isinstance(val, bool) else None
 
 
 # virtnbdbackup data files: <disk>.<level>[.<checkpointName>].data — full/copy
@@ -363,7 +422,7 @@ def chain_detail(
         (
             {"name": f.name, "size_bytes": f.stat().st_size}
             for f in cdir.iterdir()
-            if f.is_file()
+            if f.is_file() and f.name != _CHAIN_META  # internal marker, not a chain file
         ),
         key=lambda f: str(f["name"]),
     )

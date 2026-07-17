@@ -149,7 +149,8 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
   detail (`virtnbdrestore -o dump`), delete a chain, retention, orphan handling.
 - `storage.py` — volume free/total (`shutil.disk_usage`) and per-UUID used bytes.
 - `mount.py` — read-only file-restore mounts: maps a chain to `/dev/nbdN`,
-  mounts its filesystems, reaps idle mounts.
+  mounts its filesystems, reaps idle mounts. Refuses compressed chains upfront
+  (`virtnbdmap` cannot map them), keyed off the chain's compression marker.
 - `jobs.py` — `JobManager`: the per-UUID mutex, live job registry, NBD-port
   allocation, cancellation handles, and the **progress pub/sub** feeding the
   persisted log, an in-memory ring buffer, and SSE subscribers.

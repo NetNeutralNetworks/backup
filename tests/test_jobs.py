@@ -115,6 +115,53 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
     assert output.name == "20240716_100000"
 
 
+def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
+    from nc_backup import catalog
+
+    jm = _mgr(tmp_path)
+    chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
+    chain.mkdir(parents=True)
+    catalog.write_chain_meta(chain, compress=False, compress_level=None)  # existing: off
+    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True)  # now: on
+    output, level = jm._resolve_chain(
+        vm, None, datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC), last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "full"  # toggled → fresh chain
+    assert output.name == "20240716_110000"
+
+
+def test_resolve_chain_continues_when_compression_unchanged(tmp_path):
+    from nc_backup import catalog
+
+    jm = _mgr(tmp_path)
+    chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
+    chain.mkdir(parents=True)
+    catalog.write_chain_meta(chain, compress=True, compress_level=8)
+    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True, compress_level=12)
+    output, level = jm._resolve_chain(
+        vm, None, datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC), last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "inc"  # only the level changed → same chain
+    assert output == chain
+
+
+def test_resolve_chain_continues_unmarked_chain_on_toggle(tmp_path):
+    # A pre-feature chain has no marker → compression state is unknown → we must
+    # not force a full (avoids a churn of fulls after upgrade).
+    jm = _mgr(tmp_path)
+    chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
+    chain.mkdir(parents=True)
+    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True)
+    output, level = jm._resolve_chain(
+        vm, None, datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC), last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "inc"
+    assert output == chain
+
+
 def test_copy_uses_isolated_checkpoint_dir(tmp_path):
     """A copy is standalone (a qcow2-v2 image can't store bitmaps), so it must
     not share the per-VM checkpoint store — else virtnbdbackup would redefine a
@@ -375,6 +422,41 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     assert job.status == "failed"
     assert "timed out" in (job.error or "")
     assert not jm.is_active("u-1")
+
+
+def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
+    """A successful base backup records the chain's compression in its marker,
+    so mounts can be denied and a later toggle forces a fresh chain."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    ok = tmp_path / "ok"  # stands in for both virtnbdbackup and the verify pass
+    ok.write_text("#!/bin/bash\necho done\nexit 0\n")
+    ok.chmod(0o755)
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        config={"runner": {"backup_command": str(ok), "restore_command": str(ok)}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "type": "copy",
+                         "compress": True, "compress_level": 5}],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    from nc_backup import catalog
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded", job.error
+    assert catalog.chain_is_compressed(job.output_dir) is True
+    assert catalog.read_chain_meta(job.output_dir)["compress_level"] == 5
 
 
 def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):

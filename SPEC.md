@@ -119,11 +119,20 @@ new chain folder** when:
 - the VM's `type` is `copy`, or
 - the rotation period has no chain yet, or
 - the VM's **last job was broken** (failed / cancelled / interrupted — chain
-  suspect).
+  suspect), or
+- the VM's **compression was toggled** on↔off versus the latest chain (a chain
+  mixing compressed and uncompressed data files is no longer mappable).
 
 Otherwise it **continues the latest chain** (incremental). A broken chain is
 superseded by a fresh full *without* discarding the earlier chain's good restore
 points; multiple chains coexist in one rotation period.
+
+Each chain's base (full/copy) records the compression it was written with in a
+`.nc_chain_meta.json` marker in the chain folder (`catalog.chain_is_compressed`).
+The marker drives the compression-toggle decision above and the compressed-chain
+mount guard below. A `compress_level` change alone keeps the chain (lz4 frames are
+self-describing per file, so it stays restorable). Chains created before the
+marker existed read as "unknown" and are left unchanged until they next rotate.
 
 ---
 
@@ -718,7 +727,10 @@ distinct `command` events on the stream; suppressed by
   `GET …/mounts/{id}/download?path=` streams a single file; `DELETE …/mounts/{id}`
   unmounts, kills the mapper, and frees the device. `GET /mounts` lists all open
   sessions. Local operation (no hypervisor). Refused (409) while a job runs for
-  the VM — the newest increment may be mid-write. **Path safety:** every `path`
+  the VM — the newest increment may be mid-write. **Compressed chains are refused
+  (400):** `virtnbdmap` cannot map compressed backups, so a chain whose marker
+  records compression is denied upfront (restore it instead of browsing).
+  **Path safety:** every `path`
   is resolved and confined to the mount root (`..` and symlinks that escape,
   including guest-absolute ones, are rejected); listings never follow an escaping
   symlink, so no host metadata leaks. Sessions are reaped after

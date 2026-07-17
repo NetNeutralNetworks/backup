@@ -133,6 +133,35 @@ def _chain(tmp_path, *disks):
     return cdir
 
 
+def test_open_denies_compressed_chain(tmp_path):
+    from nc_backup import catalog
+
+    cdir = _chain(tmp_path, "vda")
+    catalog.write_chain_meta(cdir, compress=True, compress_level=8)
+    mgr = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
+    with pytest.raises(MountError, match="compressed"):
+        asyncio.run(mgr.open(tmp_path, "u1", "r", "c"))
+    assert mgr._alloc_device() == 8  # denied before the device pool was touched
+
+
+def test_open_allows_uncompressed_marked_chain(tmp_path, monkeypatch):
+    from nc_backup import catalog
+
+    cdir = _chain(tmp_path, "vda")
+    catalog.write_chain_meta(cdir, compress=False, compress_level=None)
+    mgr = make_manager(tmp_path)
+
+    async def no_map(session, backup_dir, data_files):
+        session.filesystems.append(
+            _Filesystem(device="/dev/nbd8p1", fstype="ext4",
+                        mountpoint=session.mount_root, name="nbd8p1")
+        )
+
+    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
+    assert summary["status"] == "ready"
+
+
 def test_open_defaults_to_first_disk_and_records_session(tmp_path, monkeypatch):
     _chain(tmp_path, "vda", "vdb")
     mgr = make_manager(tmp_path)

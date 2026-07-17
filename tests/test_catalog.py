@@ -384,6 +384,47 @@ def test_parse_dump_stats_multiline_and_garbage():
     assert catalog.parse_dump_stats("") is None
 
 
+def test_chain_meta_roundtrip_and_absent(tmp_path):
+    d = _seed(tmp_path, "u1", "r", "c")
+    assert catalog.read_chain_meta(d) is None  # unmarked chain
+    assert catalog.chain_is_compressed(d) is None
+
+    catalog.write_chain_meta(d, compress=True, compress_level=12)
+    meta = catalog.read_chain_meta(d)
+    assert meta == {"compress": True, "compress_level": 12}
+    assert catalog.chain_is_compressed(d) is True
+
+    catalog.write_chain_meta(d, compress=False, compress_level=None)
+    assert catalog.chain_is_compressed(d) is False
+
+    # A missing chain dir is a no-op (best-effort), not an error.
+    catalog.write_chain_meta(tmp_path / "missing", compress=True, compress_level=None)
+    assert catalog.chain_is_compressed(tmp_path / "missing") is None
+
+
+def test_chain_meta_corrupt_reads_as_unknown(tmp_path):
+    d = _seed(tmp_path, "u1", "r", "c")
+    (d / catalog._CHAIN_META).write_text("{not json")
+    assert catalog.read_chain_meta(d) is None
+    assert catalog.chain_is_compressed(d) is None
+
+
+def test_chain_meta_is_hidden_from_chain_listing_and_parsing(tmp_path):
+    d = _seed(tmp_path, "u1", "r", "c")
+    catalog.write_chain_meta(d, compress=True, compress_level=None)
+    # The marker is a non-.data file: ignored by disk/restore-point parsing…
+    names = [f.name for f in d.iterdir()]
+    assert catalog._chain_disks(names) == ["vda"]
+    # …counts for zero stored bytes…
+    assert catalog.chain_stored_bytes(d) == 10  # only the one .data file
+    # …and never appears in the user-facing chain detail file listing.
+    detail = catalog.chain_detail(
+        tmp_path, "u1", "r", "c",
+        runner=lambda argv: subprocess.CompletedProcess(argv, 1, "", ""),
+    )
+    assert all(f["name"] != catalog._CHAIN_META for f in detail["files"])
+
+
 def test_chain_stored_bytes_counts_only_data_files(tmp_path):
     d = _seed(tmp_path, "u1", "r", "c",
               files=("vda.full.data", "vda.inc.virtnbdbackup.1.data",
