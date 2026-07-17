@@ -45,7 +45,7 @@ where = ["src"]
 include = ["nc_backup*"]
 
 [tool.setuptools.package-data]
-"nc_backup.management" = ["static/*"]
+"nc_backup.management" = ["static/*", "static/vendor/*"]
 
 [tool.pytest.ini_options]
 # Make src/ importable so `nc_backup` resolves when running pytest.
