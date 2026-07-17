@@ -471,24 +471,15 @@ table.fixed-cols td { overflow-wrap: anywhere; }
 .hostkey-mitm { color: var(--err); font-weight: 600; }
 
 /* metrics / trends charts */
-.chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
 .metric h3 { margin: 0 0 8px; font-size: .9rem; font-weight: 600; }
 .metric-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .metric-head h3 { margin: 0; }
 .metric-range { margin-left: auto; }
+/* ECharts canvas host — ECharts needs an explicit height (won't stretch). */
+.echart { width: 100%; height: 200px; }
 /* donut gauges (dashboard CPU/memory) */
 .gauge-wrap { display: flex; justify-content: center; }
 .gauge { width: 108px; height: 108px; }
 .gauge-track { stroke: var(--border); }
 .gauge-text { text-anchor: middle; dominant-baseline: central; font-size: 15px; font-weight: 600; fill: currentColor; }
-/* per-VM highlight in the repository usage (stacked area) chart */
-.chart-dim polygon, .chart-dim polyline { opacity: .18; transition: opacity .1s; }
-.chart-dim polygon.chart-hi, .chart-dim polyline.chart-hi { opacity: 1; }
-.chart { width: 100%; }
-.chart-plot { display: flex; align-items: stretch; gap: 6px; }
-.chart-svg { flex: 1; min-width: 0; height: 130px; display: block; overflow: visible; }
-.chart-yaxis { display: flex; flex-direction: column; justify-content: space-between; text-align: right; min-width: 42px; font-size: .72rem; opacity: .6; }
-.chart-xaxis { display: flex; justify-content: space-between; margin: 2px 0 0 48px; font-size: .72rem; opacity: .6; }
-.chart-legend { display: flex; gap: 14px; margin-bottom: 4px; font-size: .8rem; }
-.chart-key { display: inline-flex; align-items: center; gap: 5px; }
-.chart-key i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }

@@ -20,7 +20,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.sse import EventSourceResponse
 
+from .. import storage
+
 router = APIRouter(prefix="/api/v1")
+
+_SUMMARY_KINDS = frozenset({"backup", "verify", "restore"})
 
 
 def _store(request: Request) -> Any:
@@ -93,7 +97,10 @@ class _Exposition:
         return "\n".join(self._lines) + "\n"
 
 
-def _render_prometheus(store: Any, jobs: Any, scheduler_up: bool) -> str:
+def _render_prometheus(
+    store: Any, jobs: Any, scheduler_up: bool,
+    repo_devices: list[tuple[str, str | None]] | None = None,
+) -> str:
     exp = _Exposition()
     exp.metric("nc_backup_up", "gauge", "The backup API is serving.", [({}, 1)])
     exp.metric(
@@ -191,6 +198,17 @@ def _render_prometheus(store: Any, jobs: Any, scheduler_up: bool) -> str:
         "nc_backup_repository_free_bytes", "gauge", "Backup volume free bytes.",
         [({"repository": r["repository"]}, r["free_bytes"]) for r in repos],
     )
+    if repo_devices:
+        exp.metric(
+            "nc_backup_repository_block_backed", "gauge",
+            "1 when the repository is on a resolvable local block device "
+            "(label carries the /sys/block device name for scraper joins).",
+            [
+                ({"repository": name, "device": device or ""},
+                 1 if device else 0)
+                for name, device in repo_devices
+            ],
+        )
     growth: list[tuple[dict[str, Any], Any]] = []
     days_left: list[tuple[dict[str, Any], Any]] = []
     for r in repos:
@@ -381,9 +399,17 @@ async def prometheus_metrics(request: Request) -> Response:
     store = _store(request)
     jobs = request.app.state.jobs
     scheduler = request.app.state.scheduler
-    text = await asyncio.to_thread(
-        _render_prometheus, store, jobs, bool(scheduler and scheduler.running)
-    )
+    repos = request.app.state.config.repositories.repositories
+
+    def render() -> str:
+        repo_devices = [
+            (r.name, storage.backing_device(r.dir).device) for r in repos
+        ]
+        return _render_prometheus(
+            store, jobs, bool(scheduler and scheduler.running), repo_devices
+        )
+
+    text = await asyncio.to_thread(render)
     return Response(text, media_type=_PROM_CONTENT_TYPE)
 
 
@@ -451,11 +477,22 @@ async def repository_metrics(
     return {"repository": name, "samples": samples}
 
 
+def _check_kind(kind: str | None) -> None:
+    if kind is not None and kind not in _SUMMARY_KINDS:
+        raise HTTPException(422, f"kind must be one of {sorted(_SUMMARY_KINDS)}")
+
+
 @router.get("/metrics/backups")
-async def recent_backups(request: Request, limit: int = 20) -> dict[str, Any]:
+async def recent_backups(
+    request: Request, limit: int = 20, kind: str | None = None,
+    since: str | None = None,
+) -> dict[str, Any]:
     """The most recent backups across all VMs (backup-performance table)."""
     store = _store(request)
-    samples = await asyncio.to_thread(lambda: store.recent_summaries(limit))
+    _check_kind(kind)
+    samples = await asyncio.to_thread(
+        lambda: store.recent_summaries(limit, kind=kind, since=since)
+    )
     return {"samples": samples}
 
 
@@ -465,11 +502,13 @@ async def backup_metrics(
     uuid: str,
     since: str | None = None,
     until: str | None = None,
+    kind: str | None = None,
 ) -> dict[str, Any]:
     """A VM's per-backup speed summaries over time (backup-speed trend)."""
     store = _store(request)
+    _check_kind(kind)
     samples = await asyncio.to_thread(
-        lambda: store.summary_series(uuid, since=since, until=until)
+        lambda: store.summary_series(uuid, since=since, until=until, kind=kind)
     )
     return {"uuid": uuid, "samples": samples}
 
@@ -489,12 +528,16 @@ async def throughput_window(
 
 @router.get("/metrics/host")
 async def host_metrics(
-    request: Request, since: str | None = None, until: str | None = None
+    request: Request, since: str | None = None, until: str | None = None,
+    cores: bool = False,
 ) -> dict[str, Any]:
-    """Backup-server load scalars over time (CPU/mem/swap/load/procs/service)."""
+    """Backup-server load scalars over time (CPU/mem/swap/load/procs/service).
+
+    `?cores=true` adds the per-core CPU list to each sample (larger payload).
+    """
     store = _store(request)
     samples = await asyncio.to_thread(
-        lambda: store.host_series(since=since, until=until)
+        lambda: store.host_series(since=since, until=until, cores=cores)
     )
     return {"samples": samples}
 
@@ -553,6 +596,43 @@ async def repository_forecast(request: Request, name: str) -> dict[str, Any]:
                         "growth_bytes_per_day": None}
 
 
+@router.get("/metrics/repository/{name}/io")
+async def repository_io(
+    request: Request,
+    name: str,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict[str, Any]:
+    """Block-device I/O counters for the disk backing a repository.
+
+    Resolves the repository's `dir` to its /sys/block device and returns that
+    device's cumulative counters (same shape as /metrics/host/disks; the client
+    derives rates). The device is host-wide, so samples include any non-
+    repository traffic on a shared disk. Network-backed repositories (NFS/…) and
+    unresolvable mounts return no device and an empty series.
+    """
+    store = _store(request)
+    repos = request.app.state.config.repositories.repositories
+    repo = next((r for r in repos if r.name == name), None)
+    if repo is None:
+        raise HTTPException(404, f"unknown repository '{name}'")
+    info = await asyncio.to_thread(storage.backing_device, repo.dir)
+    samples: list[dict[str, Any]] = []
+    if info.device is not None:
+        samples = await asyncio.to_thread(
+            lambda: store.host_disk_series(info.device, since=since, until=until)
+        )
+    return {
+        "repository": name,
+        "device": info.device,
+        "source": info.source,
+        "fstype": info.fstype,
+        "block_io": info.block_io,
+        "slaves": list(info.slaves),
+        "samples": samples,
+    }
+
+
 @router.get("/metrics/chains/{uuid}")
 async def chain_metrics(
     request: Request, uuid: str, repository: str | None = None
@@ -591,7 +671,9 @@ async def metrics_stream(request: Request) -> Any:
 
     Events: `host` (scalar host row every sample tick), `host_detail`
     (per-device disk/net/fs rows, spaced), `resource` (a running job's
-    per-process counters). Charts subscribe here instead of polling.
+    per-process counters), `repository` (changed usage rows after a walk),
+    `summary` (a finished job's coarse aggregate). Charts subscribe here
+    instead of polling.
     """
     _store(request)  # 503 when metrics are disabled
     async for event in request.app.state.metrics_bus.subscribe():
@@ -612,3 +694,19 @@ async def success_metrics(request: Request, window: int = 20) -> dict[str, Any]:
     )
     return {"window": window, "rates": rates, "counts": counts,
             "queue_wait": wait}
+
+
+@router.get("/metrics/success/series")
+async def success_series(
+    request: Request, since: str | None = None, bucket: int = 86400,
+) -> dict[str, Any]:
+    """Backup success counts bucketed over time (dashboard success-rate trend).
+
+    `bucket` is the window width in seconds (clamped 3600–604800)."""
+    _store(request)  # metrics off → 503, consistent with the other routes
+    bucket = max(3600, min(bucket, 604800))
+    jobs = request.app.state.jobs
+    samples = await asyncio.to_thread(
+        lambda: jobs.success_series(since=since, bucket=bucket)
+    )
+    return {"bucket": bucket, "samples": samples}

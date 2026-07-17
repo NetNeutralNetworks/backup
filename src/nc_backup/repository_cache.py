@@ -66,11 +66,13 @@ class RepositoryCache:
         jobs: Any,
         *,
         metrics: MetricsGetter | None = None,
+        bus: Any | None = None,
         debounce_seconds: float = _DEBOUNCE_SECONDS,
     ) -> None:
         self._config = config_getter
         self._jobs = jobs
         self._metrics = metrics or (lambda: None)
+        self._bus = bus
         self._debounce = debounce_seconds
         self._snapshot: dict[str, Any] | None = None
         self._chain_cache = catalog.ChainSizeCache()
@@ -129,9 +131,16 @@ class RepositoryCache:
         async with self._lock:
             if self._snapshot is not before:
                 return
-            self._snapshot = await asyncio.to_thread(self._compute_and_record)
+            self._snapshot, changed = await asyncio.to_thread(
+                self._compute_and_record
+            )
+        # Loop-side publish (MetricsBus is loop-only): usage charts live-update.
+        if self._bus is not None and changed:
+            self._bus.publish(
+                "repository", {"as_of": self._snapshot["as_of"], "rows": changed}
+            )
 
-    def _compute_and_record(self) -> dict[str, Any]:
+    def _compute_and_record(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Walk every repository once, record deduped samples, return the snapshot.
 
         Runs single-threaded in a worker thread. One bucket per repository; a VM
@@ -189,9 +198,9 @@ class RepositoryCache:
                 )
             buckets.append({"name": repo.name, "vms": vms})
             rows.append(self._repo_total_row(ts, repo))
-        self._record(ts, rows)
+        changed = self._record(ts, rows)
         self._record_chains(chain_rows, seen)
-        return {"repositories": buckets, "as_of": ts}
+        return {"repositories": buckets, "as_of": ts}, changed
 
     @staticmethod
     def _collect_chains(
@@ -248,11 +257,13 @@ class RepositoryCache:
             "free_bytes": usage["free_bytes"],
         }
 
-    def _record(self, ts: str, rows: list[dict[str, Any]]) -> None:
-        """Persist the changed rows (usage differs, or heartbeat elapsed)."""
+    def _record(self, ts: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Persist the changed rows (usage differs, or heartbeat elapsed).
+
+        Returns the changed rows for SSE fan-out."""
         store = self._metrics()
         if store is None:
-            return
+            return []
         now = datetime.datetime.fromisoformat(ts).timestamp()
         changed: list[dict[str, Any]] = []
         for row in rows:
@@ -266,6 +277,7 @@ class RepositoryCache:
             store.record_repository(changed)
         except Exception:  # recording must never break the walk
             logger.exception("repository sample recording failed")
+        return changed
 
     # ---- background loops --------------------------------------------------
 

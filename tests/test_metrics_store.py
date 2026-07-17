@@ -82,6 +82,60 @@ def test_repository_and_summary_series_roundtrip(tmp_path):
     assert [r["job_id"] for r in store.recent_summaries(limit=1)] == ["j2"]
 
 
+def test_host_series_returns_all_scalars(tmp_path):
+    store = MetricsStore(tmp_path / "m.db")
+    store.record_host([{
+        "ts": _iso(), "cpu_percent": 12.0, "mem_used_bytes": 100,
+        "mem_total_bytes": 400, "mem_cached_bytes": 40, "swap_total_bytes": 2048,
+        "swap_used_bytes": 512, "load1": 0.5, "load5": 0.4, "load15": 0.3,
+        "iowait_percent": 1.1, "procs_running": 3, "procs_blocked": 1,
+        "ctxt_per_second": 800.0, "service_cpu_percent": 2.0,
+        "service_rss_bytes": 4096, "service_fds": 10,
+        "core_percents": "[10.0, 20.0]",
+    }])
+    row = store.host_series()[0]
+    assert row["swap_used_bytes"] == 512 and row["load15"] == 0.3
+    assert row["ctxt_per_second"] == 800.0 and row["service_fds"] == 10
+    assert "core_percents" not in row  # opt-in only
+
+    cored = store.host_series(cores=True)[0]
+    assert cored["core_percents"] == [10.0, 20.0]
+
+    # Malformed core JSON degrades to None, not an exception.
+    store.record_host([{
+        "ts": _iso(hours=1), "cpu_percent": 5.0, "mem_used_bytes": 1,
+        "mem_total_bytes": 2, "core_percents": "not-json",
+    }])
+    assert store.host_series(cores=True)[-1]["core_percents"] is None
+
+
+def test_summary_series_kind_filter(tmp_path):
+    store = MetricsStore(tmp_path / "m.db")
+    # NULL kind (legacy) + explicit backup + verify, all for u1.
+    store.record_summary({
+        "job_id": "old", "uuid": "u1", "repository": "r1", "level": "full",
+        "ts": _iso(), "duration_seconds": 1.0, "fstype": "ext4", "block_io": 1,
+    })  # kind omitted -> NULL
+    store.record_summary({
+        "job_id": "b1", "uuid": "u1", "repository": "r1", "level": "inc",
+        "kind": "backup", "ts": _iso(hours=1), "duration_seconds": 1.0,
+        "fstype": "ext4", "block_io": 1,
+    })
+    store.record_summary({
+        "job_id": "v1", "uuid": "u1", "repository": "r1", "level": "full",
+        "kind": "verify", "ts": _iso(hours=2), "duration_seconds": 1.0,
+        "fstype": "ext4", "block_io": 1,
+    })
+    assert {r["job_id"] for r in store.summary_series("u1")} == {"old", "b1", "v1"}
+    # NULL counts as backup.
+    assert {r["job_id"] for r in store.summary_series("u1", kind="backup")} == {
+        "old", "b1"}
+    assert {r["job_id"] for r in store.summary_series("u1", kind="verify")} == {"v1"}
+    assert {r["job_id"] for r in store.recent_summaries(kind="verify")} == {"v1"}
+    assert {r["job_id"] for r in store.recent_summaries(kind="backup")} == {
+        "old", "b1"}
+
+
 def test_resource_series_and_window(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
     store.append_resource([

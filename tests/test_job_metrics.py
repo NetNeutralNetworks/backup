@@ -1,6 +1,7 @@
 """JobManager metrics: per-backup summary, disk/net split, vm_state last-backup."""
 
 import asyncio
+import os
 
 from conftest import fake_locate
 
@@ -215,6 +216,94 @@ def test_summary_carries_kind_and_chain_sizes(tmp_path, monkeypatch):
     assert s["kind"] == "backup"
     assert s["logical_bytes"] == 80 and s["stored_bytes"] == 20
     assert s["compression_ratio"] == 4.0
+
+
+def test_summary_fallback_from_chain_sizes_when_no_samples(tmp_path, monkeypatch):
+    """A short job (<2 samples) still gets non-zero tiles from the chain dump."""
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
+    )
+    jm = JobManager(lambda: cfg, metrics=lambda: store)
+    job = Job(id="short", uuid="u1", cluster="c1", kind="backup", level="full",
+              repository="r1", repository_dir=tmp_path)
+    job.ended_at = "2026-01-01T00:00:00+00:00"
+    monkeypatch.setattr(
+        storage, "filesystem_info", lambda p: storage.FilesystemInfo("ext4", True)
+    )
+    row = jm._record_summary(store, job, [], 4.0, {
+        "logical_bytes": 300, "stored_bytes": 100, "compression_ratio": 3.0,
+    })
+    assert row["disk_write_bytes"] == 100 and row["net_in_bytes"] == 300
+    assert row["avg_disk_write_bps"] == 25.0  # 100 / 4s
+    assert row["peak_disk_write_bps"] == 0.0  # no rate basis
+    assert store.get_summary("short")["disk_write_bytes"] == 100
+
+
+def test_finalize_publishes_summary_event(tmp_path, monkeypatch):
+    """A succeeded backup's finalize fans a `summary` event onto the bus."""
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
+    )
+    published = []
+
+    class _Bus:
+        def publish(self, kind, data):
+            published.append((kind, data))
+
+    jm = JobManager(lambda: cfg, metrics=lambda: store, bus=_Bus())
+    job = Job(id="j1", uuid="u1", cluster="c1", kind="backup", level="full",
+              repository="r1", repository_dir=tmp_path)
+    job.status, job.ended_at = "succeeded", "2026-01-01T00:00:00+00:00"
+    monkeypatch.setattr(
+        storage, "filesystem_info", lambda p: storage.FilesystemInfo("ext4", True)
+    )
+    # Isolate the summary path from the chain dump (subprocess/FS).
+    monkeypatch.setattr(JobManager, "_record_chain_sizes",
+                        staticmethod(lambda *a, **k: None))
+
+    class _Sampler:
+        samples = _SAMPLES
+        duration = 10.0
+
+    asyncio.run(jm._finalize_job_metrics(job, _Sampler()))
+    kinds = [k for k, _ in published]
+    assert "summary" in kinds
+    summary = next(d for k, d in published if k == "summary")
+    assert summary["job_id"] == "j1" and summary["disk_write_bytes"] == 480
+
+
+def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
+    """Sample-first cadence: a sub-interval job still records ≥1 sample."""
+    from nc_backup import jobs as jobs_mod
+
+    store = MetricsStore(tmp_path / "m.db")
+    monkeypatch.setattr(jobs_mod, "_EARLY_INTERVAL", 0.02)
+    monkeypatch.setattr(resource, "sample", lambda pid: resource.Sample(
+        rchar=10, wchar=8, read_bytes=2, write_bytes=4, sock_rx=9, sock_tx=1,
+        cpu_seconds=0.1, rss_bytes=1024,
+    ))
+
+    class _Proc:
+        pid = os.getpid()
+        returncode = None
+
+    job = Job(id="short", uuid="u1", cluster="c1", kind="backup", level="full")
+    job.proc = _Proc()
+
+    async def scenario():
+        # interval=3s, but the early cadence (0.02s here) samples right away.
+        sampler = jobs_mod._ResourceSampler(job, store, 3.0, "backup")
+        sampler.start()
+        await asyncio.sleep(0.1)  # < the 3s configured interval
+        job.proc.returncode = 0    # process exits
+        await sampler.stop()
+        return sampler
+
+    sampler = asyncio.run(scenario())
+    assert len(sampler.samples) >= 1
+    assert store.resource_window()  # rows landed in the store
 
 
 def test_last_verify_recorded_for_verify_and_backup_jobs(tmp_path):

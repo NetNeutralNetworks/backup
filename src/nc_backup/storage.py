@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -15,6 +16,10 @@ _NETWORK_FS = frozenset(
     {"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "afs", "ncpfs", "glusterfs"}
 )
 
+# A /sys/block device name we're willing to path-join. Rejects traversal and
+# anything unexpected from hostile mountinfo content (fail closed).
+_DEVICE_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
 
 @dataclass(frozen=True)
 class FilesystemInfo:
@@ -24,6 +29,15 @@ class FilesystemInfo:
     # meaningful. False for NFS/CIFS/fuse/tmpfs/… where only syscall-level
     # counters (rchar/wchar) can approximate disk I/O.
     block_io: bool
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    fstype: str
+    block_io: bool
+    source: str | None  # mountinfo source, e.g. /dev/mapper/vg-backup
+    device: str | None  # /sys/block name whose diskstats we sample, e.g. dm-0
+    slaves: tuple[str, ...]  # dm/md underlying disks, best-effort, may be empty
 
 
 def _unescape_mountinfo(field: str) -> str:
@@ -43,18 +57,15 @@ def _unescape_mountinfo(field: str) -> str:
     return "".join(out)
 
 
-def filesystem_info(path: str | os.PathLike[str]) -> FilesystemInfo:
-    """Classify the filesystem backing `path` (via /proc/self/mountinfo).
+def _mount_for(path: str | os.PathLike[str]) -> tuple[str, str] | None:
+    """(fstype, source) of the mount whose point is the longest prefix of `path`.
 
-    Finds the mount whose mount point is the longest prefix of the resolved
-    path, and reports its fstype plus whether it is block-backed (local disk)
-    versus a network share. On any read/parse failure, degrades to a non-block
-    ('unknown') classification so callers fall back to the syscall-level
-    approximation rather than trusting physical counters that may be wrong.
+    Reads /proc/self/mountinfo. Returns None on any read/parse failure or when
+    no mount matches, so callers fail closed.
     """
     target = os.path.realpath(path)
     best_len = -1
-    best = FilesystemInfo("unknown", False)
+    best: tuple[str, str] | None = None
     try:
         with open("/proc/self/mountinfo", encoding="utf-8") as f:
             for line in f:
@@ -72,14 +83,76 @@ def filesystem_info(path: str | os.PathLike[str]) -> FilesystemInfo:
                     else True
                 ):
                     if len(mountpoint) > best_len:
-                        fstype = rf[0]
-                        source = rf[1]
-                        block = source.startswith("/dev/") and fstype not in _NETWORK_FS
                         best_len = len(mountpoint)
-                        best = FilesystemInfo(fstype, block)
+                        best = (rf[0], _unescape_mountinfo(rf[1]))
     except OSError:
-        return FilesystemInfo("unknown", False)
+        return None
     return best
+
+
+def filesystem_info(path: str | os.PathLike[str]) -> FilesystemInfo:
+    """Classify the filesystem backing `path` (via /proc/self/mountinfo).
+
+    Reports fstype plus whether the mount is block-backed (local disk) versus a
+    network share. On any read/parse failure, degrades to a non-block
+    ('unknown') classification so callers fall back to the syscall-level
+    approximation rather than trusting physical counters that may be wrong.
+    """
+    mount = _mount_for(path)
+    if mount is None:
+        return FilesystemInfo("unknown", False)
+    fstype, source = mount
+    block = source.startswith("/dev/") and fstype not in _NETWORK_FS
+    return FilesystemInfo(fstype, block)
+
+
+def backing_device(
+    path: str | os.PathLike[str], *, sys_root: str = "/sys"
+) -> DeviceInfo:
+    """Resolve `path` to the /sys/block device whose diskstats cover it.
+
+    Maps mount source → device number → the whole-disk /sys/block entry (a
+    partition resolves to its parent disk). `slaves` lists the underlying disks
+    of a dm/md device (one level, best-effort). Non-block mounts (NFS/CIFS/fuse/
+    tmpfs/…) and any resolution failure yield device=None so per-device I/O is
+    simply unavailable rather than wrong. `sys_root` is for tests.
+    """
+    mount = _mount_for(path)
+    if mount is None:
+        return DeviceInfo("unknown", False, None, None, ())
+    fstype, source = mount
+    block = source.startswith("/dev/") and fstype not in _NETWORK_FS
+    if not block:
+        return DeviceInfo(fstype, False, source, None, ())
+    try:
+        real = os.path.realpath(source)
+        st = os.stat(real)
+        dev = st.st_rdev
+        major, minor = os.major(dev), os.minor(dev)
+        block_link = os.path.realpath(
+            os.path.join(sys_root, "dev", "block", f"{major}:{minor}")
+        )
+        # A partition dir carries a `partition` file; its parent is the disk.
+        if os.path.exists(os.path.join(block_link, "partition")):
+            device = os.path.basename(os.path.dirname(block_link))
+        else:
+            device = os.path.basename(block_link)
+        if not _DEVICE_NAME.fullmatch(device):
+            return DeviceInfo(fstype, block, source, None, ())
+        slaves: tuple[str, ...] = ()
+        try:
+            names = sorted(
+                n for n in os.listdir(
+                    os.path.join(sys_root, "block", device, "slaves")
+                )
+                if _DEVICE_NAME.fullmatch(n)
+            )
+            slaves = tuple(names)
+        except OSError:
+            pass
+        return DeviceInfo(fstype, block, source, device, slaves)
+    except (OSError, ValueError):
+        return DeviceInfo(fstype, block, source, None, ())
 
 
 def volume_usage(backup_dir: pathlib.Path) -> dict[str, int]:

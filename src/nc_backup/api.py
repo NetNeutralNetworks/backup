@@ -148,7 +148,8 @@ def create_api_app(
     )
     app.state.scheduler = None  # set by lifespan when enabled
     app.state.repository_cache = RepositoryCache(
-        lambda: app.state.config, app.state.jobs, metrics=get_metrics
+        lambda: app.state.config, app.state.jobs, metrics=get_metrics,
+        bus=app.state.metrics_bus,
     )
     app.state.discovery_cache = DiscoveryCache(
         lambda: app.state.config, metrics=get_metrics

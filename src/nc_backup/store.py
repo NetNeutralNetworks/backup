@@ -283,6 +283,50 @@ class JobStore:
             for r in rows
         ]
 
+    def success_series(
+        self, kind: str = "backup", *, since: str | None = None,
+        bucket: int = 86400,
+    ) -> list[dict[str, Any]]:
+        """Terminal-job success counts in fixed-width time buckets (newest last).
+
+        Each bucket is `bucket` seconds wide, labeled by its start (epoch → ISO
+        UTC in the caller). Feeds the dashboard success-rate trend. `skipped`
+        and non-terminal rows are excluded (same rule as `vm_success_rates`).
+        """
+        bucket = max(1, bucket)
+        clauses = [
+            "kind = ?",
+            "status IN ('succeeded', 'failed', 'cancelled', 'interrupted')",
+        ]
+        params: list[Any] = [bucket, bucket, kind]
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(since)
+        where = " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT CAST(strftime('%s', created_at) AS INTEGER) / ? * ?
+                         AS bucket_epoch,
+                       COUNT(*) AS total,
+                       SUM(status = 'succeeded') AS succeeded
+                FROM jobs WHERE {where}
+                GROUP BY bucket_epoch ORDER BY bucket_epoch
+                """,
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if r["bucket_epoch"] is None:  # unparseable created_at
+                continue
+            ts = datetime.datetime.fromtimestamp(
+                r["bucket_epoch"], tz=datetime.timezone.utc
+            ).isoformat()
+            out.append(
+                {"ts": ts, "total": r["total"], "succeeded": r["succeeded"] or 0}
+            )
+        return out
+
     def queue_wait_seconds(
         self, kind: str = "backup", limit: int = 100
     ) -> dict[str, float] | None:

@@ -80,60 +80,10 @@ function fmtRate(bps) {
 
 const _CHART_PALETTE = ["#4a90d9", "#e2725b", "#5cb85c", "#c9a227"];
 
-/* X-axis end labels (24-hour). Spans under a day show time only; longer spans
- * add the date. */
-function timeLabels(minX, maxX) {
-  const span = maxX - minX;
-  const o = span < 86400000
-    ? { hour: "2-digit", minute: "2-digit", hour12: false }
-    : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
-  const f = (ms) => (Number.isFinite(ms) ? new Date(ms).toLocaleString([], o) : "");
-  return [f(minX), f(maxX)];
-}
-
-/* Wrap chart SVG inner content in the Y-axis (value) + X-axis (time) frame. */
-function chartFrame(inner, { minX, maxX, minY, maxY, fmtY, legend, h = 130 }) {
-  const [x0, x1] = timeLabels(minX, maxX);
-  const fy = fmtY || ((v) => String(v));
-  return `<div class="chart">
-    ${legend ? `<div class="chart-legend">${legend}</div>` : ""}
-    <div class="chart-plot">
-      <div class="chart-yaxis"><span>${esc(fy(maxY))}</span><span>${esc(fy(minY))}</span></div>
-      <svg viewBox="0 0 640 ${h}" preserveAspectRatio="none" class="chart-svg">${inner}</svg>
-    </div>
-    <div class="chart-xaxis"><span>${esc(x0)}</span><span>${esc(x1)}</span></div>
-  </div>`;
-}
-
-/* Split points into contiguous segments, breaking wherever the time gap between
- * consecutive samples is far larger than the typical spacing. A data gap (e.g.
- * server downtime — no samples recorded) must render as a break, not a straight
- * interpolated line across the missing period. The threshold is derived from the
- * data's own median spacing (× opts.maxGapRatio, default 4), so it adapts to the
- * sampling interval; opts.maxGap (ms) overrides it. */
-function splitSegments(points, opts = {}) {
-  const p = points || [];
-  // Storage/usage is a persisting quantity — a gap means "unchanged", not
-  // "missing" — so those charts opt in to connectGaps and stay one segment.
-  if (opts.connectGaps || p.length < 2) return p.length ? [p] : [];
-  const gaps = [];
-  for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
-  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
-  const max = opts.maxGap != null ? opts.maxGap : Math.max(median * (opts.maxGapRatio || 4), 1);
-  const segs = [];
-  let cur = [p[0]];
-  for (let i = 1; i < p.length; i++) {
-    if (p[i].x - p[i - 1].x > max) { segs.push(cur); cur = []; }
-    cur.push(p[i]);
-  }
-  if (cur.length) segs.push(cur);
-  return segs;
-}
-
 /* For rate/throughput series a gap means "no activity", so fill it with zeros
  * instead of breaking or interpolating: drop to 0 right after the last sample,
- * stay 0 across the gap, rise at the next. Gaps are detected like splitSegments
- * (median spacing × maxGapRatio). With a fixed domain the leading/trailing edges
+ * stay 0 across the gap, rise at the next. Gaps are detected from the data's own
+ * median spacing × maxGapRatio. With a fixed domain the leading/trailing edges
  * are anchored at 0 too, so quiet periods — including "now" — read as a flat 0. */
 function zeroFillGaps(points, opts = {}) {
   const p = points || [];
@@ -152,130 +102,343 @@ function zeroFillGaps(points, opts = {}) {
   return out;
 }
 
-/* Minimal dependency-free line+area chart (inline SVG, theme-aware).
- * `series` is [{points:[{x:ms,y}], color, label, key}]; empty → a muted note.
- * The X domain is the selected range (opts.domainMin/Max) when given, so sparse
- * data is NOT stretched — periods with no data stay blank. Gaps within the data
- * (missing samples) break the line rather than interpolating across them, unless
- * opts.connectGaps is set (for persisting quantities like storage usage) or
- * opts.zeroFill is set (rate/throughput — gaps drop to 0 to show no activity). */
-function svgChart(series, opts = {}) {
-  const h = opts.height || 130, w = 640, pad = 6;
-  const all = (series || []).flatMap((s) => s.points || []);
-  if (!all.length) return `<div class="empty">no data yet</div>`;
-  const xs = all.map((p) => p.x), ys = all.map((p) => p.y);
-  const minX = opts.domainMin != null ? opts.domainMin : Math.min(...xs);
-  const maxX = opts.domainMax != null ? opts.domainMax : Math.max(...xs);
-  const maxY = Math.max(...ys, 1), minY = Math.min(...ys, 0);
-  const nx = (x) => (maxX === minX ? w / 2 : pad + ((x - minX) / (maxX - minX)) * (w - 2 * pad));
-  const ny = (y) => h - pad - ((y - minY) / ((maxY - minY) || 1)) * (h - 2 * pad);
-  const baseY = ny(minY);
-  const paths = (series || []).map((s, i) => {
-    const raw = s.points || [];
-    if (!raw.length) return "";
-    const p = opts.zeroFill ? zeroFillGaps(raw, opts) : raw;
-    const color = s.color || _CHART_PALETTE[i % _CHART_PALETTE.length];
-    const key = s.key ? ` data-series="${esc(s.key)}"` : "";
-    // One area+line per gap-free segment; an isolated point (segment of one)
-    // gets a dot so it stays visible without a line to draw it. zeroFill already
-    // bridged the gaps with zeros, so render as one continuous segment.
-    return splitSegments(p, { ...opts, connectGaps: opts.connectGaps || opts.zeroFill }).map((seg) => {
-      if (seg.length === 1) {
-        return `<circle cx="${nx(seg[0].x).toFixed(1)}" cy="${ny(seg[0].y).toFixed(1)}" r="1.6" fill="${color}"${key}/>`;
-      }
-      const line = seg.map((pt) => `${nx(pt.x).toFixed(1)},${ny(pt.y).toFixed(1)}`).join(" ");
-      const area = `${nx(seg[0].x).toFixed(1)},${baseY.toFixed(1)} ${line} ${nx(seg[seg.length - 1].x).toFixed(1)},${baseY.toFixed(1)}`;
-      return `<polygon points="${area}" fill="${color}" opacity="0.14"${key}/>`
-        + `<polyline points="${line}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"${key}/>`;
-    }).join("");
-  }).join("");
-  const legend = (series || []).filter((s) => s.label).map((s, i) =>
-    `<span class="chart-key"><i style="background:${s.color || _CHART_PALETTE[i % _CHART_PALETTE.length]}"></i>${esc(s.label)}</span>`).join("");
-  return chartFrame(paths, { minX, maxX, minY, maxY, fmtY: opts.fmtY, legend, h });
-}
-
-/* Stacked area chart for multi-series storage-over-time. Series are aligned on
- * the union of their sample times with carry-forward (usage is a step function)
- * and stacked into filled bands; each band carries data-series for hover
- * highlight. X domain is the selected range (no stretching of sparse data). */
-function svgStackedArea(series, opts = {}) {
-  const h = 130, w = 640, pad = 6;
-  const live = (series || []).filter((s) => s.points && s.points.length);
-  if (!live.length) return `<div class="empty">no data yet</div>`;
-  const xs = [...new Set(live.flatMap((s) => s.points.map((p) => p.x)))].sort((a, b) => a - b);
-  const cols = live.map((s) => {
-    const sorted = [...s.points].sort((a, b) => a.x - b.x);
-    let i = 0, last = 0; const vals = [];
-    for (const x of xs) { while (i < sorted.length && sorted[i].x <= x) { last = sorted[i].y; i++; } vals.push(last); }
-    return vals;
-  });
-  const totals = xs.map((_, c) => cols.reduce((a, col) => a + col[c], 0));
-  const maxY = Math.max(1, ...totals);
-  const minX = opts.domainMin != null ? opts.domainMin : xs[0];
-  const maxX = opts.domainMax != null ? opts.domainMax : xs[xs.length - 1];
-  const nx = (x) => (maxX === minX ? w / 2 : pad + ((x - minX) / (maxX - minX)) * (w - 2 * pad));
-  const ny = (y) => h - pad - (y / maxY) * (h - 2 * pad);
-  const lower = xs.map(() => 0);
-  let bands = "";
-  live.forEach((s, si) => {
-    const color = s.color || _CHART_PALETTE[si % _CHART_PALETTE.length];
-    const key = s.key ? ` data-series="${esc(s.key)}"` : "";
-    const up = xs.map((x, c) => `${nx(x).toFixed(1)},${ny(lower[c] + cols[si][c]).toFixed(1)}`);
-    const down = xs.map((x, c) => `${nx(x).toFixed(1)},${ny(lower[c]).toFixed(1)}`).reverse();
-    bands += `<polygon points="${up.concat(down).join(" ")}" fill="${color}" opacity="0.85"
-      stroke="${color}" stroke-width="0.75" vector-effect="non-scaling-stroke"${key}/>`;
-    xs.forEach((x, c) => { lower[c] += cols[si][c]; });
-  });
-  const legend = live.filter((s) => s.label).map((s, i) =>
-    `<span class="chart-key"><i style="background:${s.color || _CHART_PALETTE[i % _CHART_PALETTE.length]}"></i>${esc(s.label)}</span>`).join("");
-  return chartFrame(bands, { minX, maxX, minY: 0, maxY, fmtY: opts.fmtY, legend });
-}
-
 // Independent per-chart time ranges (seconds; null = all time).
 const RANGE_OPTS = [
-  ["1h", 3600], ["6h", 21600], ["24h", 86400], ["7d", 604800],
-  ["30d", 2592000], ["90d", 7776000], ["1y", 31536000], ["all", null],
+  ["5m", 300], ["15m", 900], ["30m", 1800], ["1h", 3600], ["6h", 21600],
+  ["24h", 86400], ["7d", 604800], ["30d", 2592000], ["90d", 7776000],
+  ["1y", 31536000], ["all", null],
 ];
 
 function sinceQ(since) { return since ? `?since=${encodeURIComponent(since)}` : ""; }
 function fmtPct(v) { return `${Math.round(v)}%`; }
 function fmtCores(v) { return `${v.toFixed(2)} cores`; }
 
-/* Mount a chart with its own independent range selector into `parent`.
- *   loader(sinceISO|null) -> Promise<series[]>  (series for svgChart)
- *   opts: {title, defaultRange (seconds|null), fmtY, live}
- * Registers with liveCharts so it refreshes live; returns its draw() fn. */
-function rangedChart(parent, loader, opts = {}) {
+/* ============================================================================
+ * ECharts charts. `ncChart` wraps an ECharts instance in a `.metric` card with
+ * its own range selector, registers with `liveCharts` for SSE-driven live
+ * redraw, and is tracked in `activeCharts` for disposal + theme re-render. Data
+ * preprocessing (gap-break, zero-fill) stays in JS — ECharts has no adaptive
+ * gap detection.
+ * ==========================================================================*/
+
+// Every live ECharts instance: {inst, el, ro, lastOption}. disposeCharts()
+// tears down those whose card left the DOM (route change / login).
+const activeCharts = new Set();
+
+function echartsThemeName() {
+  return document.documentElement.dataset.theme === "light" ? "nc-light" : "nc-dark";
+}
+
+/* Build ECharts themes from the live CSS custom properties so charts match the
+ * app's palette in both modes. Called once at boot (themes are registered
+ * globally on the echarts singleton). */
+function registerEchartsThemes() {
+  if (typeof echarts === "undefined") return;
+  const root = document.documentElement;
+  const prev = root.dataset.theme;
+  for (const mode of ["dark", "light"]) {
+    root.dataset.theme = mode;
+    const cs = getComputedStyle(root);
+    const v = (name, fallback) => (cs.getPropertyValue(name).trim() || fallback);
+    const text = v("--text", "#d6dde6");
+    const dim = v("--text-dim", "#8494a7");
+    const border = v("--border", "#2a3441");
+    const panel = v("--bg-panel", "#171d24");
+    echarts.registerTheme(`nc-${mode}`, {
+      color: _CHART_PALETTE,
+      backgroundColor: "transparent",
+      textStyle: { color: dim, fontFamily: "inherit" },
+      title: { textStyle: { color: text } },
+      legend: { textStyle: { color: dim }, inactiveColor: border },
+      categoryAxis: {
+        axisLine: { lineStyle: { color: border } },
+        axisTick: { lineStyle: { color: border } },
+        axisLabel: { color: dim },
+        splitLine: { show: false },
+      },
+      valueAxis: {
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: { color: dim },
+        splitLine: { lineStyle: { color: border, opacity: 0.5 } },
+      },
+      timeAxis: {
+        axisLine: { lineStyle: { color: border } },
+        axisTick: { lineStyle: { color: border } },
+        axisLabel: { color: dim },
+        splitLine: { show: false },
+      },
+      tooltip: {
+        backgroundColor: panel,
+        borderColor: border,
+        textStyle: { color: text },
+      },
+      dataZoom: [{
+        textStyle: { color: dim },
+        borderColor: border,
+        dataBackground: { lineStyle: { color: border }, areaStyle: { color: border } },
+        fillerColor: "rgba(74,144,217,0.12)",
+        handleStyle: { color: dim },
+        moveHandleStyle: { color: dim },
+      }],
+    });
+  }
+  if (prev) root.dataset.theme = prev; else delete root.dataset.theme;
+}
+
+/* Dispose ECharts instances whose card left the DOM (or all, when force). Called
+ * on route change + login — ECharts instances hold canvases/listeners that an
+ * innerHTML wipe alone would leak. */
+function disposeCharts(force = false) {
+  for (const rec of [...activeCharts]) {
+    if (force || !rec.el.isConnected) {
+      try { rec.ro?.disconnect(); } catch { /* ignore */ }
+      try { echarts.dispose(rec.inst); } catch { /* ignore */ }
+      activeCharts.delete(rec);
+    }
+  }
+}
+
+/* Re-render every live chart under the new theme (ECharts has no live setTheme:
+ * dispose + re-init + replay the cached option, no data re-fetch). */
+function rethemeCharts() {
+  if (typeof echarts === "undefined") return;
+  const name = echartsThemeName();
+  for (const rec of activeCharts) {
+    const opt = rec.lastOption;
+    try { echarts.dispose(rec.inst); } catch { /* ignore */ }
+    rec.inst = echarts.init(rec.el, name);
+    if (opt) rec.inst.setOption(opt);
+  }
+}
+
+/* Duration formatter (y-axis + tooltip). Seconds → s / m / h. */
+function fmtSecs(v) {
+  if (v == null) return "—";
+  if (v < 90) return `${Math.round(v)}s`;
+  if (v < 5400) return `${(v / 60).toFixed(1)}m`;
+  return `${(v / 3600).toFixed(1)}h`;
+}
+
+/* Break the line on data gaps: detect a gap as the median inter-sample spacing
+ * × ratio, and insert a null point after each so ECharts breaks the
+ * line there (connectNulls stays false). Persisting quantities skip this. */
+function gapsToNulls(points, opts = {}) {
+  const p = points || [];
+  if (opts.connectGaps || p.length < 2) return p.map((q) => [q.x, q.y]);
+  const gaps = [];
+  for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
+  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
+  const max = Math.max(median * (opts.maxGapRatio || 4), 1);
+  const out = [];
+  for (let i = 0; i < p.length; i++) {
+    if (i > 0 && p[i].x - p[i - 1].x > max) out.push([p[i - 1].x + 1, null]);
+    out.push([p[i].x, p[i].y]);
+  }
+  return out;
+}
+
+/* Preprocess one time-series' points into ECharts [x,y] pairs by metric type:
+ *   zeroFill  -> rate: quiet gaps drop to 0, empty -> a flat 0 line over the
+ *                domain (so "no activity" reads as 0, never "no data").
+ *   connectGaps -> persisting quantity: straight through.
+ *   default   -> break the line on real gaps. */
+function preparePoints(points, opts, domainMin, domainMax) {
+  const p = points || [];
+  if (opts.zeroFill) {
+    if (!p.length) {
+      const a = domainMin != null ? domainMin : Date.now() - 86400000;
+      const b = domainMax != null ? domainMax : Date.now();
+      return [[a, 0], [b, 0]];
+    }
+    return zeroFillGaps(p, { ...opts, domainMin, domainMax }).map((q) => [q.x, q.y]);
+  }
+  return gapsToNulls(p, opts);
+}
+
+const _NUMFMT = (fmt) => (fmt || ((v) => (v == null ? "—" : String(v))));
+
+/* Build the ECharts option for a line / stacked-area chart. */
+function buildTimeOption(series, opts, domainMin, domainMax) {
+  const fy = _NUMFMT(opts.fmtY);
+  const live = (series || []).filter((s) => (s.points && s.points.length) || opts.zeroFill);
+  const src = live.length ? live : (series || []);
+  const ecSeries = src.map((s, i) => {
+    const color = s.color || _CHART_PALETTE[i % _CHART_PALETTE.length];
+    const base = {
+      name: s.label || s.key || `s${i}`,
+      type: "line",
+      showSymbol: false,
+      smooth: false,
+      connectNulls: false,
+      sampling: "lttb",
+      lineStyle: { width: 1.5, color },
+      itemStyle: { color },
+      emphasis: { focus: "series" },
+      data: preparePoints(s.points, opts, domainMin, domainMax),
+    };
+    if (opts.type === "stacked") {
+      base.stack = "total";
+      base.areaStyle = { color, opacity: 0.55 };
+      base.lineStyle = { width: 0.75, color };
+    } else {
+      base.areaStyle = { color, opacity: 0.14 };
+    }
+    if (s.key) base.id = s.key;
+    return base;
+  });
+  const labeled = src.filter((s) => s.label).length;
+  return {
+    animation: false,
+    grid: { left: 8, right: 12, top: labeled > 1 ? 30 : 10, bottom: 44, containLabel: true },
+    legend: labeled > 1
+      ? { show: true, top: 0, itemWidth: 10, itemHeight: 10, data: src.filter((s) => s.label).map((s) => s.label) }
+      : { show: false },
+    tooltip: {
+      trigger: "axis",
+      confine: true,
+      valueFormatter: (v) => fy(v),
+    },
+    xAxis: {
+      type: "time",
+      min: domainMin != null ? domainMin : "dataMin",
+      max: domainMax != null ? domainMax : "dataMax",
+      axisLabel: { hideOverlap: true },
+    },
+    yAxis: {
+      type: "value",
+      min: (opts.zeroFill || opts.type === "stacked") ? 0 : null,
+      axisLabel: { formatter: (v) => fy(v) },
+      splitNumber: 3,
+    },
+    dataZoom: [
+      { type: "inside", xAxisIndex: 0 },
+      { type: "slider", xAxisIndex: 0, height: 16, bottom: 6, showDetail: false, brushSelect: false },
+    ],
+    series: ecSeries,
+  };
+}
+
+/* Build the ECharts option for a category bar / grouped-bar chart.
+ * data = {categories:[{label,sub?}], series:[{label?,color?,data:[num|null]}]} */
+function buildBarOption(data, opts) {
+  const fy = _NUMFMT(opts.fmtY);
+  const cats = (data.categories || []).map((c) => c.label);
+  const many = cats.length > 40;
+  const ecSeries = (data.series || []).map((s, i) => {
+    const color = s.color || _CHART_PALETTE[i % _CHART_PALETTE.length];
+    return {
+      name: s.label || `s${i}`,
+      type: "bar",
+      barMaxWidth: 26,
+      itemStyle: { color },
+      emphasis: { focus: "series" },
+      data: s.data,
+    };
+  });
+  const labeled = (data.series || []).filter((s) => s.label).length;
+  return {
+    animation: false,
+    grid: { left: 8, right: 12, top: labeled > 1 ? 30 : 10, bottom: 44, containLabel: true },
+    legend: labeled > 1
+      ? { show: true, top: 0, itemWidth: 10, itemHeight: 10 }
+      : { show: false },
+    tooltip: { trigger: "axis", axisPointer: { type: "shadow" }, confine: true,
+      valueFormatter: (v) => fy(v) },
+    xAxis: { type: "category", data: cats, axisLabel: { hideOverlap: true, interval: "auto" } },
+    yAxis: { type: "value", min: 0, axisLabel: { formatter: (v) => fy(v) }, splitNumber: 3 },
+    dataZoom: [
+      { type: "inside", xAxisIndex: 0, startValue: many ? cats.length - 40 : 0 },
+      { type: "slider", xAxisIndex: 0, height: 16, bottom: 6, showDetail: false,
+        brushSelect: false, startValue: many ? cats.length - 40 : 0 },
+    ],
+    series: ecSeries,
+  };
+}
+
+/* Mount an ECharts chart with its own range selector into `parent`.
+ *   loader(sinceISO|null) -> Promise<series[]>            (time charts)
+ *                          | Promise<{categories, series}> (bar charts)
+ *   opts: {title, type, defaultRange, ranges, noRange, domain, fmtY,
+ *          connectGaps, zeroFill, live, kind, height, onInit}
+ * Registers with liveCharts (live redraw) + activeCharts (dispose/retheme). */
+function ncChart(parent, loader, opts = {}) {
   const def = opts.defaultRange === undefined ? 86400 : opts.defaultRange;
+  const rangeOpts = opts.ranges || RANGE_OPTS;
   const card = document.createElement("div");
   card.className = "metric";
   card.innerHTML = `
     <div class="metric-head">
       <h3>${opts.title || ""}</h3>
-      <select class="slim metric-range">${RANGE_OPTS.map(([l, s]) =>
-        `<option value="${s == null ? "" : s}"${s === def ? " selected" : ""}>${l}</option>`).join("")}</select>
+      ${opts.noRange ? "" : `<select class="slim metric-range">${rangeOpts.map(([l, s]) =>
+        `<option value="${s == null ? "" : s}"${s === def ? " selected" : ""}>${l}</option>`).join("")}</select>`}
     </div>
-    <div class="metric-body"><div class="empty">loading…</div></div>`;
+    <div class="metric-body"><div class="echart" style="height:${opts.height || 200}px"></div></div>`;
   parent.appendChild(card);
   const sel = card.querySelector(".metric-range");
-  const body = card.querySelector(".metric-body");
+  const el = card.querySelector(".echart");
+  const inst = echarts.init(el, echartsThemeName());
+  const ro = new ResizeObserver(() => inst.resize());
+  ro.observe(el);
+  const rec = { inst, el, ro, lastOption: null };
+  activeCharts.add(rec);
+
   let seq = 0;
-  async function draw() {
+  let hadData = false;
+  async function draw(rangeChanged = false) {
     const my = ++seq;
-    const secs = sel.value ? Number(sel.value) : null;
-    const now = Date.now();
-    const since = secs ? new Date(now - secs * 1000).toISOString() : null;
-    // Fix the X domain to the selected window so sparse data isn't stretched.
-    const domainMin = secs ? now - secs * 1000 : null;
-    const domainMax = secs ? now : null;
-    let series = [];
-    try { series = await loader(since); } catch { series = []; }
-    if (my !== seq || !card.isConnected) return;  // superseded / unmounted
-    const render = opts.stacked ? svgStackedArea : svgChart;
-    body.innerHTML = render(series, { fmtY: opts.fmtY, domainMin, domainMax, connectGaps: opts.connectGaps, zeroFill: opts.zeroFill });
+    let since = null, domainMin = null, domainMax = null;
+    if (opts.noRange && opts.domain) {
+      [domainMin, domainMax] = opts.domain();
+    } else if (sel) {
+      const secs = sel.value ? Number(sel.value) : null;
+      const now = Date.now();
+      since = secs ? new Date(now - secs * 1000).toISOString() : null;
+      domainMin = secs ? now - secs * 1000 : null;
+      domainMax = secs ? now : null;
+    }
+    let result;
+    try { result = await loader(since); } catch { result = null; }
+    if (my !== seq || !card.isConnected) return;
+
+    const isBar = opts.type === "bar" || opts.type === "groupedBar";
+    let empty, option;
+    if (isBar) {
+      const d = result || { categories: [], series: [] };
+      empty = !(d.categories && d.categories.length);
+      option = empty ? null : buildBarOption(d, opts);
+    } else {
+      const series = result || [];
+      const hasPts = series.some((s) => s.points && s.points.length);
+      // Rate charts render a flat-0 line even with no data; others show a note.
+      empty = !hasPts && !opts.zeroFill;
+      option = empty ? null : buildTimeOption(series, opts, domainMin, domainMax);
+    }
+    const body = card.querySelector(".metric-body");
+    if (empty) {
+      if (el.isConnected) { body.innerHTML = `<div class="empty">no data yet</div>`; }
+      rec.el = body.querySelector(".echart") || rec.el;
+      hadData = false;
+      return;
+    }
+    if (!body.querySelector(".echart")) {
+      // Re-create the canvas host after an empty-note render.
+      body.innerHTML = `<div class="echart" style="height:${opts.height || 200}px"></div>`;
+      rec.el = body.querySelector(".echart");
+      rec.inst = echarts.init(rec.el, echartsThemeName());
+      ro.observe(rec.el);
+    }
+    rec.lastOption = option;
+    const notMerge = !hadData || rangeChanged;
+    rec.inst.setOption(option, notMerge ? { notMerge: true } : { replaceMerge: ["series"] });
+    if (rangeChanged) {
+      rec.inst.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
+    }
+    hadData = true;
+    if (opts.onInit) opts.onInit(rec.inst, rec);
   }
-  sel.addEventListener("change", draw);
-  liveCharts.push({ draw, live: !!opts.live, kind: opts.kind });
+  if (sel) sel.addEventListener("change", () => draw(true));
+  liveCharts.push({ draw: () => draw(false), live: !!opts.live, kind: opts.kind });
   draw();
   return draw;
 }
@@ -762,7 +925,7 @@ let recentEvents = [];           // last 50, for the dashboard feed
 let eventSource = null;          // the current server's global stream
 // Charts currently mounted on the page, each {draw, live}. `live` charts redraw
 // on a short timer (activity views); all charts redraw on any live event.
-// Reset on navigation (see route()); charts register via rangedChart().
+// Reset on navigation (see route()); charts register via ncChart().
 const liveCharts = [];
 
 function connectEvents() {
@@ -873,6 +1036,7 @@ async function apiServer(serverId, path) {
 async function route() {
   for (const fn of viewCleanups.splice(0)) { try { fn(); } catch { /* ignore */ } }
   liveCharts.length = 0;  // drop the previous page's chart handles
+  disposeCharts(true);    // tear down ECharts instances before wiping #main
   const [view = "dashboard", arg, arg2] = location.hash.replace(/^#\//, "").split("/");
   document.querySelectorAll(".nav-item").forEach((n) =>
     n.classList.toggle("active", n.dataset.view === view));
@@ -997,15 +1161,8 @@ async function renderDashboard() {
     <h2>Recent jobs</h2>
     <div class="panel">${jobsTable(jobs)}</div>
 
-    <div class="toolbar"><h2 style="margin:0">Trends</h2><span class="spacer"></span>
-      <select id="dash-window" class="slim">
-        <option value="300">5m</option><option value="900">15m</option>
-        <option value="1800">30m</option><option value="3600" selected>1h</option>
-        <option value="10800">3h</option><option value="21600">6h</option>
-        <option value="43200">12h</option><option value="86400">24h</option>
-      </select>
-    </div>
-    <div class="panel chart-grid" id="dash-metrics"><div class="empty">loading…</div></div>
+    <h2>Trends</h2>
+    <div class="panel chart-grid" id="dash-metrics"></div>
 
     <div style="display:flex; gap:16px; flex-wrap:wrap;">
       <div class="panel" style="flex:1; min-width:320px;">
@@ -1029,10 +1186,7 @@ async function renderDashboard() {
   liveListeners.add(listener);
   onCleanup(() => liveListeners.delete(listener));
 
-  const winSel = $("#dash-window");
-  winSel?.addEventListener("change", () => loadDashboardCharts(Number(winSel.value)));
-  loadDashboardCharts(Number(winSel?.value || 3600));
-  liveCharts.push({ draw: () => loadDashboardCharts(Number(winSel?.value || 3600)), live: true, kind: "resource" });
+  loadDashboardTrends(repos);
 
   // CPU/memory gauges + repository totals refresh every fast interval.
   loadDashboardStats();
@@ -1095,41 +1249,70 @@ function feedItem(event) {
 /* Each fills a placeholder after its page renders; a metrics failure (or metrics
  * disabled → 503) just leaves an empty note, never breaking the page. */
 
+/* Compact category label for per-backup bars: "MM-DD HH:MM · level". */
+function backupBarLabel(iso, level) {
+  const d = new Date(iso);
+  const p = (n) => String(n).padStart(2, "0");
+  const when = `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return level ? `${when} · ${level}` : when;
+}
+
 function loadVmCharts(uuid) {
   const el = document.getElementById("vm-metrics");
   if (!el) return;
   el.innerHTML = "";
-  rangedChart(el, async (since) => {
+  // backup summaries only (exclude verify rows) for the per-backup charts.
+  const backupsUrl = (since) =>
+    `/metrics/backups/${encodeURIComponent(uuid)}?kind=backup${since ? `&since=${encodeURIComponent(since)}` : ""}`;
+
+  // Time-series: storage + throughput.
+  ncChart(el, async (since) => {
     const d = await api(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
-    return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
-  }, { title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true });
-  rangedChart(el, async (since) => {
-    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
-    return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_disk_write_bps || 0 })) }];
-  }, { title: `Disk throughput <span class="muted small">(avg write / backup)</span>`, defaultRange: 3600, fmtY: fmtRate, zeroFill: true });
-  rangedChart(el, async (since) => {
-    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
-    return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
-  }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`, defaultRange: 3600, fmtY: fmtRate, zeroFill: true });
-  rangedChart(el, async (since) => {
+    return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
+  }, { title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
+       live: true, kind: "repository" });
+  ncChart(el, async (since) => {
+    const d = await api(backupsUrl(since));
+    return [{ label: "avg write", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_disk_write_bps || 0 })) }];
+  }, { title: `Disk throughput <span class="muted small">(avg write / backup)</span>`,
+       defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary" });
+  ncChart(el, async (since) => {
+    const d = await api(backupsUrl(since));
+    return [{ label: "avg net", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
+  }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`,
+       defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary" });
+
+  // Per-backup bars (one bar per backup, newest right).
+  ncChart(el, async (since) => {
     const d = await api(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
-    return [
-      { label: "restore points", points: (d.samples || []).filter((s) => s.points != null)
-        .map((s) => ({ x: Date.parse(s.ts), y: s.points })) },
-      { label: "chains", color: "#e2725b", points: (d.samples || []).filter((s) => s.chains != null)
-        .map((s) => ({ x: Date.parse(s.ts), y: s.chains })) },
-    ];
-  }, { title: "Restore points", defaultRange: 2592000, fmtY: (v) => String(Math.round(v)), connectGaps: true });
-  rangedChart(el, async (since) => {
-    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
-    return [{ points: (d.samples || []).filter((s) => s.duration_seconds != null)
-      .map((s) => ({ x: Date.parse(s.ts), y: s.duration_seconds })) }];
-  }, { title: `Duration <span class="muted small">(per backup)</span>`, defaultRange: 2592000, fmtY: (v) => `${Math.round(v)}s` });
-  rangedChart(el, async (since) => {
-    const d = await api(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
-    return [{ points: (d.samples || []).filter((s) => s.compression_ratio != null)
-      .map((s) => ({ x: Date.parse(s.ts), y: s.compression_ratio })) }];
-  }, { title: `Compression <span class="muted small">(per backup)</span>`, defaultRange: 2592000, fmtY: (v) => `${v.toFixed(2)}×` });
+    const rows = (d.samples || []).filter((s) => s.points != null || s.chains != null);
+    return {
+      categories: rows.map((s) => ({ label: backupBarLabel(s.ts) })),
+      series: [
+        { label: "restore points", data: rows.map((s) => s.points ?? null) },
+        { label: "chains", color: "#e2725b", data: rows.map((s) => s.chains ?? null) },
+      ],
+    };
+  }, { type: "groupedBar", title: "Restore points & chains", defaultRange: 2592000,
+       fmtY: (v) => String(Math.round(v)), live: true, kind: "repository" });
+  ncChart(el, async (since) => {
+    const d = await api(backupsUrl(since));
+    const rows = (d.samples || []).filter((s) => s.duration_seconds != null);
+    return {
+      categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.level) })),
+      series: [{ label: "duration", data: rows.map((s) => s.duration_seconds) }],
+    };
+  }, { type: "bar", title: `Duration <span class="muted small">(per backup)</span>`,
+       defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary" });
+  ncChart(el, async (since) => {
+    const d = await api(backupsUrl(since));
+    const rows = (d.samples || []).filter((s) => s.compression_ratio != null);
+    return {
+      categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.level) })),
+      series: [{ label: "compression", color: "#5cb85c", data: rows.map((s) => s.compression_ratio) }],
+    };
+  }, { type: "bar", title: `Compression <span class="muted small">(per backup)</span>`,
+       defaultRange: 2592000, fmtY: (v) => `${v.toFixed(2)}×`, live: true, kind: "summary" });
 }
 
 /* Age-based coloring for "last backup/verify" values: stale = attention. */
@@ -1171,14 +1354,19 @@ async function loadVmHealth(uuid) {
   }
 }
 
-/* Repository usage over time as one line per VM (keyed by uuid so hovering a VM
- * row can highlight its band — see highlightRepoSeries). 1-week default. */
+// The repository usage (stacked) ECharts instance, so a table-row hover can
+// highlight the matching VM band via dispatchAction (see highlightRepoSeries).
+let repoUsageInst = null;
+
+/* Repository charts: usage over time (stacked per VM) + per-device throughput
+ * and IOPS for the disk backing the repository. */
 function loadRepoChart(name, vms) {
   const el = document.getElementById("repo-metrics");
   if (!el) return;
   el.innerHTML = "";
+  repoUsageInst = null;
   const list = vms || [];
-  rangedChart(el, async (since) => {
+  ncChart(el, async (since) => {
     const s = since ? `&since=${encodeURIComponent(since)}` : "";
     const results = await Promise.all(list.map((v) =>
       api(`/metrics/repository/vms/${encodeURIComponent(v.uuid)}?repository=${encodeURIComponent(name)}${s}`)
@@ -1186,55 +1374,116 @@ function loadRepoChart(name, vms) {
     return list
       .map((v, i) => ({
         key: v.uuid,
+        label: vmNames[v.uuid] || v.uuid.slice(0, 8),
         points: (results[i].samples || []).map((p) => ({ x: Date.parse(p.ts), y: p.used_bytes })),
       }))
       .filter((series) => series.points.length);
-  }, { title: "Usage over time (per VM)", defaultRange: 604800, fmtY: fmtBytes, stacked: true });
+  }, { title: "Usage over time (per VM)", defaultRange: 604800, fmtY: fmtBytes,
+       type: "stacked", live: true, kind: "repository",
+       onInit: (inst) => { repoUsageInst = inst; } });
+
+  // Per-device throughput + IOPS (raw cumulative counters → client rates).
+  // Hidden when the repository is on network storage (no local block device).
+  const ioLoader = (fields) => async (since) => {
+    const d = await api(`/metrics/repository/${encodeURIComponent(name)}/io${sinceQ(since)}`)
+      .catch(() => null);
+    if (!d || !d.block_io || !(d.samples || []).length) return [];
+    return fields.map((f) => ({ label: f.label, color: f.color, points: ratePoints(d.samples, f.field) }));
+  };
+  ncChart(el, ioLoader([
+    { field: "read_bytes", label: "read" },
+    { field: "write_bytes", label: "write", color: "#e2725b" },
+  ]), { title: "Repository throughput <span class='muted small'>(disk)</span>",
+        defaultRange: 3600, fmtY: fmtRate, zeroFill: true, live: true, kind: "host_detail" });
+  ncChart(el, ioLoader([
+    { field: "reads", label: "read" },
+    { field: "writes", label: "write", color: "#e2725b" },
+  ]), { title: "Repository IOPS <span class='muted small'>(disk)</span>",
+        defaultRange: 3600, fmtY: (v) => `${Math.round(v)}/s`, zeroFill: true,
+        live: true, kind: "host_detail" });
 }
 
-/* Emphasize one VM's line in the repository usage chart (null = clear). */
+/* Emphasize one VM's band in the repository usage chart (null = clear). The
+ * series carry the VM uuid as their id (see buildTimeOption). */
 function highlightRepoSeries(uuid) {
-  const svg = document.querySelector("#repo-metrics .chart-svg");
-  if (!svg) return;
-  svg.classList.toggle("chart-dim", !!uuid);
-  svg.querySelectorAll("polygon, polyline").forEach((p) =>
-    p.classList.toggle("chart-hi", !!uuid && p.dataset.series === uuid));
+  if (!repoUsageInst) return;
+  if (uuid) repoUsageInst.dispatchAction({ type: "highlight", seriesId: uuid });
+  else repoUsageInst.dispatchAction({ type: "downplay" });
 }
 
-async function loadJobCharts(jobId) {
+// One-fetch-per-tick cache: the job page's charts + tiles all read the same
+// /metrics/jobs/{id} response within a coalesced live redraw.
+let _jobMetricsCache = { id: null, at: 0, promise: null };
+function fetchJobMetrics(jobId) {
+  const now = Date.now();
+  if (_jobMetricsCache.id === jobId && now - _jobMetricsCache.at < 200
+      && _jobMetricsCache.promise) {
+    return _jobMetricsCache.promise;
+  }
+  const p = api(`/metrics/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
+  _jobMetricsCache = { id: jobId, at: now, promise: p };
+  return p;
+}
+
+/* Per-job resource charts + summary tiles. Built once; the charts fix their X
+ * domain to the run window and (for a live job) redraw as samples arrive. Short
+ * runs still show the tiles and a flat-0 line over the run window. */
+function loadJobCharts(job) {
   const el = document.getElementById("job-metrics");
   if (!el) return;
-  const data = await api(`/metrics/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
-  const s = data?.samples || [];
-  if (s.length < 2) { el.innerHTML = `<div class="empty">no resource samples for this run</div>`; return; }
-  const disk = data.block_io
-    ? [{ points: ratePoints(s, "write_bytes"), label: "write" },
-       { points: ratePoints(s, "read_bytes"), label: "read", color: "#e2725b" }]
-    : [{ points: ratePoints(s.map((x) => ({ ts: x.ts, w: x.wchar - x.sock_tx })), "w"), label: "write" },
-       { points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r"), label: "read", color: "#e2725b" }];
-  const net = [{ points: ratePoints(s, "sock_rx"), label: "in" },
-               { points: ratePoints(s, "sock_tx"), label: "out", color: "#e2725b" }];
-  const cpu = [{ points: ratePoints(s, "cpu_seconds") }];
-  const mem = [{ points: s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes })) }];
-  const sum = data.summary;
+  const jobId = job.id;
+  const isLive = ["queued", "running", "cancelling"].includes(job.status);
+  const domain = () => {
+    const start = job.started_at ? Date.parse(job.started_at) : Date.now() - 60000;
+    const end = job.ended_at ? Date.parse(job.ended_at) : Date.now();
+    return [start, end];
+  };
+  el.innerHTML = `<div class="cards" id="job-tiles" style="margin-bottom:12px"></div>
+    <div class="chart-grid" id="job-charts"></div>`;
+  const tilesEl = el.querySelector("#job-tiles");
+  const chartsEl = el.querySelector("#job-charts");
+
   const tile = (label, value) => value == null ? "" :
     `<div class="card"><div class="card-label">${label}</div><div class="card-value">${value}</div></div>`;
-  const tiles = sum ? `
-    <div class="cards" style="margin-bottom:12px">
+  async function refreshTiles() {
+    const data = await fetchJobMetrics(jobId);
+    const sum = data?.summary;
+    if (!tilesEl.isConnected) return;
+    tilesEl.innerHTML = sum ? `
       ${tile("Written", sum.disk_write_bytes != null ? fmtBytes(sum.disk_write_bytes) : null)}
       ${tile("Avg write", sum.avg_disk_write_bps != null ? fmtRate(sum.avg_disk_write_bps) : null)}
       ${tile("Peak write", sum.peak_disk_write_bps != null ? fmtRate(sum.peak_disk_write_bps) : null)}
       ${tile("Network in", sum.net_in_bytes != null ? fmtBytes(sum.net_in_bytes) : null)}
       ${tile("Compression", sum.compression_ratio ? `${sum.compression_ratio.toFixed(2)}×` : null)}
-      ${tile("Logical", sum.logical_bytes != null ? fmtBytes(sum.logical_bytes) : null)}
-    </div>` : "";
-  el.innerHTML = `${tiles}
-    <div class="chart-grid">
-    <div class="metric"><h3>Disk throughput${data.block_io ? "" : " <span class='muted small'>(approx)</span>"}</h3>${svgChart(disk, { fmtY: fmtRate, zeroFill: true })}</div>
-    <div class="metric"><h3>Network throughput</h3>${svgChart(net, { fmtY: fmtRate, zeroFill: true })}</div>
-    <div class="metric"><h3>CPU</h3>${svgChart(cpu, { fmtY: fmtCores })}</div>
-    <div class="metric"><h3>Memory (RSS)</h3>${svgChart(mem, { fmtY: fmtBytes })}</div>
-    </div>`;
+      ${tile("Logical", sum.logical_bytes != null ? fmtBytes(sum.logical_bytes) : null)}`
+      : `<div class="empty">${isLive ? "run in progress…" : "no summary for this run"}</div>`;
+  }
+  refreshTiles();
+  if (isLive) liveCharts.push({ draw: refreshTiles, live: true, kind: "summary" });
+
+  const opts = { noRange: true, domain, live: isLive, kind: "resource" };
+  ncChart(chartsEl, async () => {
+    const data = await fetchJobMetrics(jobId);
+    const s = data?.samples || [];
+    return data && data.block_io
+      ? [{ label: "write", points: ratePoints(s, "write_bytes") },
+         { label: "read", color: "#e2725b", points: ratePoints(s, "read_bytes") }]
+      : [{ label: "write", points: ratePoints(s.map((x) => ({ ts: x.ts, w: x.wchar - x.sock_tx })), "w") },
+         { label: "read", color: "#e2725b", points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r") }];
+  }, { ...opts, title: "Disk throughput", fmtY: fmtRate, zeroFill: true });
+  ncChart(chartsEl, async () => {
+    const s = (await fetchJobMetrics(jobId))?.samples || [];
+    return [{ label: "in", points: ratePoints(s, "sock_rx") },
+            { label: "out", color: "#e2725b", points: ratePoints(s, "sock_tx") }];
+  }, { ...opts, title: "Network throughput", fmtY: fmtRate, zeroFill: true });
+  ncChart(chartsEl, async () => {
+    const s = (await fetchJobMetrics(jobId))?.samples || [];
+    return [{ label: "cpu", points: ratePoints(s, "cpu_seconds") }];
+  }, { ...opts, title: "CPU", fmtY: fmtCores, zeroFill: true });
+  ncChart(chartsEl, async () => {
+    const s = (await fetchJobMetrics(jobId))?.samples || [];
+    return [{ label: "rss", points: s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes })) }];
+  }, { ...opts, title: "Memory (RSS)", fmtY: fmtBytes });
 }
 
 /* Live host CPU/memory gauges + aggregate repository totals on the dashboard. */
@@ -1268,28 +1517,49 @@ async function loadDashboardStats() {
   if (freeEl) freeEl.textContent = agg.t ? `${fmtBytes(agg.f)} free of ${fmtBytes(agg.t)}` : "backup dir not configured";
 }
 
-async function loadDashboardCharts(windowSec) {
+/* Dashboard trend charts: backup success rate, repository usage growth, and
+ * backup duration — real trends over days, not the momentary throughput. */
+function loadDashboardTrends(repos) {
   const el = document.getElementById("dash-metrics");
   if (!el) return;
-  const now = Date.now();
-  const since = new Date(now - windowSec * 1000).toISOString();
-  const [tp, repos] = await Promise.all([
-    api(`/metrics/throughput?since=${encodeURIComponent(since)}`).catch(() => ({ samples: [] })),
-    api(`/metrics/repository`).catch(() => []),
-  ]);
-  const byJob = {};
-  for (const s of tp.samples || []) (byJob[s.job_id] ||= []).push(s);
-  let write = [];
-  for (const arr of Object.values(byJob)) write = write.concat(ratePoints(arr, "wchar"));
-  write.sort((a, b) => a.x - b.x);
-  const repoRows = (repos || []).map((r) => `<tr>
-    <td>${esc(r.repository)}</td><td>${fmtBytes(r.used_bytes)}</td>
-    <td>${fmtBytes(r.free_bytes)} free</td></tr>`).join("");
-  el.innerHTML = `
-    <div class="metric"><h3>Write throughput</h3>${svgChart([{ points: write }], { fmtY: fmtRate, domainMin: now - windowSec * 1000, domainMax: now, zeroFill: true })}</div>
-    <div class="metric"><h3>Repositories</h3>${repoRows
-      ? `<table class="small"><tbody>${repoRows}</tbody></table>`
-      : `<div class="empty">no data</div>`}</div>`;
+  el.innerHTML = "";
+
+  // Backup success rate over time (bucketed server-side from jobs.db).
+  ncChart(el, async (since) => {
+    const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
+    const bucket = secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
+    const q = `?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`;
+    const d = await api(`/metrics/success/series${q}`).catch(() => ({ samples: [] }));
+    return [{
+      label: "success rate",
+      points: (d.samples || []).filter((s) => s.total)
+        .map((s) => ({ x: Date.parse(s.ts), y: Math.round((100 * s.succeeded) / s.total) })),
+    }];
+  }, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct, live: true, kind: "summary" });
+
+  // Repository usage growth — one stacked band per repository.
+  const list = repos || [];
+  ncChart(el, async (since) => {
+    const results = await Promise.all(list.map((r) =>
+      api(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`)
+        .catch(() => ({ samples: [] }))));
+    return list.map((r, i) => ({
+      key: r.name,
+      label: r.name,
+      points: (results[i].samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })),
+    })).filter((s) => s.points.length);
+  }, { title: "Repository usage", defaultRange: 2592000, fmtY: fmtBytes,
+       type: "stacked", connectGaps: true, live: true, kind: "repository" });
+
+  // Backup duration trend across all VMs.
+  ncChart(el, async (since) => {
+    const d = await api(`/metrics/backups?kind=backup&limit=200${since ? `&since=${encodeURIComponent(since)}` : ""}`)
+      .catch(() => ({ samples: [] }));
+    const pts = (d.samples || []).filter((s) => s.duration_seconds != null)
+      .map((s) => ({ x: Date.parse(s.ts), y: s.duration_seconds }))
+      .sort((a, b) => a.x - b.x);
+    return [{ label: "duration", points: pts }];
+  }, { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary" });
 }
 
 /* ---------------- metrics / reports page ---------------- */
@@ -1307,6 +1577,9 @@ async function renderMetrics() {
     <h2>Backup server</h2>
     <div class="panel chart-grid" id="m-host"></div>
 
+    <h2>Backup service</h2>
+    <div class="panel chart-grid" id="m-service"></div>
+
     <h2>Disks, network &amp; filesystems</h2>
     <div class="panel chart-grid" id="m-devices"></div>
 
@@ -1320,33 +1593,62 @@ async function renderMetrics() {
     <div class="panel" id="m-backups"><div class="empty">loading…</div></div>`;
 
   // Host scalars (backup server) — 5-minute default, live via the SSE stream.
+  // Host scalars gap-break (a gap = server down), never zero-fill.
   const hostEl = $("#m-host");
   const hostLoader = (fields) => async (since) => {
     const d = await api(`/metrics/host${sinceQ(since)}`);
-    const list = Array.isArray(fields) ? fields : [{ field: fields }];
-    return list.map((f) => ({
+    return fields.map((f) => ({
       label: f.label,
       color: f.color,
       points: (d.samples || []).filter((s) => s[f.field] != null)
         .map((s) => ({ x: Date.parse(s.ts), y: s[f.field] })),
-    })).filter((s) => s.points.length);
+    }));
   };
   const hostOpts = { defaultRange: 300, live: true, kind: "host" };
-  rangedChart(hostEl, hostLoader([
+  ncChart(hostEl, hostLoader([
     { field: "cpu_percent", label: "busy" },
     { field: "iowait_percent", label: "iowait", color: "#e2725b" },
   ]), { ...hostOpts, title: "Server CPU", fmtY: fmtPct });
-  rangedChart(hostEl, hostLoader([
+  ncChart(hostEl, hostLoader([
     { field: "mem_used_bytes", label: "used" },
     { field: "mem_cached_bytes", label: "cache", color: "#c9a227" },
   ]), { ...hostOpts, title: "Server memory", fmtY: fmtBytes });
-  rangedChart(hostEl, hostLoader([
+  ncChart(hostEl, hostLoader([
     { field: "load1", label: "1m" },
     { field: "load5", label: "5m", color: "#e2725b" },
     { field: "load15", label: "15m", color: "#5cb85c" },
   ]), { ...hostOpts, title: "Load average", fmtY: (v) => v.toFixed(2) });
-  rangedChart(hostEl, hostLoader([{ field: "swap_used_bytes" }]),
+  ncChart(hostEl, hostLoader([{ field: "swap_used_bytes", label: "used" }]),
     { ...hostOpts, title: "Swap (used)", fmtY: fmtBytes });
+  ncChart(hostEl, hostLoader([
+    { field: "procs_running", label: "running" },
+    { field: "procs_blocked", label: "blocked", color: "#e2725b" },
+  ]), { ...hostOpts, title: "Processes", fmtY: (v) => String(Math.round(v)) });
+  ncChart(hostEl, hostLoader([{ field: "ctxt_per_second", label: "ctxt/s" }]),
+    { ...hostOpts, title: "Context switches", fmtY: (v) => `${Math.round(v)}/s` });
+  // Per-core CPU: one series per core from the decoded core_percents list.
+  ncChart(hostEl, async (since) => {
+    const d = await api(`/metrics/host?cores=true${since ? `&since=${encodeURIComponent(since)}` : ""}`);
+    const byCore = [];
+    for (const s of d.samples || []) {
+      const cores = s.core_percents;
+      if (!Array.isArray(cores)) continue;
+      cores.forEach((v, i) => {
+        (byCore[i] ||= { label: `core ${i}`, points: [] }).points.push({ x: Date.parse(s.ts), y: v });
+      });
+    }
+    return byCore.filter(Boolean);
+  }, { ...hostOpts, title: "Per-core CPU", fmtY: fmtPct });
+
+  // Backup service (this process) — from the same host samples.
+  const svcEl = $("#m-service");
+  const svcOpts = { defaultRange: 3600, live: true, kind: "host" };
+  ncChart(svcEl, hostLoader([{ field: "service_cpu_percent", label: "cpu" }]),
+    { ...svcOpts, title: "Service CPU", fmtY: fmtPct });
+  ncChart(svcEl, hostLoader([{ field: "service_rss_bytes", label: "rss" }]),
+    { ...svcOpts, title: "Service memory (RSS)", fmtY: fmtBytes });
+  ncChart(svcEl, hostLoader([{ field: "service_fds", label: "fds" }]),
+    { ...svcOpts, title: "Open file descriptors", fmtY: (v) => String(Math.round(v)) });
 
   // Per-device detail (recorded on a coarser cadence than the scalars).
   const devEl = $("#m-devices");
@@ -1363,19 +1665,20 @@ async function renderMetrics() {
     })).filter((s) => s.points.length);
   };
   const devOpts = { defaultRange: 3600, live: true, kind: "host_detail" };
-  rangedChart(devEl, deviceLoader("disks", "device", "write_bytes", true),
+  ncChart(devEl, deviceLoader("disks", "device", "write_bytes", true),
     { ...devOpts, title: "Disk write (per device)", fmtY: fmtRate });
-  rangedChart(devEl, deviceLoader("disks", "device", "read_bytes", true),
+  ncChart(devEl, deviceLoader("disks", "device", "read_bytes", true),
     { ...devOpts, title: "Disk read (per device)", fmtY: fmtRate });
-  rangedChart(devEl, deviceLoader("nets", "iface", "rx_bytes", true),
+  ncChart(devEl, deviceLoader("nets", "iface", "rx_bytes", true),
     { ...devOpts, title: "Network in (per interface)", fmtY: fmtRate });
-  rangedChart(devEl, deviceLoader("nets", "iface", "tx_bytes", true),
+  ncChart(devEl, deviceLoader("nets", "iface", "tx_bytes", true),
     { ...devOpts, title: "Network out (per interface)", fmtY: fmtRate });
-  rangedChart(devEl, deviceLoader("fs", "mount", "used_bytes", false),
+  ncChart(devEl, deviceLoader("fs", "mount", "used_bytes", false),
     { ...devOpts, defaultRange: 604800, title: "Filesystem used (per mount)",
       fmtY: fmtBytes, connectGaps: true });
 
-  // Per-job throughput + CPU + memory aggregated across jobs — 24-hour default, live.
+  // Per-job throughput + CPU + memory aggregated across jobs — 24-hour default,
+  // live. All zero-fill: they read 0 whenever no backup is running.
   const resEl = $("#m-resources");
   const byJobIn = async (since) => {
     const d = await api(`/metrics/throughput${sinceQ(since)}`);
@@ -1383,7 +1686,7 @@ async function renderMetrics() {
     for (const s of d.samples || []) (byJob[s.job_id] ||= []).push(s);
     return Object.values(byJob);
   };
-  rangedChart(resEl, async (since) => {
+  ncChart(resEl, async (since) => {
     let write = [], net = [];
     for (const arr of await byJobIn(since)) {
       write = write.concat(ratePoints(arr, "wchar"));
@@ -1392,28 +1695,29 @@ async function renderMetrics() {
     write.sort((a, b) => a.x - b.x); net.sort((a, b) => a.x - b.x);
     return [{ points: write, label: "disk write" }, { points: net, label: "network", color: "#e2725b" }];
   }, { title: "Throughput", defaultRange: 86400, fmtY: fmtRate, live: true, zeroFill: true, kind: "resource" });
-  rangedChart(resEl, async (since) => {
+  ncChart(resEl, async (since) => {
     let cpu = [];
     for (const arr of await byJobIn(since)) cpu = cpu.concat(ratePoints(arr, "cpu_seconds"));
     cpu.sort((a, b) => a.x - b.x);
-    return [{ points: cpu }];
-  }, { title: "Backup CPU", defaultRange: 86400, fmtY: fmtCores, live: true, kind: "resource" });
-  rangedChart(resEl, async (since) => {
+    return [{ points: cpu, label: "cpu" }];
+  }, { title: "Backup CPU", defaultRange: 86400, fmtY: fmtCores, live: true, zeroFill: true, kind: "resource" });
+  ncChart(resEl, async (since) => {
     const pts = [];
     for (const arr of await byJobIn(since))
       for (const s of arr) if (s.rss_bytes != null) pts.push({ x: Date.parse(s.ts), y: s.rss_bytes });
     pts.sort((a, b) => a.x - b.x);
-    return [{ points: pts }];
-  }, { title: "Backup memory (RSS)", defaultRange: 86400, fmtY: fmtBytes, live: true, kind: "resource" });
+    return [{ points: pts, label: "rss" }];
+  }, { title: "Backup memory (RSS)", defaultRange: 86400, fmtY: fmtBytes, live: true, zeroFill: true, kind: "resource" });
 
   // Repository usage-over-time — 1-week default, one chart per repository.
   const reposEl = $("#m-repos");
   if (!repos.length) reposEl.innerHTML = `<div class="empty">no repositories configured</div>`;
   for (const r of repos) {
-    rangedChart(reposEl, async (since) => {
+    ncChart(reposEl, async (since) => {
       const d = await api(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`);
-      return [{ points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
-    }, { title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true });
+      return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
+    }, { title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
+         live: true, kind: "repository" });
   }
 
   // Backup performance — the last 20 backups across all VMs.
@@ -3463,9 +3767,7 @@ async function renderJobDetail(jobId) {
       <div class="log">${commands.map((c) => `<div class="cmd">[${esc(c.phase)}${c.duration_seconds != null ? ` · ${c.duration_seconds.toFixed(1)}s` : ""}] ${esc((c.argv || []).join(" "))}</div>`).join("")}</div>`;
   }
   renderCommands(job.commands);
-  loadJobCharts(job.id);
-  // Live-refresh the within-run charts while the job is still running.
-  if (isLive) liveCharts.push({ draw: () => loadJobCharts(job.id), live: true, kind: "resource" });
+  loadJobCharts(job);  // charts self-register for live redraw while running
 
   const logNode = $("#job-log");
   const nearBottom = () =>
@@ -3824,6 +4126,7 @@ function applyTheme(theme) {
     const toLight = theme === "dark"; // clicking switches to the *other* mode
     toggle.innerHTML = `<span class="nav-icon">${toLight ? "☀" : "☾"}</span> ${toLight ? "Light mode" : "Dark mode"}`;
   }
+  rethemeCharts();  // ECharts has no live setTheme — re-render with the new one
 }
 
 /* ---------------- auth + server selection ---------------- */
@@ -3887,6 +4190,7 @@ async function boot() {
 function renderLogin() {
   disconnectEvents();
   disconnectMetricsStream();
+  disposeCharts(true);
   showAppChrome(false);
   // Fetch mode if we don't know it yet (first load lands here on 401).
   const modePromise = authMode !== "none"
@@ -3943,6 +4247,7 @@ async function logout() {
 
 /* ---------------- boot ---------------- */
 
+registerEchartsThemes();
 initTheme();
 $("#logout-btn")?.addEventListener("click", logout);
 boot();

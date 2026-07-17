@@ -626,14 +626,32 @@ class MetricsStore:
             self._conn.commit()
 
     def host_series(
-        self, *, since: str | None = None, until: str | None = None
+        self, *, since: str | None = None, until: str | None = None,
+        cores: bool = False,
     ) -> list[dict[str, Any]]:
-        """Host CPU%/memory over time (backup-server load)."""
-        return self._series(
-            "SELECT ts, cpu_percent, mem_used_bytes, mem_total_bytes "
-            "FROM host_samples WHERE 1=1",
-            [], since, until,
+        """Host scalar series (backup-server load). `cores` adds the decoded
+        per-core CPU list — opt-in, it multiplies the payload by core count."""
+        fields = (
+            "ts, cpu_percent, mem_used_bytes, mem_total_bytes, mem_cached_bytes, "
+            "swap_total_bytes, swap_used_bytes, load1, load5, load15, "
+            "iowait_percent, procs_running, procs_blocked, ctxt_per_second, "
+            "service_cpu_percent, service_rss_bytes, service_fds"
         )
+        if cores:
+            fields += ", core_percents"
+        rows = self._series(
+            f"SELECT {fields} FROM host_samples WHERE 1=1", [], since, until
+        )
+        if cores:
+            for d in rows:
+                try:
+                    d["core_percents"] = (
+                        json.loads(d["core_percents"])
+                        if d.get("core_percents") else None
+                    )
+                except (TypeError, ValueError):
+                    d["core_percents"] = None
+        return rows
 
     # ---- backup_summary ----------------------------------------------------
 
@@ -656,19 +674,34 @@ class MetricsStore:
         return dict(row) if row else None
 
     def summary_series(
-        self, uuid: str, *, since: str | None = None, until: str | None = None
+        self, uuid: str, *, since: str | None = None, until: str | None = None,
+        kind: str | None = None,
     ) -> list[dict[str, Any]]:
-        return self._series(
-            "SELECT * FROM backup_summary WHERE uuid = ?", [uuid], since, until
-        )
+        sql = "SELECT * FROM backup_summary WHERE uuid = ?"
+        params: list[Any] = [uuid]
+        if kind is not None:
+            # Pre-migration-3 rows have NULL kind; they were only ever backups.
+            sql += " AND (kind = ? OR (? = 'backup' AND kind IS NULL))"
+            params += [kind, kind]
+        return self._series(sql, params, since, until)
 
-    def recent_summaries(self, limit: int = 20) -> list[dict[str, Any]]:
+    def recent_summaries(
+        self, limit: int = 20, *, kind: str | None = None,
+        since: str | None = None,
+    ) -> list[dict[str, Any]]:
         """The most recent per-backup summaries across all VMs (newest first)."""
+        sql = "SELECT * FROM backup_summary WHERE 1=1"
+        params: list[Any] = []
+        if kind is not None:
+            sql += " AND (kind = ? OR (? = 'backup' AND kind IS NULL))"
+            params += [kind, kind]
+        if since is not None:
+            sql += " AND ts >= ?"
+            params.append(since)
+        sql += " ORDER BY ts DESC LIMIT ?"
+        params.append(max(1, min(limit, 500)))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM backup_summary ORDER BY ts DESC LIMIT ?",
-                (max(1, min(limit, 500)),),
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def latest_summary_per_vm(self, kind: str = "backup") -> list[dict[str, Any]]:

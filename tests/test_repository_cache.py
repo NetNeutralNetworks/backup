@@ -5,7 +5,7 @@ import asyncio
 import os
 import pathlib
 
-from nc_backup import catalog
+from nc_backup import catalog, storage
 from nc_backup.config import AppConfig
 from nc_backup.metrics import MetricsStore
 from nc_backup.repository_cache import RepositoryCache
@@ -284,3 +284,31 @@ def test_walk_records_oldest_per_vm(tmp_path):
     assert vm["oldest"] == "2026-01-01T00:00:00+00:00"
     # Recorded on the sample row too (survives restart via latest_breakdown).
     assert store.latest_breakdown()["repositories"][0]["vms"][0]["oldest"] == vm["oldest"]
+
+
+def test_refresh_publishes_repository_event_on_change(tmp_path, monkeypatch):
+    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    cfg = _cfg(tmp_path)
+    store = MetricsStore(tmp_path / "m.db")
+    # Pin volume usage so the repo-total row doesn't drift between walks (the
+    # live filesystem changes by a few KB otherwise), making dedupe deterministic.
+    monkeypatch.setattr(storage, "volume_usage", lambda d: {
+        "used_bytes": 1000, "total_bytes": 5000, "free_bytes": 4000,
+    })
+    published = []
+
+    class _Bus:
+        def publish(self, kind, data):
+            published.append((kind, data))
+
+    sc = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store, bus=_Bus())
+
+    async def scenario():
+        await sc.refresh()  # first walk: rows changed -> one event
+        await sc.refresh()  # unchanged usage: deduped -> no event
+
+    asyncio.run(scenario())
+    assert len(published) == 1
+    kind, data = published[0]
+    assert kind == "repository" and data["rows"]
+    assert any(r["uuid"] == "u-1" for r in data["rows"])

@@ -193,6 +193,113 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
     assert vm["chains"][0]["compression_ratio"] == 3.0
 
 
+def test_host_series_broadened_and_cores(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app)
+    app.state.metrics().record_host([{
+        "ts": _T1, "cpu_percent": 15.0, "mem_used_bytes": 100,
+        "mem_total_bytes": 400, "mem_cached_bytes": 50, "swap_total_bytes": 2048,
+        "swap_used_bytes": 512, "load1": 0.5, "load5": 0.4, "load15": 0.3,
+        "iowait_percent": 1.2, "procs_running": 2, "procs_blocked": 0,
+        "ctxt_per_second": 900.0, "service_cpu_percent": 3.0,
+        "service_rss_bytes": 4096, "service_fds": 12,
+        "core_percents": "[10.0, 20.0]",
+    }])
+    s = client.get("/api/v1/metrics/host").json()["samples"][0]
+    assert s["swap_used_bytes"] == 512 and s["load1"] == 0.5
+    assert s["iowait_percent"] == 1.2 and s["procs_running"] == 2
+    assert s["service_fds"] == 12 and "core_percents" not in s
+
+    cored = client.get("/api/v1/metrics/host", params={"cores": "true"}).json()
+    assert cored["samples"][0]["core_percents"] == [10.0, 20.0]
+
+
+def test_backups_kind_filter(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app)
+    store = app.state.metrics()
+    _seed(store)  # j1 is a NULL-kind backup row
+    store.record_summary({
+        "job_id": "v1", "uuid": "u1", "repository": "default", "level": "full",
+        "kind": "verify", "ts": _T1, "duration_seconds": 5.0, "fstype": "ext4",
+        "block_io": 1,
+    })
+    all_rows = client.get("/api/v1/metrics/backups/u1").json()["samples"]
+    assert {r["job_id"] for r in all_rows} == {"j1", "v1"}
+    # NULL kind counts as backup; verify is excluded.
+    backups = client.get(
+        "/api/v1/metrics/backups/u1", params={"kind": "backup"}
+    ).json()["samples"]
+    assert {r["job_id"] for r in backups} == {"j1"}
+    verifies = client.get(
+        "/api/v1/metrics/backups/u1", params={"kind": "verify"}
+    ).json()["samples"]
+    assert {r["job_id"] for r in verifies} == {"v1"}
+    assert client.get(
+        "/api/v1/metrics/backups/u1", params={"kind": "bogus"}
+    ).status_code == 422
+    assert client.get(
+        "/api/v1/metrics/backups", params={"kind": "bogus"}
+    ).status_code == 422
+
+
+def test_repository_io_endpoint(tmp_path, monkeypatch):
+    from nc_backup import storage
+    app = _app(tmp_path)
+    client = TestClient(app)
+    app.state.metrics().record_host_detail(
+        [{"ts": _T1, "device": "sda", "read_bytes": 100, "write_bytes": 200,
+          "reads": 5, "writes": 6, "read_time_ms": 0, "write_time_ms": 0,
+          "io_time_ms": 0, "weighted_io_time_ms": 0, "in_flight": 0}],
+        [], [],
+    )
+    monkeypatch.setattr(
+        storage, "backing_device",
+        lambda path, **kw: storage.DeviceInfo("ext4", True, "/dev/sda", "sda", ()),
+    )
+    resp = client.get("/api/v1/metrics/repository/default/io").json()
+    assert resp["device"] == "sda" and resp["block_io"] is True
+    assert resp["samples"][0]["write_bytes"] == 200
+
+    assert client.get("/api/v1/metrics/repository/nope/io").status_code == 404
+
+    monkeypatch.setattr(
+        storage, "backing_device",
+        lambda path, **kw: storage.DeviceInfo("nfs", False, "srv:/e", None, ()),
+    )
+    off = client.get("/api/v1/metrics/repository/default/io").json()
+    assert off["device"] is None and off["block_io"] is False
+    assert off["samples"] == []
+
+
+def test_success_series_endpoint(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app)
+    _store = app.state.metrics()  # enable metrics (503 guard)
+    jobs = app.state.jobs
+    store = jobs._job_store()
+    for i, (day, status) in enumerate(
+        [("2026-01-01", "succeeded"), ("2026-01-01", "failed"),
+         ("2026-01-02", "succeeded")]
+    ):
+        store.upsert({
+            "id": f"j{i}", "uuid": "u1", "kind": "backup", "status": status,
+            "created_at": f"{day}T12:00:00+00:00", "commands": "[]",
+        })
+    out = client.get(
+        "/api/v1/metrics/success/series", params={"bucket": 86400}
+    ).json()
+    assert out["bucket"] == 86400
+    buckets = {s["ts"][:10]: (s["total"], s["succeeded"]) for s in out["samples"]}
+    assert buckets["2026-01-01"] == (2, 1)
+    assert buckets["2026-01-02"] == (1, 1)
+    # bucket is clamped into [3600, 604800].
+    clamped = client.get(
+        "/api/v1/metrics/success/series", params={"bucket": 1}
+    ).json()
+    assert clamped["bucket"] == 3600
+
+
 def test_forecast_endpoint(tmp_path):
     import datetime
 

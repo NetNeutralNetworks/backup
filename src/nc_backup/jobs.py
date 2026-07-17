@@ -56,6 +56,11 @@ _SKIPPED_RE = re.compile(r"skipping backup", re.IGNORECASE)
 # virtnbdbackup --printonly output: the estimated inc/diff backup size in bytes.
 _ESTIMATE_RE = re.compile(r"Estimated checkpoint backup size:\s*\[(\d+)\]")
 
+# Resource sampler: poll fast for the first window so sub-interval jobs still
+# yield ≥1 sample, then fall back to the configured cadence.
+_EARLY_INTERVAL = 1.0
+_EARLY_WINDOW = 10.0
+
 
 @dataclass(frozen=True)
 class _FailureClass:
@@ -339,13 +344,19 @@ class _ResourceSampler:
 
     async def _loop(self) -> None:
         while True:
-            await asyncio.sleep(self._interval)
+            # Sample first, then sleep: the subprocess spawns milliseconds after
+            # start(), so a fast early cadence catches jobs shorter than the
+            # configured interval (which would otherwise record nothing).
+            early = (time.monotonic() - self._t0) < _EARLY_WINDOW
+            interval = min(_EARLY_INTERVAL, self._interval) if early else self._interval
             proc = self._job.proc
             pid = proc.pid if proc is not None and proc.returncode is None else None
             if pid is None:
+                await asyncio.sleep(interval)
                 continue
             s = await asyncio.to_thread(resource.sample, pid)
             if s is None:
+                await asyncio.sleep(interval)
                 continue
             self.samples.append((time.monotonic(), s))
             row = {
@@ -363,6 +374,7 @@ class _ResourceSampler:
                 )
             if self._bus is not None:
                 self._bus.publish("resource", row)
+            await asyncio.sleep(interval)
 
     async def stop(self) -> None:
         self.duration = time.monotonic() - self._t0
@@ -524,6 +536,16 @@ class JobManager:
     ) -> list[dict[str, Any]]:
         store = self._job_store()
         return store.vm_success_rates(kind, window) if store is not None else []
+
+    def success_series(
+        self, kind: str = "backup", *, since: str | None = None,
+        bucket: int = 86400,
+    ) -> list[dict[str, Any]]:
+        store = self._job_store()
+        return (
+            store.success_series(kind, since=since, bucket=bucket)
+            if store is not None else []
+        )
 
     def queue_waits(self, kind: str = "backup") -> dict[str, float] | None:
         store = self._job_store()
@@ -1309,10 +1331,12 @@ class JobManager:
                     self._record_chain_sizes, metrics, job
                 )
             if sampler is not None and job.status == "succeeded":
-                await asyncio.to_thread(
+                row = await asyncio.to_thread(
                     self._record_summary, metrics, job, sampler.samples,
                     sampler.duration, chain_sizes,
                 )
+                if self._bus is not None:
+                    self._bus.publish("summary", row)
         except Exception:  # metrics must never affect the job outcome
             logger.exception("job %s: metrics finalize failed", job.id)
 
@@ -1425,14 +1449,15 @@ class JobManager:
         samples: "list[tuple[float, resource.Sample]]",
         duration: float,
         chain_sizes: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
         """Compute + store one coarse per-job aggregate from the fine samples.
 
         Disk bytes are physical block counters on a local repo, or the
         syscall-minus-socket approximation on a network share. Byte totals come
         from the last (cumulative) sample; peak from the max inter-sample rate.
         `chain_sizes` (backups only) carries this run's authoritative
-        logical/stored bytes + compression from the chain dump.
+        logical/stored bytes + compression from the chain dump. Returns the
+        recorded row (for SSE fan-out).
         """
         fs = storage.filesystem_info(job.repository_dir or "/")
         net_in = net_out = disk_read = disk_write = 0
@@ -1462,10 +1487,16 @@ class JobManager:
                         peak_disk_write = max(peak_disk_write, max(0.0, dw) / dt)
                         peak_net = max(peak_net, max(0.0, dn) / dt)
                 prev = cur
+        sizes = chain_sizes or {}
+        # A short job (<2 samples) records no rate and maybe no totals; fall back
+        # to the chain dump's authoritative bytes so the summary tiles aren't 0.
+        if not disk_write and sizes.get("stored_bytes"):
+            disk_write = sizes["stored_bytes"]
+        if not net_in and sizes.get("logical_bytes"):
+            net_in = sizes["logical_bytes"]
         avg_disk_write = disk_write / duration if duration > 0 else 0.0
         avg_net = (net_in + net_out) / duration if duration > 0 else 0.0
-        sizes = chain_sizes or {}
-        metrics.record_summary({
+        row = {
             "job_id": job.id, "uuid": job.uuid, "repository": job.repository,
             "level": job.level, "kind": job.kind, "ts": job.ended_at,
             "duration_seconds": duration,
@@ -1477,7 +1508,9 @@ class JobManager:
             "logical_bytes": sizes.get("logical_bytes"),
             "stored_bytes": sizes.get("stored_bytes"),
             "compression_ratio": sizes.get("compression_ratio"),
-        })
+        }
+        metrics.record_summary(row)
+        return row
 
     def backfill_last_backup(self) -> int:
         """Seed vm_state last-backup from job history for VMs missing it.
