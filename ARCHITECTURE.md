@@ -43,6 +43,23 @@ one is a large change, not a tweak.
   even cluster moves. This is the single decision most of the storage layout and
   discovery logic exists to serve.
 
+- **Backups are pulled, not pushed.** The service runs `virtnbdbackup` as a
+  local subprocess and pulls changed blocks from the hypervisor over two outbound
+  channels — a libvirt control channel (`qemu+ssh://` / `qemu+tls://`) and an NBD
+  data channel (`--nbd-ip`/`--nbd-port`) — landing the data on the backup server
+  under `{repository.dir}/{uuid}/…`. The hypervisor exposes an NBD export and
+  pushes nothing; no agent or daemon runs on it. A consequence worth relying on:
+  verify, dump, and file-mount read the local backup files and need no hypervisor
+  or NBD at all.
+
+- **One backup server per site; many servers federated at the edge, not
+  aggregated.** A single server already spans multiple clusters and hypervisors
+  (the schema below), so one deployment covers a whole site. Multiple
+  sites/datacenters run one server each — each with its own config, PKI, and local
+  storage — and the management UI gateway and `nbctl` reach any of them over
+  per-server mTLS (`management.servers`). Federation is at the access layer only:
+  there is no cross-server backend clustering or rollup (see §7).
+
 - **Internal scheduler.** The service runs its own cron triggers (APScheduler)
   on its event loop. Because they run in-process, they share the live config and
   job state and get misfire-grace + coalescing — a window missed while the
@@ -240,8 +257,9 @@ the full guarantees.
 
 ## 7. Out of scope (future)
 
-- **Central multi-server aggregation.** The single-server web UI exists; a
-  cross-server rollup across backup servers does not.
+- **Central multi-server aggregation.** The gateway federates many servers for
+  *access* (§2), but a cross-server rollup — one merged view or metrics total
+  across backup servers — does not exist; you switch between servers.
 - **Live cross-cluster migration handling** beyond UUID-keyed storage.
 - **Config in a database.** YAML stays the source of truth.
 - **Automatic expiry of orphaned backups.** Orphans are pruned manually today; a
