@@ -356,6 +356,24 @@ function buildBarOption(data, opts) {
   };
 }
 
+/* Short-TTL GET cache: charts hitting the same endpoint+window in one redraw
+ * tick (the `since` URL is quantized to the second, see ncChart.draw) share a
+ * single in-flight request instead of each fetching independently. Caches the
+ * promise, so synchronous callers in a tick get the same one; only for
+ * idempotent metrics reads (never mutations). */
+const _apiCache = new Map();  // path -> {at, promise}
+function cachedApi(path, ttl = 1500) {
+  const now = Date.now();
+  const hit = _apiCache.get(path);
+  if (hit && now - hit.at < ttl) return hit.promise;
+  const promise = api(path);
+  _apiCache.set(path, { at: now, promise });
+  if (_apiCache.size > 128) {  // opportunistic eviction of stale entries
+    for (const [k, v] of _apiCache) if (now - v.at >= ttl) _apiCache.delete(k);
+  }
+  return promise;
+}
+
 /* Mount an ECharts chart with its own range selector into `parent`.
  *   loader(sinceISO|null) -> Promise<series[]>            (time charts)
  *                          | Promise<{categories, series}> (bar charts)
@@ -392,7 +410,10 @@ function ncChart(parent, loader, opts = {}) {
       [domainMin, domainMax] = opts.domain();
     } else if (sel) {
       const secs = sel.value ? Number(sel.value) : null;
-      const now = Date.now();
+      // Quantize to the second so charts sharing an endpoint+window in one
+      // redraw tick produce the same `since` URL and collapse to one fetch
+      // (see cachedApi). Sub-second axis drift is invisible.
+      const now = Math.floor(Date.now() / 1000) * 1000;
       since = secs ? new Date(now - secs * 1000).toISOString() : null;
       domainMin = secs ? now - secs * 1000 : null;
       domainMax = secs ? now : null;
@@ -1221,7 +1242,7 @@ async function loadDashboardHealth(repos) {
   } catch { /* metrics disabled */ }
   try {
     const fcs = await Promise.all((repos || []).map((r) =>
-      api(`/metrics/repository/${encodeURIComponent(r.name)}/forecast`).catch(() => null)));
+      cachedApi(`/metrics/repository/${encodeURIComponent(r.name)}/forecast`).catch(() => null)));
     const days = fcs.filter((f) => f && f.days_until_full != null).map((f) => f.days_until_full);
     const el = document.getElementById("dash-days-full");
     if (el) {
@@ -1267,24 +1288,24 @@ function loadVmCharts(uuid) {
 
   // Time-series: storage + throughput.
   ncChart(el, async (since) => {
-    const d = await api(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
     return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
   }, { title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
        live: true, kind: "repository" });
   ncChart(el, async (since) => {
-    const d = await api(backupsUrl(since));
+    const d = await cachedApi(backupsUrl(since));
     return [{ label: "avg write", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_disk_write_bps || 0 })) }];
   }, { title: `Disk throughput <span class="muted small">(avg write / backup)</span>`,
        defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary" });
   ncChart(el, async (since) => {
-    const d = await api(backupsUrl(since));
+    const d = await cachedApi(backupsUrl(since));
     return [{ label: "avg net", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
   }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`,
        defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary" });
 
   // Per-backup bars (one bar per backup, newest right).
   ncChart(el, async (since) => {
-    const d = await api(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
     const rows = (d.samples || []).filter((s) => s.points != null || s.chains != null);
     return {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts) })),
@@ -1296,7 +1317,7 @@ function loadVmCharts(uuid) {
   }, { type: "groupedBar", title: "Restore points & chains", defaultRange: 2592000,
        fmtY: (v) => String(Math.round(v)), live: true, kind: "repository" });
   ncChart(el, async (since) => {
-    const d = await api(backupsUrl(since));
+    const d = await cachedApi(backupsUrl(since));
     const rows = (d.samples || []).filter((s) => s.duration_seconds != null);
     return {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.level) })),
@@ -1305,7 +1326,7 @@ function loadVmCharts(uuid) {
   }, { type: "bar", title: `Duration <span class="muted small">(per backup)</span>`,
        defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary" });
   ncChart(el, async (since) => {
-    const d = await api(backupsUrl(since));
+    const d = await cachedApi(backupsUrl(since));
     const rows = (d.samples || []).filter((s) => s.compression_ratio != null);
     return {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.level) })),
@@ -1325,7 +1346,7 @@ function ageClass(iso) {
 /* VM-page health header: last backup/verify, success rate, compression —
  * one read-model call, no filesystem walk. Silent when metrics are off. */
 async function loadVmHealth(uuid) {
-  const d = await api(`/metrics/vms/${encodeURIComponent(uuid)}`).catch(() => null);
+  const d = await cachedApi(`/metrics/vms/${encodeURIComponent(uuid)}`).catch(() => null);
   if (!d) return;
   const s = d.state || {};
   const backupEl = document.getElementById("vm-last-backup");
@@ -1369,7 +1390,7 @@ function loadRepoChart(name, vms) {
   ncChart(el, async (since) => {
     const s = since ? `&since=${encodeURIComponent(since)}` : "";
     const results = await Promise.all(list.map((v) =>
-      api(`/metrics/repository/vms/${encodeURIComponent(v.uuid)}?repository=${encodeURIComponent(name)}${s}`)
+      cachedApi(`/metrics/repository/vms/${encodeURIComponent(v.uuid)}?repository=${encodeURIComponent(name)}${s}`)
         .catch(() => ({ samples: [] }))));
     return list
       .map((v, i) => ({
@@ -1385,7 +1406,7 @@ function loadRepoChart(name, vms) {
   // Per-device throughput + IOPS (raw cumulative counters → client rates).
   // Hidden when the repository is on network storage (no local block device).
   const ioLoader = (fields) => async (since) => {
-    const d = await api(`/metrics/repository/${encodeURIComponent(name)}/io${sinceQ(since)}`)
+    const d = await cachedApi(`/metrics/repository/${encodeURIComponent(name)}/io${sinceQ(since)}`)
       .catch(() => null);
     if (!d || !d.block_io || !(d.samples || []).length) return [];
     return fields.map((f) => ({ label: f.label, color: f.color, points: ratePoints(d.samples, f.field) }));
@@ -1411,18 +1432,10 @@ function highlightRepoSeries(uuid) {
   else repoUsageInst.dispatchAction({ type: "downplay" });
 }
 
-// One-fetch-per-tick cache: the job page's charts + tiles all read the same
-// /metrics/jobs/{id} response within a coalesced live redraw.
-let _jobMetricsCache = { id: null, at: 0, promise: null };
+// The job page's charts + tiles all read the same /metrics/jobs/{id} response;
+// cachedApi collapses them to one request per redraw tick.
 function fetchJobMetrics(jobId) {
-  const now = Date.now();
-  if (_jobMetricsCache.id === jobId && now - _jobMetricsCache.at < 200
-      && _jobMetricsCache.promise) {
-    return _jobMetricsCache.promise;
-  }
-  const p = api(`/metrics/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
-  _jobMetricsCache = { id: jobId, at: now, promise: p };
-  return p;
+  return cachedApi(`/metrics/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
 }
 
 /* Per-job resource charts + summary tiles. Built once; the charts fix their X
@@ -1491,7 +1504,7 @@ async function loadDashboardStats() {
   if (!document.getElementById("g-cpu")) return;
   const since = new Date(Date.now() - 600000).toISOString();
   const [host, repos] = await Promise.all([
-    api(`/metrics/host?since=${encodeURIComponent(since)}`).catch(() => ({ samples: [] })),
+    cachedApi(`/metrics/host?since=${encodeURIComponent(since)}`).catch(() => ({ samples: [] })),
     api("/repositories").catch(() => []),
   ]);
   const last = (host.samples || []).slice(-1)[0];
@@ -1529,7 +1542,7 @@ function loadDashboardTrends(repos) {
     const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
     const bucket = secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
     const q = `?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`;
-    const d = await api(`/metrics/success/series${q}`).catch(() => ({ samples: [] }));
+    const d = await cachedApi(`/metrics/success/series${q}`).catch(() => ({ samples: [] }));
     return [{
       label: "success rate",
       points: (d.samples || []).filter((s) => s.total)
@@ -1541,7 +1554,7 @@ function loadDashboardTrends(repos) {
   const list = repos || [];
   ncChart(el, async (since) => {
     const results = await Promise.all(list.map((r) =>
-      api(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`)
+      cachedApi(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`)
         .catch(() => ({ samples: [] }))));
     return list.map((r, i) => ({
       key: r.name,
@@ -1553,7 +1566,7 @@ function loadDashboardTrends(repos) {
 
   // Backup duration trend across all VMs.
   ncChart(el, async (since) => {
-    const d = await api(`/metrics/backups?kind=backup&limit=200${since ? `&since=${encodeURIComponent(since)}` : ""}`)
+    const d = await cachedApi(`/metrics/backups?kind=backup&limit=200${since ? `&since=${encodeURIComponent(since)}` : ""}`)
       .catch(() => ({ samples: [] }));
     const pts = (d.samples || []).filter((s) => s.duration_seconds != null)
       .map((s) => ({ x: Date.parse(s.ts), y: s.duration_seconds }))
@@ -1596,7 +1609,7 @@ async function renderMetrics() {
   // Host scalars gap-break (a gap = server down), never zero-fill.
   const hostEl = $("#m-host");
   const hostLoader = (fields) => async (since) => {
-    const d = await api(`/metrics/host${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/host${sinceQ(since)}`);
     return fields.map((f) => ({
       label: f.label,
       color: f.color,
@@ -1628,7 +1641,7 @@ async function renderMetrics() {
     { ...hostOpts, title: "Context switches", fmtY: (v) => `${Math.round(v)}/s` });
   // Per-core CPU: one series per core from the decoded core_percents list.
   ncChart(hostEl, async (since) => {
-    const d = await api(`/metrics/host?cores=true${since ? `&since=${encodeURIComponent(since)}` : ""}`);
+    const d = await cachedApi(`/metrics/host?cores=true${since ? `&since=${encodeURIComponent(since)}` : ""}`);
     const byCore = [];
     for (const s of d.samples || []) {
       const cores = s.core_percents;
@@ -1653,7 +1666,7 @@ async function renderMetrics() {
   // Per-device detail (recorded on a coarser cadence than the scalars).
   const devEl = $("#m-devices");
   const deviceLoader = (path, key, field, rate) => async (since) => {
-    const d = await api(`/metrics/host/${path}${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/host/${path}${sinceQ(since)}`);
     const by = {};
     for (const s of d.samples || []) (by[s[key]] ||= []).push(s);
     return Object.entries(by).map(([name, arr]) => ({
@@ -1681,7 +1694,7 @@ async function renderMetrics() {
   // live. All zero-fill: they read 0 whenever no backup is running.
   const resEl = $("#m-resources");
   const byJobIn = async (since) => {
-    const d = await api(`/metrics/throughput${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/throughput${sinceQ(since)}`);
     const byJob = {};
     for (const s of d.samples || []) (byJob[s.job_id] ||= []).push(s);
     return Object.values(byJob);
@@ -1714,7 +1727,7 @@ async function renderMetrics() {
   if (!repos.length) reposEl.innerHTML = `<div class="empty">no repositories configured</div>`;
   for (const r of repos) {
     ncChart(reposEl, async (since) => {
-      const d = await api(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`);
+      const d = await cachedApi(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`);
       return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
     }, { title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
          live: true, kind: "repository" });
