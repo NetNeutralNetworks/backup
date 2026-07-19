@@ -8,11 +8,27 @@ entrypoint never imports httpx/the client and vice versa.
 from __future__ import annotations
 
 import argparse
+import logging
 import pathlib
 import sys
 
 from . import config as config_mod
-from .log import configure_logging
+
+
+def configure_logging(level: int | str = "INFO") -> logging.Logger:
+    """Configure the package logger once; safe to call repeatedly."""
+    logger = logging.getLogger("nc_backup")
+    logger.setLevel(level)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S%z",
+        )
+    )
+    logger.addHandler(handler)
+    logger.propagate = False
+    return logger
 
 
 def cmd_serve_api(args: argparse.Namespace) -> None:
@@ -20,7 +36,9 @@ def cmd_serve_api(args: argparse.Namespace) -> None:
     # Imported lazily so uvicorn/fastapi aren't loaded for the `client` command.
     from .serve import serve_api
 
-    serve_api(args.config_file, host=args.host, port=args.port, log_level=args.log_level)
+    serve_api(
+        args.config_file, host=args.host, port=args.port, log_level=args.log_level
+    )
 
 
 def cmd_serve_ui(args: argparse.Namespace) -> None:
