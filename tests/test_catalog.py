@@ -254,11 +254,17 @@ def test_trim_deletes_everything_when_no_chain_is_functional(tmp_path):
 
 def test_meta_roundtrip_and_corrupt(tmp_path):
     assert catalog.read_meta(tmp_path, "u1") is None  # nothing on disk
-    catalog.write_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=True)
+    catalog.record_meta(
+        tmp_path, "u1", name="vm1", cluster="c1", raw=True,
+        deleted_at="2024-01-01T00:00:00+00:00",
+    )
     assert catalog.read_meta(tmp_path, "u1") is None  # no dir → no meta written
 
     _seed(tmp_path, "u1", "r", "c")
-    catalog.write_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=True)
+    catalog.record_meta(
+        tmp_path, "u1", name="vm1", cluster="c1", raw=True,
+        deleted_at="2024-01-01T00:00:00+00:00",
+    )
     meta = catalog.read_meta(tmp_path, "u1")
     assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is True
     assert meta["deleted_at"]
@@ -293,9 +299,12 @@ def test_record_meta_merge_and_self_heal(tmp_path):
     meta = catalog.read_meta(tmp_path, "u1")
     assert meta["name"] == "vm2" and meta["cluster"] == "c2"
 
-    # write_meta (delete path) still stamps deleted_at (backward compat).
-    catalog.write_meta(tmp_path, "u1", name="vm2", cluster="c2", raw=False)
-    assert catalog.read_meta(tmp_path, "u1")["deleted_at"]
+    # A delete-path write persists the supplied deleted_at stamp.
+    catalog.record_meta(
+        tmp_path, "u1", name="vm2", cluster="c2", raw=False,
+        deleted_at="2024-01-02T00:00:00+00:00",
+    )
+    assert catalog.read_meta(tmp_path, "u1")["deleted_at"] == "2024-01-02T00:00:00+00:00"
 
 
 def test_delete_vm_dir(tmp_path):
@@ -311,7 +320,10 @@ def test_list_orphans_excludes_configured_and_uses_meta(tmp_path):
     _seed(tmp_path, "configured", "r", "c")
     _seed(tmp_path, "orphan-1", "r", "c1")
     _seed(tmp_path, "orphan-1", "r", "c2")
-    catalog.write_meta(tmp_path, "orphan-1", name="oldvm", cluster="c1", raw=False)
+    catalog.record_meta(
+        tmp_path, "orphan-1", name="oldvm", cluster="c1", raw=False,
+        deleted_at="2024-01-01T00:00:00+00:00",
+    )
     _seed(tmp_path, "orphan-2", "r", "c")  # no meta — bare uuid
     (tmp_path / "state").mkdir()
 

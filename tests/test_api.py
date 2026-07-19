@@ -1223,8 +1223,9 @@ def test_orphan_restore(tmp_path, monkeypatch):
         ],
     )
     _seed_chain(tmp_path / "b", "orph-1", "r", "c")
-    catalog.write_meta(
-        tmp_path / "b", "orph-1", name="oldie", cluster="gone", raw=False
+    catalog.record_meta(
+        tmp_path / "b", "orph-1", name="oldie", cluster="gone", raw=False,
+        deleted_at="2024-01-01T00:00:00+00:00",
     )
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
