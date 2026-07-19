@@ -449,7 +449,7 @@ def test_chain_meta_corrupt_reads_as_unknown(tmp_path):
     assert catalog.chain_is_compressed(d) is None
 
 
-def test_chain_meta_is_hidden_from_chain_listing_and_parsing(tmp_path):
+def test_chain_meta_excluded_from_chain_listing_and_parsing(tmp_path):
     d = _seed(tmp_path, "u1", "r", "c")
     catalog.write_chain_meta(d, compress=True, compress_level=None)
     # The marker is a non-.data file: ignored by disk/restore-point parsing…

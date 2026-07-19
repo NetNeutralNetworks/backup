@@ -43,7 +43,7 @@ _META = "meta.json"
 # Per-chain compression marker (records what --compress the chain's base was
 # written with). A non-.data name, so chain parsing ignores it; see
 # `write_chain_meta` / `chain_is_compressed`.
-_CHAIN_META = ".nc_chain_meta.json"
+_CHAIN_META = "chain.meta.json"
 
 
 def _components_safe(*names: str) -> bool:
@@ -168,7 +168,7 @@ def chain_path(
 def write_chain_meta(
     chain_dir: pathlib.Path | str, compress: bool, compress_level: int | None
 ) -> None:
-    """Record a chain's compression in its `.nc_chain_meta.json` (best-effort).
+    """Record a chain's compression in its `chain.meta.json` (best-effort).
 
     Written when the chain's base full/copy is created. Read back by
     `chain_is_compressed` to deny mounts of compressed chains and to force a new
