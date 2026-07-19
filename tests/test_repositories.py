@@ -57,78 +57,121 @@ def test_storage_endpoint_removed(tmp_path):
 
 
 def test_add_lists_and_rejects_duplicate(tmp_path):
-    c = TestClient(_app(tmp_path, default="primary"))  # default set so a 2nd repo is valid
-    resp = c.post("/api/v1/repositories",
-                  json={"name": "archive", "dir": str(tmp_path / "b"), "max_concurrent": 2})
+    c = TestClient(
+        _app(tmp_path, default="primary")
+    )  # default set so a 2nd repo is valid
+    resp = c.post(
+        "/api/v1/repositories",
+        json={"name": "archive", "dir": str(tmp_path / "b"), "max_concurrent": 2},
+    )
     assert resp.status_code == 201
     names = [r["name"] for r in c.get("/api/v1/repositories").json()]
     assert names == ["primary", "archive"]
     # duplicate name
-    dup = c.post("/api/v1/repositories", json={"name": "archive", "dir": str(tmp_path / "c")})
+    dup = c.post(
+        "/api/v1/repositories", json={"name": "archive", "dir": str(tmp_path / "c")}
+    )
     assert dup.status_code == 409
 
 
 def test_add_relative_dir_rejected(tmp_path):
     resp = TestClient(_app(tmp_path)).post(
-        "/api/v1/repositories", json={"name": "rel", "dir": "relative/path"})
+        "/api/v1/repositories", json={"name": "rel", "dir": "relative/path"}
+    )
     assert resp.status_code == 422
 
 
 def test_put_updates_and_name_must_match(tmp_path):
     c = TestClient(_app(tmp_path))
-    ok = c.put("/api/v1/repositories/primary",
-               json={"name": "primary", "dir": str(tmp_path / "moved"), "max_concurrent": 7})
+    ok = c.put(
+        "/api/v1/repositories/primary",
+        json={"name": "primary", "dir": str(tmp_path / "moved"), "max_concurrent": 7},
+    )
     assert ok.status_code == 200 and ok.json()["max_concurrent"] == 7
-    assert c.get("/api/v1/repositories/primary").json()["dir"] == str(tmp_path / "moved")
+    assert c.get("/api/v1/repositories/primary").json()["dir"] == str(
+        tmp_path / "moved"
+    )
     # body name must match the URL
-    bad = c.put("/api/v1/repositories/primary", json={"name": "other", "dir": str(tmp_path / "x")})
+    bad = c.put(
+        "/api/v1/repositories/primary",
+        json={"name": "other", "dir": str(tmp_path / "x")},
+    )
     assert bad.status_code == 400
     # unknown repo
-    missing = c.put("/api/v1/repositories/ghost", json={"name": "ghost", "dir": str(tmp_path / "g")})
+    missing = c.put(
+        "/api/v1/repositories/ghost", json={"name": "ghost", "dir": str(tmp_path / "g")}
+    )
     assert missing.status_code == 404
 
 
 def test_set_default(tmp_path):
-    c = TestClient(_app(
-        tmp_path,
-        repos=[{"name": "primary", "dir": str(tmp_path / "a")},
-               {"name": "archive", "dir": str(tmp_path / "b")}],
-        default="primary"))
-    assert c.put("/api/v1/repositories/default", json={"name": "archive"}).status_code == 200
+    c = TestClient(
+        _app(
+            tmp_path,
+            repos=[
+                {"name": "primary", "dir": str(tmp_path / "a")},
+                {"name": "archive", "dir": str(tmp_path / "b")},
+            ],
+            default="primary",
+        )
+    )
+    assert (
+        c.put("/api/v1/repositories/default", json={"name": "archive"}).status_code
+        == 200
+    )
     repos = {r["name"]: r for r in c.get("/api/v1/repositories").json()}
     assert repos["archive"]["default"] is True and repos["primary"]["default"] is False
     # unknown name
-    assert c.put("/api/v1/repositories/default", json={"name": "ghost"}).status_code == 404
+    assert (
+        c.put("/api/v1/repositories/default", json={"name": "ghost"}).status_code == 404
+    )
     assert c.put("/api/v1/repositories/default", json={}).status_code == 422
 
 
 def test_delete_removes(tmp_path):
-    c = TestClient(_app(
-        tmp_path,
-        repos=[{"name": "primary", "dir": str(tmp_path / "a")},
-               {"name": "archive", "dir": str(tmp_path / "b")}],
-        default="primary"))
+    c = TestClient(
+        _app(
+            tmp_path,
+            repos=[
+                {"name": "primary", "dir": str(tmp_path / "a")},
+                {"name": "archive", "dir": str(tmp_path / "b")},
+            ],
+            default="primary",
+        )
+    )
     assert c.delete("/api/v1/repositories/archive").status_code == 204
     assert [r["name"] for r in c.get("/api/v1/repositories").json()] == ["primary"]
 
 
 def test_delete_refused_when_vm_references_it(tmp_path):
-    c = TestClient(_app(
-        tmp_path,
-        repos=[{"name": "primary", "dir": str(tmp_path / "a")},
-               {"name": "archive", "dir": str(tmp_path / "b")}],
-        default="primary",
-        clusters=[{"name": "c1", "vms": [{"uuid": "u-1", "repository": "archive"}]}]))
+    c = TestClient(
+        _app(
+            tmp_path,
+            repos=[
+                {"name": "primary", "dir": str(tmp_path / "a")},
+                {"name": "archive", "dir": str(tmp_path / "b")},
+            ],
+            default="primary",
+            clusters=[
+                {"name": "c1", "vms": [{"uuid": "u-1", "repository": "archive"}]}
+            ],
+        )
+    )
     resp = c.delete("/api/v1/repositories/archive")
     assert resp.status_code == 409 and "u-1" in resp.json()["detail"]
 
 
 def test_delete_default_with_others_refused(tmp_path):
-    c = TestClient(_app(
-        tmp_path,
-        repos=[{"name": "primary", "dir": str(tmp_path / "a")},
-               {"name": "archive", "dir": str(tmp_path / "b")}],
-        default="primary"))
+    c = TestClient(
+        _app(
+            tmp_path,
+            repos=[
+                {"name": "primary", "dir": str(tmp_path / "a")},
+                {"name": "archive", "dir": str(tmp_path / "b")},
+            ],
+            default="primary",
+        )
+    )
     resp = c.delete("/api/v1/repositories/primary")
     assert resp.status_code == 409 and "default" in resp.json()["detail"]
 

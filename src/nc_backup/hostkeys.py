@@ -68,6 +68,7 @@ def private_key(ssh_dir: Path) -> Path | None:
             return key
     return None
 
+
 # Per-connection timeout ssh-keyscan applies itself (`-T`); the subprocess
 # timeout (runner.discovery_timeout) bounds the whole probe on top.
 _KEYSCAN_CONNECT_TIMEOUT = 5
@@ -264,7 +265,9 @@ def scan(
         try:
             scanned = _keyscan(target[0], target[1], keyscan_command, run)
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-            logger.warning("hostkeys: keyscan of '%s' (%s) failed: %s", hv.name, kh_host, exc)
+            logger.warning(
+                "hostkeys: keyscan of '%s' (%s) failed: %s", hv.name, kh_host, exc
+            )
             return ScanResult(hv.name, kh_host, [], [], error=str(exc))
         return _classify(hv.name, kh_host, scanned, now)
 
@@ -287,7 +290,10 @@ def scan(
             if old is not None:
                 logger.warning(
                     "hostkeys: key CHANGED for %s (%s): trusted %s, offered %s — possible MITM",
-                    kh_host, key_type, old_fp, hk.fingerprint,
+                    kh_host,
+                    key_type,
+                    old_fp,
+                    hk.fingerprint,
                 )
             result.pending.append(
                 PendingEntry(
@@ -347,7 +353,13 @@ def _select(
     if select_all:
         return list(entries)
     if host is not None:
-        return [e for e in entries if e.host == host or e.host == f"[{host}]" or e.host.startswith(f"[{host}]:")]
+        return [
+            e
+            for e in entries
+            if e.host == host
+            or e.host == f"[{host}]"
+            or e.host.startswith(f"[{host}]:")
+        ]
     wanted = set(fingerprints or ())
     selected = [e for e in entries if e.fingerprint in wanted]
     missing = wanted - {e.fingerprint for e in selected}
@@ -376,7 +388,10 @@ def confirm(
         _save_pending(ssh_dir, remaining)
     for e in selected:
         logger.info(
-            "hostkeys: trusted %s %s %s%s", e.host, e.key_type, e.fingerprint,
+            "hostkeys: trusted %s %s %s%s",
+            e.host,
+            e.key_type,
+            e.fingerprint,
             f" (replaced {e.old_fingerprint})" if e.status == "changed" else "",
         )
     return selected
@@ -417,8 +432,11 @@ def _write_known_hosts(ssh_dir: Path, confirmed: list[PendingEntry]) -> None:
             host_field, key_type = fields[0], fields[1]
             tokens = host_field.split(",")
             hosts = [
-                h for h in tokens
-                if not any(t == key_type and _host_matches(h, host) for host, t in replaced)
+                h
+                for h in tokens
+                if not any(
+                    t == key_type and _host_matches(h, host) for host, t in replaced
+                )
             ]
             if not hosts:
                 continue  # every host on this line is superseded

@@ -189,7 +189,8 @@ def resolve_chain_repo(
             raise HTTPException(404, f"unknown repository '{repository}'")
         if not catalog.chain_path(r.dir, uuid, rotation, chain).is_dir():
             raise HTTPException(
-                404, f"no such backup chain {rotation}/{chain} in repository '{repository}'"
+                404,
+                f"no such backup chain {rotation}/{chain} in repository '{repository}'",
             )
         return r.name, r.dir
     matches = [
@@ -259,7 +260,9 @@ def persist_config(state: State, new_config: AppConfig) -> None:
     """Write the config to disk and swap it in. `state.config_lock` must be held."""
     path: pathlib.Path | None = state.config_path
     if path is None:
-        raise HTTPException(400, "No config file path configured; cannot persist changes.")
+        raise HTTPException(
+            400, "No config file path configured; cannot persist changes."
+        )
     try:
         # Write only the backup_server section so the shared `tls` and the
         # `management` section (owned by the config file) are preserved.

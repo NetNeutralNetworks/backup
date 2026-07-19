@@ -110,10 +110,13 @@ class RepositoryCache:
                     (row["uuid"], row["rotation"], row["chain"]),
                     row["mtime"],
                     {
-                        "rotation": row["rotation"], "chain": row["chain"],
-                        "size_bytes": row["size_bytes"], "points": row["points"],
+                        "rotation": row["rotation"],
+                        "chain": row["chain"],
+                        "size_bytes": row["size_bytes"],
+                        "points": row["points"],
                         "restore_points": row["restore_points"],
-                        "disks": row["disks"], "modified": row["modified"],
+                        "disks": row["disks"],
+                        "modified": row["modified"],
                         "mtime": row["mtime"],
                     },
                 )
@@ -131,9 +134,7 @@ class RepositoryCache:
         async with self._lock:
             if self._snapshot is not before:
                 return
-            self._snapshot, changed = await asyncio.to_thread(
-                self._compute_and_record
-            )
+            self._snapshot, changed = await asyncio.to_thread(self._compute_and_record)
         # Loop-side publish (MetricsBus is loop-only): usage charts live-update.
         if self._bus is not None and changed:
             self._bus.publish(
@@ -167,8 +168,11 @@ class RepositoryCache:
                         continue
                     report = catalog.vm_report(repo.dir, vm.uuid, chains=chains)
                     entry = {
-                        "uuid": vm.uuid, "name": vm.name, "cluster": cluster.name,
-                        "repository": repo.name, **report,
+                        "uuid": vm.uuid,
+                        "name": vm.name,
+                        "cluster": cluster.name,
+                        "repository": repo.name,
+                        **report,
                     }
                     vms.append(entry)
                     rows.append(self._vm_row(ts, repo.name, entry))
@@ -176,25 +180,34 @@ class RepositoryCache:
                         repo.name, vm.uuid, chains, chain_rows, repo_seen
                     )
             for orphan in catalog.list_orphans(
-                repo.dir, configured, repository=repo.name,
+                repo.dir,
+                configured,
+                repository=repo.name,
                 size_cache=self._chain_cache,
             ):
                 entry = {
-                    "uuid": orphan["uuid"], "name": orphan["name"],
-                    "cluster": orphan["cluster"], "repository": repo.name,
-                    "orphan": True, "used_bytes": orphan["size_bytes"],
-                    "chains": orphan["chains"], "points": orphan["points"],
-                    "newest": orphan["newest"], "oldest": orphan["oldest"],
+                    "uuid": orphan["uuid"],
+                    "name": orphan["name"],
+                    "cluster": orphan["cluster"],
+                    "repository": repo.name,
+                    "orphan": True,
+                    "used_bytes": orphan["size_bytes"],
+                    "chains": orphan["chains"],
+                    "points": orphan["points"],
+                    "newest": orphan["newest"],
+                    "oldest": orphan["oldest"],
                 }
                 vms.append(entry)
                 rows.append(self._vm_row(ts, repo.name, entry))
                 # Repeat listing is cache-hits only (same generation).
                 self._collect_chains(
-                    repo.name, orphan["uuid"],
+                    repo.name,
+                    orphan["uuid"],
                     catalog.list_chains(
                         repo.dir, orphan["uuid"], size_cache=self._chain_cache
                     ),
-                    chain_rows, repo_seen,
+                    chain_rows,
+                    repo_seen,
                 )
             buckets.append({"name": repo.name, "vms": vms})
             rows.append(self._repo_total_row(ts, repo))
@@ -213,13 +226,20 @@ class RepositoryCache:
         """Accumulate chain_stats write-through rows + the reconcile key set."""
         for c in chains:
             repo_seen.add((uuid, c["rotation"], c["chain"]))
-            chain_rows.append({
-                "repository": repository, "uuid": uuid,
-                "rotation": c["rotation"], "chain": c["chain"],
-                "mtime": c.get("mtime"), "size_bytes": c["size_bytes"],
-                "points": c["points"], "restore_points": c["restore_points"],
-                "disks": c["disks"], "modified": c["modified"],
-            })
+            chain_rows.append(
+                {
+                    "repository": repository,
+                    "uuid": uuid,
+                    "rotation": c["rotation"],
+                    "chain": c["chain"],
+                    "mtime": c.get("mtime"),
+                    "size_bytes": c["size_bytes"],
+                    "points": c["points"],
+                    "restore_points": c["restore_points"],
+                    "disks": c["disks"],
+                    "modified": c["modified"],
+                }
+            )
 
     def _record_chains(
         self,
@@ -240,10 +260,15 @@ class RepositoryCache:
     @staticmethod
     def _vm_row(ts: str, repository: str, entry: dict[str, Any]) -> dict[str, Any]:
         return {
-            "ts": ts, "repository": repository, "uuid": entry["uuid"],
-            "name": entry.get("name"), "cluster": entry.get("cluster"),
-            "used_bytes": entry["used_bytes"], "chains": entry.get("chains"),
-            "points": entry.get("points"), "newest": entry.get("newest"),
+            "ts": ts,
+            "repository": repository,
+            "uuid": entry["uuid"],
+            "name": entry.get("name"),
+            "cluster": entry.get("cluster"),
+            "used_bytes": entry["used_bytes"],
+            "chains": entry.get("chains"),
+            "points": entry.get("points"),
+            "newest": entry.get("newest"),
             "oldest": entry.get("oldest"),
             "orphan": 1 if entry.get("orphan") else 0,
         }
@@ -252,8 +277,11 @@ class RepositoryCache:
     def _repo_total_row(ts: str, repo: Any) -> dict[str, Any]:
         usage = storage.volume_usage(repo.dir)
         return {
-            "ts": ts, "repository": repo.name, "uuid": None,
-            "used_bytes": usage["used_bytes"], "total_bytes": usage["total_bytes"],
+            "ts": ts,
+            "repository": repo.name,
+            "uuid": None,
+            "used_bytes": usage["used_bytes"],
+            "total_bytes": usage["total_bytes"],
             "free_bytes": usage["free_bytes"],
         }
 
@@ -285,7 +313,9 @@ class RepositoryCache:
         self._tasks = [
             asyncio.create_task(self._timer_loop(), name="repository-cache-timer"),
             asyncio.create_task(self._event_loop(), name="repository-cache-events"),
-            asyncio.create_task(self._debounce_loop(), name="repository-cache-debounce"),
+            asyncio.create_task(
+                self._debounce_loop(), name="repository-cache-debounce"
+            ),
         ]
 
     async def stop(self) -> None:
@@ -379,17 +409,29 @@ class DiscoveryCache:
         found = {d.uuid: d for d in domains}
         rows: list[dict[str, Any]] = []
         for d in domains:
-            rows.append({
-                "uuid": d.uuid, "cluster": cluster.name, "name": d.name,
-                "hypervisor": d.hypervisor, "state": d.state, "discovered_at": ts,
-            })
+            rows.append(
+                {
+                    "uuid": d.uuid,
+                    "cluster": cluster.name,
+                    "name": d.name,
+                    "hypervisor": d.hypervisor,
+                    "state": d.state,
+                    "discovered_at": ts,
+                }
+            )
         # Configured VMs not found anywhere → mark absent (keep last-backup cols).
         for vm in cluster.vms:
             if vm.uuid not in found:
-                rows.append({
-                    "uuid": vm.uuid, "cluster": cluster.name, "name": vm.name,
-                    "hypervisor": None, "state": "absent", "discovered_at": ts,
-                })
+                rows.append(
+                    {
+                        "uuid": vm.uuid,
+                        "cluster": cluster.name,
+                        "name": vm.name,
+                        "hypervisor": None,
+                        "state": "absent",
+                        "discovered_at": ts,
+                    }
+                )
         return rows, errors
 
     async def get(self, cluster_name: str) -> dict[str, Any]:
@@ -401,7 +443,9 @@ class DiscoveryCache:
         if not rows:
             await self.refresh_cluster(cluster_name)
             rows = store.vm_state(cluster_name)
-        as_of = max((r["discovered_at"] for r in rows if r["discovered_at"]), default=None)
+        as_of = max(
+            (r["discovered_at"] for r in rows if r["discovered_at"]), default=None
+        )
         return {"domains": rows, "as_of": as_of}
 
 
@@ -498,7 +542,8 @@ class HostSampler:
                     row["iowait_percent"] = _pct(d_iowait, d_total)
                     cores = [
                         round(_pct((t1 - t0) - (i1 - i0), t1 - t0), 1)
-                        if t1 > t0 else 0.0
+                        if t1 > t0
+                        else 0.0
                         for (t1, i1), (t0, i0) in zip(stat["cores"], prev["cores"])
                     ]
                     if cores:
@@ -511,11 +556,15 @@ class HostSampler:
             self._prev_t = now
         mem = resource.read_meminfo_full()
         if mem is not None:
-            row.update({
-                "mem_total_bytes": mem["mem_total"], "mem_used_bytes": mem["mem_used"],
-                "mem_cached_bytes": mem["mem_cached"],
-                "swap_total_bytes": mem["swap_total"], "swap_used_bytes": mem["swap_used"],
-            })
+            row.update(
+                {
+                    "mem_total_bytes": mem["mem_total"],
+                    "mem_used_bytes": mem["mem_used"],
+                    "mem_cached_bytes": mem["mem_cached"],
+                    "swap_total_bytes": mem["swap_total"],
+                    "swap_used_bytes": mem["swap_used"],
+                }
+            )
         load = resource.read_loadavg()
         if load is not None:
             row["load1"], row["load5"], row["load15"] = load

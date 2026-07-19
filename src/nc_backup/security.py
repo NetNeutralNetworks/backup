@@ -196,7 +196,8 @@ def require_admin(request: Request) -> str | None:
     if admin_cn not in identities:
         logger.warning(
             "refused admin action: caller %s from %s is not the admin",
-            identities or "(no CN/SAN)", request.scope.get("client"),
+            identities or "(no CN/SAN)",
+            request.scope.get("client"),
         )
         raise HTTPException(
             status_code=403,

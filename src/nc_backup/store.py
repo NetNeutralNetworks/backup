@@ -20,8 +20,19 @@ logger = logging.getLogger(__name__)
 # Current columns, used for INSERT/UPDATE/SELECT DML. (The v1 schema below is
 # frozen; new columns are added by appending migrations, and listed here too.)
 _COLUMNS = (
-    "id", "uuid", "cluster", "hypervisor", "kind", "level", "status",
-    "created_at", "started_at", "ended_at", "exit_code", "error", "commands",
+    "id",
+    "uuid",
+    "cluster",
+    "hypervisor",
+    "kind",
+    "level",
+    "status",
+    "created_at",
+    "started_at",
+    "ended_at",
+    "exit_code",
+    "error",
+    "commands",
 )
 
 # Invariant over _COLUMNS — built once, not per upsert (fires every job transition).
@@ -122,10 +133,13 @@ def open_versioned(
             f"{name} is schema v{applied}, but this build knows only "
             f"v{version} — it was created by a newer nc-backup; refusing to open"
         )
-    empty = conn.execute(
-        "SELECT COUNT(*) FROM sqlite_master "
-        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-    ).fetchone()[0] == 0
+    empty = (
+        conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchone()[0]
+        == 0
+    )
     if applied == 0 and empty:
         conn.executescript(
             f"BEGIN;\n{schema};\nPRAGMA user_version = {version};\nCOMMIT;"
@@ -136,7 +150,10 @@ def open_versioned(
     if applied < floor:
         logger.warning(
             "%s is schema v%d, older than the retained migration window "
-            "(v%d+) — recreating it (derived data only)", name, applied, floor,
+            "(v%d+) — recreating it (derived data only)",
+            name,
+            applied,
+            floor,
         )
         drops = "".join(
             f'DROP {type_.upper()} IF EXISTS "{obj}";\n'
@@ -173,8 +190,12 @@ class JobStore:
     def _migrate(self) -> None:
         with self._lock:
             open_versioned(
-                self._conn, schema=_SCHEMA, version=_VERSION,
-                migrations=_MIGRATIONS, floor=_BASELINE, name="jobs.db",
+                self._conn,
+                schema=_SCHEMA,
+                version=_VERSION,
+                migrations=_MIGRATIONS,
+                floor=_BASELINE,
+                name="jobs.db",
             )
 
     def upsert(self, row: dict[str, Any]) -> None:
@@ -242,8 +263,7 @@ class JobStore:
         """Job counts grouped by (kind, status) — cheap aggregate for metrics."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT kind, status, COUNT(*) AS count FROM jobs "
-                "GROUP BY kind, status"
+                "SELECT kind, status, COUNT(*) AS count FROM jobs GROUP BY kind, status"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -275,16 +295,19 @@ class JobStore:
             ).fetchall()
         return [
             {
-                "uuid": r["uuid"], "total": r["total"], "succeeded": r["succeeded"],
-                "success_ratio": (
-                    r["succeeded"] / r["total"] if r["total"] else None
-                ),
+                "uuid": r["uuid"],
+                "total": r["total"],
+                "succeeded": r["succeeded"],
+                "success_ratio": (r["succeeded"] / r["total"] if r["total"] else None),
             }
             for r in rows
         ]
 
     def success_series(
-        self, kind: str = "backup", *, since: str | None = None,
+        self,
+        kind: str = "backup",
+        *,
+        since: str | None = None,
         bucket: int = 86400,
     ) -> list[dict[str, Any]]:
         """Terminal-job success counts in fixed-width time buckets (newest last).

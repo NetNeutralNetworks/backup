@@ -87,8 +87,11 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     if body.cluster is not None:
         _, c = cluster_or_404(state, body.cluster)
         if body.hypervisor is not None:
-            hvs = [child_or_404(c.hypervisors, "name", body.hypervisor,
-                                "hypervisor", body.cluster)[1]]
+            hvs = [
+                child_or_404(
+                    c.hypervisors, "name", body.hypervisor, "hypervisor", body.cluster
+                )[1]
+            ]
         else:
             hvs = list(c.hypervisors)
     else:

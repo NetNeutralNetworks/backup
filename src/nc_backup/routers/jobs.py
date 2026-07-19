@@ -259,7 +259,10 @@ async def trigger_verify(
         vm = Vm(uuid=uuid, name=last_name if isinstance(last_name, str) else None)
     try:
         job = await state.jobs.submit_verify(
-            cluster, vm, rotation=body.rotation, chain=body.chain,
+            cluster,
+            vm,
+            rotation=body.rotation,
+            chain=body.chain,
             repository=body.repository,
         )
     except ValueError as exc:
@@ -349,9 +352,7 @@ async def stream_job(request: Request, job_id: str) -> Any:
     job = state.jobs.get(job_id)
     expose_commands = state.config.config.api.expose_commands
     source = (
-        state.jobs.event_stream(job)
-        if job is not None
-        else state.jobs.replay(job_id)
+        state.jobs.event_stream(job) if job is not None else state.jobs.replay(job_id)
     )
     async for kind, data in source:
         if kind == "command" and not expose_commands:

@@ -151,16 +151,12 @@ def test_admin_cert_always_allowed_even_with_allowlist(certs):
 def _rw_app(tmp_path):
     """A servable app whose config persists to a real file (so PUTs succeed)."""
     cfg = AppConfig(
-        config=CoreConfig(
-            api=ApiConfig(allowed_clients=["dashboard.ncubed.internal"])
-        ),
+        config=CoreConfig(api=ApiConfig(allowed_clients=["dashboard.ncubed.internal"])),
         repositories=RepositoriesConfig(
             repositories=[BackupRepository(name="primary", dir=tmp_path / "backups")]
         ),
     )
-    return create_api_app(
-        config=cfg, config_path=tmp_path / "service.yaml"
-    )
+    return create_api_app(config=cfg, config_path=tmp_path / "service.yaml")
 
 
 def _put(certs, port, path, body, who):
@@ -243,9 +239,7 @@ def test_authorized_non_admin_may_edit_repository(certs, tmp_path):
 def test_admin_may_edit_admin_only_section(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        r = _put(
-            certs, port, "/api/v1/config/api", {"expose_commands": False}, "admin"
-        )
+        r = _put(certs, port, "/api/v1/config/api", {"expose_commands": False}, "admin")
     assert r.status_code == 200
     assert r.json()["expose_commands"] is False
 
@@ -281,7 +275,9 @@ def test_non_admin_cannot_delete_last_backup(certs, tmp_path):
 
 def test_non_admin_may_delete_non_last_backup(certs, tmp_path):
     _seed_chain(tmp_path / "backups", "2026-07", "c1")
-    _seed_chain(tmp_path / "backups", "2026-06", "c1")  # two chains → deleting one is ok
+    _seed_chain(
+        tmp_path / "backups", "2026-06", "c1"
+    )  # two chains → deleting one is ok
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
         r = _delete_chain(certs, port, "2026-06", "c1", "client")

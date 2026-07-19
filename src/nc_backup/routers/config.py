@@ -92,9 +92,7 @@ def put_config_section(request: Request, section: str, value: Any = Body(...)) -
 
 
 @router.patch("/config/{section}")
-def patch_config_section(
-    request: Request, section: str, body: Any = Body(...)
-) -> Any:
+def patch_config_section(request: Request, section: str, body: Any = Body(...)) -> Any:
     """Merge-patch (RFC 7386) one config section; omitted fields keep their value."""
     if section not in CONFIG_SECTIONS:
         raise HTTPException(404, unknown_section(section))

@@ -13,7 +13,9 @@ _UTC = datetime.UTC
 
 
 def _mgr(tmp_path):
-    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]})
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}
+    )
     return JobManager(lambda: cfg)
 
 
@@ -23,8 +25,7 @@ def _mgr(tmp_path):
 def _repo_cfg(tmp_path, state=None):
     return AppConfig(
         config={"system": {"state_dir": str(state or tmp_path / "state")}},
-        repositories={"repositories": [
-            {"name": "p", "dir": str(tmp_path / "repo")}]},
+        repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
     )
 
 
@@ -41,12 +42,22 @@ def test_job_db_imported_from_legacy_repo_location(tmp_path):
 
     # a real pre-move DB under the (default) repo's state/ dir
     legacy = JobStore(tmp_path / "repo" / "state" / "jobs.db")
-    legacy.upsert({
-        "id": "old1", "uuid": "u1", "cluster": "c", "hypervisor": "h",
-        "kind": "backup", "level": "copy", "status": "succeeded",
-        "created_at": "2024-01-01T00:00:00", "started_at": None,
-        "ended_at": None, "exit_code": 0, "error": None,
-    })
+    legacy.upsert(
+        {
+            "id": "old1",
+            "uuid": "u1",
+            "cluster": "c",
+            "hypervisor": "h",
+            "kind": "backup",
+            "level": "copy",
+            "status": "succeeded",
+            "created_at": "2024-01-01T00:00:00",
+            "started_at": None,
+            "ended_at": None,
+            "exit_code": 0,
+            "error": None,
+        }
+    )
     jm = JobManager(lambda: _repo_cfg(tmp_path))
     assert jm._job_store() is not None
     assert (tmp_path / "state" / "jobs.db").is_file()
@@ -63,7 +74,9 @@ def test_resolve_chain_new_period_starts_full(tmp_path):
     jm = _mgr(tmp_path)
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=_UTC)
-    output, level = jm._resolve_chain(vm, None, now, last_broken=False, backup_dir=tmp_path / "b")
+    output, level = jm._resolve_chain(
+        vm, None, now, last_broken=False, backup_dir=tmp_path / "b"
+    )
     assert level == "full"
     assert output == tmp_path / "b" / "u1" / "20240701_000000" / "20240715_120000"
 
@@ -74,7 +87,10 @@ def test_resolve_chain_continues_healthy_chain(tmp_path):
     chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
     chain.mkdir(parents=True)  # an existing chain in the period
     output, level = jm._resolve_chain(
-        vm, None, datetime.datetime(2024, 7, 16, 0, 0, tzinfo=_UTC), last_broken=False,
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 0, 0, tzinfo=_UTC),
+        last_broken=False,
         backup_dir=tmp_path / "b",
     )
     assert level == "inc"
@@ -86,7 +102,9 @@ def test_resolve_chain_new_full_when_last_broken(tmp_path, monkeypatch):
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
     (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
     now = datetime.datetime(2024, 7, 16, 8, 0, tzinfo=_UTC)
-    output, level = jm._resolve_chain(vm, None, now, last_broken=True, backup_dir=tmp_path / "b")
+    output, level = jm._resolve_chain(
+        vm, None, now, last_broken=True, backup_dir=tmp_path / "b"
+    )
     assert level == "full"
     assert output == tmp_path / "b" / "u1" / "20240701_000000" / "20240716_080000"
 
@@ -96,7 +114,10 @@ def test_resolve_chain_manual_full_starts_new_chain(tmp_path):
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
     (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
     output, level = jm._resolve_chain(
-        vm, "full", datetime.datetime(2024, 7, 16, 9, 0, tzinfo=_UTC), last_broken=False,
+        vm,
+        "full",
+        datetime.datetime(2024, 7, 16, 9, 0, tzinfo=_UTC),
+        last_broken=False,
         backup_dir=tmp_path / "b",
     )
     assert level == "full"
@@ -108,7 +129,10 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
     vm = Vm(uuid="u1", type="copy")  # copy has no rotation
     (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
     output, level = jm._resolve_chain(
-        vm, None, datetime.datetime(2024, 7, 16, 10, 0, tzinfo=_UTC), last_broken=False,
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 10, 0, tzinfo=_UTC),
+        last_broken=False,
         backup_dir=tmp_path / "b",
     )
     assert level == "copy"
@@ -121,10 +145,15 @@ def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
     jm = _mgr(tmp_path)
     chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
     chain.mkdir(parents=True)
-    catalog.write_chain_meta(chain, compress=False, compress_level=None)  # existing: off
+    catalog.write_chain_meta(
+        chain, compress=False, compress_level=None
+    )  # existing: off
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True)  # now: on
     output, level = jm._resolve_chain(
-        vm, None, datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC), last_broken=False,
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
+        last_broken=False,
         backup_dir=tmp_path / "b",
     )
     assert level == "full"  # toggled → fresh chain
@@ -138,9 +167,14 @@ def test_resolve_chain_continues_when_compression_unchanged(tmp_path):
     chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
     chain.mkdir(parents=True)
     catalog.write_chain_meta(chain, compress=True, compress_level=8)
-    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True, compress_level=12)
+    vm = Vm(
+        uuid="u1", type="auto", rotation="0 0 1 * *", compress=True, compress_level=12
+    )
     output, level = jm._resolve_chain(
-        vm, None, datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC), last_broken=False,
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
+        last_broken=False,
         backup_dir=tmp_path / "b",
     )
     assert level == "inc"  # only the level changed → same chain
@@ -155,7 +189,10 @@ def test_resolve_chain_continues_unmarked_chain_on_toggle(tmp_path):
     chain.mkdir(parents=True)
     vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True)
     output, level = jm._resolve_chain(
-        vm, None, datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC), last_broken=False,
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
+        last_broken=False,
         backup_dir=tmp_path / "b",
     )
     assert level == "inc"
@@ -175,16 +212,22 @@ def test_copy_uses_isolated_checkpoint_dir(tmp_path):
     shared = tmp_path / "b" / "u1" / "checkpoints"
 
     bdir = tmp_path / "b"
-    copy_spec = jm._build_spec(hv, Vm(uuid="u1", type="copy"), "dom", out, "copy", 20000, bdir)
+    copy_spec = jm._build_spec(
+        hv, Vm(uuid="u1", type="copy"), "dom", out, "copy", 20000, bdir
+    )
     assert copy_spec.checkpoint_dir == out / "checkpoints"  # isolated, per-backup
 
-    full_spec = jm._build_spec(hv, Vm(uuid="u1", type="auto"), "dom", out, "full", 20001, bdir)
+    full_spec = jm._build_spec(
+        hv, Vm(uuid="u1", type="auto"), "dom", out, "full", 20001, bdir
+    )
     assert full_spec.checkpoint_dir == shared  # chained VMs share the store
 
 
 def _cluster_cfg(tmp_path):
     return AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         clusters=[
             {
                 "name": "c1",
@@ -245,8 +288,12 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
     verify_stub.write_text("#!/bin/bash\nexit 0\n")  # silent post-backup verify
     verify_stub.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        config={"runner": {"backup_command": str(stub), "restore_command": str(verify_stub)}},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={
+            "runner": {"backup_command": str(stub), "restore_command": str(verify_stub)}
+        },
         clusters=[
             {
                 "name": "c1",
@@ -284,11 +331,19 @@ def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monke
 
     jm = _mgr(tmp_path)  # min_free_percent defaults to 10
     monkeypatch.setattr(
-        jobs_mod.storage, "volume_usage",
+        jobs_mod.storage,
+        "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
     )
-    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full",
-              repository="r", repository_dir=tmp_path / "b")
+    job = Job(
+        id="j1",
+        uuid="u1",
+        cluster="c",
+        kind="backup",
+        level="full",
+        repository="r",
+        repository_dir=tmp_path / "b",
+    )
     # 250 B reserved (this job + one other, same repo) vs a 100 B floor.
     jm._reservations = {"j1": ("r", 100), "other": ("r", 150)}
     with pytest.raises(JobError, match="insufficient free space"):
@@ -301,13 +356,21 @@ def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
 
     jm = _mgr(tmp_path)
     monkeypatch.setattr(
-        jobs_mod.storage, "volume_usage",
+        jobs_mod.storage,
+        "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
     )
-    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full",
-              repository="r", repository_dir=tmp_path / "b")
+    job = Job(
+        id="j1",
+        uuid="u1",
+        cluster="c",
+        kind="backup",
+        level="full",
+        repository="r",
+        repository_dir=tmp_path / "b",
+    )
     # A huge reservation on a DIFFERENT repo must not count against this one.
-    jm._reservations = {"j1": ("r", 50), "other": ("archive", 10 ** 12)}
+    jm._reservations = {"j1": ("r", 50), "other": ("archive", 10**12)}
     jm._check_free_space(job)  # 200 - 50 = 150 >= 100 → no raise
 
 
@@ -317,11 +380,19 @@ def test_check_free_space_allows_within_floor(tmp_path, monkeypatch):
 
     jm = _mgr(tmp_path)
     monkeypatch.setattr(
-        jobs_mod.storage, "volume_usage",
+        jobs_mod.storage,
+        "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 100, "free_bytes": 900},
     )
-    job = Job(id="j1", uuid="u1", cluster="c", kind="backup", level="full",
-              repository="r", repository_dir=tmp_path / "b")
+    job = Job(
+        id="j1",
+        uuid="u1",
+        cluster="c",
+        kind="backup",
+        level="full",
+        repository="r",
+        repository_dir=tmp_path / "b",
+    )
     jm._reservations = {"j1": ("r", 50)}
     jm._check_free_space(job)  # 900 - 50 = 850 >= 100 → no raise
 
@@ -330,16 +401,30 @@ def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
     import nc_backup.jobs as jobs_mod
     from nc_backup.jobs import Job
 
-    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"backup": {"min_free_percent": 0}})
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"backup": {"min_free_percent": 0}},
+    )
     jm = JobManager(lambda: cfg)
 
     def boom(d):  # must not even be consulted when disabled
         raise AssertionError("volume_usage should not be called")
 
     monkeypatch.setattr(jobs_mod.storage, "volume_usage", boom)
-    jm._reservations = {"x": ("r", 10 ** 12)}
-    jm._check_free_space(Job(id="j", uuid="u", cluster="c", kind="backup", level="full",
-                             repository="r", repository_dir=tmp_path / "b"))
+    jm._reservations = {"x": ("r", 10**12)}
+    jm._check_free_space(
+        Job(
+            id="j",
+            uuid="u",
+            cluster="c",
+            kind="backup",
+            level="full",
+            repository="r",
+            repository_dir=tmp_path / "b",
+        )
+    )
 
 
 def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
@@ -400,7 +485,9 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     stub.write_text("#!/bin/bash\necho running\nsleep 60\n")
     stub.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": str(stub), "job_timeout": 0.3}},
         clusters=[
             {
@@ -432,14 +519,22 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
     ok.write_text("#!/bin/bash\necho done\nexit 0\n")
     ok.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": str(ok), "restore_command": str(ok)}},
         clusters=[
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy",
-                         "compress": True, "compress_level": 5}],
+                "vms": [
+                    {
+                        "uuid": "u-1",
+                        "type": "copy",
+                        "compress": True,
+                        "compress_level": 5,
+                    }
+                ],
             }
         ],
     )
@@ -468,7 +563,9 @@ def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
     ok.write_text("#!/bin/bash\necho done\nexit 0\n")
     ok.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": str(ok), "restore_command": str(ok)}},
         clusters=[
             {
@@ -504,7 +601,12 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()
     (ssh / "id_ed25519").write_text("k")
-    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"system": {"qemu_ssh": str(ssh)}})
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"system": {"qemu_ssh": str(ssh)}},
+    )
     jm = JobManager(lambda: cfg)
     # ssh URI → the discovered key; non-ssh URIs get nothing.
     assert jm._ssh_private_key("qemu+ssh://root@h/system") == str(ssh / "id_ed25519")
@@ -515,7 +617,12 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
 def test_ssh_private_key_none_when_no_key_in_qemu_ssh(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()  # empty — no id_* key
-    cfg = AppConfig(repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"system": {"qemu_ssh": str(ssh)}})
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"system": {"qemu_ssh": str(ssh)}},
+    )
     jm = JobManager(lambda: cfg)
     assert jm._ssh_private_key("qemu+ssh://root@h/system") is None
 
@@ -537,10 +644,10 @@ def test_iter_output_splits_cr_and_lf():
     data = b"bar 1%\rbar 50%\rbar 100%\nINFO done\r\nnext\n"
     segs = asyncio.run(_collect_output(data))
     assert segs == [
-        ("bar 1%", "\r"),        # redraw
-        ("bar 50%", "\r"),       # redraw
-        ("bar 100%", "\n"),      # tqdm's final frame ends with \n → committed
-        ("INFO done", "\n"),     # \r\n collapses to one committed line
+        ("bar 1%", "\r"),  # redraw
+        ("bar 50%", "\r"),  # redraw
+        ("bar 100%", "\n"),  # tqdm's final frame ends with \n → committed
+        ("INFO done", "\n"),  # \r\n collapses to one committed line
         ("next", "\n"),
     ]
 
@@ -574,10 +681,12 @@ def test_ansi_escapes_stripped_from_output():
     # be stripped so captured lines aren't littered with literal "[A".
     from nc_backup.jobs import _ANSI_RE
 
-    assert _ANSI_RE.sub("", "\x1b[Asaving disk vdb: 50%\x1b[A") == "saving disk vdb: 50%"
+    assert (
+        _ANSI_RE.sub("", "\x1b[Asaving disk vdb: 50%\x1b[A") == "saving disk vdb: 50%"
+    )
     assert _ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
     assert _ANSI_RE.sub("", "plain line") == "plain line"  # untouched
-    assert _ANSI_RE.sub("", "\x1b[A") == ""                # escape-only frame
+    assert _ANSI_RE.sub("", "\x1b[A") == ""  # escape-only frame
 
 
 def test_progress_regex_matches_tqdm_bars_only():

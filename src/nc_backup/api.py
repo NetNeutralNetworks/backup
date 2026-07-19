@@ -148,7 +148,9 @@ def create_api_app(
     )
     app.state.scheduler = None  # set by lifespan when enabled
     app.state.repository_cache = RepositoryCache(
-        lambda: app.state.config, app.state.jobs, metrics=get_metrics,
+        lambda: app.state.config,
+        app.state.jobs,
+        metrics=get_metrics,
         bus=app.state.metrics_bus,
     )
     app.state.discovery_cache = DiscoveryCache(
@@ -173,8 +175,10 @@ def create_api_app(
         # Map the mount exception family to status codes in one place, so the
         # mounts router stays a thin pass-through (no per-route try/except).
         status = (
-            404 if isinstance(exc, MountNotFound)
-            else 409 if isinstance(exc, MountConflict)
+            404
+            if isinstance(exc, MountNotFound)
+            else 409
+            if isinstance(exc, MountConflict)
             else 400
         )
         return JSONResponse(status_code=status, content={"detail": str(exc)})
@@ -212,7 +216,10 @@ def create_api_app(
                 "enabled": app.state.jobs.notifier.enabled,
             },
             "listeners": {
-                "https": {"host": config.config.api.host, "port": config.config.api.port},
+                "https": {
+                    "host": config.config.api.host,
+                    "port": config.config.api.port,
+                },
                 "mtls": True,
             },
         }

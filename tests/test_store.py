@@ -6,11 +6,22 @@ from nc_backup import store as store_mod
 from nc_backup.store import JobStore
 
 
-def _row(job_id, uuid, *, status="succeeded", created_at="2024-01-01T00:00:00", kind="backup"):
+def _row(
+    job_id, uuid, *, status="succeeded", created_at="2024-01-01T00:00:00", kind="backup"
+):
     return {
-        "id": job_id, "uuid": uuid, "cluster": "c", "hypervisor": "h", "kind": kind,
-        "level": "copy", "status": status, "created_at": created_at,
-        "started_at": None, "ended_at": None, "exit_code": 0, "error": None,
+        "id": job_id,
+        "uuid": uuid,
+        "cluster": "c",
+        "hypervisor": "h",
+        "kind": kind,
+        "level": "copy",
+        "status": status,
+        "created_at": created_at,
+        "started_at": None,
+        "ended_at": None,
+        "exit_code": 0,
+        "error": None,
     }
 
 
@@ -97,7 +108,9 @@ def test_adopts_pre_migration_db(tmp_path):
     path = tmp_path / "jobs.db"
     conn = sqlite3.connect(str(path))
     conn.executescript(store_mod._MIGRATIONS[0])  # create table, leave user_version 0
-    conn.execute("INSERT INTO jobs (id, uuid, kind, status, created_at) VALUES ('j','u','backup','succeeded','2024')")
+    conn.execute(
+        "INSERT INTO jobs (id, uuid, kind, status, created_at) VALUES ('j','u','backup','succeeded','2024')"
+    )
     conn.commit()
     conn.close()
     assert _user_version(path) == 0
@@ -152,7 +165,8 @@ def test_failed_migration_rolls_back_atomically(tmp_path, monkeypatch):
     s = JobStore(db)
     assert s._conn.execute("PRAGMA user_version").fetchone()[0] == n  # not bumped
     tables = [
-        r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        r[0]
+        for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     ]
     assert "probe" not in tables  # the partial DDL was rolled back
 
@@ -174,13 +188,22 @@ def test_counts_by_status(tmp_path):
 def test_vm_success_rates_window_and_skipped(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     for i, status in enumerate(("succeeded", "failed", "succeeded", "skipped")):
-        store.upsert(_row(f"j{i}", "u1", status=status,
-                          created_at=f"2024-01-0{i + 1}T00:00:00"))
-    store.upsert(_row("r1", "u1", kind="restore", status="failed",
-                      created_at="2024-01-09T00:00:00"))
+        store.upsert(
+            _row(f"j{i}", "u1", status=status, created_at=f"2024-01-0{i + 1}T00:00:00")
+        )
+    store.upsert(
+        _row(
+            "r1",
+            "u1",
+            kind="restore",
+            status="failed",
+            created_at="2024-01-09T00:00:00",
+        )
+    )
     rates = store.vm_success_rates()
-    assert rates == [{"uuid": "u1", "total": 3, "succeeded": 2,
-                      "success_ratio": 2 / 3}]  # skipped + restores excluded
+    assert rates == [
+        {"uuid": "u1", "total": 3, "succeeded": 2, "success_ratio": 2 / 3}
+    ]  # skipped + restores excluded
     # The window bounds how far back each VM's ratio looks.
     narrow = store.vm_success_rates(window=1)
     assert narrow[0]["total"] == 1 and narrow[0]["succeeded"] == 1
@@ -205,13 +228,21 @@ def test_queue_wait_seconds(tmp_path):
 def _fingerprint(conn):
     """Schema identity: per-table column tuples + explicitly created indexes."""
     fp = {}
-    tables = [r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    tables = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
     for t in tables:
         cols = [tuple(r)[1:] for r in conn.execute(f"PRAGMA table_info({t})")]
         idx = sorted(
-            (r[1], r[2], tuple(i[2] for i in conn.execute(f"PRAGMA index_info({r[1]})")))
+            (
+                r[1],
+                r[2],
+                tuple(i[2] for i in conn.execute(f"PRAGMA index_info({r[1]})")),
+            )
             for r in conn.execute(f"PRAGMA index_list({t})")
             if r[3] == "c"  # origin: explicit CREATE INDEX only
         )
@@ -232,7 +263,9 @@ def test_schema_matches_replayed_migrations(tmp_path):
     fresh = JobStore(tmp_path / "fresh.sqlite")  # empty → _SCHEMA fast path
     replayed = _replay_migrations(tmp_path / "replay.sqlite", store_mod._MIGRATIONS)
     assert _fingerprint(fresh._conn) == _fingerprint(replayed)
-    assert fresh._conn.execute("PRAGMA user_version").fetchone()[0] == store_mod._VERSION
+    assert (
+        fresh._conn.execute("PRAGMA user_version").fetchone()[0] == store_mod._VERSION
+    )
     assert replayed.execute("PRAGMA user_version").fetchone()[0] == store_mod._VERSION
 
 
@@ -251,7 +284,9 @@ def test_fresh_db_skips_migration_replay(tmp_path, monkeypatch):
 def test_v1_db_upgrades_in_place_with_data(tmp_path):
     """A deployed older-schema DB takes the delta path and keeps its rows."""
     path = tmp_path / "db.sqlite"
-    conn = _replay_migrations(path, store_mod._MIGRATIONS, upto=1)  # v1: no commands col
+    conn = _replay_migrations(
+        path, store_mod._MIGRATIONS, upto=1
+    )  # v1: no commands col
     conn.execute(
         "INSERT INTO jobs (id, uuid, status, created_at) VALUES ('j1', 'u1', "
         "'succeeded', '2024-01-01T00:00:00')"
@@ -290,8 +325,12 @@ def test_pre_baseline_db_is_recreated(tmp_path, caplog):
     with caplog.at_level("WARNING"):
         # Window starts at v2: a v1 DB predates it entirely.
         store_mod.open_versioned(
-            conn, schema=store_mod._SCHEMA, version=2,
-            migrations=(), floor=2, name="jobs.db",
+            conn,
+            schema=store_mod._SCHEMA,
+            version=2,
+            migrations=(),
+            floor=2,
+            name="jobs.db",
         )
     assert "recreating" in caplog.text
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
@@ -316,6 +355,10 @@ def test_migration_window_consistency_guard(tmp_path):
     conn = sqlite3.connect(tmp_path / "db.sqlite")
     with pytest.raises(ValueError, match="cannot cover"):
         store_mod.open_versioned(
-            conn, schema="CREATE TABLE t (x)", version=3,
-            migrations=("CREATE TABLE t (x)",), floor=0, name="x.db",
+            conn,
+            schema="CREATE TABLE t (x)",
+            version=3,
+            migrations=("CREATE TABLE t (x)",),
+            floor=0,
+            name="x.db",
         )

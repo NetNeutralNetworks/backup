@@ -20,7 +20,9 @@ def _seed_chain(backup_dir, uuid, rotation, chain):
 
 def _cfg(tmp_path):
     return AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         clusters=[
             {
                 "name": "c1",
@@ -258,9 +260,7 @@ def test_restart_seeds_chain_cache_from_store(tmp_path, monkeypatch):
     second._rehydrate()
     calls = []
     real = catalog._scandir_files
-    monkeypatch.setattr(
-        catalog, "_scandir_files", lambda p: calls.append(p) or real(p)
-    )
+    monkeypatch.setattr(catalog, "_scandir_files", lambda p: calls.append(p) or real(p))
     asyncio.run(second.refresh())
     assert calls == []  # cache hit — no per-file stat walk for the chain
 
@@ -283,7 +283,9 @@ def test_walk_records_oldest_per_vm(tmp_path):
     vm = snap["repositories"][0]["vms"][0]
     assert vm["oldest"] == "2026-01-01T00:00:00+00:00"
     # Recorded on the sample row too (survives restart via latest_breakdown).
-    assert store.latest_breakdown()["repositories"][0]["vms"][0]["oldest"] == vm["oldest"]
+    assert (
+        store.latest_breakdown()["repositories"][0]["vms"][0]["oldest"] == vm["oldest"]
+    )
 
 
 def test_refresh_publishes_repository_event_on_change(tmp_path, monkeypatch):
@@ -292,9 +294,15 @@ def test_refresh_publishes_repository_event_on_change(tmp_path, monkeypatch):
     store = MetricsStore(tmp_path / "m.db")
     # Pin volume usage so the repo-total row doesn't drift between walks (the
     # live filesystem changes by a few KB otherwise), making dedupe deterministic.
-    monkeypatch.setattr(storage, "volume_usage", lambda d: {
-        "used_bytes": 1000, "total_bytes": 5000, "free_bytes": 4000,
-    })
+    monkeypatch.setattr(
+        storage,
+        "volume_usage",
+        lambda d: {
+            "used_bytes": 1000,
+            "total_bytes": 5000,
+            "free_bytes": 4000,
+        },
+    )
     published = []
 
     class _Bus:

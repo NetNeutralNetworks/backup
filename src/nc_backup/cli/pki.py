@@ -201,5 +201,7 @@ def issue_client(
             "run `nbctl pki init` first"
         )
     ca_cert_pem = ca_cert.read_bytes()
-    cert, key = ca.issue_client_cert(ca_cert_pem, ca_key.read_bytes(), cn, sans or [], days)
+    cert, key = ca.issue_client_cert(
+        ca_cert_pem, ca_key.read_bytes(), cn, sans or [], days
+    )
     return cert, key, ca_cert_pem.decode()

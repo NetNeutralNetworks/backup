@@ -27,14 +27,26 @@ class FakeRecover:
         self.calls = []
 
     def __call__(
-        self, hypervisors, uuid, *, virsh_command="virsh", scratch_dir=None,
-        output_dir=None, checkpoint_dir=None, checkpoints=True, record=None,
-        timeout=None, ssh_dir=None, tls_dir=None,
+        self,
+        hypervisors,
+        uuid,
+        *,
+        virsh_command="virsh",
+        scratch_dir=None,
+        output_dir=None,
+        checkpoint_dir=None,
+        checkpoints=True,
+        record=None,
+        timeout=None,
+        ssh_dir=None,
+        tls_dir=None,
     ):
         self.calls.append(
             {
-                "uuid": uuid, "output_dir": output_dir,
-                "scratch_dir": scratch_dir, "checkpoints": checkpoints,
+                "uuid": uuid,
+                "output_dir": output_dir,
+                "scratch_dir": scratch_dir,
+                "checkpoints": checkpoints,
                 "checkpoint_dir": checkpoint_dir,
             }
         )
@@ -44,15 +56,24 @@ class FakeRecover:
 
 
 def _fake_locate(
-    hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None,
-    timeout=None, ssh_dir=None, tls_dir=None,
+    hypervisors,
+    uuid,
+    virsh_command="virsh",
+    *,
+    runner=None,
+    record=None,
+    timeout=None,
+    ssh_dir=None,
+    tls_dir=None,
 ):
     return discovery.DomainLocation(hypervisors[0], name="domA", state="shut off")
 
 
 def _config(tmp_path, command):
     return AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": command}},
         clusters=[
             {
@@ -127,8 +148,15 @@ def _verify_cfg_from_backup(tmp_path, backup_stub):
     verify.write_text("#!/bin/bash\nexit 0\n")
     verify.chmod(0o755)
     return AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        config={"runner": {"backup_command": str(backup_stub), "restore_command": str(verify)}},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={
+            "runner": {
+                "backup_command": str(backup_stub),
+                "restore_command": str(verify),
+            }
+        },
         clusters=[
             {
                 "name": "c1",
@@ -200,7 +228,9 @@ def test_state_change_lock_retry_that_still_fails_is_classified(tmp_path, monkey
     job = asyncio.run(scenario())
     assert job.status == "failed"
     assert "cannot acquire state change lock" not in (job.error or "")  # not raw
-    assert "domjobabort" in (job.error or "") and "virsh domjobinfo" in (job.error or "")
+    assert "domjobabort" in (job.error or "") and "virsh domjobinfo" in (
+        job.error or ""
+    )
     # Pre-retry domjobabort (checkpoints=False) + the terminal on-failure recovery.
     assert [c["checkpoints"] for c in recover.calls] == [False, True]
     assert len(notifier.alerts) == 1
@@ -244,7 +274,7 @@ def test_checkpoint_redefine_failure_is_classified(tmp_path, monkeypatch):
     stub = tmp_path / "vnb-redefine"
     stub.write_text(
         "#!/bin/bash\n"
-        "echo \"ERROR checkpoint - redefine: checkpoint inconsistent: missing or "
+        'echo "ERROR checkpoint - redefine: checkpoint inconsistent: missing or '
         "broken bitmap 'virtnbdbackup.0' for disk 'vda'\"\n"
         'echo "ERROR virtnbdbackup - main: Failed to redefine checkpoints."\n'
         "exit 1\n"
@@ -275,7 +305,7 @@ def test_dangling_bitmap_is_cleared_and_retry_succeeds(tmp_path, monkeypatch):
         "#!/bin/bash\n"
         'flag="$(dirname "$0")/tried-bm"\n'
         'if [ ! -e "$flag" ]; then touch "$flag"\n'
-        "  echo \"ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]\"\n"
+        '  echo "ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]"\n'
         "  exit 1\n"
         "fi\n"
         'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
@@ -309,7 +339,7 @@ def test_dangling_bitmap_retry_that_still_fails_is_classified(tmp_path, monkeypa
     stub = tmp_path / "vnb-bitmap-stuck"
     stub.write_text(
         "#!/bin/bash\n"
-        "echo \"ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]\"\n"
+        'echo "ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]"\n'
         "exit 1\n"
     )
     stub.chmod(0o755)
@@ -325,7 +355,9 @@ def test_dangling_bitmap_retry_that_still_fails_is_classified(tmp_path, monkeypa
 
     job = asyncio.run(scenario())
     assert job.status == "failed"
-    assert "dirty bitmap" in (job.error or "") and "block-dirty-bitmap-remove" in (job.error or "")
+    assert "dirty bitmap" in (job.error or "") and "block-dirty-bitmap-remove" in (
+        job.error or ""
+    )
     # Pre-retry clear (checkpoints=True) + terminal on-failure recovery.
     assert [c["checkpoints"] for c in recover.calls] == [True, True]
     assert len(notifier.alerts) == 1
@@ -342,13 +374,18 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
     )
     stub.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": str(stub)}},
         clusters=[
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
-                "vms": [{"uuid": "u-1", "type": "auto"}, {"uuid": "u-2", "type": "auto"}],
+                "vms": [
+                    {"uuid": "u-1", "type": "auto"},
+                    {"uuid": "u-2", "type": "auto"},
+                ],
             }
         ],
     )
@@ -377,7 +414,9 @@ def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "_CANCEL_GRACE_SECONDS", 0.3)
     # A stub that traps SIGTERM and keeps running, forcing SIGKILL escalation.
     stub = tmp_path / "vnb-stubborn"
-    stub.write_text("#!/bin/bash\ntrap 'echo trapped' TERM\necho running\nwhile true; do sleep 0.1; done\n")
+    stub.write_text(
+        "#!/bin/bash\ntrap 'echo trapped' TERM\necho running\nwhile true; do sleep 0.1; done\n"
+    )
     stub.chmod(0o755)
     cfg = _config(tmp_path, str(stub))
     recover = FakeRecover()
@@ -412,7 +451,9 @@ def test_timeout_escalation_recovers_only_once(tmp_path, monkeypatch):
     )
     stub.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": str(stub), "job_timeout": 0.3}},
         clusters=[
             {
@@ -446,8 +487,12 @@ def _verify_cfg(tmp_path, backup_body, verify_body):
     verify.write_text("#!/bin/bash\n" + verify_body)
     verify.chmod(0o755)
     return AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        config={"runner": {"backup_command": str(backup), "restore_command": str(verify)}},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={
+            "runner": {"backup_command": str(backup), "restore_command": str(verify)}
+        },
         clusters=[
             {
                 "name": "c1",
@@ -497,7 +542,9 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     verify.write_text("#!/bin/bash\nexit 0\n")
     verify.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={
             "backup": {"min_free_percent": 0},
             "system": {"qemu_tls": "/etc/ncubed/backup/api/qemu-tls"},
@@ -526,7 +573,9 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     assert backup_cmds, job.commands
     argv = backup_cmds[0]["argv"]
     uri = argv[argv.index("--uri") + 1]
-    assert uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/backup/api/qemu-tls", uri
+    assert uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/backup/api/qemu-tls", (
+        uri
+    )
 
 
 def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):
@@ -574,7 +623,7 @@ def test_cancel_during_verify_is_cancelled_not_failed(tmp_path, monkeypatch):
         'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
         # verify: announce it started, then block until killed by the cancel.
         'd="$(dirname "$0")"; touch "$d/verify-started"\n'
-        'while true; do sleep 0.05; done\n',
+        "while true; do sleep 0.05; done\n",
     )
     started = tmp_path / "verify-started"
     notifier, recover = FakeNotifier(), FakeRecover()
@@ -597,7 +646,9 @@ def test_cancel_during_verify_is_cancelled_not_failed(tmp_path, monkeypatch):
     assert not notifier.alerts  # no false failure alert
     assert not recover.calls  # no hypervisor recovery
     # The fully-written chain survives the cancel (not treated as partial).
-    assert list(cfg.repositories.default_repo().dir.glob(f"{job.uuid}/**/vda.full.data"))
+    assert list(
+        cfg.repositories.default_repo().dir.glob(f"{job.uuid}/**/vda.full.data")
+    )
 
 
 def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
@@ -626,7 +677,9 @@ def test_failed_verify_fails_backup_keeps_chain(tmp_path, monkeypatch):
     assert not recover.calls  # but NOT recovered — nothing to undo
     # Chain kept on disk (cleanup_output is cleared once the chain is complete,
     # so a cancel/crash during verify can't delete it).
-    assert list(cfg.repositories.default_repo().dir.glob(f"{job.uuid}/**/vda.full.data"))  # chain kept
+    assert list(
+        cfg.repositories.default_repo().dir.glob(f"{job.uuid}/**/vda.full.data")
+    )  # chain kept
 
 
 def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):
@@ -636,7 +689,8 @@ def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):
     # Volume almost full → the default 10% floor cannot be met (reserved is 0
     # here since disk_sizes is stubbed to {} by the autouse fixture).
     monkeypatch.setattr(
-        jobs.storage, "volume_usage",
+        jobs.storage,
+        "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 995, "free_bytes": 5},
     )
     cfg = _config(tmp_path, "true")  # backup_command never runs; guard fails first

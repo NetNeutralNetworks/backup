@@ -10,33 +10,85 @@ _T1 = "2026-01-01T01:00:00+00:00"
 
 
 def _app(tmp_path, **system):
-    return create_api_app(AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        config={"system": {"state_dir": str(tmp_path / "state"), **system}},
-    ))
+    return create_api_app(
+        AppConfig(
+            repositories={
+                "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+            },
+            config={"system": {"state_dir": str(tmp_path / "state"), **system}},
+        )
+    )
 
 
 def _seed(store):
-    store.record_repository([
-        {"ts": _T0, "repository": "default", "uuid": "u1", "used_bytes": 100,
-         "chains": 1, "points": 1, "name": "vm1", "cluster": "c1"},
-        {"ts": _T0, "repository": "default", "uuid": None, "used_bytes": 100,
-         "total_bytes": 1000, "free_bytes": 900},
-        {"ts": _T1, "repository": "default", "uuid": "u1", "used_bytes": 150,
-         "chains": 1, "points": 2, "name": "vm1", "cluster": "c1"},
-    ])
-    store.append_resource([
-        {"ts": _T0, "job_id": "j1", "uuid": "u1", "kind": "backup",
-         "rchar": 10, "wchar": 8, "read_bytes": 0, "write_bytes": 7,
-         "sock_rx": 9, "sock_tx": 1},
-    ])
-    store.record_summary({
-        "job_id": "j1", "uuid": "u1", "repository": "default", "level": "full",
-        "ts": _T0, "duration_seconds": 10.0, "fstype": "ext4", "block_io": 1,
-        "net_in_bytes": 9, "net_out_bytes": 1, "disk_read_bytes": 0,
-        "disk_write_bytes": 7, "avg_disk_write_bps": 0.7, "peak_disk_write_bps": 1.0,
-        "avg_net_bps": 1.0, "peak_net_bps": 2.0,
-    })
+    store.record_repository(
+        [
+            {
+                "ts": _T0,
+                "repository": "default",
+                "uuid": "u1",
+                "used_bytes": 100,
+                "chains": 1,
+                "points": 1,
+                "name": "vm1",
+                "cluster": "c1",
+            },
+            {
+                "ts": _T0,
+                "repository": "default",
+                "uuid": None,
+                "used_bytes": 100,
+                "total_bytes": 1000,
+                "free_bytes": 900,
+            },
+            {
+                "ts": _T1,
+                "repository": "default",
+                "uuid": "u1",
+                "used_bytes": 150,
+                "chains": 1,
+                "points": 2,
+                "name": "vm1",
+                "cluster": "c1",
+            },
+        ]
+    )
+    store.append_resource(
+        [
+            {
+                "ts": _T0,
+                "job_id": "j1",
+                "uuid": "u1",
+                "kind": "backup",
+                "rchar": 10,
+                "wchar": 8,
+                "read_bytes": 0,
+                "write_bytes": 7,
+                "sock_rx": 9,
+                "sock_tx": 1,
+            },
+        ]
+    )
+    store.record_summary(
+        {
+            "job_id": "j1",
+            "uuid": "u1",
+            "repository": "default",
+            "level": "full",
+            "ts": _T0,
+            "duration_seconds": 10.0,
+            "fstype": "ext4",
+            "block_io": 1,
+            "net_in_bytes": 9,
+            "net_out_bytes": 1,
+            "disk_read_bytes": 0,
+            "disk_write_bytes": 7,
+            "avg_disk_write_bps": 0.7,
+            "peak_disk_write_bps": 1.0,
+            "avg_net_bps": 1.0,
+            "peak_net_bps": 2.0,
+        }
+    )
 
 
 def test_metrics_endpoints(tmp_path):
@@ -72,9 +124,16 @@ def test_metrics_endpoints(tmp_path):
     window = client.get("/api/v1/metrics/throughput").json()
     assert len(window["samples"]) == 1
 
-    app.state.metrics().record_host([
-        {"ts": _T0, "cpu_percent": 20.0, "mem_used_bytes": 100, "mem_total_bytes": 400},
-    ])
+    app.state.metrics().record_host(
+        [
+            {
+                "ts": _T0,
+                "cpu_percent": 20.0,
+                "mem_used_bytes": 100,
+                "mem_total_bytes": 400,
+            },
+        ]
+    )
     host = client.get("/api/v1/metrics/host").json()
     assert host["samples"][0]["cpu_percent"] == 20.0
 
@@ -94,43 +153,120 @@ def test_metrics_disabled_returns_503(tmp_path):
 
 def _seed_extended(store):
     _seed(store)
-    store.record_repository([
-        {"ts": _T1, "repository": "default", "uuid": None, "used_bytes": 200,
-         "total_bytes": 1000, "free_bytes": 800},
-    ])
-    store.upsert_last_backup({
-        "uuid": "u1", "cluster": "c1", "name": "vm1",
-        "last_backup_at": _T1, "last_backup_status": "succeeded",
-        "last_backup_level": "full", "last_backup_job_id": "j1",
-    })
-    store.upsert_last_verify({
-        "uuid": "u1", "cluster": "c1", "name": "vm1",
-        "last_verify_at": _T1, "last_verify_status": "succeeded",
-        "last_verify_job_id": "j1",
-    })
-    store.upsert_chain_walk([{
-        "repository": "default", "uuid": "u1", "rotation": "20260101_000000",
-        "chain": "20260101_000000", "mtime": 1.0, "size_bytes": 100, "points": 2,
-        "restore_points": ["virtnbdbackup.0"], "disks": ["vda"], "modified": _T0,
-    }])
-    store.upsert_chain_sizes({
-        "repository": "default", "uuid": "u1", "rotation": "20260101_000000",
-        "chain": "20260101_000000", "logical_bytes": 300, "stored_bytes": 100,
-        "compression_ratio": 3.0, "computed_at": _T1,
-    })
-    store.record_host([{
-        "ts": _T1, "cpu_percent": 15.0, "mem_used_bytes": 100,
-        "mem_total_bytes": 400, "load1": 0.5, "core_percents": "[10.0, 20.0]",
-    }])
+    store.record_repository(
+        [
+            {
+                "ts": _T1,
+                "repository": "default",
+                "uuid": None,
+                "used_bytes": 200,
+                "total_bytes": 1000,
+                "free_bytes": 800,
+            },
+        ]
+    )
+    store.upsert_last_backup(
+        {
+            "uuid": "u1",
+            "cluster": "c1",
+            "name": "vm1",
+            "last_backup_at": _T1,
+            "last_backup_status": "succeeded",
+            "last_backup_level": "full",
+            "last_backup_job_id": "j1",
+        }
+    )
+    store.upsert_last_verify(
+        {
+            "uuid": "u1",
+            "cluster": "c1",
+            "name": "vm1",
+            "last_verify_at": _T1,
+            "last_verify_status": "succeeded",
+            "last_verify_job_id": "j1",
+        }
+    )
+    store.upsert_chain_walk(
+        [
+            {
+                "repository": "default",
+                "uuid": "u1",
+                "rotation": "20260101_000000",
+                "chain": "20260101_000000",
+                "mtime": 1.0,
+                "size_bytes": 100,
+                "points": 2,
+                "restore_points": ["virtnbdbackup.0"],
+                "disks": ["vda"],
+                "modified": _T0,
+            }
+        ]
+    )
+    store.upsert_chain_sizes(
+        {
+            "repository": "default",
+            "uuid": "u1",
+            "rotation": "20260101_000000",
+            "chain": "20260101_000000",
+            "logical_bytes": 300,
+            "stored_bytes": 100,
+            "compression_ratio": 3.0,
+            "computed_at": _T1,
+        }
+    )
+    store.record_host(
+        [
+            {
+                "ts": _T1,
+                "cpu_percent": 15.0,
+                "mem_used_bytes": 100,
+                "mem_total_bytes": 400,
+                "load1": 0.5,
+                "core_percents": "[10.0, 20.0]",
+            }
+        ]
+    )
     store.record_host_detail(
-        [{"ts": _T1, "device": "sda", "read_bytes": 1, "write_bytes": 2,
-          "reads": 1, "writes": 1, "read_time_ms": 0, "write_time_ms": 0,
-          "io_time_ms": 0, "weighted_io_time_ms": 0, "in_flight": 0}],
-        [{"ts": _T1, "iface": "eth0", "rx_bytes": 3, "tx_bytes": 4,
-          "rx_packets": 1, "tx_packets": 1, "rx_errs": 0, "tx_errs": 0,
-          "rx_drop": 0, "tx_drop": 0}],
-        [{"ts": _T1, "mount": "/", "total_bytes": 10, "used_bytes": 5,
-          "free_bytes": 5, "inodes_total": 10, "inodes_free": 9}],
+        [
+            {
+                "ts": _T1,
+                "device": "sda",
+                "read_bytes": 1,
+                "write_bytes": 2,
+                "reads": 1,
+                "writes": 1,
+                "read_time_ms": 0,
+                "write_time_ms": 0,
+                "io_time_ms": 0,
+                "weighted_io_time_ms": 0,
+                "in_flight": 0,
+            }
+        ],
+        [
+            {
+                "ts": _T1,
+                "iface": "eth0",
+                "rx_bytes": 3,
+                "tx_bytes": 4,
+                "rx_packets": 1,
+                "tx_packets": 1,
+                "rx_errs": 0,
+                "tx_errs": 0,
+                "rx_drop": 0,
+                "tx_drop": 0,
+            }
+        ],
+        [
+            {
+                "ts": _T1,
+                "mount": "/",
+                "total_bytes": 10,
+                "used_bytes": 5,
+                "free_bytes": 5,
+                "inodes_total": 10,
+                "inodes_free": 9,
+            }
+        ],
     )
 
 
@@ -173,8 +309,12 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
 
     disks = client.get("/api/v1/metrics/host/disks", params={"device": "sda"}).json()
     assert disks["samples"][0]["write_bytes"] == 2
-    assert client.get("/api/v1/metrics/host/disks",
-                      params={"device": "none"}).json()["samples"] == []
+    assert (
+        client.get("/api/v1/metrics/host/disks", params={"device": "none"}).json()[
+            "samples"
+        ]
+        == []
+    )
     nets = client.get("/api/v1/metrics/host/nets").json()
     assert nets["samples"][0]["iface"] == "eth0"
     fs = client.get("/api/v1/metrics/host/fs").json()
@@ -196,15 +336,30 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
 def test_host_series_broadened_and_cores(tmp_path):
     app = _app(tmp_path)
     client = TestClient(app)
-    app.state.metrics().record_host([{
-        "ts": _T1, "cpu_percent": 15.0, "mem_used_bytes": 100,
-        "mem_total_bytes": 400, "mem_cached_bytes": 50, "swap_total_bytes": 2048,
-        "swap_used_bytes": 512, "load1": 0.5, "load5": 0.4, "load15": 0.3,
-        "iowait_percent": 1.2, "procs_running": 2, "procs_blocked": 0,
-        "ctxt_per_second": 900.0, "service_cpu_percent": 3.0,
-        "service_rss_bytes": 4096, "service_fds": 12,
-        "core_percents": "[10.0, 20.0]",
-    }])
+    app.state.metrics().record_host(
+        [
+            {
+                "ts": _T1,
+                "cpu_percent": 15.0,
+                "mem_used_bytes": 100,
+                "mem_total_bytes": 400,
+                "mem_cached_bytes": 50,
+                "swap_total_bytes": 2048,
+                "swap_used_bytes": 512,
+                "load1": 0.5,
+                "load5": 0.4,
+                "load15": 0.3,
+                "iowait_percent": 1.2,
+                "procs_running": 2,
+                "procs_blocked": 0,
+                "ctxt_per_second": 900.0,
+                "service_cpu_percent": 3.0,
+                "service_rss_bytes": 4096,
+                "service_fds": 12,
+                "core_percents": "[10.0, 20.0]",
+            }
+        ]
+    )
     s = client.get("/api/v1/metrics/host").json()["samples"][0]
     assert s["swap_used_bytes"] == 512 and s["load1"] == 0.5
     assert s["iowait_percent"] == 1.2 and s["procs_running"] == 2
@@ -219,11 +374,19 @@ def test_backups_kind_filter(tmp_path):
     client = TestClient(app)
     store = app.state.metrics()
     _seed(store)  # j1 is a NULL-kind backup row
-    store.record_summary({
-        "job_id": "v1", "uuid": "u1", "repository": "default", "level": "full",
-        "kind": "verify", "ts": _T1, "duration_seconds": 5.0, "fstype": "ext4",
-        "block_io": 1,
-    })
+    store.record_summary(
+        {
+            "job_id": "v1",
+            "uuid": "u1",
+            "repository": "default",
+            "level": "full",
+            "kind": "verify",
+            "ts": _T1,
+            "duration_seconds": 5.0,
+            "fstype": "ext4",
+            "block_io": 1,
+        }
+    )
     all_rows = client.get("/api/v1/metrics/backups/u1").json()["samples"]
     assert {r["job_id"] for r in all_rows} == {"j1", "v1"}
     # NULL kind counts as backup; verify is excluded.
@@ -235,26 +398,43 @@ def test_backups_kind_filter(tmp_path):
         "/api/v1/metrics/backups/u1", params={"kind": "verify"}
     ).json()["samples"]
     assert {r["job_id"] for r in verifies} == {"v1"}
-    assert client.get(
-        "/api/v1/metrics/backups/u1", params={"kind": "bogus"}
-    ).status_code == 422
-    assert client.get(
-        "/api/v1/metrics/backups", params={"kind": "bogus"}
-    ).status_code == 422
+    assert (
+        client.get("/api/v1/metrics/backups/u1", params={"kind": "bogus"}).status_code
+        == 422
+    )
+    assert (
+        client.get("/api/v1/metrics/backups", params={"kind": "bogus"}).status_code
+        == 422
+    )
 
 
 def test_repository_io_endpoint(tmp_path, monkeypatch):
     from nc_backup import storage
+
     app = _app(tmp_path)
     client = TestClient(app)
     app.state.metrics().record_host_detail(
-        [{"ts": _T1, "device": "sda", "read_bytes": 100, "write_bytes": 200,
-          "reads": 5, "writes": 6, "read_time_ms": 0, "write_time_ms": 0,
-          "io_time_ms": 0, "weighted_io_time_ms": 0, "in_flight": 0}],
-        [], [],
+        [
+            {
+                "ts": _T1,
+                "device": "sda",
+                "read_bytes": 100,
+                "write_bytes": 200,
+                "reads": 5,
+                "writes": 6,
+                "read_time_ms": 0,
+                "write_time_ms": 0,
+                "io_time_ms": 0,
+                "weighted_io_time_ms": 0,
+                "in_flight": 0,
+            }
+        ],
+        [],
+        [],
     )
     monkeypatch.setattr(
-        storage, "backing_device",
+        storage,
+        "backing_device",
         lambda path, **kw: storage.DeviceInfo("ext4", True, "/dev/sda", "sda", ()),
     )
     resp = client.get("/api/v1/metrics/repository/default/io").json()
@@ -264,7 +444,8 @@ def test_repository_io_endpoint(tmp_path, monkeypatch):
     assert client.get("/api/v1/metrics/repository/nope/io").status_code == 404
 
     monkeypatch.setattr(
-        storage, "backing_device",
+        storage,
+        "backing_device",
         lambda path, **kw: storage.DeviceInfo("nfs", False, "srv:/e", None, ()),
     )
     off = client.get("/api/v1/metrics/repository/default/io").json()
@@ -279,24 +460,29 @@ def test_success_series_endpoint(tmp_path):
     jobs = app.state.jobs
     store = jobs._job_store()
     for i, (day, status) in enumerate(
-        [("2026-01-01", "succeeded"), ("2026-01-01", "failed"),
-         ("2026-01-02", "succeeded")]
+        [
+            ("2026-01-01", "succeeded"),
+            ("2026-01-01", "failed"),
+            ("2026-01-02", "succeeded"),
+        ]
     ):
-        store.upsert({
-            "id": f"j{i}", "uuid": "u1", "kind": "backup", "status": status,
-            "created_at": f"{day}T12:00:00+00:00", "commands": "[]",
-        })
-    out = client.get(
-        "/api/v1/metrics/success/series", params={"bucket": 86400}
-    ).json()
+        store.upsert(
+            {
+                "id": f"j{i}",
+                "uuid": "u1",
+                "kind": "backup",
+                "status": status,
+                "created_at": f"{day}T12:00:00+00:00",
+                "commands": "[]",
+            }
+        )
+    out = client.get("/api/v1/metrics/success/series", params={"bucket": 86400}).json()
     assert out["bucket"] == 86400
     buckets = {s["ts"][:10]: (s["total"], s["succeeded"]) for s in out["samples"]}
     assert buckets["2026-01-01"] == (2, 1)
     assert buckets["2026-01-02"] == (1, 1)
     # bucket is clamped into [3600, 604800].
-    clamped = client.get(
-        "/api/v1/metrics/success/series", params={"bucket": 1}
-    ).json()
+    clamped = client.get("/api/v1/metrics/success/series", params={"bucket": 1}).json()
     assert clamped["bucket"] == 3600
 
 
@@ -308,12 +494,26 @@ def test_forecast_endpoint(tmp_path):
     store = app.state.metrics()
     now = datetime.datetime.now(datetime.UTC)
     day = datetime.timedelta(days=1)
-    store.record_repository([
-        {"ts": (now - 2 * day).isoformat(), "repository": "default", "uuid": None,
-         "used_bytes": 100, "total_bytes": 1000, "free_bytes": 900},
-        {"ts": now.isoformat(), "repository": "default", "uuid": None,
-         "used_bytes": 300, "total_bytes": 1000, "free_bytes": 700},
-    ])
+    store.record_repository(
+        [
+            {
+                "ts": (now - 2 * day).isoformat(),
+                "repository": "default",
+                "uuid": None,
+                "used_bytes": 100,
+                "total_bytes": 1000,
+                "free_bytes": 900,
+            },
+            {
+                "ts": now.isoformat(),
+                "repository": "default",
+                "uuid": None,
+                "used_bytes": 300,
+                "total_bytes": 1000,
+                "free_bytes": 700,
+            },
+        ]
+    )
     f = client.get("/api/v1/metrics/repository/default/forecast").json()
     assert round(f["growth_bytes_per_day"]) == 100
     assert round(f["days_until_full"]) == 7

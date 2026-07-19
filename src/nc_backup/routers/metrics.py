@@ -98,27 +98,37 @@ class _Exposition:
 
 
 def _render_prometheus(
-    store: Any, jobs: Any, scheduler_up: bool,
+    store: Any,
+    jobs: Any,
+    scheduler_up: bool,
     repo_devices: list[tuple[str, str | None]] | None = None,
 ) -> str:
     exp = _Exposition()
     exp.metric("nc_backup_up", "gauge", "The backup API is serving.", [({}, 1)])
     exp.metric(
-        "nc_backup_scheduler_up", "gauge", "The backup scheduler is running.",
+        "nc_backup_scheduler_up",
+        "gauge",
+        "The backup scheduler is running.",
         [({}, 1 if scheduler_up else 0)],
     )
 
     live = jobs.live_counts()
     exp.metric(
-        "nc_backup_jobs_running", "gauge", "Jobs currently running.",
+        "nc_backup_jobs_running",
+        "gauge",
+        "Jobs currently running.",
         [({}, live.get("running", 0))],
     )
     exp.metric(
-        "nc_backup_jobs_queued", "gauge", "Jobs currently queued.",
+        "nc_backup_jobs_queued",
+        "gauge",
+        "Jobs currently queued.",
         [({}, live.get("queued", 0))],
     )
     exp.metric(
-        "nc_backup_jobs_total", "counter", "Recorded jobs by kind and status.",
+        "nc_backup_jobs_total",
+        "counter",
+        "Recorded jobs by kind and status.",
         [
             ({"kind": r["kind"], "status": r["status"]}, r["count"])
             for r in jobs.job_counts()
@@ -127,7 +137,8 @@ def _render_prometheus(
     wait = jobs.queue_waits()
     if wait is not None:
         exp.metric(
-            "nc_backup_job_queue_wait_seconds", "gauge",
+            "nc_backup_job_queue_wait_seconds",
+            "gauge",
             "Backup queue wait (created to started) over recent runs.",
             [
                 ({"stat": "avg"}, round(wait["avg_seconds"], 3)),
@@ -135,7 +146,8 @@ def _render_prometheus(
             ],
         )
     exp.metric(
-        "nc_backup_vm_backup_success_ratio", "gauge",
+        "nc_backup_vm_backup_success_ratio",
+        "gauge",
         "Per-VM success ratio over the VM's recent backups.",
         [
             ({"uuid": r["uuid"]}, round(r["success_ratio"], 4))
@@ -147,38 +159,45 @@ def _render_prometheus(
     # Per-VM last backup / verify (vm_state read-model).
     states = store.vm_state()
     exp.metric(
-        "nc_backup_vm_last_backup_timestamp_seconds", "gauge",
+        "nc_backup_vm_last_backup_timestamp_seconds",
+        "gauge",
         "When the VM's last backup ended (age = time() - this).",
         [
-            ({"uuid": r["uuid"], "cluster": r.get("cluster")},
-             _ts_seconds(r.get("last_backup_at")))
+            (
+                {"uuid": r["uuid"], "cluster": r.get("cluster")},
+                _ts_seconds(r.get("last_backup_at")),
+            )
             for r in states
         ],
     )
     exp.metric(
-        "nc_backup_vm_last_backup_success", "gauge",
+        "nc_backup_vm_last_backup_success",
+        "gauge",
         "1 when the VM's last backup succeeded (skipped counts as success).",
         [
-            ({"uuid": r["uuid"]},
-             1 if r.get("last_backup_status") in ("succeeded", "skipped") else 0)
+            (
+                {"uuid": r["uuid"]},
+                1 if r.get("last_backup_status") in ("succeeded", "skipped") else 0,
+            )
             for r in states
             if r.get("last_backup_status") is not None
         ],
     )
     exp.metric(
-        "nc_backup_vm_last_verify_timestamp_seconds", "gauge",
+        "nc_backup_vm_last_verify_timestamp_seconds",
+        "gauge",
         "When the VM's last verify (standalone or post-backup) ended.",
-        [
-            ({"uuid": r["uuid"]}, _ts_seconds(r.get("last_verify_at")))
-            for r in states
-        ],
+        [({"uuid": r["uuid"]}, _ts_seconds(r.get("last_verify_at"))) for r in states],
     )
     exp.metric(
-        "nc_backup_vm_last_verify_success", "gauge",
+        "nc_backup_vm_last_verify_success",
+        "gauge",
         "1 when the VM's last verify passed.",
         [
-            ({"uuid": r["uuid"]},
-             1 if r.get("last_verify_status") == "succeeded" else 0)
+            (
+                {"uuid": r["uuid"]},
+                1 if r.get("last_verify_status") == "succeeded" else 0,
+            )
             for r in states
             if r.get("last_verify_status") is not None
         ],
@@ -187,25 +206,31 @@ def _render_prometheus(
     # Repositories: newest totals + growth forecast.
     repos = store.latest_repository()
     exp.metric(
-        "nc_backup_repository_used_bytes", "gauge", "Backup volume used bytes.",
+        "nc_backup_repository_used_bytes",
+        "gauge",
+        "Backup volume used bytes.",
         [({"repository": r["repository"]}, r["used_bytes"]) for r in repos],
     )
     exp.metric(
-        "nc_backup_repository_total_bytes", "gauge", "Backup volume total bytes.",
+        "nc_backup_repository_total_bytes",
+        "gauge",
+        "Backup volume total bytes.",
         [({"repository": r["repository"]}, r["total_bytes"]) for r in repos],
     )
     exp.metric(
-        "nc_backup_repository_free_bytes", "gauge", "Backup volume free bytes.",
+        "nc_backup_repository_free_bytes",
+        "gauge",
+        "Backup volume free bytes.",
         [({"repository": r["repository"]}, r["free_bytes"]) for r in repos],
     )
     if repo_devices:
         exp.metric(
-            "nc_backup_repository_block_backed", "gauge",
+            "nc_backup_repository_block_backed",
+            "gauge",
             "1 when the repository is on a resolvable local block device "
             "(label carries the /sys/block device name for scraper joins).",
             [
-                ({"repository": name, "device": device or ""},
-                 1 if device else 0)
+                ({"repository": name, "device": device or ""}, 1 if device else 0)
                 for name, device in repo_devices
             ],
         )
@@ -216,59 +241,99 @@ def _render_prometheus(
         if forecast is None:
             continue
         growth.append(
-            ({"repository": r["repository"]},
-             round(forecast["growth_bytes_per_day"], 1))
+            (
+                {"repository": r["repository"]},
+                round(forecast["growth_bytes_per_day"], 1),
+            )
         )
         if forecast["days_until_full"] is not None:
             days_left.append(
-                ({"repository": r["repository"]},
-                 round(forecast["days_until_full"], 2))
+                ({"repository": r["repository"]}, round(forecast["days_until_full"], 2))
             )
     exp.metric(
-        "nc_backup_repository_growth_bytes_per_day", "gauge",
-        "Linear usage growth over the recent window.", growth,
+        "nc_backup_repository_growth_bytes_per_day",
+        "gauge",
+        "Linear usage growth over the recent window.",
+        growth,
     )
     exp.metric(
-        "nc_backup_repository_days_until_full", "gauge",
-        "Days until the volume fills at the current growth rate.", days_left,
+        "nc_backup_repository_days_until_full",
+        "gauge",
+        "Days until the volume fills at the current growth rate.",
+        days_left,
     )
 
     # Per-VM storage/backup facts (compute-once chain stats + latest breakdown).
     breakdown = store.latest_breakdown()
     vm_used = [
-        ({"uuid": vm["uuid"], "repository": repo["name"],
-          "cluster": vm.get("cluster")}, vm.get("used_bytes"))
+        (
+            {
+                "uuid": vm["uuid"],
+                "repository": repo["name"],
+                "cluster": vm.get("cluster"),
+            },
+            vm.get("used_bytes"),
+        )
         for repo in breakdown.get("repositories", [])
         for vm in repo.get("vms", [])
     ]
     exp.metric(
-        "nc_backup_vm_used_bytes", "gauge",
-        "Bytes a VM's backups occupy in a repository.", vm_used,
+        "nc_backup_vm_used_bytes",
+        "gauge",
+        "Bytes a VM's backups occupy in a repository.",
+        vm_used,
     )
     rollup = store.chain_rollup()
     for name, mtype, help_text, key in (
         ("nc_backup_vm_chains", "gauge", "Backup chains on disk.", "chains"),
-        ("nc_backup_vm_restore_points", "gauge",
-         "Restore points (data files) on disk.", "points"),
-        ("nc_backup_vm_logical_bytes", "gauge",
-         "Logical (uncompressed) bytes across the VM's chains.", "logical_bytes"),
-        ("nc_backup_vm_stored_bytes", "gauge",
-         "Stored (on-disk) data bytes across the VM's chains.", "stored_bytes"),
-        ("nc_backup_vm_compression_ratio", "gauge",
-         "Logical over stored bytes across the VM's chains.",
-         "compression_ratio"),
+        (
+            "nc_backup_vm_restore_points",
+            "gauge",
+            "Restore points (data files) on disk.",
+            "points",
+        ),
+        (
+            "nc_backup_vm_logical_bytes",
+            "gauge",
+            "Logical (uncompressed) bytes across the VM's chains.",
+            "logical_bytes",
+        ),
+        (
+            "nc_backup_vm_stored_bytes",
+            "gauge",
+            "Stored (on-disk) data bytes across the VM's chains.",
+            "stored_bytes",
+        ),
+        (
+            "nc_backup_vm_compression_ratio",
+            "gauge",
+            "Logical over stored bytes across the VM's chains.",
+            "compression_ratio",
+        ),
     ):
-        exp.metric(name, mtype, help_text, [
-            ({"uuid": r["uuid"], "repository": r["repository"]},
-             round(r[key], 4) if key == "compression_ratio" and r[key] else r[key])
-            for r in rollup
-        ])
+        exp.metric(
+            name,
+            mtype,
+            help_text,
+            [
+                (
+                    {"uuid": r["uuid"], "repository": r["repository"]},
+                    round(r[key], 4)
+                    if key == "compression_ratio" and r[key]
+                    else r[key],
+                )
+                for r in rollup
+            ],
+        )
     exp.metric(
-        "nc_backup_vm_oldest_restore_point_timestamp_seconds", "gauge",
+        "nc_backup_vm_oldest_restore_point_timestamp_seconds",
+        "gauge",
         "Start of the VM's oldest chain still on disk.",
         [
-            ({"uuid": r["uuid"], "repository": r["repository"]},
-             _chain_ts_seconds(r.get("oldest_chain")))
+            (
+                {"uuid": r["uuid"], "repository": r["repository"]},
+                _chain_ts_seconds(r.get("oldest_chain")),
+            )
             for r in rollup
         ],
     )
@@ -276,22 +341,49 @@ def _render_prometheus(
     # Latest per-VM backup performance (coarse summaries).
     latest = store.latest_summary_per_vm()
     for name, help_text, key, digits in (
-        ("nc_backup_backup_duration_seconds", "Last backup's duration.",
-         "duration_seconds", 3),
-        ("nc_backup_backup_avg_disk_write_bytes_per_second",
-         "Last backup's average repository write rate.", "avg_disk_write_bps", 1),
-        ("nc_backup_backup_peak_disk_write_bytes_per_second",
-         "Last backup's peak repository write rate.", "peak_disk_write_bps", 1),
-        ("nc_backup_backup_avg_net_bytes_per_second",
-         "Last backup's average NBD transfer rate.", "avg_net_bps", 1),
-        ("nc_backup_backup_compression_ratio",
-         "Last backup's own logical/stored ratio.", "compression_ratio", 4),
+        (
+            "nc_backup_backup_duration_seconds",
+            "Last backup's duration.",
+            "duration_seconds",
+            3,
+        ),
+        (
+            "nc_backup_backup_avg_disk_write_bytes_per_second",
+            "Last backup's average repository write rate.",
+            "avg_disk_write_bps",
+            1,
+        ),
+        (
+            "nc_backup_backup_peak_disk_write_bytes_per_second",
+            "Last backup's peak repository write rate.",
+            "peak_disk_write_bps",
+            1,
+        ),
+        (
+            "nc_backup_backup_avg_net_bytes_per_second",
+            "Last backup's average NBD transfer rate.",
+            "avg_net_bps",
+            1,
+        ),
+        (
+            "nc_backup_backup_compression_ratio",
+            "Last backup's own logical/stored ratio.",
+            "compression_ratio",
+            4,
+        ),
     ):
-        exp.metric(name, "gauge", help_text, [
-            ({"uuid": r["uuid"], "level": r.get("level")},
-             round(r[key], digits) if r.get(key) is not None else None)
-            for r in latest
-        ])
+        exp.metric(
+            name,
+            "gauge",
+            help_text,
+            [
+                (
+                    {"uuid": r["uuid"], "level": r.get("level")},
+                    round(r[key], digits) if r.get(key) is not None else None,
+                )
+                for r in latest
+            ],
+        )
 
     _render_host(exp, store)
     return exp.render()
@@ -303,34 +395,45 @@ def _render_host(exp: "_Exposition", store: Any) -> None:
     if host is not None:
         for name, help_text, key in (
             ("nc_backup_host_cpu_percent", "Host CPU busy percent.", "cpu_percent"),
-            ("nc_backup_host_iowait_percent", "Host CPU iowait percent.",
-             "iowait_percent"),
+            (
+                "nc_backup_host_iowait_percent",
+                "Host CPU iowait percent.",
+                "iowait_percent",
+            ),
             ("nc_backup_host_load1", "1-minute load average.", "load1"),
             ("nc_backup_host_load5", "5-minute load average.", "load5"),
             ("nc_backup_host_load15", "15-minute load average.", "load15"),
-            ("nc_backup_host_mem_used_bytes", "Host memory used.",
-             "mem_used_bytes"),
-            ("nc_backup_host_mem_total_bytes", "Host memory total.",
-             "mem_total_bytes"),
-            ("nc_backup_host_mem_cached_bytes", "Host page cache + buffers.",
-             "mem_cached_bytes"),
-            ("nc_backup_host_swap_used_bytes", "Host swap used.",
-             "swap_used_bytes"),
-            ("nc_backup_host_swap_total_bytes", "Host swap total.",
-             "swap_total_bytes"),
-            ("nc_backup_host_procs_running", "Runnable processes.",
-             "procs_running"),
-            ("nc_backup_host_procs_blocked", "I/O-blocked processes.",
-             "procs_blocked"),
-            ("nc_backup_host_context_switches_per_second",
-             "Context switches per second.", "ctxt_per_second"),
-            ("nc_backup_service_cpu_percent",
-             "The backup service's own CPU percent (of one core).",
-             "service_cpu_percent"),
-            ("nc_backup_service_rss_bytes",
-             "The backup service's resident memory.", "service_rss_bytes"),
-            ("nc_backup_service_open_fds",
-             "The backup service's open file descriptors.", "service_fds"),
+            ("nc_backup_host_mem_used_bytes", "Host memory used.", "mem_used_bytes"),
+            ("nc_backup_host_mem_total_bytes", "Host memory total.", "mem_total_bytes"),
+            (
+                "nc_backup_host_mem_cached_bytes",
+                "Host page cache + buffers.",
+                "mem_cached_bytes",
+            ),
+            ("nc_backup_host_swap_used_bytes", "Host swap used.", "swap_used_bytes"),
+            ("nc_backup_host_swap_total_bytes", "Host swap total.", "swap_total_bytes"),
+            ("nc_backup_host_procs_running", "Runnable processes.", "procs_running"),
+            ("nc_backup_host_procs_blocked", "I/O-blocked processes.", "procs_blocked"),
+            (
+                "nc_backup_host_context_switches_per_second",
+                "Context switches per second.",
+                "ctxt_per_second",
+            ),
+            (
+                "nc_backup_service_cpu_percent",
+                "The backup service's own CPU percent (of one core).",
+                "service_cpu_percent",
+            ),
+            (
+                "nc_backup_service_rss_bytes",
+                "The backup service's resident memory.",
+                "service_rss_bytes",
+            ),
+            (
+                "nc_backup_service_open_fds",
+                "The backup service's open file descriptors.",
+                "service_fds",
+            ),
         ):
             value = host.get(key)
             if isinstance(value, float):
@@ -338,59 +441,140 @@ def _render_host(exp: "_Exposition", store: Any) -> None:
             exp.metric(name, "gauge", help_text, [({}, value)])
         cores = host.get("core_percents") or []
         exp.metric(
-            "nc_backup_host_core_percent", "gauge", "Per-core CPU busy percent.",
+            "nc_backup_host_core_percent",
+            "gauge",
+            "Per-core CPU busy percent.",
             [({"core": str(i)}, pct) for i, pct in enumerate(cores)],
         )
     detail = store.latest_host_detail()
     for name, mtype, help_text, rows, label_key, key in (
-        ("nc_backup_host_disk_read_bytes_total", "counter",
-         "Cumulative bytes read per block device.", detail["disks"], "device",
-         "read_bytes"),
-        ("nc_backup_host_disk_written_bytes_total", "counter",
-         "Cumulative bytes written per block device.", detail["disks"], "device",
-         "write_bytes"),
-        ("nc_backup_host_disk_reads_total", "counter",
-         "Cumulative completed reads per block device.", detail["disks"],
-         "device", "reads"),
-        ("nc_backup_host_disk_writes_total", "counter",
-         "Cumulative completed writes per block device.", detail["disks"],
-         "device", "writes"),
-        ("nc_backup_host_disk_io_time_ms_total", "counter",
-         "Cumulative milliseconds doing I/O per block device.", detail["disks"],
-         "device", "io_time_ms"),
-        ("nc_backup_host_disk_in_flight", "gauge",
-         "I/Os currently in flight per block device.", detail["disks"],
-         "device", "in_flight"),
-        ("nc_backup_host_net_receive_bytes_total", "counter",
-         "Cumulative bytes received per interface.", detail["nets"], "iface",
-         "rx_bytes"),
-        ("nc_backup_host_net_transmit_bytes_total", "counter",
-         "Cumulative bytes transmitted per interface.", detail["nets"], "iface",
-         "tx_bytes"),
-        ("nc_backup_host_net_receive_errors_total", "counter",
-         "Cumulative receive errors per interface.", detail["nets"], "iface",
-         "rx_errs"),
-        ("nc_backup_host_net_transmit_errors_total", "counter",
-         "Cumulative transmit errors per interface.", detail["nets"], "iface",
-         "tx_errs"),
-        ("nc_backup_host_net_receive_drops_total", "counter",
-         "Cumulative receive drops per interface.", detail["nets"], "iface",
-         "rx_drop"),
-        ("nc_backup_host_fs_total_bytes", "gauge",
-         "Filesystem size per sampled mount.", detail["fs"], "mount",
-         "total_bytes"),
-        ("nc_backup_host_fs_used_bytes", "gauge",
-         "Filesystem used bytes per sampled mount.", detail["fs"], "mount",
-         "used_bytes"),
-        ("nc_backup_host_fs_free_bytes", "gauge",
-         "Filesystem free bytes per sampled mount.", detail["fs"], "mount",
-         "free_bytes"),
-        ("nc_backup_host_fs_inodes_free", "gauge",
-         "Free inodes per sampled mount.", detail["fs"], "mount", "inodes_free"),
+        (
+            "nc_backup_host_disk_read_bytes_total",
+            "counter",
+            "Cumulative bytes read per block device.",
+            detail["disks"],
+            "device",
+            "read_bytes",
+        ),
+        (
+            "nc_backup_host_disk_written_bytes_total",
+            "counter",
+            "Cumulative bytes written per block device.",
+            detail["disks"],
+            "device",
+            "write_bytes",
+        ),
+        (
+            "nc_backup_host_disk_reads_total",
+            "counter",
+            "Cumulative completed reads per block device.",
+            detail["disks"],
+            "device",
+            "reads",
+        ),
+        (
+            "nc_backup_host_disk_writes_total",
+            "counter",
+            "Cumulative completed writes per block device.",
+            detail["disks"],
+            "device",
+            "writes",
+        ),
+        (
+            "nc_backup_host_disk_io_time_ms_total",
+            "counter",
+            "Cumulative milliseconds doing I/O per block device.",
+            detail["disks"],
+            "device",
+            "io_time_ms",
+        ),
+        (
+            "nc_backup_host_disk_in_flight",
+            "gauge",
+            "I/Os currently in flight per block device.",
+            detail["disks"],
+            "device",
+            "in_flight",
+        ),
+        (
+            "nc_backup_host_net_receive_bytes_total",
+            "counter",
+            "Cumulative bytes received per interface.",
+            detail["nets"],
+            "iface",
+            "rx_bytes",
+        ),
+        (
+            "nc_backup_host_net_transmit_bytes_total",
+            "counter",
+            "Cumulative bytes transmitted per interface.",
+            detail["nets"],
+            "iface",
+            "tx_bytes",
+        ),
+        (
+            "nc_backup_host_net_receive_errors_total",
+            "counter",
+            "Cumulative receive errors per interface.",
+            detail["nets"],
+            "iface",
+            "rx_errs",
+        ),
+        (
+            "nc_backup_host_net_transmit_errors_total",
+            "counter",
+            "Cumulative transmit errors per interface.",
+            detail["nets"],
+            "iface",
+            "tx_errs",
+        ),
+        (
+            "nc_backup_host_net_receive_drops_total",
+            "counter",
+            "Cumulative receive drops per interface.",
+            detail["nets"],
+            "iface",
+            "rx_drop",
+        ),
+        (
+            "nc_backup_host_fs_total_bytes",
+            "gauge",
+            "Filesystem size per sampled mount.",
+            detail["fs"],
+            "mount",
+            "total_bytes",
+        ),
+        (
+            "nc_backup_host_fs_used_bytes",
+            "gauge",
+            "Filesystem used bytes per sampled mount.",
+            detail["fs"],
+            "mount",
+            "used_bytes",
+        ),
+        (
+            "nc_backup_host_fs_free_bytes",
+            "gauge",
+            "Filesystem free bytes per sampled mount.",
+            detail["fs"],
+            "mount",
+            "free_bytes",
+        ),
+        (
+            "nc_backup_host_fs_inodes_free",
+            "gauge",
+            "Free inodes per sampled mount.",
+            detail["fs"],
+            "mount",
+            "inodes_free",
+        ),
     ):
-        exp.metric(name, mtype, help_text, [
-            ({label_key: row[label_key]}, row.get(key)) for row in rows
-        ])
+        exp.metric(
+            name,
+            mtype,
+            help_text,
+            [({label_key: row[label_key]}, row.get(key)) for row in rows],
+        )
 
 
 @router.get("/metrics/prometheus")
@@ -402,9 +586,7 @@ async def prometheus_metrics(request: Request) -> Response:
     repos = request.app.state.config.repositories.repositories
 
     def render() -> str:
-        repo_devices = [
-            (r.name, storage.backing_device(r.dir).device) for r in repos
-        ]
+        repo_devices = [(r.name, storage.backing_device(r.dir).device) for r in repos]
         return _render_prometheus(
             store, jobs, bool(scheduler and scheduler.running), repo_devices
         )
@@ -484,7 +666,9 @@ def _check_kind(kind: str | None) -> None:
 
 @router.get("/metrics/backups")
 async def recent_backups(
-    request: Request, limit: int = 20, kind: str | None = None,
+    request: Request,
+    limit: int = 20,
+    kind: str | None = None,
     since: str | None = None,
 ) -> dict[str, Any]:
     """The most recent backups across all VMs (backup-performance table)."""
@@ -528,7 +712,9 @@ async def throughput_window(
 
 @router.get("/metrics/host")
 async def host_metrics(
-    request: Request, since: str | None = None, until: str | None = None,
+    request: Request,
+    since: str | None = None,
+    until: str | None = None,
     cores: bool = False,
 ) -> dict[str, Any]:
     """Backup-server load scalars over time (CPU/mem/swap/load/procs/service).
@@ -592,8 +778,11 @@ async def repository_forecast(request: Request, name: str) -> dict[str, Any]:
     """Growth/day + days-until-full from the repo's recent usage trend."""
     store = _store(request)
     forecast = await asyncio.to_thread(lambda: store.repository_forecast(name))
-    return forecast or {"repository": name, "days_until_full": None,
-                        "growth_bytes_per_day": None}
+    return forecast or {
+        "repository": name,
+        "days_until_full": None,
+        "growth_bytes_per_day": None,
+    }
 
 
 @router.get("/metrics/repository/{name}/io")
@@ -692,13 +881,14 @@ async def success_metrics(request: Request, window: int = 20) -> dict[str, Any]:
         asyncio.to_thread(jobs.job_counts),
         asyncio.to_thread(jobs.queue_waits),
     )
-    return {"window": window, "rates": rates, "counts": counts,
-            "queue_wait": wait}
+    return {"window": window, "rates": rates, "counts": counts, "queue_wait": wait}
 
 
 @router.get("/metrics/success/series")
 async def success_series(
-    request: Request, since: str | None = None, bucket: int = 86400,
+    request: Request,
+    since: str | None = None,
+    bucket: int = 86400,
 ) -> dict[str, Any]:
     """Backup success counts bucketed over time (dashboard success-rate trend).
 

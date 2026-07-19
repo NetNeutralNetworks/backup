@@ -53,8 +53,12 @@ async def open_mount(request: Request, uuid: str, body: MountRequest) -> Any:
         state, uuid, body.rotation, body.chain, body.repository
     )
     return await state.mounts.open(
-        backup_dir, uuid, body.rotation, body.chain,
-        point=body.point, disk=body.disk,
+        backup_dir,
+        uuid,
+        body.rotation,
+        body.chain,
+        point=body.point,
+        disk=body.disk,
     )
 
 

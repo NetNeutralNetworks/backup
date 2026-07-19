@@ -99,7 +99,9 @@ class SecurityHeadersMiddleware:
 
     def __init__(self, app: object, headers: dict[str, str]) -> None:
         self.app = app
-        self._headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
+        self._headers = [
+            (k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()
+        ]
 
     async def __call__(self, scope: dict, receive: object, send: object) -> None:
         if scope["type"] != "http":
@@ -186,9 +188,13 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             request.session["last_seen"] = now
         return True
 
-    async def proxy_to(client: httpx.AsyncClient, upstream_path: str, request: Request) -> Response:
+    async def proxy_to(
+        client: httpx.AsyncClient, upstream_path: str, request: Request
+    ) -> Response:
         headers = {
-            k: v for k, v in request.headers.items() if k.lower() not in _SKIP_REQUEST_HEADERS
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() not in _SKIP_REQUEST_HEADERS
         }
         # A body-less request can be rebuilt and retried; one carrying a body
         # streams it straight through (consumed once) and is not retried.
@@ -216,7 +222,9 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 if attempt + 1 < attempts:
                     logger.info(
                         "proxy: retrying %s %s after a stale upstream connection: %s",
-                        request.method, upstream_path, exc,
+                        request.method,
+                        upstream_path,
+                        exc,
                     )
                     continue
                 return _bad_gateway(client, request, upstream_path, exc)
@@ -241,10 +249,15 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         # connectivity problems show up in the UI's own log.
         logger.warning(
             "proxy: upstream %s unreachable (%s %s): %s",
-            client.base_url, request.method, upstream_path, exc,
+            client.base_url,
+            request.method,
+            upstream_path,
+            exc,
         )
         return Response(
-            f"upstream backup API unreachable: {exc}", status_code=502, media_type="text/plain"
+            f"upstream backup API unreachable: {exc}",
+            status_code=502,
+            media_type="text/plain",
         )
 
     async def proxy(request: Request) -> Response:
@@ -253,7 +266,9 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         server = request.path_params["server"]
         client = clients.get(server)
         if client is None:
-            return JSONResponse({"detail": f"unknown server '{server}'"}, status_code=404)
+            return JSONResponse(
+                {"detail": f"unknown server '{server}'"}, status_code=404
+            )
         rest = request.path_params.get("path")
         upstream_path = "/health" if rest is None else f"/api/{rest}"
         return await proxy_to(client, upstream_path, request)
@@ -273,7 +288,11 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         if not _authed(request):
             return JSONResponse({"detail": "not authenticated"}, status_code=401)
         return JSONResponse(
-            {"user": request.session.get("user", "dev"), "mode": mode.value, "servers": servers_meta}
+            {
+                "user": request.session.get("user", "dev"),
+                "mode": mode.value,
+                "servers": servers_meta,
+            }
         )
 
     async def auth_login(request: Request) -> Response:
@@ -287,7 +306,8 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 client_host = request.client.host if request.client else "?"
                 logger.warning(
                     "failed login for user '%s' from %s",
-                    body.get("username", ""), client_host,
+                    body.get("username", ""),
+                    client_host,
                 )
                 return JSONResponse({"detail": "invalid credentials"}, status_code=401)
             request.session["user"] = cfg.username

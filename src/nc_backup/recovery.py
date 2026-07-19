@@ -127,8 +127,13 @@ def recover(
     location = None
     try:
         location = discovery.locate(
-            hypervisors, uuid, virsh_command, runner=runner, record=record,
-            ssh_dir=ssh_dir, tls_dir=tls_dir,
+            hypervisors,
+            uuid,
+            virsh_command,
+            runner=runner,
+            record=record,
+            ssh_dir=ssh_dir,
+            tls_dir=tls_dir,
         )
     except (DomainNotFound, DomainAmbiguous, HostKeyUnverified) as exc:
         result.steps.append(f"skipped host cleanup: {exc}")
@@ -146,8 +151,15 @@ def recover(
             if checkpoints:
                 _delete_checkpoints(virsh_command, uri, domain, runner, record, result)
                 _clear_backup_bitmaps(
-                    virsh_command, location.hypervisor, uri, domain, location.state,
-                    runner, record, result, ssh_dir=ssh_dir,
+                    virsh_command,
+                    location.hypervisor,
+                    uri,
+                    domain,
+                    location.state,
+                    runner,
+                    record,
+                    result,
+                    ssh_dir=ssh_dir,
                 )
         except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover
             result.ok = False
@@ -237,8 +249,11 @@ def _delete_checkpoints(
         # "Bitmap already exists". We abandon the chain on recovery, so removing
         # the bitmap is safe.
         proc = _virsh(
-            virsh_command, uri, ["checkpoint-delete", domain, "--checkpointname", name],
-            runner, record,
+            virsh_command,
+            uri,
+            ["checkpoint-delete", domain, "--checkpointname", name],
+            runner,
+            record,
         )
         if proc.returncode == 0:
             result.steps.append(f"deleted checkpoint {name}")
@@ -247,9 +262,11 @@ def _delete_checkpoints(
         # libvirt's record so it stops tracking a stale entry. Any bitmap left
         # behind is swept up by _clear_backup_bitmaps.
         meta = _virsh(
-            virsh_command, uri,
+            virsh_command,
+            uri,
             ["checkpoint-delete", domain, "--checkpointname", name, "--metadata"],
-            runner, record,
+            runner,
+            record,
         )
         if meta.returncode == 0:
             result.steps.append(f"deleted checkpoint metadata {name}")
@@ -313,7 +330,11 @@ def _clear_bitmaps_live(
     result: RecoveryResult,
 ) -> None:
     proc = _virsh(
-        virsh_command, uri, ["qemu-monitor-command", domain, _QUERY_BLOCK], runner, record
+        virsh_command,
+        uri,
+        ["qemu-monitor-command", domain, _QUERY_BLOCK],
+        runner,
+        record,
     )
     if proc.returncode != 0:
         return
@@ -328,7 +349,9 @@ def _clear_bitmaps_live(
                 "arguments": {"node": node, "name": name},
             }
         )
-        rm = _virsh(virsh_command, uri, ["qemu-monitor-command", domain, cmd], runner, record)
+        rm = _virsh(
+            virsh_command, uri, ["qemu-monitor-command", domain, cmd], runner, record
+        )
         if rm.returncode == 0:
             result.steps.append(f"removed dangling bitmap {name} ({node})")
 
@@ -369,11 +392,19 @@ def _qemu_img_prefix(hv: Hypervisor, ssh_dir: Path | None) -> list[str] | None:
     user = urlsplit(hv.uri.format(fqdn=hv.fqdn or "")).username
     dest = f"{user}@{host}" if user else host
     return [
-        "ssh", "-p", str(port), "-i", str(key),
-        "-o", f"UserKnownHostsFile={ssh_dir / hostkeys.KNOWN_HOSTS_NAME}",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "BatchMode=yes",
-        "--", dest,  # stop option parsing: dest is never read as a flag
+        "ssh",
+        "-p",
+        str(port),
+        "-i",
+        str(key),
+        "-o",
+        f"UserKnownHostsFile={ssh_dir / hostkeys.KNOWN_HOSTS_NAME}",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "BatchMode=yes",
+        "--",
+        dest,  # stop option parsing: dest is never read as a flag
     ]
 
 
@@ -387,7 +418,9 @@ def _clear_bitmaps_offline(
     result: RecoveryResult,
     ssh_dir: Path | None,
 ) -> None:
-    listing = _virsh(virsh_command, uri, ["domblklist", domain, "--details"], runner, record)
+    listing = _virsh(
+        virsh_command, uri, ["domblklist", domain, "--details"], runner, record
+    )
     if listing.returncode != 0:
         return
     images = _disk_images(listing.stdout)

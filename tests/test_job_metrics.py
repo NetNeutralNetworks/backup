@@ -12,10 +12,17 @@ from nc_backup.metrics import MetricsStore
 
 _SAMPLES = [
     (0.0, resource.Sample()),
-    (10.0, resource.Sample(
-        rchar=1000, wchar=800, read_bytes=200, write_bytes=480,
-        sock_rx=900, sock_tx=20,
-    )),
+    (
+        10.0,
+        resource.Sample(
+            rchar=1000,
+            wchar=800,
+            read_bytes=200,
+            write_bytes=480,
+            sock_rx=900,
+            sock_tx=20,
+        ),
+    ),
 ]
 
 
@@ -26,14 +33,19 @@ def _summary_for(tmp_path, monkeypatch, block_io, job_id):
     )
     jm = JobManager(lambda: cfg, metrics=lambda: store)
     job = Job(
-        id=job_id, uuid="u1", cluster="c1", kind="backup", level="full",
-        repository="r1", repository_dir=tmp_path,
+        id=job_id,
+        uuid="u1",
+        cluster="c1",
+        kind="backup",
+        level="full",
+        repository="r1",
+        repository_dir=tmp_path,
     )
     job.ended_at = "2026-01-01T00:00:00+00:00"
     monkeypatch.setattr(
-        storage, "filesystem_info", lambda p: storage.FilesystemInfo(
-            "ext4" if block_io else "nfs4", block_io
-        )
+        storage,
+        "filesystem_info",
+        lambda p: storage.FilesystemInfo("ext4" if block_io else "nfs4", block_io),
     )
     jm._record_summary(store, job, _SAMPLES, 10.0)
     return store.get_summary(job_id)
@@ -57,7 +69,9 @@ def test_summary_share_uses_syscall_minus_socket(tmp_path, monkeypatch):
 
 def _backup_cfg(tmp_path):
     return AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": "true", "restore_command": "true"}},
         clusters=[
             {
@@ -75,7 +89,9 @@ def test_succeeded_backup_records_summary_and_last_backup(tmp_path, monkeypatch)
     cfg = _backup_cfg(tmp_path)
 
     async def scenario():
-        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None, metrics=lambda: store)
+        jm = JobManager(
+            lambda: cfg, recover=lambda *a, **k: None, metrics=lambda: store
+        )
         cluster = cfg.clusters[0]
         job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
         await asyncio.wait_for(job.done.wait(), timeout=15)
@@ -96,7 +112,9 @@ def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", fake_locate)
     store = MetricsStore(tmp_path / "m.db")
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": "false"}},  # exits nonzero → failed
         clusters=[
             {
@@ -108,7 +126,9 @@ def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):
     )
 
     async def scenario():
-        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None, metrics=lambda: store)
+        jm = JobManager(
+            lambda: cfg, recover=lambda *a, **k: None, metrics=lambda: store
+        )
         cluster = cfg.clusters[0]
         job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
         await asyncio.wait_for(job.done.wait(), timeout=15)
@@ -138,8 +158,14 @@ def _chain_job(tmp_path, job_id="j1"):
     out = tmp_path / "b" / "u1" / "20260101_000000" / "20260101_000000"
     out.mkdir(parents=True, exist_ok=True)
     job = Job(
-        id=job_id, uuid="u1", cluster="c1", kind="backup", level="full",
-        repository="r1", repository_dir=tmp_path / "b", output_dir=out,
+        id=job_id,
+        uuid="u1",
+        cluster="c1",
+        kind="backup",
+        level="full",
+        repository="r1",
+        repository_dir=tmp_path / "b",
+        output_dir=out,
     )
     job.ended_at = "2026-01-01T01:00:00+00:00"
     return job, out
@@ -156,25 +182,33 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
     job, out = _chain_job(tmp_path)
     (out / "vda.full.data").write_bytes(b"x" * 100)
 
-    monkeypatch.setattr(jobs_mod.subprocess, "run", _FakeDump(
-        "{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}"
-    ))
+    monkeypatch.setattr(
+        jobs_mod.subprocess,
+        "run",
+        _FakeDump("{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}"),
+    )
     first = jm._record_chain_sizes(store, job)
-    assert first == {"logical_bytes": 300, "stored_bytes": 100,
-                     "compression_ratio": 3.0}
+    assert first == {
+        "logical_bytes": 300,
+        "stored_bytes": 100,
+        "compression_ratio": 3.0,
+    }
     row = store.get_chain("r1", "u1", "20260101_000000", "20260101_000000")
     assert row["logical_bytes"] == 300 and row["stored_bytes"] == 100
 
     # An increment lands: chain totals grow; the job's own numbers are the delta.
     (out / "vda.inc.virtnbdbackup.1.data").write_bytes(b"x" * 20)
-    monkeypatch.setattr(jobs_mod.subprocess, "run", _FakeDump(
-        "{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}\n"
-        "{'dataSize': 80, 'diskName': 'vda', 'virtualSize': 1000}"
-    ))
+    monkeypatch.setattr(
+        jobs_mod.subprocess,
+        "run",
+        _FakeDump(
+            "{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}\n"
+            "{'dataSize': 80, 'diskName': 'vda', 'virtualSize': 1000}"
+        ),
+    )
     job2, _ = _chain_job(tmp_path, job_id="j2")
     second = jm._record_chain_sizes(store, job2)
-    assert second == {"logical_bytes": 80, "stored_bytes": 20,
-                      "compression_ratio": 4.0}
+    assert second == {"logical_bytes": 80, "stored_bytes": 20, "compression_ratio": 4.0}
     row = store.get_chain("r1", "u1", "20260101_000000", "20260101_000000")
     assert row["logical_bytes"] == 380 and row["stored_bytes"] == 120
 
@@ -192,8 +226,11 @@ def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs_mod.subprocess, "run", _FakeDump("garbage", rc=1))
     result = jm._record_chain_sizes(store, job)
     # No logical size, but the stored bytes are still authoritative.
-    assert result == {"logical_bytes": None, "stored_bytes": 100,
-                      "compression_ratio": None}
+    assert result == {
+        "logical_bytes": None,
+        "stored_bytes": 100,
+        "compression_ratio": None,
+    }
 
 
 def test_summary_carries_kind_and_chain_sizes(tmp_path, monkeypatch):
@@ -202,16 +239,32 @@ def test_summary_carries_kind_and_chain_sizes(tmp_path, monkeypatch):
         repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
     )
     jm = JobManager(lambda: cfg, metrics=lambda: store)
-    job = Job(id="j9", uuid="u1", cluster="c1", kind="backup", level="inc",
-              repository="r1", repository_dir=tmp_path)
+    job = Job(
+        id="j9",
+        uuid="u1",
+        cluster="c1",
+        kind="backup",
+        level="inc",
+        repository="r1",
+        repository_dir=tmp_path,
+    )
     job.ended_at = "2026-01-01T00:00:00+00:00"
     monkeypatch.setattr(
-        storage, "filesystem_info",
+        storage,
+        "filesystem_info",
         lambda p: storage.FilesystemInfo("ext4", True),
     )
-    jm._record_summary(store, job, _SAMPLES, 10.0, {
-        "logical_bytes": 80, "stored_bytes": 20, "compression_ratio": 4.0,
-    })
+    jm._record_summary(
+        store,
+        job,
+        _SAMPLES,
+        10.0,
+        {
+            "logical_bytes": 80,
+            "stored_bytes": 20,
+            "compression_ratio": 4.0,
+        },
+    )
     s = store.get_summary("j9")
     assert s["kind"] == "backup"
     assert s["logical_bytes"] == 80 and s["stored_bytes"] == 20
@@ -225,15 +278,30 @@ def test_summary_fallback_from_chain_sizes_when_no_samples(tmp_path, monkeypatch
         repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
     )
     jm = JobManager(lambda: cfg, metrics=lambda: store)
-    job = Job(id="short", uuid="u1", cluster="c1", kind="backup", level="full",
-              repository="r1", repository_dir=tmp_path)
+    job = Job(
+        id="short",
+        uuid="u1",
+        cluster="c1",
+        kind="backup",
+        level="full",
+        repository="r1",
+        repository_dir=tmp_path,
+    )
     job.ended_at = "2026-01-01T00:00:00+00:00"
     monkeypatch.setattr(
         storage, "filesystem_info", lambda p: storage.FilesystemInfo("ext4", True)
     )
-    row = jm._record_summary(store, job, [], 4.0, {
-        "logical_bytes": 300, "stored_bytes": 100, "compression_ratio": 3.0,
-    })
+    row = jm._record_summary(
+        store,
+        job,
+        [],
+        4.0,
+        {
+            "logical_bytes": 300,
+            "stored_bytes": 100,
+            "compression_ratio": 3.0,
+        },
+    )
     assert row["disk_write_bytes"] == 100 and row["net_in_bytes"] == 300
     assert row["avg_disk_write_bps"] == 25.0  # 100 / 4s
     assert row["peak_disk_write_bps"] == 0.0  # no rate basis
@@ -253,15 +321,23 @@ def test_finalize_publishes_summary_event(tmp_path, monkeypatch):
             published.append((kind, data))
 
     jm = JobManager(lambda: cfg, metrics=lambda: store, bus=_Bus())
-    job = Job(id="j1", uuid="u1", cluster="c1", kind="backup", level="full",
-              repository="r1", repository_dir=tmp_path)
+    job = Job(
+        id="j1",
+        uuid="u1",
+        cluster="c1",
+        kind="backup",
+        level="full",
+        repository="r1",
+        repository_dir=tmp_path,
+    )
     job.status, job.ended_at = "succeeded", "2026-01-01T00:00:00+00:00"
     monkeypatch.setattr(
         storage, "filesystem_info", lambda p: storage.FilesystemInfo("ext4", True)
     )
     # Isolate the summary path from the chain dump (subprocess/FS).
-    monkeypatch.setattr(JobManager, "_record_chain_sizes",
-                        staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(
+        JobManager, "_record_chain_sizes", staticmethod(lambda *a, **k: None)
+    )
 
     class _Sampler:
         samples = _SAMPLES
@@ -280,10 +356,20 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
 
     store = MetricsStore(tmp_path / "m.db")
     monkeypatch.setattr(jobs_mod, "_EARLY_INTERVAL", 0.02)
-    monkeypatch.setattr(resource, "sample", lambda pid: resource.Sample(
-        rchar=10, wchar=8, read_bytes=2, write_bytes=4, sock_rx=9, sock_tx=1,
-        cpu_seconds=0.1, rss_bytes=1024,
-    ))
+    monkeypatch.setattr(
+        resource,
+        "sample",
+        lambda pid: resource.Sample(
+            rchar=10,
+            wchar=8,
+            read_bytes=2,
+            write_bytes=4,
+            sock_rx=9,
+            sock_tx=1,
+            cpu_seconds=0.1,
+            rss_bytes=1024,
+        ),
+    )
 
     class _Proc:
         pid = os.getpid()
@@ -297,7 +383,7 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
         sampler = jobs_mod._ResourceSampler(job, store, 3.0, "backup")
         sampler.start()
         await asyncio.sleep(0.1)  # < the 3s configured interval
-        job.proc.returncode = 0    # process exits
+        job.proc.returncode = 0  # process exits
         await sampler.stop()
         return sampler
 

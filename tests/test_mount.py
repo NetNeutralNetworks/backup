@@ -50,12 +50,14 @@ def make_manager(tmp_path, jobs=None, **system):
 def open_and_wait(mgr, *args, **kwargs):
     """open() returns immediately and maps in a background task; drive both
     and return the final summary. Validation errors raise from open()."""
+
     async def go():
         summary = await mgr.open(*args, **kwargs)
         task = mgr._sessions[summary["id"]].open_task
         if task is not None:
             await task
         return mgr._sessions[summary["id"]].summary()
+
     return asyncio.run(go())
 
 
@@ -63,21 +65,34 @@ def make_session(tmp_path, *, index=8, mount_id="abc"):
     root = tmp_path / "mnt" / mount_id
     root.mkdir(parents=True, exist_ok=True)
     return MountSession(
-        id=mount_id, uuid="u1", rotation="r", chain="c", disk="vda",
-        point=None, device_index=index, mount_root=root, created_at="t",
+        id=mount_id,
+        uuid="u1",
+        rotation="r",
+        chain="c",
+        disk="vda",
+        point=None,
+        device_index=index,
+        mount_root=root,
+        created_at="t",
     )
 
 
 # ---- path-containment guard --------------------------------------------------
+
 
 def test_resolve_within_allows_contained_paths(tmp_path):
     mgr = make_manager(tmp_path)
     session = make_session(tmp_path)
     (session.mount_root / "sub").mkdir()
     (session.mount_root / "sub" / "f").write_text("x")
-    assert mgr._resolve_within(session, "sub/f") == (session.mount_root / "sub" / "f").resolve()
+    assert (
+        mgr._resolve_within(session, "sub/f")
+        == (session.mount_root / "sub" / "f").resolve()
+    )
     # A guest-absolute path is re-rooted under the mount, not the host root.
-    assert mgr._resolve_within(session, "/sub").is_relative_to(session.mount_root.resolve())
+    assert mgr._resolve_within(session, "/sub").is_relative_to(
+        session.mount_root.resolve()
+    )
 
 
 def test_resolve_within_blocks_dotdot_traversal(tmp_path):
@@ -101,6 +116,7 @@ def test_resolve_within_blocks_symlink_escape(tmp_path):
 
 # ---- NBD device pool ---------------------------------------------------------
 
+
 def test_alloc_device_walks_pool_then_conflicts(tmp_path):
     mgr = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=9)
     assert mgr._alloc_device() == 8
@@ -112,6 +128,7 @@ def test_alloc_device_walks_pool_then_conflicts(tmp_path):
 
 
 # ---- open() gates (before any subprocess) ------------------------------------
+
 
 def test_open_refused_while_job_active(tmp_path):
     mgr = make_manager(tmp_path, jobs=FakeJobs(active=True))
@@ -153,8 +170,12 @@ def test_open_allows_uncompressed_marked_chain(tmp_path, monkeypatch):
 
     async def no_map(session, backup_dir, data_files):
         session.filesystems.append(
-            _Filesystem(device="/dev/nbd8p1", fstype="ext4",
-                        mountpoint=session.mount_root, name="nbd8p1")
+            _Filesystem(
+                device="/dev/nbd8p1",
+                fstype="ext4",
+                mountpoint=session.mount_root,
+                name="nbd8p1",
+            )
         )
 
     monkeypatch.setattr(mgr, "_map_and_mount", no_map)
@@ -168,8 +189,12 @@ def test_open_defaults_to_first_disk_and_records_session(tmp_path, monkeypatch):
 
     async def no_map(session, backup_dir, data_files):
         session.filesystems.append(
-            _Filesystem(device="/dev/nbd8p1", fstype="ext4",
-                        mountpoint=session.mount_root, name="nbd8p1")
+            _Filesystem(
+                device="/dev/nbd8p1",
+                fstype="ext4",
+                mountpoint=session.mount_root,
+                name="nbd8p1",
+            )
         )
 
     monkeypatch.setattr(mgr, "_map_and_mount", no_map)
@@ -222,8 +247,12 @@ def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
 
     async def no_map(session, backup_dir, data_files):
         session.filesystems.append(
-            _Filesystem(device="/dev/nbd8p1", fstype="ext4",
-                        mountpoint=session.mount_root, name="nbd8p1")
+            _Filesystem(
+                device="/dev/nbd8p1",
+                fstype="ext4",
+                mountpoint=session.mount_root,
+                name="nbd8p1",
+            )
         )
 
     async def ok_run(argv):
@@ -251,8 +280,12 @@ def _ready_mount(tmp_path, monkeypatch):
 
     async def no_map(session, backup_dir, data_files):
         session.filesystems.append(
-            _Filesystem(device="/dev/nbd8p1", fstype="ext4",
-                        mountpoint=session.mount_root, name="nbd8p1")
+            _Filesystem(
+                device="/dev/nbd8p1",
+                fstype="ext4",
+                mountpoint=session.mount_root,
+                name="nbd8p1",
+            )
         )
 
     async def ok_run(argv):
@@ -327,6 +360,7 @@ def test_failed_mount_persists_its_captured_log(tmp_path, monkeypatch):
 
 # ---- readiness timeout -------------------------------------------------------
 
+
 def test_await_ready_times_out_using_configured_timeout(tmp_path, monkeypatch):
     mgr = make_manager(tmp_path, mount_ready_timeout_seconds=5)
     session = make_session(tmp_path)
@@ -377,6 +411,7 @@ async def _noop():
 
 
 # ---- browse / download -------------------------------------------------------
+
 
 def _with_fs(session, name="p1"):
     """Give the session one mounted-filesystem dir under its mount root."""
@@ -476,7 +511,9 @@ def test_ls_does_not_follow_escaping_symlink(tmp_path):
     (outside / "shadow").write_text("root:x:0:0")
     (mp / "escape").symlink_to(outside)
 
-    entry = next(e for e in mgr.ls(session.id, "p1")["entries"] if e["name"] == "escape")
+    entry = next(
+        e for e in mgr.ls(session.id, "p1")["entries"] if e["name"] == "escape"
+    )
     assert entry["type"] == "other" and entry["size"] is None
     with pytest.raises(MountError):  # and it cannot be traversed into
         mgr.ls(session.id, "p1/escape")
@@ -485,6 +522,7 @@ def test_ls_does_not_follow_escaping_symlink(tmp_path):
 
 
 # ---- teardown ----------------------------------------------------------------
+
 
 def test_teardown_is_idempotent(tmp_path, monkeypatch):
     calls: list[list[str]] = []

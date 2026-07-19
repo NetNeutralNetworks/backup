@@ -60,6 +60,7 @@ class BackupScheduler:
                     coalesce=True,
                     misfire_grace_time=grace,
                 )
+
     async def _fire(self, cluster_name: str, uuid: str) -> None:
         # Re-resolve from current config; the VM may have moved/changed since scheduling.
         cfg = self._config()

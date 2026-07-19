@@ -20,8 +20,15 @@ ADMIN_CN = "nc-backup-admin"  # matches ApiConfig.admin_cn default
 
 
 def fake_locate(
-    hypervisors, uuid, virsh_command="virsh", *, runner=None, record=None,
-    timeout=None, ssh_dir=None, tls_dir=None,
+    hypervisors,
+    uuid,
+    virsh_command="virsh",
+    *,
+    runner=None,
+    record=None,
+    timeout=None,
+    ssh_dir=None,
+    tls_dir=None,
 ):
     """discovery.locate stand-in: first hypervisor wins, name == uuid."""
     return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")

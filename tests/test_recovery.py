@@ -7,7 +7,9 @@ from nc_backup.discovery import resolve_uri
 
 
 def _cp(returncode, stdout=""):
-    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+    return subprocess.CompletedProcess(
+        args=[], returncode=returncode, stdout=stdout, stderr=""
+    )
 
 
 def _hvs():
@@ -183,7 +185,10 @@ def test_clear_dangling_bitmap_offline_via_qemu_img_on_local_hypervisor():
         if sub == "checkpoint-list":
             return _cp(0, "\n")
         if sub == "domblklist":
-            return _cp(0, "Type Device Target Source\nfile disk vda /var/lib/libvirt/images/a.qcow2\n")
+            return _cp(
+                0,
+                "Type Device Target Source\nfile disk vda /var/lib/libvirt/images/a.qcow2\n",
+            )
         return _cp(1)
 
     result = recovery.recover([hv], "u-1", runner=run)
@@ -191,8 +196,11 @@ def test_clear_dangling_bitmap_offline_via_qemu_img_on_local_hypervisor():
     removes = [a for a in seen if a[0] == "qemu-img" and a[1] == "bitmap"]
     assert len(removes) == 1
     assert removes[0] == [
-        "qemu-img", "bitmap", "--remove",
-        "/var/lib/libvirt/images/a.qcow2", "virtnbdbackup.0",
+        "qemu-img",
+        "bitmap",
+        "--remove",
+        "/var/lib/libvirt/images/a.qcow2",
+        "virtnbdbackup.0",
     ]
 
 
@@ -219,7 +227,10 @@ def test_recover_keeps_checkpoint_store_for_in_place_retry(tmp_path):
     cpdir.mkdir()
     (cpdir / "virtnbdbackup.0.xml").write_text("x")
     recovery.recover(
-        hvs, "u-1", checkpoint_dir=cpdir, checkpoints=False,
+        hvs,
+        "u-1",
+        checkpoint_dir=cpdir,
+        checkpoints=False,
         runner=_runner(resolve_uri(hvs[1])),
     )
     assert (cpdir / "virtnbdbackup.0.xml").exists()

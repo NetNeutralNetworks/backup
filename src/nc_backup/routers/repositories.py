@@ -107,7 +107,7 @@ def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -
     """Set the default repository by name."""
     name = body.get("name")
     if not name:
-        raise HTTPException(422, "body must be {\"name\": <repository>}")
+        raise HTTPException(422, 'body must be {"name": <repository>}')
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
@@ -118,9 +118,7 @@ def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -
 
 
 @router.put("/repositories/{name}")
-def put_repository(
-    request: Request, name: str, body: BackupRepository
-) -> Any:
+def put_repository(request: Request, name: str, body: BackupRepository) -> Any:
     """Replace a repository's settings. The name is the URL key and must match
     the body; edit `dir`/`max_concurrent`. 404 if absent."""
     require_body_matches(body.name, name, "repository name")
@@ -152,10 +150,7 @@ def delete_repository(request: Request, name: str) -> None:
         if idx < 0:
             raise HTTPException(404, f"unknown repository '{name}'")
         using = [
-            v.uuid
-            for c in state.config.clusters
-            for v in c.vms
-            if v.repository == name
+            v.uuid for c in state.config.clusters for v in c.vms if v.repository == name
         ]
         if using:
             raise HTTPException(

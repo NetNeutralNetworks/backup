@@ -179,7 +179,10 @@ def _safe_field(
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning(
             "discovery: virsh %s for %s on '%s' failed: %s",
-            subcommand, uuid, uri, exc,
+            subcommand,
+            uuid,
+            uri,
+            exc,
         )
         return "unknown"
     return result.stdout.strip() if result.returncode == 0 else "unknown"
@@ -312,7 +315,9 @@ def list_domains(
                     hypervisor=hv.name,
                     uuid=uuid,
                     name=_safe_field(virsh_command, uri, "domname", uuid, run, record),
-                    state=_safe_field(virsh_command, uri, "domstate", uuid, run, record),
+                    state=_safe_field(
+                        virsh_command, uri, "domstate", uuid, run, record
+                    ),
                 )
             )
         return found, None
@@ -393,8 +398,13 @@ def disk_sizes(
     run = _resolve_runner(runner, timeout)
     uri = resolve_uri(hv, ssh_dir, tls_dir)
     devs = list_disks(
-        hv, uuid, virsh_command, runner=run, record=record,
-        ssh_dir=ssh_dir, tls_dir=tls_dir,
+        hv,
+        uuid,
+        virsh_command,
+        runner=run,
+        record=record,
+        ssh_dir=ssh_dir,
+        tls_dir=tls_dir,
     )
     prefix = shlex.split(virsh_command)
     sizes: dict[str, int] = {}
@@ -405,7 +415,9 @@ def disk_sizes(
         try:
             result = run(argv)
         except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning("disk_sizes: domblkinfo %s on '%s' failed: %s", dev, hv.name, exc)
+            logger.warning(
+                "disk_sizes: domblkinfo %s on '%s' failed: %s", dev, hv.name, exc
+            )
             continue
         if result.returncode == 0:
             sizes[dev] = _parse_domblkinfo(result.stdout)
@@ -429,7 +441,9 @@ class StoragePool:
 
 class PoolNotFound(Exception):
     def __init__(self, name: str) -> None:
-        super().__init__(f"no filesystem storage pool '{name}' on the target hypervisor")
+        super().__init__(
+            f"no filesystem storage pool '{name}' on the target hypervisor"
+        )
         self.name = name
 
 
@@ -476,7 +490,9 @@ def list_pools(
         try:
             dx = _virsh(virsh_command, uri, "pool-dumpxml", name, run, record)
         except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning("list_pools: pool-dumpxml %s on '%s' failed: %s", name, hv.name, exc)
+            logger.warning(
+                "list_pools: pool-dumpxml %s on '%s' failed: %s", name, hv.name, exc
+            )
             continue
         if dx.returncode != 0:
             continue
@@ -528,8 +544,13 @@ def resolve_pool_path(
     active — restore output must land in a real, usable pool directory.
     """
     for candidate in list_pools(
-        hv, virsh_command, runner=runner, record=record,
-        timeout=timeout, ssh_dir=ssh_dir, tls_dir=tls_dir,
+        hv,
+        virsh_command,
+        runner=runner,
+        record=record,
+        timeout=timeout,
+        ssh_dir=ssh_dir,
+        tls_dir=tls_dir,
     ):
         if candidate.name == pool:
             if not candidate.active:

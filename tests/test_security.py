@@ -22,7 +22,14 @@ ADMIN = "nc-backup-admin"
 _ABSENT = object()
 
 
-def _req(peer_cn=None, client=("127.0.0.1", 5000), *, admin_cn=ADMIN, allowed=None, cert=_ABSENT):
+def _req(
+    peer_cn=None,
+    client=("127.0.0.1", 5000),
+    *,
+    admin_cn=ADMIN,
+    allowed=None,
+    cert=_ABSENT,
+):
     # A CN builds a verified listener cert. With neither a CN nor an explicit
     # `cert=`, ClientCertProtocol's extension key is left absent — a genuine
     # in-process caller (Starlette TestClient). Pass `cert=None` to simulate a
@@ -147,7 +154,9 @@ def test_authorize_config_non_admin_whitelisted_ok():
     new = old.model_copy(deep=True)
     new.config.system.max_workers = 4
     new.config.runner.discovery_timeout = 5
-    new.config.system.mount_ready_timeout_seconds = 1200  # non-admins tune the mount wait
+    new.config.system.mount_ready_timeout_seconds = (
+        1200  # non-admins tune the mount wait
+    )
     # no exception: all are on the non-admin whitelist
     authorize_config_change(_req(peer_cn="dash"), old, new)
 
@@ -162,7 +171,7 @@ def test_authorize_config_non_admin_forbidden_fields():
     old = _cfg()
     new = old.model_copy(deep=True)
     new.config.system.pki = old.config.system.pki.parent / "other-pki"  # admin-only
-    new.config.api.expose_commands = False                 # whole api is admin-only
+    new.config.api.expose_commands = False  # whole api is admin-only
     with pytest.raises(HTTPException) as e:
         authorize_config_change(_req(peer_cn="dash"), old, new)
     assert e.value.status_code == 403

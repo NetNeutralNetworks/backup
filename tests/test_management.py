@@ -21,10 +21,22 @@ def _cfg(mode="local"):
             "session_secret": "test-secret",
             "auth": {"mode": mode, "local": {"username": "admin", "password": "pw"}},
             "servers": [
-                {"id": "a", "label": "A", "url": "https://a.example:8443",
-                 "cert": "/c", "key": "/k", "cacert": "/ca"},
-                {"id": "b", "label": "B", "url": "https://b.example:8443",
-                 "cert": "/c", "key": "/k", "cacert": "/ca"},
+                {
+                    "id": "a",
+                    "label": "A",
+                    "url": "https://a.example:8443",
+                    "cert": "/c",
+                    "key": "/k",
+                    "cacert": "/ca",
+                },
+                {
+                    "id": "b",
+                    "label": "B",
+                    "url": "https://b.example:8443",
+                    "cert": "/c",
+                    "key": "/k",
+                    "cacert": "/ca",
+                },
             ],
         }
     )
@@ -65,7 +77,10 @@ def _stub_upstreams(app):
                 stream=_ByteStream(b'{"ok": "%s"}' % server_id.encode()),
                 headers={"content-type": "application/json"},
             )
-        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
 
     for server_id, client in list(app.state.clients.items()):
         app.state.clients[server_id] = make(server_id, client.base_url)
@@ -85,9 +100,12 @@ def test_auth_gate_blocks_before_login(app):
 
 def test_local_login_logout_flow(app):
     with TestClient(app, base_url="https://testserver") as client:
-        assert client.post(
-            "/auth/login", json={"username": "admin", "password": "no"}
-        ).status_code == 401
+        assert (
+            client.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )
         assert _login(client).status_code == 200
         body = client.get("/auth/me").json()
         assert body["user"] == "admin" and body["mode"] == "local"
@@ -133,7 +151,10 @@ def test_proxy_forwards_content_length_and_disposition(app):
                     "content-disposition": 'attachment; filename="report.bin"',
                 },
             )
-        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
 
     for server_id, client in list(app.state.clients.items()):
         app.state.clients[server_id] = make(server_id, client.base_url)
@@ -156,12 +177,18 @@ def test_proxy_retries_idempotent_request_on_stale_connection(app):
         def handler(request):
             calls.append(1)
             if len(calls) == 1:  # first (reused) connection is dead
-                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+                raise httpx.RemoteProtocolError(
+                    "Server disconnected without sending a response."
+                )
             return httpx.Response(
-                200, stream=_ByteStream(b'{"ok": 1}'),
+                200,
+                stream=_ByteStream(b'{"ok": 1}'),
                 headers={"content-type": "application/json"},
             )
-        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
 
     app.state.clients["a"] = make(app.state.clients["a"].base_url)
     with TestClient(app, base_url="https://testserver") as tc:
@@ -180,8 +207,13 @@ def test_proxy_does_not_retry_request_with_body(app):
     def make(base_url):
         def handler(request):
             calls.append(1)
-            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
-        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(handler))
+            raise httpx.RemoteProtocolError(
+                "Server disconnected without sending a response."
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
 
     app.state.clients["a"] = make(app.state.clients["a"].base_url)
     with TestClient(app, base_url="https://testserver") as tc:
@@ -267,6 +299,21 @@ def test_login_works_against_a_hashed_stored_password(monkeypatch):
     cfg = _cfg()
     cfg.auth.local.password = hash_password("pw")
     with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
-        assert c.post("/auth/login", json={"username": "admin", "password": "pw"}).status_code == 200
-        assert c.post("/auth/login", json={"username": "admin", "password": "no"}).status_code == 401
-        assert c.post("/auth/login", json={"username": "admin", "password": "no"}).status_code == 401
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "pw"}
+            ).status_code
+            == 200
+        )
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )

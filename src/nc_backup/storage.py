@@ -142,9 +142,8 @@ def backing_device(
         slaves: tuple[str, ...] = ()
         try:
             names = sorted(
-                n for n in os.listdir(
-                    os.path.join(sys_root, "block", device, "slaves")
-                )
+                n
+                for n in os.listdir(os.path.join(sys_root, "block", device, "slaves"))
                 if _DEVICE_NAME.fullmatch(n)
             )
             slaves = tuple(names)
@@ -162,7 +161,11 @@ def volume_usage(backup_dir: pathlib.Path) -> dict[str, int]:
     while not p.exists() and p != p.parent:
         p = p.parent
     usage = shutil.disk_usage(str(p))
-    return {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
+    return {
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+    }
 
 
 def iter_files(path: str | os.PathLike[str]) -> Iterator[os.DirEntry[str]]:

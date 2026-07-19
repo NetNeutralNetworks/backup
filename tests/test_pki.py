@@ -53,7 +53,10 @@ def test_bootstrap_creates_pki_with_locked_down_keys(tmp_path):
     # UI client cert: CA-signed, its own CN, and clientAuth (not serverAuth)
     ui = x509.load_pem_x509_certificate(r.ui_user_cert.read_bytes())
     assert ui.issuer == ca.subject
-    assert ui.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "nc-backup-ui"
+    assert (
+        ui.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+        == "nc-backup-ui"
+    )
     eku = ui.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     assert x509.ExtendedKeyUsageOID.CLIENT_AUTH in eku
     assert x509.ExtendedKeyUsageOID.SERVER_AUTH not in eku
@@ -94,7 +97,7 @@ def test_stage_management_bundle_copies_only_ui_bundle(tmp_path):
     pki.mkdir()
     (pki / "ui-user.pem").write_text("UICERT")
     (pki / "ui-user.key").write_text("UIKEY")
-    (pki / "admin.pem").write_text("ADMIN")   # must not be copied
+    (pki / "admin.pem").write_text("ADMIN")  # must not be copied
     (pki / "cacert.key").write_text("CAKEY")  # must not be copied
     cacert = tmp_path / "tls" / "cacert.pem"
     cacert.parent.mkdir()
@@ -114,7 +117,10 @@ def test_stage_management_bundle_copies_only_ui_bundle(tmp_path):
 
 def test_stage_management_bundle_skips_when_sources_absent(tmp_path):
     mtls = tmp_path / "mtls"
-    assert stage_management_bundle(tmp_path / "empty", tmp_path / "nope.pem", mtls) is False
+    assert (
+        stage_management_bundle(tmp_path / "empty", tmp_path / "nope.pem", mtls)
+        is False
+    )
     assert not mtls.exists()
 
 
@@ -124,7 +130,10 @@ def test_issue_client_signs_from_local_ca(tmp_path):
     cert_pem, key_pem, ca_pem = issue_client(pki_dir, "dash.internal", days=30)
     cert = x509.load_pem_x509_certificate(cert_pem.encode())
     ca = x509.load_pem_x509_certificate(ca_pem.encode())
-    assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "dash.internal"
+    assert (
+        cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+        == "dash.internal"
+    )
     assert cert.issuer == ca.subject  # signed by the local CA
     assert "BEGIN PRIVATE KEY" in key_pem
 

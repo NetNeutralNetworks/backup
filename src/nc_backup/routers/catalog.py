@@ -37,7 +37,11 @@ def list_backups(request: Request, uuid: str) -> list[Any]:
 
 @router.get("/vms/{uuid}/backups/{rotation}/{chain}")
 def backup_detail(
-    request: Request, uuid: str, rotation: str, chain: str, repository: str | None = None
+    request: Request,
+    uuid: str,
+    rotation: str,
+    chain: str,
+    repository: str | None = None,
 ) -> Any:
     """Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent.
 
@@ -79,7 +83,10 @@ def delete_backup(
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
     logger.info(
         "deleted backup chain %s/%s of VM %s in repository %s (forced)",
-        rotation, chain, uuid, repo_name,
+        rotation,
+        chain,
+        uuid,
+        repo_name,
     )
 
 
@@ -182,7 +189,10 @@ def prune_vm_backups(
     repos = state.config.repositories.repositories
     if not repos:
         raise HTTPException(400, "no backup repository is configured")
-    if repository is not None and state.config.repositories.repository_by_name(repository) is None:
+    if (
+        repository is not None
+        and state.config.repositories.repository_by_name(repository) is None
+    ):
         raise HTTPException(404, f"unknown repository '{repository}'")
     targets = [r for r in repos if repository is None or r.name == repository]
     pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]

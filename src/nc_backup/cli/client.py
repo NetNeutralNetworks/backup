@@ -107,8 +107,10 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
         ctx = ssl.create_default_context(cafile=args.server_cert)
         ctx.check_hostname = False
     else:
-        cafile = args.cacert or (str(target.cacert) if target is not None else None) or (
-            str(_ADMIN_CA) if _ADMIN_CA.is_file() else None
+        cafile = (
+            args.cacert
+            or (str(target.cacert) if target is not None else None)
+            or (str(_ADMIN_CA) if _ADMIN_CA.is_file() else None)
         )
         ctx = ssl.create_default_context(cafile=cafile)
     identity = _client_identity(args)
@@ -119,7 +121,9 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
 
 def _base_url(args: argparse.Namespace) -> str:
     target = _target(args)
-    return (args.url or (target.url if target is not None else None) or DEFAULT_URL).rstrip("/")
+    return (
+        args.url or (target.url if target is not None else None) or DEFAULT_URL
+    ).rstrip("/")
 
 
 def _transport(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
@@ -145,7 +149,9 @@ def _api_request(
     if args.verbose:
         print(f"→ {method} {path}  [{_where(args)}]", file=sys.stderr)
         if request.content:
-            print(f"  body: {request.content.decode(errors='replace')}", file=sys.stderr)
+            print(
+                f"  body: {request.content.decode(errors='replace')}", file=sys.stderr
+            )
         print(
             f"← {response.status_code} {response.reason_phrase} ({elapsed_ms:.0f} ms)",
             file=sys.stderr,
@@ -350,12 +356,23 @@ def _cmd_pki_issue(args: argparse.Namespace) -> int:
 
 
 _SIZE_UNITS = {
-    "": 1, "B": 1,
-    "K": 1000, "KB": 1000, "KIB": 1024,
-    "M": 1000**2, "MB": 1000**2, "MIB": 1024**2,
-    "G": 1000**3, "GB": 1000**3, "GIB": 1024**3,
-    "T": 1000**4, "TB": 1000**4, "TIB": 1024**4,
-    "P": 1000**5, "PB": 1000**5, "PIB": 1024**5,
+    "": 1,
+    "B": 1,
+    "K": 1000,
+    "KB": 1000,
+    "KIB": 1024,
+    "M": 1000**2,
+    "MB": 1000**2,
+    "MIB": 1024**2,
+    "G": 1000**3,
+    "GB": 1000**3,
+    "GIB": 1024**3,
+    "T": 1000**4,
+    "TB": 1000**4,
+    "TIB": 1024**4,
+    "P": 1000**5,
+    "PB": 1000**5,
+    "PIB": 1024**5,
 }
 _SIZE_RE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([a-zA-Z]*)\s*$")
 
@@ -401,8 +418,10 @@ def _load_body(args: argparse.Namespace) -> Any:
             raise ValueError(f"invalid JSON in --json: {exc}") from exc
     source = getattr(args, "file", None) or "-"
     try:
-        raw = sys.stdin.read() if source == "-" else pathlib.Path(source).read_text(
-            encoding="utf-8"
+        raw = (
+            sys.stdin.read()
+            if source == "-"
+            else pathlib.Path(source).read_text(encoding="utf-8")
         )
     except OSError as exc:
         raise ValueError(f"cannot read {source}: {exc}") from exc
@@ -537,7 +556,9 @@ def _cmd_backups_list(args: argparse.Namespace) -> int:
 
 def _cmd_backups_show(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/backups/{args.rotation}/{args.chain}"
-    params = {"repository": args.repository} if getattr(args, "repository", None) else {}
+    params = (
+        {"repository": args.repository} if getattr(args, "repository", None) else {}
+    )
     return _emit(args, _api_request(args, "GET", path, params=params))
 
 
@@ -601,13 +622,17 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             body[key] = value
     if args.disks:
         body["disks"] = args.disks
-    return _emit(args, _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/restore", json=body))
+    return _emit(
+        args, _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/restore", json=body)
+    )
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     body = {
-        k: v for k, v in (
-            ("rotation", args.rotation), ("chain", args.chain),
+        k: v
+        for k, v in (
+            ("rotation", args.rotation),
+            ("chain", args.chain),
             ("repository", getattr(args, "repository", None)),
         )
         if v is not None
@@ -621,9 +646,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_storage(args: argparse.Namespace) -> int:
-    path = (
-        f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/repositories"
-    )
+    path = f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/repositories"
     return _emit(args, _api_request(args, "GET", path))
 
 
@@ -686,7 +709,7 @@ def _stream_sse(
             # marching down the screen. Only \r + spaces are used (no escape
             # codes). Off a tty (piped) the bar is dropped for a clean capture.
             tty = sys.stdout.isatty()
-            bar = ""       # current bar frame ("" = none shown)
+            bar = ""  # current bar frame ("" = none shown)
             bar_width = 0  # widest bar drawn, so we can blank the whole line
 
             def draw_bar() -> None:
@@ -708,7 +731,7 @@ def _stream_sse(
             for line in response.iter_lines():
                 if not line.startswith("data:"):
                     continue
-                event = json.loads(line[len("data:"):].strip())
+                event = json.loads(line[len("data:") :].strip())
                 etype = event.get("type")
                 if etype == "progress":  # tqdm frame: {type, data: str}
                     if tty:
@@ -744,17 +767,20 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog or "nbctl", description="Talk to the nc-backup API."
     )
+    parser.add_argument("--url", help=f"HTTPS base URL (default: {DEFAULT_URL})")
     parser.add_argument(
-        "--url", help=f"HTTPS base URL (default: {DEFAULT_URL})"
-    )
-    parser.add_argument(
-        "-v", "--verbose", action="store_true", help="print the API call + response status"
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="print the API call + response status",
     )
     parser.add_argument(
         "--raw", action="store_true", help="print the raw response body verbatim"
     )
     parser.add_argument(
-        "-t", "--table", action="store_true",
+        "-t",
+        "--table",
+        action="store_true",
         help="render list results as an aligned table instead of JSON",
     )
     parser.add_argument(
@@ -767,11 +793,16 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--config", help=f"unified config file (default: {DEFAULT_CONFIG_PATH})"
     )
     parser.add_argument(
-        "--server", help="server id from the config to target (default: the marked/first)"
+        "--server",
+        help="server id from the config to target (default: the marked/first)",
     )
     # Client-certificate identity (mTLS). Explicit flags override the config.
-    parser.add_argument("--cert", help="client certificate (PEM); default: config/admin cert")
-    parser.add_argument("--key", help="client private key (PEM), if separate from --cert")
+    parser.add_argument(
+        "--cert", help="client certificate (PEM); default: config/admin cert"
+    )
+    parser.add_argument(
+        "--key", help="client private key (PEM), if separate from --cert"
+    )
     # Server-trust policy.
     parser.add_argument("--cacert", help="CA bundle that signed the server certificate")
     parser.add_argument("--server-cert", help="pin this exact server certificate (PEM)")
@@ -825,7 +856,8 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     pki_issue.add_argument("--days", type=int, default=365, help="validity in days")
     pki_issue.add_argument(
-        "--authorize", action="store_true",
+        "--authorize",
+        action="store_true",
         help="also add the CN to api.allowed_clients (persisted to the config)",
     )
     pki_issue.add_argument(
@@ -877,7 +909,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="override the VM's default backup level",
     )
     backup.add_argument(
-        "-f", "--follow", action="store_true",
+        "-f",
+        "--follow",
+        action="store_true",
         help="stream the job's live output after starting it",
     )
     backup.set_defaults(func=_cmd_backup)
@@ -914,7 +948,12 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     hk_pending.set_defaults(
         func=_cmd_hostkeys_pending,
         table_columns=[
-            "host", "key_type", "fingerprint", "status", "hypervisor", "scanned_at",
+            "host",
+            "key_type",
+            "fingerprint",
+            "status",
+            "hypervisor",
+            "scanned_at",
         ],
     )
     for op, helptext in (
@@ -923,7 +962,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     ):
         p = hk_sub.add_parser(op, help=helptext)
         p.add_argument(
-            "fingerprints", nargs="*", metavar="FINGERPRINT",
+            "fingerprints",
+            nargs="*",
+            metavar="FINGERPRINT",
             help="SHA256:... fingerprints as shown by 'hostkeys pending'",
         )
         p.add_argument("--host", help="select every pending key of this host")
@@ -939,7 +980,15 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     jobs_list.add_argument("--limit", type=int)
     jobs_list.set_defaults(
         func=_cmd_jobs_list,
-        table_columns=["id", "kind", "level", "status", "uuid", "started_at", "ended_at"],
+        table_columns=[
+            "id",
+            "kind",
+            "level",
+            "status",
+            "uuid",
+            "started_at",
+            "ended_at",
+        ],
     )
     for op, fn, helptext in (
         ("get", _cmd_jobs_get, "show one job"),
@@ -960,7 +1009,14 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p.add_argument("uuid")
     p.set_defaults(
         func=_cmd_backups_list,
-        table_columns=["repository", "rotation", "chain", "points", "size_bytes", "modified"],
+        table_columns=[
+            "repository",
+            "rotation",
+            "chain",
+            "points",
+            "size_bytes",
+            "modified",
+        ],
     )
     # `get`, matching the other groups' list/get/add/update/rm verbs;
     # `show` kept as an alias for existing muscle memory.
@@ -997,31 +1053,42 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     p.add_argument("uuid")
     p.add_argument("--force", action="store_true")
-    p.add_argument("--repository", help="prune only this repository's copy (default: all)")
+    p.add_argument(
+        "--repository", help="prune only this repository's copy (default: all)"
+    )
     p.set_defaults(func=_cmd_orphans_prune)
 
     restore = subparsers.add_parser("restore", help="restore a VM from a backup chain")
     restore.add_argument("uuid")
     restore.add_argument(
-        "--pool", help="target libvirt storage pool (see --list-pools); "
+        "--pool",
+        help="target libvirt storage pool (see --list-pools); "
         "images land in <pool>/<uuid>",
     )
     restore.add_argument(
-        "--list-pools", action="store_true",
+        "--list-pools",
+        action="store_true",
         help="list the eligible storage pools on the target hypervisor and exit",
     )
     restore.add_argument("--rotation")
     restore.add_argument("--chain")
-    restore.add_argument("--repository", help="source repository (disambiguates a chain in several)")
+    restore.add_argument(
+        "--repository", help="source repository (disambiguates a chain in several)"
+    )
     restore.add_argument("--until", help="restore up to this checkpoint")
     restore.add_argument(
         "--target-cluster", help="target cluster (default: the VM's own cluster)"
     )
     restore.add_argument("--target", help="target hypervisor (default: current owner)")
     restore.add_argument("--mode", choices=["files_only", "define"], default="define")
-    restore.add_argument("--redefine", action="store_true", help="overwrite the original domain")
     restore.add_argument(
-        "--disk", action="append", dest="disks", metavar="DEV",
+        "--redefine", action="store_true", help="overwrite the original domain"
+    )
+    restore.add_argument(
+        "--disk",
+        action="append",
+        dest="disks",
+        metavar="DEV",
         help="files-only: restore just this target dev (repeatable; default all)",
     )
     restore.set_defaults(func=_cmd_restore)
@@ -1032,9 +1099,13 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     verify.add_argument("uuid")
     verify.add_argument("--rotation")
     verify.add_argument("--chain")
-    verify.add_argument("--repository", help="source repository (disambiguates a chain in several)")
     verify.add_argument(
-        "-f", "--follow", action="store_true",
+        "--repository", help="source repository (disambiguates a chain in several)"
+    )
+    verify.add_argument(
+        "-f",
+        "--follow",
+        action="store_true",
         help="stream the verify job's live output after starting it",
     )
     verify.set_defaults(func=_cmd_verify)
@@ -1079,7 +1150,9 @@ def _add_crud_group(
 
     p = ops.add_parser("list", help=f"list {name}")
     _positionals(p, include_key=False)
-    p.set_defaults(func=_crud, method="GET", path_template=base, table_columns=list_columns)
+    p.set_defaults(
+        func=_crud, method="GET", path_template=base, table_columns=list_columns
+    )
 
     p = ops.add_parser("get", help=f"get one from {name}")
     _positionals(p, include_key=True)

@@ -179,8 +179,18 @@ def test_parser_wires_backups_restore_storage():
     assert a.func is client._cmd_backups_rm and a.force is True
 
     a = parser.parse_args(
-        ["restore", "u-1", "--pool", "default", "--mode", "files_only",
-         "--disk", "vda", "--disk", "vdb"]
+        [
+            "restore",
+            "u-1",
+            "--pool",
+            "default",
+            "--mode",
+            "files_only",
+            "--disk",
+            "vda",
+            "--disk",
+            "vdb",
+        ]
     )
     assert (
         a.func is client._cmd_restore and a.pool == "default" and a.mode == "files_only"
@@ -196,9 +206,19 @@ def test_parser_wires_backups_restore_storage():
 
 
 def _restore_args(**kw):
-    base = dict(uuid="u-1", pool=None, list_pools=False, target=None,
-                target_cluster=None, rotation=None, chain=None, until=None,
-                mode="define", redefine=False, disks=None)
+    base = dict(
+        uuid="u-1",
+        pool=None,
+        list_pools=False,
+        target=None,
+        target_cluster=None,
+        rotation=None,
+        chain=None,
+        until=None,
+        mode="define",
+        redefine=False,
+        disks=None,
+    )
     base.update(kw)
     return _args(**base)
 
@@ -225,7 +245,9 @@ def test_restore_list_pools_with_cluster(monkeypatch):
         return httpx.Response(200, json=[])
 
     monkeypatch.setattr(client, "_api_request", fake_req)
-    client._cmd_restore(_restore_args(list_pools=True, target_cluster="c2", target="hv1"))
+    client._cmd_restore(
+        _restore_args(list_pools=True, target_cluster="c2", target="hv1")
+    )
     assert captured["path"] == (
         "/api/v1/vms/u-1/restore-pools?target_cluster=c2&target_hypervisor=hv1"
     )
@@ -259,7 +281,9 @@ def test_restore_sends_pool_not_output_path(monkeypatch):
         return httpx.Response(202, json={"id": "abc123"})
 
     monkeypatch.setattr(client, "_api_request", fake_req)
-    rc = client._cmd_restore(_restore_args(pool="default", target="hv1", rotation="r", chain="c"))
+    rc = client._cmd_restore(
+        _restore_args(pool="default", target="hv1", rotation="r", chain="c")
+    )
     assert rc == 0
     assert captured["method"] == "POST"
     assert captured["json"]["pool"] == "default"
@@ -295,11 +319,20 @@ def test_crud_path_templating_and_method(monkeypatch):
 
 def _write_service(tmp_path, servers, default_idx=None):
     import yaml
+
     srvs = []
     for i, (sid, url) in enumerate(servers):
-        srvs.append({"id": sid, "label": sid, "url": url,
-                     "cert": f"/certs/{sid}.crt", "key": f"/certs/{sid}.key",
-                     "cacert": "/certs/ca.crt", "default": (i == default_idx)})
+        srvs.append(
+            {
+                "id": sid,
+                "label": sid,
+                "url": url,
+                "cert": f"/certs/{sid}.crt",
+                "key": f"/certs/{sid}.key",
+                "cacert": "/certs/ca.crt",
+                "default": (i == default_idx),
+            }
+        )
     data = {"management": {"servers": srvs}}
     p = tmp_path / "config.yaml"
     p.write_text(yaml.safe_dump(data))
@@ -307,9 +340,11 @@ def _write_service(tmp_path, servers, default_idx=None):
 
 
 def test_server_default_resolution(tmp_path):
-    p = _write_service(tmp_path, [("a", "https://a:8443"), ("b", "https://b:8443")], default_idx=1)
+    p = _write_service(
+        tmp_path, [("a", "https://a:8443"), ("b", "https://b:8443")], default_idx=1
+    )
     args = _args(config=str(p), server=None)
-    assert client._base_url(args) == "https://b:8443"       # marked default
+    assert client._base_url(args) == "https://b:8443"  # marked default
     assert client._client_identity(args) == ("/certs/b.crt", "/certs/b.key")
 
 
@@ -322,7 +357,13 @@ def test_server_explicit_and_first_fallback(tmp_path):
 
 def test_explicit_flags_override_config(tmp_path):
     p = _write_service(tmp_path, [("a", "https://a:8443")])
-    args = _args(config=str(p), server=None, url="https://override:9", cert="/x.crt", key="/x.key")
+    args = _args(
+        config=str(p),
+        server=None,
+        url="https://override:9",
+        cert="/x.crt",
+        key="/x.key",
+    )
     assert client._base_url(args) == "https://override:9"
     assert client._client_identity(args) == ("/x.crt", "/x.key")
 
@@ -330,6 +371,7 @@ def test_explicit_flags_override_config(tmp_path):
 def test_unknown_server_errors(tmp_path):
     p = _write_service(tmp_path, [("a", "https://a:8443")])
     import pytest
+
     with pytest.raises(SystemExit):
         client._base_url(_args(config=str(p), server="nope"))
 
@@ -393,12 +435,18 @@ def test_hostkeys_cli_requires_exactly_one_selector(monkeypatch, capsys):
 
 def test_hostkeys_cli_warns_on_changed_keys(monkeypatch, capsys):
     changed = {
-        "host": "hv1.example.com", "key_type": "ssh-ed25519",
-        "fingerprint": "SHA256:new", "old_fingerprint": "SHA256:old",
-        "status": "changed", "hypervisor": "hv1", "key": "QQ==", "scanned_at": "t0",
+        "host": "hv1.example.com",
+        "key_type": "ssh-ed25519",
+        "fingerprint": "SHA256:new",
+        "old_fingerprint": "SHA256:old",
+        "status": "changed",
+        "hypervisor": "hv1",
+        "key": "QQ==",
+        "scanned_at": "t0",
     }
     monkeypatch.setattr(
-        client, "_api_request",
+        client,
+        "_api_request",
         lambda *a, **k: httpx.Response(200, json=[changed]),
     )
     parser = client.build_parser()
@@ -508,7 +556,7 @@ def test_parse_size_units():
     assert client.parse_size("2.3GB") == 2_300_000_000
     assert client.parse_size("500K") == 500_000
     assert client.parse_size("1MiB") == 1_048_576
-    assert client.parse_size(" 10 gib ") == 10 * 1024 ** 3
+    assert client.parse_size(" 10 gib ") == 10 * 1024**3
 
 
 def test_parse_size_rejects_garbage():
@@ -519,13 +567,16 @@ def test_parse_size_rejects_garbage():
 
 def test_normalize_sizes_converts_threshold_string():
     assert client._normalize_sizes({"uuid": "u", "threshold": "1MB"}) == {
-        "uuid": "u", "threshold": 1_000_000,
+        "uuid": "u",
+        "threshold": 1_000_000,
     }
     # already numeric / absent / null → untouched
     assert client._normalize_sizes({"threshold": 5}) == {"threshold": 5}
     assert client._normalize_sizes({"threshold": None}) == {"threshold": None}
     assert client._normalize_sizes({"uuid": "u"}) == {"uuid": "u"}
-    assert client._normalize_sizes([{"threshold": "1MB"}]) == [{"threshold": "1MB"}]  # list body: skipped
+    assert client._normalize_sizes([{"threshold": "1MB"}]) == [
+        {"threshold": "1MB"}
+    ]  # list body: skipped
 
 
 # ---- local PKI commands (pki init / pki issue) ------------------------------
@@ -551,8 +602,15 @@ def _pki_cfg(tmp_path):
 def _pki_args(cfg, **kw):
     import argparse
 
-    base = dict(config=str(cfg), raw=False, cn=None, san=None, days=365,
-                authorize=False, out_dir=None)
+    base = dict(
+        config=str(cfg),
+        raw=False,
+        cn=None,
+        san=None,
+        days=365,
+        authorize=False,
+        out_dir=None,
+    )
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -581,15 +639,20 @@ def test_pki_issue_writes_bundle_and_authorizes(tmp_path, monkeypatch):
     client._cmd_pki_init(_pki_args(cfg))
 
     rc = client._cmd_pki_issue(
-        _pki_args(cfg, cn="dash.internal", authorize=True, out_dir=str(tmp_path / "out"))
+        _pki_args(
+            cfg, cn="dash.internal", authorize=True, out_dir=str(tmp_path / "out")
+        )
     )
     assert rc == 0
     assert (tmp_path / "out" / "dash.internal.pem").is_file()
     key = tmp_path / "out" / "dash.internal.key"
     assert key.is_file()
     import stat
+
     assert stat.S_IMODE(key.stat().st_mode) == 0o600  # private key locked down
-    allowed = yaml.safe_load(cfg.read_text())["backup_server"]["config"]["api"]["allowed_clients"]
+    allowed = yaml.safe_load(cfg.read_text())["backup_server"]["config"]["api"][
+        "allowed_clients"
+    ]
     assert allowed == ["dash.internal"]
 
 

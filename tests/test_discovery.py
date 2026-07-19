@@ -14,7 +14,9 @@ from nc_backup.discovery import (
 
 
 def _cp(returncode, stdout=""):
-    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+    return subprocess.CompletedProcess(
+        args=[], returncode=returncode, stdout=stdout, stderr=""
+    )
 
 
 def _runner(defined_on: dict[str, str]):
@@ -100,7 +102,10 @@ def test_disk_sizes_via_domblkinfo():
             dev = argv[-1]
             # vda: allocation < capacity → allocation used; vdb: allocation 0 → capacity
             if dev == "vda":
-                return _cp(0, "Capacity:   2147483648\nAllocation: 1073741824\nPhysical: 1073741824\n")
+                return _cp(
+                    0,
+                    "Capacity:   2147483648\nAllocation: 1073741824\nPhysical: 1073741824\n",
+                )
             return _cp(0, "Capacity:   5368709120\nAllocation: 0\nPhysical: 0\n")
         return _cp(1)
 
@@ -307,7 +312,7 @@ _POOL_XML = (
     '<pool type="{t}"><name>{n}</name>'
     '<capacity unit="bytes">100</capacity>'
     '<available unit="bytes">40</available>'
-    '<target><path>/pools/{n}</path></target></pool>'
+    "<target><path>/pools/{n}</path></target></pool>"
 )
 
 
@@ -320,6 +325,7 @@ def _pool_runner(all_names, active_names, xml_by_name):
             xml = xml_by_name.get(argv[-1])
             return _cp(0, xml) if xml else _cp(1)
         return _cp(1)
+
     return run
 
 
@@ -351,7 +357,9 @@ def test_resolve_pool_path_requires_active_fs_pool():
         },
     )
     hv = Hypervisor(name="h", fqdn="h")
-    assert str(discovery.resolve_pool_path(hv, "default", runner=run)) == "/pools/default"
+    assert (
+        str(discovery.resolve_pool_path(hv, "default", runner=run)) == "/pools/default"
+    )
     for bad in ("ceph", "stopped", "nonexistent"):
         with pytest.raises(discovery.PoolNotFound):
             discovery.resolve_pool_path(hv, bad, runner=run)
@@ -360,5 +368,6 @@ def test_resolve_pool_path_requires_active_fs_pool():
 def test_list_pools_raises_when_hypervisor_unreachable():
     def run(argv):
         return _cp(1, "")  # pool-list fails
+
     with pytest.raises(discovery.PoolQueryError):
         discovery.list_pools(Hypervisor(name="h", fqdn="h"), runner=run)

@@ -22,7 +22,14 @@ from .config import Vm
 # Any flag whose name contains one of these is treated as carrying a secret.
 # Commands are recorded on job rows and broadcast on the SSE stream, so err on
 # the side of masking (a custom runner template may carry its own credentials).
-_SECRET_FLAG_MARKERS = ("password", "passphrase", "secret", "token", "api-key", "apikey")
+_SECRET_FLAG_MARKERS = (
+    "password",
+    "passphrase",
+    "secret",
+    "token",
+    "api-key",
+    "apikey",
+)
 
 
 def _is_secret_flag(flag: str) -> bool:
@@ -116,10 +123,13 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
     )
     argv = shlex.split(prefix)
     argv += [
-        "--uri", spec.uri,
+        "--uri",
+        spec.uri,
         "--nocolor",
-        "-i", str(spec.input_dir),
-        "-o", str(spec.output_dir),
+        "-i",
+        str(spec.input_dir),
+        "-o",
+        str(spec.output_dir),
     ]
     if spec.nbd_ip:  # omit for local (unix-socket) restores; see build_backup_argv
         argv += ["--nbd-ip", spec.nbd_ip]
@@ -211,8 +221,10 @@ def build_map_argv(
         backup_dir=backup_dir, ssh_dir=Path("/"), hostname="", uuid=uuid
     )
     argv = shlex.split(prefix) + [
-        "-f", ",".join(str(f) for f in data_files),
-        "-d", device,
+        "-f",
+        ",".join(str(f) for f in data_files),
+        "-d",
+        device,
     ]
     if listen_port is not None:
         argv += ["-p", str(listen_port)]
@@ -253,11 +265,16 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
     if spec.nbd_ip:
         argv += ["--nbd-ip", spec.nbd_ip]
     argv += [
-        "--nbd-port", str(spec.nbd_port),
-        "--domain", spec.domain,
-        "--output", str(spec.output_dir),
-        "--checkpointdir", str(spec.checkpoint_dir),
-        "--scratchdir", str(spec.scratch_dir),
+        "--nbd-port",
+        str(spec.nbd_port),
+        "--domain",
+        spec.domain,
+        "--output",
+        str(spec.output_dir),
+        "--checkpointdir",
+        str(spec.checkpoint_dir),
+        "--scratchdir",
+        str(spec.scratch_dir),
     ]
     if spec.compress:
         argv.append(f"--compress={spec.compress_level or 8}")

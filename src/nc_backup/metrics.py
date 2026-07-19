@@ -303,55 +303,135 @@ _MIGRATIONS: tuple[str, ...] = (
 # columns owned by the job writer. Kept disjoint so no upsert clobbers another's.
 _DISCOVERY_COLS = ("cluster", "name", "hypervisor", "state", "discovered_at")
 _LAST_BACKUP_COLS = (
-    "last_backup_at", "last_backup_status", "last_backup_level", "last_backup_job_id",
+    "last_backup_at",
+    "last_backup_status",
+    "last_backup_level",
+    "last_backup_job_id",
 )
 _LAST_VERIFY_COLS = ("last_verify_at", "last_verify_status", "last_verify_job_id")
 
 _REPO_SAMPLE_COLS = (
-    "ts", "repository", "uuid", "name", "cluster", "used_bytes",
-    "total_bytes", "free_bytes", "chains", "points", "newest", "oldest", "orphan",
+    "ts",
+    "repository",
+    "uuid",
+    "name",
+    "cluster",
+    "used_bytes",
+    "total_bytes",
+    "free_bytes",
+    "chains",
+    "points",
+    "newest",
+    "oldest",
+    "orphan",
 )
 _RESOURCE_COLS = (
-    "ts", "job_id", "uuid", "kind",
-    "rchar", "wchar", "read_bytes", "write_bytes", "sock_rx", "sock_tx",
-    "cpu_seconds", "rss_bytes",
+    "ts",
+    "job_id",
+    "uuid",
+    "kind",
+    "rchar",
+    "wchar",
+    "read_bytes",
+    "write_bytes",
+    "sock_rx",
+    "sock_tx",
+    "cpu_seconds",
+    "rss_bytes",
 )
 _HOST_COLS = (
-    "ts", "cpu_percent", "mem_used_bytes", "mem_total_bytes",
-    "load1", "load5", "load15", "iowait_percent", "core_percents",
-    "mem_cached_bytes", "swap_total_bytes", "swap_used_bytes",
-    "procs_running", "procs_blocked", "ctxt_per_second",
-    "service_cpu_percent", "service_rss_bytes", "service_fds",
+    "ts",
+    "cpu_percent",
+    "mem_used_bytes",
+    "mem_total_bytes",
+    "load1",
+    "load5",
+    "load15",
+    "iowait_percent",
+    "core_percents",
+    "mem_cached_bytes",
+    "swap_total_bytes",
+    "swap_used_bytes",
+    "procs_running",
+    "procs_blocked",
+    "ctxt_per_second",
+    "service_cpu_percent",
+    "service_rss_bytes",
+    "service_fds",
 )
 _SUMMARY_COLS = (
-    "job_id", "uuid", "repository", "level", "ts", "duration_seconds",
-    "fstype", "block_io", "net_in_bytes", "net_out_bytes",
-    "disk_read_bytes", "disk_write_bytes", "avg_disk_write_bps",
-    "peak_disk_write_bps", "avg_net_bps", "peak_net_bps",
-    "kind", "logical_bytes", "stored_bytes", "compression_ratio",
+    "job_id",
+    "uuid",
+    "repository",
+    "level",
+    "ts",
+    "duration_seconds",
+    "fstype",
+    "block_io",
+    "net_in_bytes",
+    "net_out_bytes",
+    "disk_read_bytes",
+    "disk_write_bytes",
+    "avg_disk_write_bps",
+    "peak_disk_write_bps",
+    "avg_net_bps",
+    "peak_net_bps",
+    "kind",
+    "logical_bytes",
+    "stored_bytes",
+    "compression_ratio",
 )
 _HOST_DISK_COLS = (
-    "ts", "device", "read_bytes", "write_bytes", "reads", "writes",
-    "read_time_ms", "write_time_ms", "io_time_ms", "weighted_io_time_ms",
+    "ts",
+    "device",
+    "read_bytes",
+    "write_bytes",
+    "reads",
+    "writes",
+    "read_time_ms",
+    "write_time_ms",
+    "io_time_ms",
+    "weighted_io_time_ms",
     "in_flight",
 )
 _HOST_NET_COLS = (
-    "ts", "iface", "rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
-    "rx_errs", "tx_errs", "rx_drop", "tx_drop",
+    "ts",
+    "iface",
+    "rx_bytes",
+    "tx_bytes",
+    "rx_packets",
+    "tx_packets",
+    "rx_errs",
+    "tx_errs",
+    "rx_drop",
+    "tx_drop",
 )
 _HOST_FS_COLS = (
-    "ts", "mount", "total_bytes", "used_bytes", "free_bytes",
-    "inodes_total", "inodes_free",
+    "ts",
+    "mount",
+    "total_bytes",
+    "used_bytes",
+    "free_bytes",
+    "inodes_total",
+    "inodes_free",
 )
 # chain_stats column ownership (see the vm_state pattern above): the repository
 # walk owns the listing-derived columns; the backup-finalize writer owns the
 # authoritative size/compression columns. Kept disjoint so upserts can't clobber.
 _CHAIN_KEY_COLS = ("repository", "uuid", "rotation", "chain")
 _CHAIN_WALK_COLS = (
-    "mtime", "size_bytes", "points", "restore_points", "disks", "modified",
+    "mtime",
+    "size_bytes",
+    "points",
+    "restore_points",
+    "disks",
+    "modified",
 )
 _CHAIN_SIZE_COLS = (
-    "logical_bytes", "stored_bytes", "compression_ratio", "computed_at",
+    "logical_bytes",
+    "stored_bytes",
+    "compression_ratio",
+    "computed_at",
 )
 # JSON-encoded list columns on chain_stats (decoded on read).
 _CHAIN_JSON_COLS = ("restore_points", "disks")
@@ -410,8 +490,12 @@ class MetricsStore:
     def _migrate(self) -> None:
         with self._lock:
             open_versioned(
-                self._conn, schema=_SCHEMA, version=_VERSION,
-                migrations=_MIGRATIONS, floor=_BASELINE, name="metrics.db",
+                self._conn,
+                schema=_SCHEMA,
+                version=_VERSION,
+                migrations=_MIGRATIONS,
+                floor=_BASELINE,
+                name="metrics.db",
             )
 
     # ---- vm_state ----------------------------------------------------------
@@ -522,9 +606,14 @@ class MetricsStore:
         for r in rows:
             as_of = max(as_of, r["ts"]) if as_of else r["ts"]
             vm = {
-                "uuid": r["uuid"], "name": r["name"], "cluster": r["cluster"],
-                "repository": r["repository"], "used_bytes": r["used_bytes"],
-                "chains": r["chains"], "points": r["points"], "newest": r["newest"],
+                "uuid": r["uuid"],
+                "name": r["name"],
+                "cluster": r["cluster"],
+                "repository": r["repository"],
+                "used_bytes": r["used_bytes"],
+                "chains": r["chains"],
+                "points": r["points"],
+                "newest": r["newest"],
                 "oldest": r["oldest"],
             }
             if r["orphan"]:
@@ -542,12 +631,18 @@ class MetricsStore:
         return self._series(
             "SELECT ts, used_bytes, total_bytes, free_bytes FROM repository_samples "
             "WHERE repository = ? AND uuid IS NULL",
-            [repository], since, until,
+            [repository],
+            since,
+            until,
         )
 
     def vm_repository_series(
-        self, uuid: str, *, repository: str | None = None,
-        since: str | None = None, until: str | None = None,
+        self,
+        uuid: str,
+        *,
+        repository: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[dict[str, Any]]:
         """A VM's usage over time (optionally within one repository)."""
         sql = (
@@ -594,8 +689,7 @@ class MetricsStore:
     def resource_series(self, job_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM resource_samples WHERE job_id = ? "
-                "ORDER BY ts LIMIT ?",
+                "SELECT * FROM resource_samples WHERE job_id = ? ORDER BY ts LIMIT ?",
                 (job_id, _MAX_SERIES),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -607,7 +701,9 @@ class MetricsStore:
         return self._series(
             "SELECT ts, job_id, uuid, rchar, wchar, read_bytes, write_bytes, "
             "sock_rx, sock_tx, cpu_seconds, rss_bytes FROM resource_samples WHERE 1=1",
-            [], since, until,
+            [],
+            since,
+            until,
         )
 
     # ---- host_samples ------------------------------------------------------
@@ -620,13 +716,14 @@ class MetricsStore:
             f"VALUES ({', '.join('?' * len(_HOST_COLS))})"
         )
         with self._lock:
-            self._conn.executemany(
-                sql, [[r.get(c) for c in _HOST_COLS] for r in rows]
-            )
+            self._conn.executemany(sql, [[r.get(c) for c in _HOST_COLS] for r in rows])
             self._conn.commit()
 
     def host_series(
-        self, *, since: str | None = None, until: str | None = None,
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
         cores: bool = False,
     ) -> list[dict[str, Any]]:
         """Host scalar series (backup-server load). `cores` adds the decoded
@@ -647,7 +744,8 @@ class MetricsStore:
                 try:
                     d["core_percents"] = (
                         json.loads(d["core_percents"])
-                        if d.get("core_percents") else None
+                        if d.get("core_percents")
+                        else None
                     )
                 except (TypeError, ValueError):
                     d["core_percents"] = None
@@ -674,7 +772,11 @@ class MetricsStore:
         return dict(row) if row else None
 
     def summary_series(
-        self, uuid: str, *, since: str | None = None, until: str | None = None,
+        self,
+        uuid: str,
+        *,
+        since: str | None = None,
+        until: str | None = None,
         kind: str | None = None,
     ) -> list[dict[str, Any]]:
         sql = "SELECT * FROM backup_summary WHERE uuid = ?"
@@ -686,7 +788,10 @@ class MetricsStore:
         return self._series(sql, params, since, until)
 
     def recent_summaries(
-        self, limit: int = 20, *, kind: str | None = None,
+        self,
+        limit: int = 20,
+        *,
+        kind: str | None = None,
         since: str | None = None,
     ) -> list[dict[str, Any]]:
         """The most recent per-backup summaries across all VMs (newest first)."""
@@ -740,10 +845,7 @@ class MetricsStore:
             + ", ".join(f"{c}=excluded.{c}" for c in _CHAIN_WALK_COLS)
         )
         params = [
-            [
-                json.dumps(r.get(c)) if c in _CHAIN_JSON_COLS else r.get(c)
-                for c in cols
-            ]
+            [json.dumps(r.get(c)) if c in _CHAIN_JSON_COLS else r.get(c) for c in cols]
             for r in rows
         ]
         with self._lock:
@@ -859,9 +961,7 @@ class MetricsStore:
         for r in rows:
             d = dict(r)
             logical, stored = d.get("logical_bytes"), d.get("stored_bytes")
-            d["compression_ratio"] = (
-                logical / stored if logical and stored else None
-            )
+            d["compression_ratio"] = logical / stored if logical and stored else None
             out.append(d)
         return out
 
@@ -891,32 +991,39 @@ class MetricsStore:
             self._conn.commit()
 
     def host_disk_series(
-        self, device: str | None = None, *,
-        since: str | None = None, until: str | None = None,
+        self,
+        device: str | None = None,
+        *,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[dict[str, Any]]:
-        return self._device_series(
-            "host_disk_samples", "device", device, since, until
-        )
+        return self._device_series("host_disk_samples", "device", device, since, until)
 
     def host_net_series(
-        self, iface: str | None = None, *,
-        since: str | None = None, until: str | None = None,
+        self,
+        iface: str | None = None,
+        *,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[dict[str, Any]]:
-        return self._device_series(
-            "host_net_samples", "iface", iface, since, until
-        )
+        return self._device_series("host_net_samples", "iface", iface, since, until)
 
     def host_fs_series(
-        self, mount: str | None = None, *,
-        since: str | None = None, until: str | None = None,
+        self,
+        mount: str | None = None,
+        *,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[dict[str, Any]]:
-        return self._device_series(
-            "host_fs_samples", "mount", mount, since, until
-        )
+        return self._device_series("host_fs_samples", "mount", mount, since, until)
 
     def _device_series(
-        self, table: str, key: str, value: str | None,
-        since: str | None, until: str | None,
+        self,
+        table: str,
+        key: str,
+        value: str | None,
+        since: str | None,
+        until: str | None,
     ) -> list[dict[str, Any]]:
         sql = f"SELECT * FROM {table} WHERE 1=1"
         params: list[Any] = []
@@ -974,8 +1081,7 @@ class MetricsStore:
         `predict_linear` on the exposition instead.
         """
         cutoff = (
-            datetime.datetime.now(datetime.UTC)
-            - datetime.timedelta(days=window_days)
+            datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=window_days)
         ).isoformat()
         rows = self.repository_series(repository, since=cutoff)
         points: list[tuple[float, int]] = []
@@ -1026,17 +1132,18 @@ class MetricsStore:
             rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def prune(
-        self, *, fine_before: str | None, meta_before: str | None
-    ) -> None:
+    def prune(self, *, fine_before: str | None, meta_before: str | None) -> None:
         """Drop fine resource samples older than `fine_before` and repository
         samples + summaries older than `meta_before`; reclaim space. A `None`
         cutoff disables pruning that tier (retention 'keep forever')."""
         with self._lock:
             if fine_before is not None:
                 for table in (
-                    "resource_samples", "host_samples",
-                    "host_disk_samples", "host_net_samples", "host_fs_samples",
+                    "resource_samples",
+                    "host_samples",
+                    "host_disk_samples",
+                    "host_net_samples",
+                    "host_fs_samples",
                 ):
                     self._conn.execute(
                         f"DELETE FROM {table} WHERE ts < ?", (fine_before,)

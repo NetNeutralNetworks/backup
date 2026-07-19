@@ -165,9 +165,7 @@ class Vm(_Model):
     @model_validator(mode="after")
     def _validate_crons(self) -> Vm:
         if self.compress_level is not None and not self.compress:
-            raise ValueError(
-                "compress_level: only valid when compress is true"
-            )
+            raise ValueError("compress_level: only valid when compress is true")
         if self.schedule is not None:
             _validate_cron(self.schedule, "schedule")
         if self.type == BackupType.COPY:
@@ -274,9 +272,7 @@ class TlsConfig(_Model):
 
     def files_present(self) -> bool:
         """True when the cert, key and CA cert all exist on disk."""
-        return all(
-            pathlib.Path(p).exists() for p in (self.cert, self.key, self.cacert)
-        )
+        return all(pathlib.Path(p).exists() for p in (self.cert, self.key, self.cacert))
 
 
 class ApiConfig(_Model):
@@ -530,7 +526,9 @@ class AppConfig(_Model):
 
     def retention_for(self, vm: Vm) -> RetentionPolicy | None:
         """Effective retention for a VM: its override, else the backup default."""
-        return vm.retention if vm.retention is not None else self.config.backup.retention
+        return (
+            vm.retention if vm.retention is not None else self.config.backup.retention
+        )
 
     def repository_for(self, vm: Vm) -> BackupRepository | None:
         """The repository a VM's NEW backups go to: its named one, else default."""

@@ -87,6 +87,7 @@ def test_serve_api_exits_when_tls_material_missing(tmp_path):
 def _service_file(tmp_path, mgmt):
     import yaml
     from nc_backup.config import ServiceConfig
+
     p = tmp_path / "config.yaml"
     svc = ServiceConfig.model_validate({"management": mgmt})
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
@@ -112,6 +113,7 @@ def test_listen_sockets_ipv6_wildcard_is_dual_stack():
 
 def test_serve_ui_without_cert_exits(tmp_path):
     from nc_backup.serve import serve_management
+
     p = _service_file(tmp_path, {})  # HTTPS-only, but no tls cert
     with pytest.raises(SystemExit):
         serve_management(p)
@@ -123,20 +125,35 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     from nc_backup.serve import serve_management
 
     # a service with the shared tls cert set (files must exist) — management is HTTPS-only
-    cert = tmp_path / "server.pem"; cert.write_text("x")
-    key = tmp_path / "server.key"; key.write_text("x")
-    cacert = tmp_path / "cacert.pem"; cacert.write_text("x")
+    cert = tmp_path / "server.pem"
+    cert.write_text("x")
+    key = tmp_path / "server.key"
+    key.write_text("x")
+    cacert = tmp_path / "cacert.pem"
+    cacert.write_text("x")
     p = tmp_path / "config.yaml"
-    svc = ServiceConfig.model_validate({
-        "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
-        "management": {
-                      "servers": [{"id": "s", "label": "S", "url": "https://x",
-                                   "cert": "/c", "key": "/k", "cacert": "/ca"}]},
-    })
+    svc = ServiceConfig.model_validate(
+        {
+            "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
+            "management": {
+                "servers": [
+                    {
+                        "id": "s",
+                        "label": "S",
+                        "url": "https://x",
+                        "cert": "/c",
+                        "key": "/k",
+                        "cacert": "/ca",
+                    }
+                ]
+            },
+        }
+    )
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     captured = _stub_ui_server(monkeypatch)
     # avoid building real ssl contexts from fake server-side cert paths
     from nc_backup.management import app as mgmtapp
+
     monkeypatch.setattr(mgmtapp, "_ssl_context", lambda *a, **k: None)
     serve_management(p)
     assert captured["config"].ssl_certfile == str(cert)
@@ -150,23 +167,31 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
     from nc_backup.config import ServiceConfig, load_service_config
     from nc_backup.serve import serve_management
 
-    cert = tmp_path / "server.pem"; cert.write_text("x")
-    key = tmp_path / "server.key"; key.write_text("x")
+    cert = tmp_path / "server.pem"
+    cert.write_text("x")
+    key = tmp_path / "server.key"
+    key.write_text("x")
     p = tmp_path / "config.yaml"
-    svc = ServiceConfig.model_validate({
-        "tls": {"cert": str(cert), "key": str(key)},
-        "management": {  # plaintext pw, no session_secret
-                      "auth": {"mode": "local", "local": {"username": "admin", "password": "changeme"}}},
-    })
+    svc = ServiceConfig.model_validate(
+        {
+            "tls": {"cert": str(cert), "key": str(key)},
+            "management": {  # plaintext pw, no session_secret
+                "auth": {
+                    "mode": "local",
+                    "local": {"username": "admin", "password": "changeme"},
+                }
+            },
+        }
+    )
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     _stub_ui_server(monkeypatch)
     serve_management(p)
 
     reloaded = load_service_config(p)
     stored = reloaded.management.auth.local.password
-    assert passwords.is_hashed(stored)                       # plaintext hashed + written back
-    assert passwords.verify_password("changeme", stored)     # still verifies
-    assert reloaded.management.session_secret                 # generated + persisted
+    assert passwords.is_hashed(stored)  # plaintext hashed + written back
+    assert passwords.verify_password("changeme", stored)  # still verifies
+    assert reloaded.management.session_secret  # generated + persisted
     secret1 = reloaded.management.session_secret
 
     # Idempotent: a second start doesn't re-hash or regenerate.
@@ -181,20 +206,33 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     from nc_backup.config import ServiceConfig, load_service_config
     from nc_backup.serve import serve_management
 
-    cert = tmp_path / "server.pem"; cert.write_text("x")
-    key = tmp_path / "server.key"; key.write_text("x")
+    cert = tmp_path / "server.pem"
+    cert.write_text("x")
+    key = tmp_path / "server.key"
+    key.write_text("x")
     p = tmp_path / "config.yaml"
-    svc = ServiceConfig.model_validate({
-        "tls": {"cert": str(cert), "key": str(key), "server_names": ["keep.example"]},
-        "backup_server": {"repositories": {"repositories": [{"name": "default", "dir": "/keep-backup"}]}},
-        "management": {
-                      "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}},
-    })
+    svc = ServiceConfig.model_validate(
+        {
+            "tls": {
+                "cert": str(cert),
+                "key": str(key),
+                "server_names": ["keep.example"],
+            },
+            "backup_server": {
+                "repositories": {
+                    "repositories": [{"name": "default", "dir": "/keep-backup"}]
+                }
+            },
+            "management": {
+                "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}
+            },
+        }
+    )
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     _stub_ui_server(monkeypatch)
     serve_management(p)
     got = load_service_config(p)
-    assert got.tls.server_names == ["keep.example"]        # other sections preserved
+    assert got.tls.server_names == ["keep.example"]  # other sections preserved
     assert str(got.backup_server.repositories.default_repo().dir) == "/keep-backup"
 
 
@@ -216,8 +254,13 @@ def test_shutdown_cancelled_filter_drops_only_shutdown_noise():
             raise exc
         except BaseException:
             return logging.LogRecord(
-                "uvicorn.error", logging.ERROR, __file__, 1,
-                "Exception in ASGI application\n", None, sys.exc_info(),
+                "uvicorn.error",
+                logging.ERROR,
+                __file__,
+                1,
+                "Exception in ASGI application\n",
+                None,
+                sys.exc_info(),
             )
 
     shutdown = asyncio.CancelledError(
@@ -228,8 +271,13 @@ def test_shutdown_cancelled_filter_drops_only_shutdown_noise():
     assert flt.filter(record(RuntimeError("boom"))) is True  # real errors kept
     # The one-line ERROR (no exc_info) for the same event is dropped too.
     one_liner = logging.LogRecord(
-        "uvicorn.error", logging.ERROR, __file__, 1,
-        "Cancel 1 running task(s), timeout graceful shutdown exceeded", None, None,
+        "uvicorn.error",
+        logging.ERROR,
+        __file__,
+        1,
+        "Cancel 1 running task(s), timeout graceful shutdown exceeded",
+        None,
+        None,
     )
     assert flt.filter(one_liner) is False  # dropped
     plain = logging.LogRecord(

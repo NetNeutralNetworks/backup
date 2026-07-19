@@ -73,12 +73,18 @@ def test_jsm_alert_hits_regional_endpoint_with_geniekey(monkeypatch):
     _patch_httpx(monkeypatch, calls)
     notifier = Notifier(_enabled_config)
     assert notifier.enabled is True
-    assert asyncio.run(notifier.alert("backup failed", "details", priority="P2")) is True
-    (method, url, headers, body), = calls
+    assert (
+        asyncio.run(notifier.alert("backup failed", "details", priority="P2")) is True
+    )
+    ((method, url, headers, body),) = calls
     assert method == "POST"
     assert url == "https://api.eu.atlassian.com/v2/alerts"
     assert headers["Authorization"] == "GenieKey secret-key"
-    assert body == {"message": "backup failed", "description": "details", "priority": "P2"}
+    assert body == {
+        "message": "backup failed",
+        "description": "details",
+        "priority": "P2",
+    }
 
 
 def test_alert_swallows_http_errors(monkeypatch):

@@ -107,5 +107,7 @@ def test_dir_size_skips_entry_that_vanishes_mid_walk(tmp_path, monkeypatch):
         def stat(self):
             raise FileNotFoundError("vanished mid-walk")
 
-    monkeypatch.setattr(storage, "iter_files", lambda p: iter([real_entry, _Vanished()]))
+    monkeypatch.setattr(
+        storage, "iter_files", lambda p: iter([real_entry, _Vanished()])
+    )
     assert storage.dir_size(tmp_path) == 42  # counts the survivor, skips the gone one

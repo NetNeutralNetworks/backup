@@ -171,7 +171,9 @@ def _require_tls_present(tls: TlsConfig) -> None:
         logger.error(
             "TLS material missing (need cert=%s, key=%s, cacert=%s). "
             "Generate it first with `nbctl pki init`.",
-            tls.cert, tls.key, tls.cacert,
+            tls.cert,
+            tls.key,
+            tls.cacert,
         )
         raise SystemExit(1)
 

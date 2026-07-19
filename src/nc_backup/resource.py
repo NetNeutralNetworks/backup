@@ -84,8 +84,8 @@ def read_proc_stat(pid: int) -> tuple[float, int] | None:
         return None
     fields = data[rparen + 2 :].split()  # fields[0] = state (stat field 3)
     try:
-        utime = int(fields[11])   # field 14
-        stime = int(fields[12])   # field 15
+        utime = int(fields[11])  # field 14
+        stime = int(fields[12])  # field 15
         rss_pages = int(fields[21])  # field 24
     except (IndexError, ValueError):
         return None
@@ -188,7 +188,8 @@ def read_diskstats() -> list[dict[str, int | str]]:
     """
     try:
         wanted = {
-            name for name in os.listdir("/sys/block")
+            name
+            for name in os.listdir("/sys/block")
             if not name.startswith(_SKIP_BLOCK)
         }
         with open("/proc/diskstats", encoding="ascii") as f:
@@ -204,12 +205,20 @@ def read_diskstats() -> list[dict[str, int | str]]:
             v = [int(x) for x in parts[3:14]]
         except ValueError:
             continue
-        out.append({
-            "device": parts[2],
-            "reads": v[0], "read_bytes": v[2] * 512, "read_time_ms": v[3],
-            "writes": v[4], "write_bytes": v[6] * 512, "write_time_ms": v[7],
-            "in_flight": v[8], "io_time_ms": v[9], "weighted_io_time_ms": v[10],
-        })
+        out.append(
+            {
+                "device": parts[2],
+                "reads": v[0],
+                "read_bytes": v[2] * 512,
+                "read_time_ms": v[3],
+                "writes": v[4],
+                "write_bytes": v[6] * 512,
+                "write_time_ms": v[7],
+                "in_flight": v[8],
+                "io_time_ms": v[9],
+                "weighted_io_time_ms": v[10],
+            }
+        )
     return out
 
 
@@ -231,11 +240,19 @@ def read_netdev() -> list[dict[str, int | str]]:
             v = [int(x) for x in parts]
         except ValueError:
             continue
-        out.append({
-            "iface": iface,
-            "rx_bytes": v[0], "rx_packets": v[1], "rx_errs": v[2], "rx_drop": v[3],
-            "tx_bytes": v[8], "tx_packets": v[9], "tx_errs": v[10], "tx_drop": v[11],
-        })
+        out.append(
+            {
+                "iface": iface,
+                "rx_bytes": v[0],
+                "rx_packets": v[1],
+                "rx_errs": v[2],
+                "rx_drop": v[3],
+                "tx_bytes": v[8],
+                "tx_packets": v[9],
+                "tx_errs": v[10],
+                "tx_drop": v[11],
+            }
+        )
     return out
 
 
@@ -361,9 +378,10 @@ def _socket_inodes(pid: int) -> set[int]:
 def _diag_dump(family: int, wanted: set[int]) -> tuple[int, int]:
     """Sum (bytes_received, bytes_acked) over `family` TCP sockets in `wanted`."""
     rx = tx = 0
-    req = struct.pack(
-        "=BBBBI", family, _IPPROTO_TCP, _INET_DIAG_INFO_REQ, 0, _ALL_STATES
-    ) + b"\x00" * 48  # zeroed inet_diag_sockid → match any
+    req = (
+        struct.pack("=BBBBI", family, _IPPROTO_TCP, _INET_DIAG_INFO_REQ, 0, _ALL_STATES)
+        + b"\x00" * 48
+    )  # zeroed inet_diag_sockid → match any
     header = struct.pack(
         "=IHHII",
         16 + len(req),
@@ -420,9 +438,9 @@ def _parse_diag_msg(body: bytes, wanted: set[int]) -> tuple[int, int]:
             payload = body[off + 4 : off + rta_len]
             if len(payload) >= _TCPI_MIN_LEN:
                 acked = struct.unpack_from("=Q", payload, _TCPI_BYTES_ACKED_OFF)[0]
-                received = struct.unpack_from(
-                    "=Q", payload, _TCPI_BYTES_RECEIVED_OFF
-                )[0]
+                received = struct.unpack_from("=Q", payload, _TCPI_BYTES_RECEIVED_OFF)[
+                    0
+                ]
                 return received, acked
             return 0, 0
         off += (rta_len + 3) & ~3  # RTA_ALIGN

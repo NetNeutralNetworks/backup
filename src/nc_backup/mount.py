@@ -152,7 +152,11 @@ class MountSession:
 
     def detail(self) -> dict[str, Any]:
         """Summary plus the executed commands and captured output (mount page)."""
-        return {**self.summary(), "commands": list(self.commands), "log": list(self.log)}
+        return {
+            **self.summary(),
+            "commands": list(self.commands),
+            "log": list(self.log),
+        }
 
     def job_row(self) -> dict[str, Any]:
         """A JobStore row for this mount (kind='mount') so it IS a first-class job:
@@ -192,16 +196,20 @@ async def _run(argv: list[str]) -> tuple[int, str]:
     return proc.returncode or 0, out.decode(errors="replace")
 
 
-async def tar_gz_stream(
-    root: pathlib.Path, names: list[str]
-) -> AsyncIterator[bytes]:
+async def tar_gz_stream(root: pathlib.Path, names: list[str]) -> AsyncIterator[bytes]:
     """Stream a gzip'd tar of `names` (each relative to `root`) for folder /
     multi-selection downloads. Uses `tar` so it streams without buffering the
     whole archive, and stores symlinks as links (never follows them out of the
     read-only mount). `names` are already resolved-and-contained by the caller;
     `--` guards against any leading-dash name being read as a flag."""
     proc = await asyncio.create_subprocess_exec(
-        "tar", "-czf", "-", "-C", str(root), "--", *names,
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        str(root),
+        "--",
+        *names,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -296,7 +304,9 @@ class MountManager:
         never fail a mount."""
         with contextlib.suppress(Exception):
             await self._jobs.persist_row(session.job_row)
-            await self._jobs.persist_log(session.uuid, session.id, "\n".join(session.log))
+            await self._jobs.persist_log(
+                session.uuid, session.id, "\n".join(session.log)
+            )
 
     # ---- live event pub/sub (mirrors JobManager's output stream) ------------
 
@@ -331,7 +341,9 @@ class MountManager:
         """
         session = self._session_or_404(mount_id)
         session.last_used = time.monotonic()
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=_SUBSCRIBER_BUFFER)
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(
+            maxsize=_SUBSCRIBER_BUFFER
+        )
         backlog: list[tuple[str, Any]] = [("command", c) for c in session.commands]
         backlog += [("line", line) for line in session.log]
         if session.progress is not None:
@@ -389,8 +401,13 @@ class MountManager:
             return {
                 "path": "",
                 "entries": [
-                    {"name": fs.name, "type": "dir", "size": None,
-                     "modified": None, "fstype": fs.fstype}
+                    {
+                        "name": fs.name,
+                        "type": "dir",
+                        "size": None,
+                        "modified": None,
+                        "fstype": fs.fstype,
+                    }
                     for fs in session.filesystems
                 ],
             }
@@ -408,7 +425,9 @@ class MountManager:
                     entries.append({"name": entry.name, "type": "other", "size": None})
                     continue
                 try:
-                    st = entry.stat()  # follows symlinks; out-of-root ones handled above
+                    st = (
+                        entry.stat()
+                    )  # follows symlinks; out-of-root ones handled above
                     is_dir = stat.S_ISDIR(st.st_mode)
                     entries.append(
                         {
@@ -538,7 +557,8 @@ class MountManager:
         # same shape as submitting a backup/restore job. Terminal state ('ready' /
         # 'failed') is published on the stream when it finishes.
         session.open_task = asyncio.create_task(
-            self._run_open(session, backup_dir, data_files), name=f"mount-open-{mount_id}"
+            self._run_open(session, backup_dir, data_files),
+            name=f"mount-open-{mount_id}",
         )
         return session.summary()
 
@@ -553,8 +573,13 @@ class MountManager:
             session.status = "ready"
             logger.info(
                 "mount %s: opened %s %s/%s disk=%s point=%s on %s (%d fs)",
-                session.id, session.uuid, session.rotation, session.chain,
-                session.disk, session.point or "latest", session.device,
+                session.id,
+                session.uuid,
+                session.rotation,
+                session.chain,
+                session.disk,
+                session.point or "latest",
+                session.device,
                 len(session.filesystems),
             )
             self._publish(session, "status", "ready")
@@ -621,8 +646,11 @@ class MountManager:
                 if rc == 0:
                     mounted = True
                     break
-                self._publish(session, "line",
-                              f"mount {dev} ({fstype or 'auto'}) -o {opts} failed: {out.strip()}")
+                self._publish(
+                    session,
+                    "line",
+                    f"mount {dev} ({fstype or 'auto'}) -o {opts} failed: {out.strip()}",
+                )
             if not mounted:
                 mp.rmdir()
                 continue
@@ -668,7 +696,9 @@ class MountManager:
                 return
             if session.proc is not None and session.proc.returncode is not None:
                 raise MountError(
-                    self._fail(session, f"virtnbdmap exited (rc={session.proc.returncode})")
+                    self._fail(
+                        session, f"virtnbdmap exited (rc={session.proc.returncode})"
+                    )
                 )
             await asyncio.sleep(_DEVICE_POLL_INTERVAL)
         raise MountError(
@@ -705,8 +735,9 @@ class MountManager:
                 self._publish(session, "line", f"partitions: {last_seen}")
                 return candidates
             if attempt == 0:
-                self._publish(session, "line",
-                              f"waiting for partitions on {device} to appear…")
+                self._publish(
+                    session, "line", f"waiting for partitions on {device} to appear…"
+                )
             await asyncio.sleep(_PARTITION_POLL)
         # Nothing mountable — surface exactly what lsblk saw so the cause is clear
         # (e.g. only the whole disk with no partitions → the nbd module was loaded
@@ -714,7 +745,9 @@ class MountManager:
         self._publish(session, "line", f"lsblk saw: {last_seen}")
         return []
 
-    async def _scan_partitions(self, device: str) -> tuple[list[tuple[str, str]], list[str]]:
+    async def _scan_partitions(
+        self, device: str
+    ) -> tuple[list[tuple[str, str]], list[str]]:
         """Return (mountable candidates, human description of every leaf lsblk saw).
 
         Candidates are leaf block devices (partitions, or the whole disk when it
@@ -792,8 +825,12 @@ class MountManager:
         for fs in session.filesystems:
             rc, out = await _run(["umount", "-l", str(fs.mountpoint)])
             if rc != 0:
-                logger.warning("mount %s: umount %s failed: %s",
-                               session.id, fs.mountpoint, out.strip())
+                logger.warning(
+                    "mount %s: umount %s failed: %s",
+                    session.id,
+                    fs.mountpoint,
+                    out.strip(),
+                )
         # Kill virtnbdmap AND its nbdkit child (same process group, see open) so no
         # nbdkit is orphaned holding a port or the /dev/nbdN binding.
         if session.proc is not None and session.proc.returncode is None:
@@ -838,9 +875,7 @@ class MountManager:
             if timeout <= 0:
                 continue
             now = time.monotonic()
-            stale = [
-                s for s in self._sessions.values() if now - s.last_used > timeout
-            ]
+            stale = [s for s in self._sessions.values() if now - s.last_used > timeout]
             for session in stale:
                 logger.info("mount %s: reaping idle session", session.id)
                 with contextlib.suppress(Exception):

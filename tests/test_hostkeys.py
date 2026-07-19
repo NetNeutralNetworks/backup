@@ -39,7 +39,9 @@ def _keyscan_runner(keys_by_host, stderr=""):
         host = argv[-1]
         lines = [f"{host} {t} {k}" for t, k in keys_by_host.get(host, [])]
         return subprocess.CompletedProcess(
-            argv, 0 if lines else 1, stdout="".join(f"{l}\n" for l in lines),
+            argv,
+            0 if lines else 1,
+            stdout="".join(f"{l}\n" for l in lines),
             stderr=stderr,
         )
 
@@ -56,7 +58,8 @@ def _known_hosts(ssh_dir):
 def test_fingerprint_matches_openssh_format():
     # sha256(b"test") base64, unpadded — matches `ssh-keygen -lf` output shape.
     assert fingerprint(base64.b64encode(b"test").decode()) == (
-        "SHA256:" + base64.b64encode(hashlib.sha256(b"test").digest()).decode().rstrip("=")
+        "SHA256:"
+        + base64.b64encode(hashlib.sha256(b"test").digest()).decode().rstrip("=")
     )
     assert not fingerprint(KEY_A).endswith("=")
 
@@ -64,11 +67,13 @@ def test_fingerprint_matches_openssh_format():
 def test_ssh_target_variants():
     assert ssh_target(_hv()) == ("h1.example.com", 22)
     assert ssh_target(_hv(uri="qemu+ssh://root@{fqdn}:2222/system")) == (
-        "h1.example.com", 2222,
+        "h1.example.com",
+        2222,
     )
     # IPv6 literal: brackets stripped, port parsed
     assert ssh_target(_hv(fqdn="::1", uri="qemu+ssh://root@[{fqdn}]:2222/system")) == (
-        "::1", 2222,
+        "::1",
+        2222,
     )
     # non-ssh transports are not scannable
     assert ssh_target(_hv(uri="qemu:///system")) is None
@@ -87,9 +92,10 @@ def test_known_hosts_host_field():
 def test_scan_new_key_goes_pending_not_trusted(tmp_path):
     ssh = tmp_path / "ssh"
     results = scan(
-        [_hv()], ssh, runner=_keyscan_runner(
-            {"h1.example.com": [("ssh-ed25519", KEY_A)]}
-        ), now="t0",
+        [_hv()],
+        ssh,
+        runner=_keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_A)]}),
+        now="t0",
     )
     (r,) = results
     assert r.error is None and r.trusted == []
@@ -106,9 +112,10 @@ def test_scan_reports_already_trusted_key(tmp_path):
     ssh.mkdir()
     (ssh / "known_hosts").write_text(f"h1.example.com ssh-ed25519 {KEY_A}\n")
     (r,) = scan(
-        [_hv()], ssh, runner=_keyscan_runner(
-            {"h1.example.com": [("ssh-ed25519", KEY_A)]}
-        ), now="t0",
+        [_hv()],
+        ssh,
+        runner=_keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_A)]}),
+        now="t0",
     )
     assert [k.fingerprint for k in r.trusted] == [fingerprint(KEY_A)]
     assert r.pending == [] and list_pending(ssh) == []
@@ -121,13 +128,15 @@ def test_scan_trusts_comma_list_and_hashed_lines(tmp_path):
     digest = hmac.new(salt, b"h1.example.com", hashlib.sha1).digest()
     hashed = f"|1|{base64.b64encode(salt).decode()}|{base64.b64encode(digest).decode()}"
     (ssh / "known_hosts").write_text(
-        f"other.example,h1.example.com ssh-ed25519 {KEY_A}\n"
-        f"{hashed} ssh-rsa {KEY_B}\n"
+        f"other.example,h1.example.com ssh-ed25519 {KEY_A}\n{hashed} ssh-rsa {KEY_B}\n"
     )
     (r,) = scan(
-        [_hv()], ssh, runner=_keyscan_runner(
+        [_hv()],
+        ssh,
+        runner=_keyscan_runner(
             {"h1.example.com": [("ssh-ed25519", KEY_A), ("ssh-rsa", KEY_B)]}
-        ), now="t0",
+        ),
+        now="t0",
     )
     assert {k.key_type for k in r.trusted} == {"ssh-ed25519", "ssh-rsa"}
     assert r.pending == []
@@ -138,9 +147,10 @@ def test_scan_changed_key_is_flagged_with_old_fingerprint(tmp_path):
     ssh.mkdir()
     (ssh / "known_hosts").write_text(f"h1.example.com ssh-ed25519 {KEY_A}\n")
     (r,) = scan(
-        [_hv()], ssh, runner=_keyscan_runner(
-            {"h1.example.com": [("ssh-ed25519", KEY_B)]}
-        ), now="t0",
+        [_hv()],
+        ssh,
+        runner=_keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_B)]}),
+        now="t0",
     )
     (p,) = r.pending
     assert p.status == "changed"
@@ -191,7 +201,13 @@ def test_scan_keyscan_command_prefix(tmp_path):
         seen.append(argv)
         return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
 
-    scan([_hv()], tmp_path / "ssh", keyscan_command="sudo ssh-keyscan", runner=run, now="t0")
+    scan(
+        [_hv()],
+        tmp_path / "ssh",
+        keyscan_command="sudo ssh-keyscan",
+        runner=run,
+        now="t0",
+    )
     assert seen[0][:2] == ["sudo", "ssh-keyscan"]
 
 
@@ -227,9 +243,10 @@ def test_pending_pruned_when_trusted_via_hashed_known_hosts(tmp_path):
 def test_pending_survives_restart(tmp_path):
     ssh = tmp_path / "ssh"
     scan(
-        [_hv()], ssh, runner=_keyscan_runner(
-            {"h1.example.com": [("ssh-ed25519", KEY_A)]}
-        ), now="t0",
+        [_hv()],
+        ssh,
+        runner=_keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_A)]}),
+        now="t0",
     )
     # a fresh read of the store (new process) sees the same entry
     assert json.loads((ssh / "known_hosts.pending.json").read_text())
@@ -240,9 +257,7 @@ def test_pending_survives_restart(tmp_path):
 
 
 def _stage(ssh, keys, host="h1.example.com"):
-    return scan(
-        [_hv()], ssh, runner=_keyscan_runner({host: keys}), now="t0"
-    )
+    return scan([_hv()], ssh, runner=_keyscan_runner({host: keys}), now="t0")
 
 
 def test_confirm_writes_known_hosts_and_clears_pending(tmp_path):
@@ -329,9 +344,10 @@ def test_augment_uri_preserves_existing_params_and_overrides(tmp_path):
     uri = augment_uri("qemu+ssh://root@h1/system?socket=/run/x", tmp_path)
     assert "socket=" in uri and "known_hosts=" in uri
     # an explicit known_hosts wins — URI is left alone
-    assert augment_uri(
-        "qemu+ssh://root@h1/system?known_hosts=/custom", tmp_path
-    ) == "qemu+ssh://root@h1/system?known_hosts=/custom"
+    assert (
+        augment_uri("qemu+ssh://root@h1/system?known_hosts=/custom", tmp_path)
+        == "qemu+ssh://root@h1/system?known_hosts=/custom"
+    )
 
 
 def test_augment_uri_always_strips_no_verify(tmp_path):

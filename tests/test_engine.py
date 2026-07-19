@@ -23,22 +23,36 @@ def test_build_map_argv_joins_files_and_has_no_until_flag():
     # virtnbdmap takes the chain as one comma-separated -f value (no -u flag).
     assert argv == [
         "virtnbdmap",
-        "-f", "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
-        "-d", "/dev/nbd8",
+        "-f",
+        "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
+        "-d",
+        "/dev/nbd8",
     ]
     assert "-u" not in argv and "--until" not in argv
     # A single (full-only) map is just the one file.
     assert build_map_argv("virtnbdmap", [Path("/x/vda.full.data")], "/dev/nbd9") == [
-        "virtnbdmap", "-f", "/x/vda.full.data", "-d", "/dev/nbd9",
+        "virtnbdmap",
+        "-f",
+        "/x/vda.full.data",
+        "-d",
+        "/dev/nbd9",
     ]
 
 
 def test_redact_argv_masks_password():
     assert redact_argv(["virtnbdbackup", "--password", "s", "-d", "vm"]) == [
-        "virtnbdbackup", "--password", "***", "-d", "vm",
+        "virtnbdbackup",
+        "--password",
+        "***",
+        "-d",
+        "vm",
     ]
     assert redact_argv(["x", "--password=s"]) == ["x", "--password=***"]
-    assert redact_argv(["x", "--uri", "qemu:///system"]) == ["x", "--uri", "qemu:///system"]
+    assert redact_argv(["x", "--uri", "qemu:///system"]) == [
+        "x",
+        "--uri",
+        "qemu:///system",
+    ]
 
 
 def _spec(**over):
@@ -98,7 +112,9 @@ def test_argv_compress_level():
     argv = build_backup_argv(_spec(compress=True, compress_level=3))
     assert "--compress=3" in argv and "--compress=8" not in argv
     # ...and a level with compress off emits nothing.
-    assert not any(a.startswith("--compress") for a in build_backup_argv(_spec(compress_level=3)))
+    assert not any(
+        a.startswith("--compress") for a in build_backup_argv(_spec(compress_level=3))
+    )
 
 
 def test_argv_raw_and_disk_selection():
@@ -137,7 +153,12 @@ def test_verify_argv():
 
     argv = build_verify_argv("virtnbdrestore", Path("/b/u-1/rot/chain"), uuid="u-1")
     assert argv == [
-        "virtnbdrestore", "--nocolor", "-i", "/b/u-1/rot/chain", "-o", "verify",
+        "virtnbdrestore",
+        "--nocolor",
+        "-i",
+        "/b/u-1/rot/chain",
+        "-o",
+        "verify",
     ]
 
 
@@ -197,7 +218,9 @@ def test_restore_argv_files_only():
     assert argv[argv.index("-i") + 1] == "/b/u/r/c"
     assert argv[argv.index("-o") + 1] == "/out"
     assert argv[argv.index("--uri") + 1] == "qemu:///system"
-    assert not {"-c", "-D", "-N", "-r", "-u", "-d", "--tls", "--ssh-private-key"} & set(argv)
+    assert not {"-c", "-D", "-N", "-r", "-u", "-d", "--tls", "--ssh-private-key"} & set(
+        argv
+    )
 
 
 def test_restore_argv_single_disk():
@@ -212,7 +235,13 @@ def test_restore_argv_ssh_private_key():
 
 def test_restore_argv_define_with_name_until_raw_tls():
     argv = build_restore_argv(
-        _rspec(define=True, name="vm-restored", until="virtnbdbackup.2", raw=True, nbd_tls=True)
+        _rspec(
+            define=True,
+            name="vm-restored",
+            until="virtnbdbackup.2",
+            raw=True,
+            nbd_tls=True,
+        )
     )
     assert "-c" in argv and "-D" in argv
     assert argv[argv.index("-N") + 1] == "vm-restored"
@@ -223,7 +252,10 @@ def test_restore_argv_define_with_name_until_raw_tls():
 def test_rotation_dir_name_auto_is_cron_period():
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
     # Monthly rotation → the period start for a chained (auto) VM.
-    assert rotation_dir_name(Vm(uuid="u", type="auto", rotation="0 0 1 * *"), now) == "20240701_000000"
+    assert (
+        rotation_dir_name(Vm(uuid="u", type="auto", rotation="0 0 1 * *"), now)
+        == "20240701_000000"
+    )
 
 
 def test_rotation_dir_name_copy_is_per_backup():
@@ -249,5 +281,7 @@ def test_redact_argv_masks_secretish_flags_generically():
     assert redact_argv(["x", "--client-secret", "s"]) == ["x", "--client-secret", "***"]
     # Non-flag tokens containing marker words are left alone.
     assert redact_argv(["backup-password-tool", "-d", "vm"]) == [
-        "backup-password-tool", "-d", "vm",
+        "backup-password-tool",
+        "-d",
+        "vm",
     ]

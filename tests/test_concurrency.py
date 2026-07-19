@@ -34,12 +34,17 @@ def _locate_by_map(mapping):
 
 def _cfg(tmp_path, hvs, vms, *, per_hv=2):
     return AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={
             "backup": {"min_free_percent": 0},
             "runner": {"backup_command": str(_slow_stub(tmp_path))},
             # High global cap so the per-hypervisor cap is the only limiter.
-            "system": {"max_workers": 10, "max_concurrent_backups_per_hypervisor": per_hv},
+            "system": {
+                "max_workers": 10,
+                "max_concurrent_backups_per_hypervisor": per_hv,
+            },
         },
         clusters=[{"name": "c1", "hypervisors": hvs, "vms": vms}],
     )
@@ -85,8 +90,10 @@ def test_third_backup_on_same_hypervisor_queues(tmp_path, monkeypatch):
         cluster = cfg.clusters[0]
         jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
         assert await _wait_until(
-            lambda: sum(j.status == "running" for j in jobs) == 2
-            and sum(j.status == "queued" for j in jobs) == 1
+            lambda: (
+                sum(j.status == "running" for j in jobs) == 2
+                and sum(j.status == "queued" for j in jobs) == 1
+            )
         ), [j.status for j in jobs]
         third = next(j for j in jobs if j.status == "queued")
         # Free the two running slots → the queued backup starts.
@@ -101,9 +108,7 @@ def test_third_backup_on_same_hypervisor_queues(tmp_path, monkeypatch):
 def test_backups_on_different_hypervisors_run_concurrently(tmp_path, monkeypatch):
     """A cap of 1 per hypervisor still lets two hypervisors run a backup each at
     the same time (the cap is per-hypervisor, not global)."""
-    monkeypatch.setattr(
-        discovery, "locate", _locate_by_map({"u-1": "h1", "u-2": "h2"})
-    )
+    monkeypatch.setattr(discovery, "locate", _locate_by_map({"u-1": "h1", "u-2": "h2"}))
     cfg = _cfg(
         tmp_path,
         hvs=[
@@ -128,9 +133,7 @@ def test_backups_on_different_hypervisors_run_concurrently(tmp_path, monkeypatch
 
 def test_per_hypervisor_override_is_honored(tmp_path, monkeypatch):
     """A hypervisor's own max_concurrent_backups overrides the system default."""
-    monkeypatch.setattr(
-        discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h"})
-    )
+    monkeypatch.setattr(discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h"}))
     cfg = _cfg(
         tmp_path,
         hvs=[{"name": "h", "fqdn": "h.example.com", "max_concurrent_backups": 1}],
@@ -143,8 +146,10 @@ def test_per_hypervisor_override_is_honored(tmp_path, monkeypatch):
         cluster = cfg.clusters[0]
         jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
         assert await _wait_until(
-            lambda: sum(j.status == "running" for j in jobs) == 1
-            and sum(j.status == "queued" for j in jobs) == 1
+            lambda: (
+                sum(j.status == "running" for j in jobs) == 1
+                and sum(j.status == "queued" for j in jobs) == 1
+            )
         ), [j.status for j in jobs]
         await _cancel_all(jm, jobs)
 
@@ -161,16 +166,24 @@ def _cfg_repos(tmp_path):
             "system": {"max_workers": 10, "max_concurrent_backups_per_hypervisor": 10},
             "backup": {"min_free_percent": 0},
         },
-        repositories={"default_repository": "A", "repositories": [
-            {"name": "A", "dir": str(tmp_path / "A"), "max_concurrent": 1},
-            {"name": "B", "dir": str(tmp_path / "B"), "max_concurrent": 1},
-        ]},
-        clusters=[{"name": "c1", "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
-                   "vms": [
-                       {"uuid": "u-1", "type": "copy", "repository": "A"},
-                       {"uuid": "u-2", "type": "copy", "repository": "A"},
-                       {"uuid": "u-3", "type": "copy", "repository": "B"},
-                   ]}],
+        repositories={
+            "default_repository": "A",
+            "repositories": [
+                {"name": "A", "dir": str(tmp_path / "A"), "max_concurrent": 1},
+                {"name": "B", "dir": str(tmp_path / "B"), "max_concurrent": 1},
+            ],
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
+                "vms": [
+                    {"uuid": "u-1", "type": "copy", "repository": "A"},
+                    {"uuid": "u-2", "type": "copy", "repository": "A"},
+                    {"uuid": "u-3", "type": "copy", "repository": "B"},
+                ],
+            }
+        ],
     )
 
 
@@ -190,9 +203,11 @@ def test_repository_cap_queues_within_repo_not_across(tmp_path, monkeypatch):
         # repo A (cap 1): exactly one of u-1/u-2 runs, the other queues.
         # repo B (cap 1): u-3 runs concurrently — a different repo isn't blocked.
         assert await _wait_until(
-            lambda: sum(by[u].status == "running" for u in ("u-1", "u-2")) == 1
-            and sum(by[u].status == "queued" for u in ("u-1", "u-2")) == 1
-            and by["u-3"].status == "running"
+            lambda: (
+                sum(by[u].status == "running" for u in ("u-1", "u-2")) == 1
+                and sum(by[u].status == "queued" for u in ("u-1", "u-2")) == 1
+                and by["u-3"].status == "running"
+            )
         ), [(j.uuid, j.status) for j in jobs]
         await _cancel_all(jm, jobs)
 
