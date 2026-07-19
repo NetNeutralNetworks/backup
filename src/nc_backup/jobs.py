@@ -19,8 +19,8 @@ import pathlib
 import platform
 import re
 import shutil
-import sqlite3
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -32,7 +32,6 @@ from urllib.parse import urlsplit
 
 from . import catalog, discovery, hostkeys, recovery, resource, storage
 from .config import AppConfig, BackupRepository, BackupType, Cluster, Hypervisor, Vm
-from .metrics import MetricsStore
 from .engine import (
     BackupSpec,
     RestoreSpec,
@@ -44,6 +43,7 @@ from .engine import (
     redact_argv,
     rotation_dir_name,
 )
+from .metrics import MetricsStore
 from .notifications import Notifier
 from .store import JobStore
 
@@ -308,8 +308,19 @@ class Job:
 
     def summary(self) -> dict[str, Any]:
         keys = (
-            "id", "uuid", "name", "cluster", "hypervisor", "kind", "level", "status",
-            "created_at", "started_at", "ended_at", "exit_code", "error",
+            "id",
+            "uuid",
+            "name",
+            "cluster",
+            "hypervisor",
+            "kind",
+            "level",
+            "status",
+            "created_at",
+            "started_at",
+            "ended_at",
+            "exit_code",
+            "error",
         )
         data = {k: getattr(self, k) for k in keys}
         data["commands"] = list(self.commands)
@@ -346,9 +357,7 @@ class _ResourceSampler:
 
     def start(self) -> None:
         self._t0 = time.monotonic()
-        self._task = asyncio.create_task(
-            self._loop(), name=f"resource-{self._job.id}"
-        )
+        self._task = asyncio.create_task(self._loop(), name=f"resource-{self._job.id}")
 
     async def _loop(self) -> None:
         while True:
@@ -368,18 +377,23 @@ class _ResourceSampler:
                 continue
             self.samples.append((time.monotonic(), s))
             row = {
-                "ts": _now(), "job_id": self._job.id, "uuid": self._job.uuid,
-                "kind": self._kind, "rchar": s.rchar, "wchar": s.wchar,
-                "read_bytes": s.read_bytes, "write_bytes": s.write_bytes,
-                "sock_rx": s.sock_rx, "sock_tx": s.sock_tx,
-                "cpu_seconds": s.cpu_seconds, "rss_bytes": s.rss_bytes,
+                "ts": _now(),
+                "job_id": self._job.id,
+                "uuid": self._job.uuid,
+                "kind": self._kind,
+                "rchar": s.rchar,
+                "wchar": s.wchar,
+                "read_bytes": s.read_bytes,
+                "write_bytes": s.write_bytes,
+                "sock_rx": s.sock_rx,
+                "sock_tx": s.sock_tx,
+                "cpu_seconds": s.cpu_seconds,
+                "rss_bytes": s.rss_bytes,
             }
             try:
                 await asyncio.to_thread(self._metrics.append_resource, [row])
             except Exception:  # a write failure must never disturb the job
-                logger.exception(
-                    "job %s: resource sample write failed", self._job.id
-                )
+                logger.exception("job %s: resource sample write failed", self._job.id)
             if self._bus is not None:
                 self._bus.publish("resource", row)
             await asyncio.sleep(interval)
@@ -412,7 +426,9 @@ class JobManager:
         # reserve collectively. Released when the job reaches a terminal state.
         self._reservations: dict[str, tuple[str | None, int]] = {}
         self._used_ports: set[int] = set()
-        self._events: set[asyncio.Queue[dict[str, Any]]] = set()  # global lifecycle stream
+        self._events: set[asyncio.Queue[dict[str, Any]]] = (
+            set()
+        )  # global lifecycle stream
         # Failure alerts and conservative hypervisor cleanup. Both are
         # injectable so tests can substitute mocks.
         self.notifier = notifier if notifier is not None else Notifier(config_getter)
@@ -465,7 +481,9 @@ class JobManager:
                     # A missing/unwritable state dir must not take the API down;
                     # history simply degrades to the in-memory registry.
                     logger.error(
-                        "job store unavailable at %s: %s; history disabled", db_path, exc
+                        "job store unavailable at %s: %s; history disabled",
+                        db_path,
+                        exc,
                     )
                     self._store = None
         return self._store
@@ -546,13 +564,17 @@ class JobManager:
         return store.vm_success_rates(kind, window) if store is not None else []
 
     def success_series(
-        self, kind: str = "backup", *, since: str | None = None,
+        self,
+        kind: str = "backup",
+        *,
+        since: str | None = None,
         bucket: int = 86400,
     ) -> list[dict[str, Any]]:
         store = self._job_store()
         return (
             store.success_series(kind, since=since, bucket=bucket)
-            if store is not None else []
+            if store is not None
+            else []
         )
 
     def queue_waits(self, kind: str = "backup") -> dict[str, float] | None:
@@ -638,7 +660,9 @@ class JobManager:
         onto it in place when the phase exits (job.commands holds the same dict).
         """
         entry: dict[str, Any] = {
-            "phase": phase, "argv": redact_argv(argv), "started_at": _now(),
+            "phase": phase,
+            "argv": redact_argv(argv),
+            "started_at": _now(),
         }
         self._publish(job, "command", entry)
         return entry
@@ -661,9 +685,14 @@ class JobManager:
         allocated_port: int | None = None
         try:
             location = await asyncio.to_thread(
-                discovery.locate, cluster.hypervisors, vm.uuid, cfg.config.runner.virsh_command,
-                timeout=cfg.config.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
+                discovery.locate,
+                cluster.hypervisors,
+                vm.uuid,
+                cfg.config.runner.virsh_command,
+                timeout=cfg.config.runner.discovery_timeout,
+                record=probes.append,
+                ssh_dir=cfg.config.system.qemu_ssh,
+                tls_dir=cfg.config.system.qemu_tls,
             )
             self._record_discovery(cluster.name, vm.uuid, location)
             # "Back up only these disks" → exclude the complement (virtnbdbackup
@@ -698,8 +727,14 @@ class JobManager:
             )
             allocated_port = self._alloc_port()
             spec = self._build_spec(
-                location.hypervisor, vm, location.name, output_dir, eff_level,
-                allocated_port, repo.dir, exclude_disks,
+                location.hypervisor,
+                vm,
+                location.name,
+                output_dir,
+                eff_level,
+                allocated_port,
+                repo.dir,
+                exclude_disks,
             )
             # Estimate now (not at start) so this job's reservation is counted
             # for backups queued behind it too — see the free-space guard.
@@ -740,8 +775,10 @@ class JobManager:
         self._emit_event("job.queued", job)
         asyncio.create_task(
             self._run(
-                job, build_backup_argv(spec),
-                [spec.output_dir, spec.checkpoint_dir], "backup",
+                job,
+                build_backup_argv(spec),
+                [spec.output_dir, spec.checkpoint_dir],
+                "backup",
                 recover_preflight=preflight,
             )
         )
@@ -780,9 +817,7 @@ class JobManager:
         self._evict_finished()
         return job
 
-    async def record_skipped_backup(
-        self, cluster: Cluster, vm: Vm, reason: str
-    ) -> Job:
+    async def record_skipped_backup(self, cluster: Cluster, vm: Vm, reason: str) -> Job:
         """Record a backup that was intentionally not run as a `skipped` job.
 
         Used for *scheduled* runs the scheduler declines to start (e.g. a backup
@@ -850,10 +885,13 @@ class JobManager:
                 raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
             pool_path = await asyncio.to_thread(
                 discovery.resolve_pool_path,
-                hv, pool, cfg.config.runner.virsh_command,
+                hv,
+                pool,
+                cfg.config.runner.virsh_command,
                 timeout=cfg.config.runner.discovery_timeout,
                 record=probes.append,
-                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
+                ssh_dir=cfg.config.system.qemu_ssh,
+                tls_dir=cfg.config.system.qemu_tls,
             )
             output_dir = pool_path / vm.uuid
             define = mode == "define"
@@ -861,7 +899,9 @@ class JobManager:
             if define:
                 base = vm.name or vm.uuid
                 name = base if redefine else f"{base}-restored"  # isolated by default
-            uri = discovery.resolve_uri(hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls)
+            uri = discovery.resolve_uri(
+                hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls
+            )
             allocated_port = self._alloc_port()
             rspec = RestoreSpec(
                 command_template=cfg.config.runner.restore_command,
@@ -916,9 +956,7 @@ class JobManager:
         await self._persist_job(job)
         self._emit_event("job.queued", job)
         asyncio.create_task(
-            self._run(
-                job, argvs[0], [output_dir], "restore", extra_phases=argvs[1:]
-            )
+            self._run(job, argvs[0], [output_dir], "restore", extra_phases=argvs[1:])
         )
         return job
 
@@ -986,9 +1024,11 @@ class JobManager:
         hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, [])
         return await asyncio.to_thread(
             discovery.list_pools,
-            hv, cfg.config.runner.virsh_command,
+            hv,
+            cfg.config.runner.virsh_command,
             timeout=cfg.config.runner.discovery_timeout,
-            ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
+            ssh_dir=cfg.config.system.qemu_ssh,
+            tls_dir=cfg.config.system.qemu_tls,
         )
 
     async def _restore_target(
@@ -1002,7 +1042,9 @@ class JobManager:
         if target:
             hv = next((h for h in cluster.hypervisors if h.name == target), None)
             if hv is None:
-                raise ValueError(f"unknown hypervisor '{target}' in cluster '{cluster.name}'")
+                raise ValueError(
+                    f"unknown hypervisor '{target}' in cluster '{cluster.name}'"
+                )
             return hv
         if not cluster.hypervisors:
             raise ValueError(f"cluster '{cluster.name}' has no hypervisors")
@@ -1010,20 +1052,31 @@ class JobManager:
         # anywhere, so fall back to the first hypervisor.
         try:
             location = await asyncio.to_thread(
-                discovery.locate, cluster.hypervisors, vm.uuid, cfg.config.runner.virsh_command,
-                timeout=cfg.config.runner.discovery_timeout, record=probes.append,
-                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
+                discovery.locate,
+                cluster.hypervisors,
+                vm.uuid,
+                cfg.config.runner.virsh_command,
+                timeout=cfg.config.runner.discovery_timeout,
+                record=probes.append,
+                ssh_dir=cfg.config.system.qemu_ssh,
+                tls_dir=cfg.config.system.qemu_tls,
             )
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
             return cluster.hypervisors[0]
 
     def _resolve_restore_chain(
-        self, backup_dir: pathlib.Path, uuid: str, rotation: str | None, chain: str | None
+        self,
+        backup_dir: pathlib.Path,
+        uuid: str,
+        rotation: str | None,
+        chain: str | None,
     ) -> tuple[str, str]:
         if rotation and chain:
             if not catalog.chain_path(backup_dir, uuid, rotation, chain).is_dir():
-                raise ValueError(f"no such backup chain {rotation}/{chain} for VM '{uuid}'")
+                raise ValueError(
+                    f"no such backup chain {rotation}/{chain} for VM '{uuid}'"
+                )
             return rotation, chain
         if rotation or chain:
             raise ValueError("specify both 'rotation' and 'chain', or neither (latest)")
@@ -1061,11 +1114,14 @@ class JobManager:
                     )
                 return repo, rotation, chain
             matches = [
-                r for r in repos
+                r
+                for r in repos
                 if catalog.chain_path(r.dir, uuid, rotation, chain).is_dir()
             ]
             if not matches:
-                raise ValueError(f"no such backup chain {rotation}/{chain} for VM '{uuid}'")
+                raise ValueError(
+                    f"no such backup chain {rotation}/{chain} for VM '{uuid}'"
+                )
             if len(matches) > 1:
                 names = ", ".join(r.name for r in matches)
                 raise ValueError(
@@ -1089,7 +1145,9 @@ class JobManager:
             return False
         recent = store.query(uuid=uuid, limit=1)
         return bool(recent) and recent[0]["status"] in (
-            "failed", "cancelled", "interrupted"
+            "failed",
+            "cancelled",
+            "interrupted",
         )
 
     def _resolve_chain(
@@ -1110,7 +1168,9 @@ class JobManager:
         """
         period = backup_dir / vm.uuid / rotation_dir_name(vm, now)
         requested = level_req or vm.type.value
-        chains = sorted(p for p in period.glob("*") if p.is_dir()) if period.exists() else []
+        chains = (
+            sorted(p for p in period.glob("*") if p.is_dir()) if period.exists() else []
+        )
         latest = chains[-1] if chains else None
 
         new_full = (
@@ -1130,8 +1190,10 @@ class JobManager:
                 new_full = True
         if latest is None or new_full:
             output = period / chain_dir_name(now)
-            level = requested if requested in ("full", "copy") else (
-                "copy" if vm.type == BackupType.COPY else "full"
+            level = (
+                requested
+                if requested in ("full", "copy")
+                else ("copy" if vm.type == BackupType.COPY else "full")
             )
         else:
             output = latest
@@ -1153,7 +1215,9 @@ class JobManager:
         # anywhere in this build releases it — see submit_backup. backup_dir is
         # the VM's repository dir (checkpoints/backup_dir template derive from it).
         cfg = self._config()
-        uri = discovery.resolve_uri(hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls)
+        uri = discovery.resolve_uri(
+            hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls
+        )
         return BackupSpec(
             command_template=cfg.config.runner.backup_command,
             uri=uri,
@@ -1299,9 +1363,7 @@ class JobManager:
         cfg = self._config()
         if not cfg.repositories.repositories:
             return
-        vm = next(
-            (v for c in cfg.clusters for v in c.vms if v.uuid == job.uuid), None
-        )
+        vm = next((v for c in cfg.clusters for v in c.vms if v.uuid == job.uuid), None)
         if vm is None:
             return
         policy = cfg.retention_for(vm)
@@ -1314,8 +1376,12 @@ class JobManager:
         for chain in removed:
             logger.info(
                 "job %s: retention (%s %s) removed chain %s/%s in repository %s",
-                job.id, policy.count, policy.unit,
-                chain["rotation"], chain["chain"], chain.get("repository"),
+                job.id,
+                policy.count,
+                policy.unit,
+                chain["rotation"],
+                chain["chain"],
+                chain.get("repository"),
             )
 
     # ---- metrics -----------------------------------------------------------
@@ -1352,8 +1418,12 @@ class JobManager:
                 )
             if sampler is not None and job.status == "succeeded":
                 row = await asyncio.to_thread(
-                    self._record_summary, metrics, job, sampler.samples,
-                    sampler.duration, chain_sizes,
+                    self._record_summary,
+                    metrics,
+                    job,
+                    sampler.samples,
+                    sampler.duration,
+                    chain_sizes,
                 )
                 if self._bus is not None:
                     self._bus.publish("summary", row)
@@ -1368,21 +1438,34 @@ class JobManager:
         if metrics is None:
             return
         try:
-            metrics.upsert_discovery([{
-                "uuid": uuid, "cluster": cluster_name, "name": location.name,
-                "hypervisor": location.hypervisor.name, "state": location.state,
-                "discovered_at": _now(),
-            }])
+            metrics.upsert_discovery(
+                [
+                    {
+                        "uuid": uuid,
+                        "cluster": cluster_name,
+                        "name": location.name,
+                        "hypervisor": location.hypervisor.name,
+                        "state": location.state,
+                        "discovered_at": _now(),
+                    }
+                ]
+            )
         except Exception:  # pragma: no cover - defensive
             logger.exception("could not record discovery for %s", uuid)
 
     @staticmethod
     def _record_last_backup(metrics: MetricsStore, job: Job) -> None:
-        metrics.upsert_last_backup({
-            "uuid": job.uuid, "cluster": job.cluster, "name": job.name,
-            "last_backup_at": job.ended_at, "last_backup_status": job.status,
-            "last_backup_level": job.level, "last_backup_job_id": job.id,
-        })
+        metrics.upsert_last_backup(
+            {
+                "uuid": job.uuid,
+                "cluster": job.cluster,
+                "name": job.name,
+                "last_backup_at": job.ended_at,
+                "last_backup_status": job.status,
+                "last_backup_level": job.level,
+                "last_backup_job_id": job.id,
+            }
+        )
 
     @staticmethod
     def _record_last_verify(metrics: MetricsStore, job: Job) -> None:
@@ -1397,11 +1480,16 @@ class JobManager:
             status = "failed"
         else:
             return
-        metrics.upsert_last_verify({
-            "uuid": job.uuid, "cluster": job.cluster, "name": job.name,
-            "last_verify_at": job.ended_at, "last_verify_status": status,
-            "last_verify_job_id": job.id,
-        })
+        metrics.upsert_last_verify(
+            {
+                "uuid": job.uuid,
+                "cluster": job.cluster,
+                "name": job.name,
+                "last_verify_at": job.ended_at,
+                "last_verify_status": status,
+                "last_verify_job_id": job.id,
+            }
+        )
 
     def _record_chain_sizes(
         self, metrics: MetricsStore, job: Job
@@ -1419,14 +1507,14 @@ class JobManager:
         rotation, chain = out_dir.parent.name, out_dir.name
         cfg = self._config()
         argv = build_dump_argv(
-            cfg.config.runner.restore_command, out_dir,
-            backup_dir=job.repository_dir or pathlib.Path("/"), uuid=job.uuid,
+            cfg.config.runner.restore_command,
+            out_dir,
+            backup_dir=job.repository_dir or pathlib.Path("/"),
+            uuid=job.uuid,
         )
         dump: str | None = None
         try:
-            result = subprocess.run(
-                argv, capture_output=True, text=True, timeout=600
-            )
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=600)
             dump = result.stdout if result.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             logger.debug("job %s: chain dump failed", job.id, exc_info=True)
@@ -1436,15 +1524,18 @@ class JobManager:
         if logical is None and stored is None:
             return None
         prev = metrics.get_chain(job.repository, job.uuid, rotation, chain)
-        metrics.upsert_chain_sizes({
-            "repository": job.repository, "uuid": job.uuid,
-            "rotation": rotation, "chain": chain,
-            "logical_bytes": logical, "stored_bytes": stored,
-            "compression_ratio": (
-                logical / stored if logical and stored else None
-            ),
-            "computed_at": _now(),
-        })
+        metrics.upsert_chain_sizes(
+            {
+                "repository": job.repository,
+                "uuid": job.uuid,
+                "rotation": rotation,
+                "chain": chain,
+                "logical_bytes": logical,
+                "stored_bytes": stored,
+                "compression_ratio": (logical / stored if logical and stored else None),
+                "computed_at": _now(),
+            }
+        )
 
         def delta(now: int | None, before: Any) -> int | None:
             if now is None:
@@ -1456,7 +1547,8 @@ class JobManager:
         job_logical = delta(logical, prev.get("logical_bytes") if prev else None)
         job_stored = delta(stored, prev.get("stored_bytes") if prev else None)
         return {
-            "logical_bytes": job_logical, "stored_bytes": job_stored,
+            "logical_bytes": job_logical,
+            "stored_bytes": job_stored,
             "compression_ratio": (
                 job_logical / job_stored if job_logical and job_stored else None
             ),
@@ -1517,14 +1609,23 @@ class JobManager:
         avg_disk_write = disk_write / duration if duration > 0 else 0.0
         avg_net = (net_in + net_out) / duration if duration > 0 else 0.0
         row = {
-            "job_id": job.id, "uuid": job.uuid, "repository": job.repository,
-            "level": job.level, "kind": job.kind, "ts": job.ended_at,
+            "job_id": job.id,
+            "uuid": job.uuid,
+            "repository": job.repository,
+            "level": job.level,
+            "kind": job.kind,
+            "ts": job.ended_at,
             "duration_seconds": duration,
-            "fstype": fs.fstype, "block_io": 1 if fs.block_io else 0,
-            "net_in_bytes": net_in, "net_out_bytes": net_out,
-            "disk_read_bytes": disk_read, "disk_write_bytes": disk_write,
-            "avg_disk_write_bps": avg_disk_write, "peak_disk_write_bps": peak_disk_write,
-            "avg_net_bps": avg_net, "peak_net_bps": peak_net,
+            "fstype": fs.fstype,
+            "block_io": 1 if fs.block_io else 0,
+            "net_in_bytes": net_in,
+            "net_out_bytes": net_out,
+            "disk_read_bytes": disk_read,
+            "disk_write_bytes": disk_write,
+            "avg_disk_write_bps": avg_disk_write,
+            "peak_disk_write_bps": peak_disk_write,
+            "avg_net_bps": avg_net,
+            "peak_net_bps": peak_net,
             "logical_bytes": sizes.get("logical_bytes"),
             "stored_bytes": sizes.get("stored_bytes"),
             "compression_ratio": sizes.get("compression_ratio"),
@@ -1552,13 +1653,17 @@ class JobManager:
                 if not rows:
                     continue
                 r = rows[0]
-                metrics.upsert_last_backup({
-                    "uuid": vm.uuid, "cluster": cluster.name, "name": vm.name,
-                    "last_backup_at": r.get("ended_at") or r.get("created_at"),
-                    "last_backup_status": r.get("status"),
-                    "last_backup_level": r.get("level"),
-                    "last_backup_job_id": r.get("id"),
-                })
+                metrics.upsert_last_backup(
+                    {
+                        "uuid": vm.uuid,
+                        "cluster": cluster.name,
+                        "name": vm.name,
+                        "last_backup_at": r.get("ended_at") or r.get("created_at"),
+                        "last_backup_status": r.get("status"),
+                        "last_backup_level": r.get("level"),
+                        "last_backup_job_id": r.get("id"),
+                    }
+                )
                 count += 1
         return count
 
@@ -1617,22 +1722,30 @@ class JobManager:
         if result.returncode != 0:
             logger.warning(
                 "size estimate (--printonly) exited %s: %s",
-                result.returncode, result.stderr.strip()[:200],
+                result.returncode,
+                result.stderr.strip()[:200],
             )
             return None
         match = _ESTIMATE_RE.search(result.stdout)
         return int(match.group(1)) if match else None
 
     def _disk_size_estimate(
-        self, hv: Hypervisor, uuid: str, exclude_disks: list[str],
+        self,
+        hv: Hypervisor,
+        uuid: str,
+        exclude_disks: list[str],
         probes: list[list[str]],
     ) -> int:
         cfg = self._config()
         try:
             sizes = discovery.disk_sizes(
-                hv, uuid, cfg.config.runner.virsh_command,
-                record=probes.append, timeout=cfg.config.runner.discovery_timeout,
-                ssh_dir=cfg.config.system.qemu_ssh, tls_dir=cfg.config.system.qemu_tls,
+                hv,
+                uuid,
+                cfg.config.runner.virsh_command,
+                record=probes.append,
+                timeout=cfg.config.runner.discovery_timeout,
+                ssh_dir=cfg.config.system.qemu_ssh,
+                tls_dir=cfg.config.system.qemu_tls,
             )
         except Exception as exc:  # best-effort: never block a backup on estimation
             logger.warning("disk size estimate for %s failed: %s", uuid, exc)
@@ -1916,7 +2029,8 @@ class JobManager:
                 if phase == "backup" and recover_preflight:
                     logger.info(
                         "job %s: last run for %s was broken; recovering pre-flight",
-                        job.id, job.uuid,
+                        job.id,
+                        job.uuid,
                     )
                     await self._run_recovery(job)  # no output_dir: keep the fresh chain
                 if phase == "backup":
@@ -1946,7 +2060,9 @@ class JobManager:
                         rc, timed_out = await self._remediate_and_retry(
                             job, argv, phase, log_file, classified
                         )
-                        classified = None  # retry appended output — reclassify on demand
+                        classified = (
+                            None  # retry appended output — reclassify on demand
+                        )
                 job.exit_code = rc
                 if job.status == "cancelling":
                     job.status = "cancelled"
@@ -2047,7 +2163,9 @@ class JobManager:
                     if job.level in ("full", "copy") and job.output_dir is not None:
                         await asyncio.to_thread(
                             catalog.write_chain_meta,
-                            job.output_dir, job.compress, job.compress_level,
+                            job.output_dir,
+                            job.compress,
+                            job.compress_level,
                         )
                     # Refresh the per-VM last-known identity (any level), so a
                     # VM later removed from config still shows a name as an
@@ -2055,7 +2173,7 @@ class JobManager:
                     # because a successful backup proves the VM is live.
                     if job.repository_dir is not None:
                         await asyncio.to_thread(
-                            catalog.record_meta,
+                            catalog.write_meta,
                             job.repository_dir,
                             job.uuid,
                             name=job.name,
@@ -2155,14 +2273,17 @@ class JobManager:
         """Best-effort `docker kill nc-backup-{uuid}` for a docker-runner job."""
         cfg = self._config()
         template = (
-            cfg.config.runner.backup_command if job.kind == "backup"
+            cfg.config.runner.backup_command
+            if job.kind == "backup"
             else cfg.config.runner.restore_command
         )
         if "docker" not in template:
             return
         try:
             proc = await asyncio.create_subprocess_exec(
-                "docker", "kill", f"nc-backup-{job.uuid}",
+                "docker",
+                "kill",
+                f"nc-backup-{job.uuid}",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -2170,8 +2291,9 @@ class JobManager:
         except OSError as exc:
             # Best-effort, but the container may still be running on the
             # hypervisor side — worth a trace.
-            logger.warning("job %s: docker kill nc-backup-%s failed: %s",
-                           job.id, job.uuid, exc)
+            logger.warning(
+                "job %s: docker kill nc-backup-%s failed: %s", job.id, job.uuid, exc
+            )
 
     @staticmethod
     def _signal(proc: asyncio.subprocess.Process, sig: int) -> None:

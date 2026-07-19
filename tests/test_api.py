@@ -35,7 +35,9 @@ def test_status_defaults():
 
 def test_status_shows_scheduler_running(tmp_path):
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         clusters=[
             {
                 "name": "c1",
@@ -54,7 +56,9 @@ def test_status_shows_scheduler_running(tmp_path):
 
 def test_status_reports_config():
     app = create_api_app(
-        config=AppConfig(repositories={"repositories": [{"name": "default", "dir": "/mnt/backup"}]}),
+        config=AppConfig(
+            repositories={"repositories": [{"name": "default", "dir": "/mnt/backup"}]}
+        ),
         config_path=pathlib.Path("/etc/ncubed/backup/config.yaml"),
     )
     data = TestClient(app).get("/api/v1/status").json()
@@ -137,7 +141,10 @@ def test_put_config_section_full_write_preserves_others(tmp_path):
             config={
                 "notifications": {
                     "enabled": True,
-                    "provider": {"type": "jira_service_management", "api_key": "keepme"},
+                    "provider": {
+                        "type": "jira_service_management",
+                        "api_key": "keepme",
+                    },
                 }
             }
         ),
@@ -233,7 +240,10 @@ def test_put_config_rejects_redaction_mask(tmp_path):
     assert resp.status_code == 422
     assert "api_key" in resp.text
     # Rejected before persisting: the served config still holds the secret.
-    assert client.get("/api/v1/config").json()["notifications"]["provider"]["api_key"] == "***"
+    assert (
+        client.get("/api/v1/config").json()["notifications"]["provider"]["api_key"]
+        == "***"
+    )
 
 
 def test_patch_config_rejects_redaction_mask(tmp_path):
@@ -242,7 +252,10 @@ def test_patch_config_rejects_redaction_mask(tmp_path):
         "/api/v1/config", json={"notifications": {"provider": {"api_key": "***"}}}
     )
     assert resp.status_code == 422
-    assert client.get("/api/v1/config").json()["notifications"]["provider"]["api_key"] == "***"
+    assert (
+        client.get("/api/v1/config").json()["notifications"]["provider"]["api_key"]
+        == "***"
+    )
 
 
 def test_put_config_section_notifications_redacts(tmp_path):
@@ -451,8 +464,12 @@ def _backup_client(tmp_path, command: str, monkeypatch) -> TestClient:
     verify_stub.write_text("#!/bin/bash\nexit 0\n")
     verify_stub.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        config={"runner": {"backup_command": command, "restore_command": str(verify_stub)}},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={
+            "runner": {"backup_command": command, "restore_command": str(verify_stub)}
+        },
         clusters=[
             {
                 "name": "c1",
@@ -509,9 +526,12 @@ def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypat
     # never as committed "line"s, and must not flood the stored log.
     stub = _stub(
         tmp_path,
-        r"printf 'saving disk vdb:   3%%|OO   | 64.0M/2.00G\n'" "\n"
-        r"printf 'saving disk vdb: 100%%|OOOOO| 2.00G/2.00G\n'" "\n"
-        r"printf '        \n'" "\n"                    # tqdm blank/clear padding
+        r"printf 'saving disk vdb:   3%%|OO   | 64.0M/2.00G\n'"
+        "\n"
+        r"printf 'saving disk vdb: 100%%|OOOOO| 2.00G/2.00G\n'"
+        "\n"
+        r"printf '        \n'"
+        "\n"  # tqdm blank/clear padding
         'echo "INFO Finished successfully"\n'
         "exit 0\n",
     )
@@ -593,7 +613,9 @@ def test_job_history_persists_across_restart(tmp_path, monkeypatch):
 
     # A fresh app on the same backup dir reads the same SQLite history.
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"backup_command": stub}},
         clusters=[
             {
@@ -634,21 +656,33 @@ def test_backup_writes_to_assigned_repository(tmp_path, monkeypatch):
     verify.chmod(0o755)
     primary, archive = tmp_path / "primary", tmp_path / "archive"
     cfg = AppConfig(
-        repositories={"repositories": [
-            {"name": "primary", "dir": str(primary)},
-            {"name": "archive", "dir": str(archive)},
-        ], "default_repository": "primary"},
-        config={"runner": {"backup_command": _stub(tmp_path, "echo ok\nexit 0\n"),
-                           "restore_command": str(verify)}},
-        clusters=[{"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}],
-                   "vms": [{"uuid": "u-1", "type": "copy", "repository": "archive"}]}],
+        repositories={
+            "repositories": [
+                {"name": "primary", "dir": str(primary)},
+                {"name": "archive", "dir": str(archive)},
+            ],
+            "default_repository": "primary",
+        },
+        config={
+            "runner": {
+                "backup_command": _stub(tmp_path, "echo ok\nexit 0\n"),
+                "restore_command": str(verify),
+            }
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "type": "copy", "repository": "archive"}],
+            }
+        ],
     )
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
         job_id = c.post("/api/v1/vms/u-1/backup").json()["id"]
         assert _wait(c, job_id) == "succeeded"
-        assert (archive / "u-1").is_dir()      # landed in the assigned repository
+        assert (archive / "u-1").is_dir()  # landed in the assigned repository
         assert not (primary / "u-1").exists()  # not the default
         rows = c.get("/api/v1/vms/u-1/backups").json()
         assert rows and all(r["repository"] == "archive" for r in rows)
@@ -664,7 +698,9 @@ def _seed_chain(backup_dir, uuid, rotation, chain):
 
 def _catalog_app(tmp_path, restore_cmd="true"):
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"restore_command": restore_cmd}},
         clusters=[
             {
@@ -691,21 +727,26 @@ def test_backups_list_and_detail(tmp_path):
 
 def test_backups_aggregate_across_repositories(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
-    _seed_chain(a, "u-1", "r", "c")        # same rotation/chain in BOTH repos
+    _seed_chain(a, "u-1", "r", "c")  # same rotation/chain in BOTH repos
     _seed_chain(b, "u-1", "r", "c")
-    _seed_chain(b, "u-1", "r2", "c2")      # unique to the archive repo
+    _seed_chain(b, "u-1", "r2", "c2")  # unique to the archive repo
     cfg = AppConfig(
-        repositories={"repositories": [
-            {"name": "primary", "dir": str(a)},
-            {"name": "archive", "dir": str(b)},
-        ], "default_repository": "primary"},
+        repositories={
+            "repositories": [
+                {"name": "primary", "dir": str(a)},
+                {"name": "archive", "dir": str(b)},
+            ],
+            "default_repository": "primary",
+        },
         config={"runner": {"restore_command": "true"}},
         clusters=[{"name": "c1", "vms": [{"uuid": "u-1", "type": "copy"}]}],
     )
     c = TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
     rows = c.get("/api/v1/vms/u-1/backups").json()
     assert sorted((x["repository"], x["rotation"], x["chain"]) for x in rows) == [
-        ("archive", "r", "c"), ("archive", "r2", "c2"), ("primary", "r", "c"),
+        ("archive", "r", "c"),
+        ("archive", "r2", "c2"),
+        ("primary", "r", "c"),
     ]
     # r/c is in both repos → detail is ambiguous without ?repository
     assert c.get("/api/v1/vms/u-1/backups/r/c").status_code == 409
@@ -768,7 +809,9 @@ def test_restore_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: pool_path)
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"restore_command": stub}},
         clusters=[
             {
@@ -795,8 +838,11 @@ def test_restore_runs(tmp_path, monkeypatch):
         job_id = resp.json()["id"]
         assert _wait(c, job_id) == "succeeded"
         # Images land in a per-VM subdir of the resolved pool path.
-        (cmd,) = [x for x in c.get(f"/api/v1/jobs/{job_id}").json()["commands"]
-                  if x["phase"] == "restore"]
+        (cmd,) = [
+            x
+            for x in c.get(f"/api/v1/jobs/{job_id}").json()["commands"]
+            if x["phase"] == "restore"
+        ]
         assert cmd["argv"][cmd["argv"].index("-o") + 1] == str(pool_path / "u-1")
 
 
@@ -804,10 +850,14 @@ def test_restore_onto_different_cluster(tmp_path, monkeypatch):
     # A configured VM (home cluster c1) can be restored onto another cluster c2.
     import nc_backup.discovery as discovery
 
-    monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool")
+    monkeypatch.setattr(
+        discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
+    )
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"restore_command": stub}},
         clusters=[
             {
@@ -823,15 +873,27 @@ def test_restore_onto_different_cluster(tmp_path, monkeypatch):
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
         # unknown cluster → 400
-        assert c.post(
-            "/api/v1/vms/u-1/restore",
-            json={"pool": "default", "rotation": "r", "chain": "c",
-                  "target_cluster": "nope"},
-        ).status_code == 400
+        assert (
+            c.post(
+                "/api/v1/vms/u-1/restore",
+                json={
+                    "pool": "default",
+                    "rotation": "r",
+                    "chain": "c",
+                    "target_cluster": "nope",
+                },
+            ).status_code
+            == 400
+        )
         resp = c.post(
             "/api/v1/vms/u-1/restore",
-            json={"pool": "default", "rotation": "r", "chain": "c",
-                  "target_cluster": "c2", "target_hypervisor": "hv2"},
+            json={
+                "pool": "default",
+                "rotation": "r",
+                "chain": "c",
+                "target_cluster": "c2",
+                "target_hypervisor": "hv2",
+            },
         )
         assert resp.status_code == 202
         job = resp.json()
@@ -845,10 +907,14 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
     import nc_backup.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
-    monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool")
+    monkeypatch.setattr(
+        discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
+    )
     stub = _stub(tmp_path, 'echo "$@"\nexit 0\n')
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"restore_command": stub}},
         clusters=[
             {
@@ -866,15 +932,21 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
             "/api/v1/vms/u-1/restore",
             json={
                 "pool": "default",
-                "rotation": "r", "chain": "c", "target_hypervisor": "hv1",
-                "mode": "files_only", "disks": ["vda", "vdb"],
+                "rotation": "r",
+                "chain": "c",
+                "target_hypervisor": "hv1",
+                "mode": "files_only",
+                "disks": ["vda", "vdb"],
             },
         )
         assert resp.status_code == 202
         job_id = resp.json()["id"]
         assert _wait(c, job_id) == "succeeded"
-        cmds = [x for x in c.get(f"/api/v1/jobs/{job_id}").json()["commands"]
-                if x["phase"] == "restore"]
+        cmds = [
+            x
+            for x in c.get(f"/api/v1/jobs/{job_id}").json()["commands"]
+            if x["phase"] == "restore"
+        ]
         assert len(cmds) == 2  # one virtnbdrestore per selected disk
         used = {x["argv"][x["argv"].index("-d") + 1] for x in cmds}
         assert used == {"vda", "vdb"}
@@ -889,7 +961,9 @@ def test_restore_pools_endpoint_lists_pools(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(discovery, "list_pools", lambda *a, **k: pools)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         clusters=[
             {
                 "name": "c1",
@@ -916,7 +990,9 @@ def test_restore_rejects_unknown_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "resolve_pool_path", _reject)
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"restore_command": stub}},
         clusters=[
             {
@@ -932,7 +1008,12 @@ def test_restore_rejects_unknown_pool(tmp_path, monkeypatch):
     ) as c:
         resp = c.post(
             "/api/v1/vms/u-1/restore",
-            json={"pool": "bad", "rotation": "r", "chain": "c", "target_hypervisor": "hv1"},
+            json={
+                "pool": "bad",
+                "rotation": "r",
+                "chain": "c",
+                "target_hypervisor": "hv1",
+            },
         )
         assert resp.status_code == 400 and "bad" in resp.json()["detail"]
 
@@ -941,8 +1022,7 @@ def test_restore_unknown_vm_and_missing_pool(tmp_path):
     c = TestClient(_catalog_app(tmp_path))
     # not in config AND nothing on disk → still 404
     assert (
-        c.post("/api/v1/vms/nope/restore", json={"pool": "default"}).status_code
-        == 404
+        c.post("/api/v1/vms/nope/restore", json={"pool": "default"}).status_code == 404
     )
     # pool is required
     assert c.post("/api/v1/vms/u-1/restore", json={}).status_code == 422
@@ -953,7 +1033,9 @@ def test_restore_unknown_vm_and_missing_pool(tmp_path):
 
 def test_cleanup_dry_run_then_delete(tmp_path):
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         clusters=[
             {
                 "name": "c1",
@@ -982,7 +1064,9 @@ def test_cleanup_dry_run_then_delete(tmp_path):
 
 def test_cleanup_keep_forever_and_busy_skip(tmp_path, monkeypatch):
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"backup": {"retention": None}},  # keep forever
         clusters=[
             {
@@ -1021,8 +1105,12 @@ def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
     verify_stub.write_text("#!/bin/bash\nexit 0\n")
     verify_stub.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
-        config={"runner": {"backup_command": stub, "restore_command": str(verify_stub)}},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={
+            "runner": {"backup_command": stub, "restore_command": str(verify_stub)}
+        },
         clusters=[
             {
                 "name": "c1",
@@ -1097,7 +1185,9 @@ def test_delete_vm_without_backups_creates_no_orphan(tmp_path):
 
 def test_delete_cluster_orphans_all_vms(tmp_path):
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         clusters=[
             {
                 "name": "c1",
@@ -1151,10 +1241,13 @@ def test_prune_orphan(tmp_path, monkeypatch):
 
 def _two_repo_app(tmp_path, clusters=None):
     cfg = AppConfig(
-        repositories={"repositories": [
-            {"name": "primary", "dir": str(tmp_path / "a")},
-            {"name": "archive", "dir": str(tmp_path / "b")},
-        ], "default_repository": "primary"},
+        repositories={
+            "repositories": [
+                {"name": "primary", "dir": str(tmp_path / "a")},
+                {"name": "archive", "dir": str(tmp_path / "b")},
+            ],
+            "default_repository": "primary",
+        },
         config={"runner": {"restore_command": "true"}},
         clusters=clusters or [],
     )
@@ -1178,7 +1271,10 @@ def test_orphans_across_repositories(tmp_path):
     assert sorted(o["repository"] for o in orphans) == ["archive", "primary"]
     assert all(o["uuid"] == "orph" for o in orphans)
     # prune only the archive copy
-    assert c.delete("/api/v1/vms/orph/backups?force=true&repository=archive").status_code == 204
+    assert (
+        c.delete("/api/v1/vms/orph/backups?force=true&repository=archive").status_code
+        == 204
+    )
     assert (tmp_path / "a" / "orph").is_dir() and not (tmp_path / "b" / "orph").exists()
     # prune the remaining copies (all repos)
     assert c.delete("/api/v1/vms/orph/backups?force=true").status_code == 204
@@ -1187,8 +1283,9 @@ def test_orphans_across_repositories(tmp_path):
 
 def test_storage_per_repository_breakdown(tmp_path):
     _seed_chain(tmp_path / "a", "u-1", "r", "c")  # only in the primary repo
-    app = _two_repo_app(tmp_path, clusters=[
-        {"name": "c1", "vms": [{"uuid": "u-1", "type": "copy"}]}])
+    app = _two_repo_app(
+        tmp_path, clusters=[{"name": "c1", "vms": [{"uuid": "u-1", "type": "copy"}]}]
+    )
     c = TestClient(app)
     body = c.get("/api/v1/repositories?vms=true").json()
     assert {r["name"] for r in body} == {"primary", "archive"}
@@ -1203,13 +1300,17 @@ def test_storage_per_repository_breakdown(tmp_path):
 
 
 def test_orphan_restore(tmp_path, monkeypatch):
-    from nc_backup import catalog
     import nc_backup.discovery as discovery
+    from nc_backup import catalog
 
-    monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool")
+    monkeypatch.setattr(
+        discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
+    )
     stub = _stub(tmp_path, "echo restoring\nexit 0\n")
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={"runner": {"restore_command": stub}},
         clusters=[
             {
@@ -1223,8 +1324,12 @@ def test_orphan_restore(tmp_path, monkeypatch):
         ],
     )
     _seed_chain(tmp_path / "b", "orph-1", "r", "c")
-    catalog.record_meta(
-        tmp_path / "b", "orph-1", name="oldie", cluster="gone", raw=False,
+    catalog.write_meta(
+        tmp_path / "b",
+        "orph-1",
+        name="oldie",
+        cluster="gone",
+        raw=False,
         deleted_at="2024-01-01T00:00:00+00:00",
     )
     with TestClient(
@@ -1273,7 +1378,9 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
     verify.write_text("#!/bin/bash\nexit 0\n")
     verify.chmod(0o755)
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
         config={
             "runner": {"backup_command": stub, "restore_command": str(verify)},
             "api": {"expose_commands": False},
@@ -1302,7 +1409,10 @@ def _app_with_fake_mount(tmp_path, expose):
     from types import SimpleNamespace
 
     cfg = AppConfig(
-        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}, config={"api": {"expose_commands": expose}}
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"api": {"expose_commands": expose}},
     )
     app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
 
@@ -1320,7 +1430,11 @@ def _app_with_fake_mount(tmp_path, expose):
             }
 
         async def stream(self, mount_id):
-            for ev in (("command", "virtnbdmap …"), ("line", "hi"), ("status", "ready")):
+            for ev in (
+                ("command", "virtnbdmap …"),
+                ("line", "hi"),
+                ("status", "ready"),
+            ):
                 yield ev
 
     app.state.mounts = FakeMounts()

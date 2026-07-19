@@ -181,14 +181,7 @@ def write_chain_meta(
         return
     payload = {"compress": bool(compress), "compress_level": compress_level}
     try:
-        fd, tmp = tempfile.mkstemp(dir=chain_dir, prefix=".chainmeta-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle)
-            os.replace(tmp, chain_dir / _CHAIN_META)
-        except BaseException:
-            pathlib.Path(tmp).unlink(missing_ok=True)
-            raise
+        _persist_meta(chain_dir, payload, _CHAIN_META)
     except OSError as exc:
         logger.warning("could not write chain meta in %s: %s", chain_dir, exc)
 
@@ -722,20 +715,22 @@ def vm_dirs(backup_dir: pathlib.Path) -> list[str]:
     )
 
 
-def _persist_meta(root: pathlib.Path, payload: dict[str, Any]) -> None:
-    """Atomically write `payload` to `{root}/meta.json` (tmp + rename), so a
+def _persist_meta(
+    root: pathlib.Path, payload: dict[str, Any], filename: str = _META
+) -> None:
+    """Atomically write `payload` to `{root}/{filename}` (tmp + rename), so a
     crash can't leave a half-written file."""
     fd, tmp = tempfile.mkstemp(dir=root, prefix=".meta-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
-        os.replace(tmp, root / _META)
+        os.replace(tmp, root / filename)
     except BaseException:
         pathlib.Path(tmp).unlink(missing_ok=True)
         raise
 
 
-def record_meta(
+def write_meta(
     backup_dir: pathlib.Path,
     uuid: str,
     *,
@@ -814,7 +809,7 @@ def orphan_vm(
     """
     try:
         deleted_at = datetime.datetime.now(datetime.UTC).isoformat()
-        record_meta(
+        write_meta(
             backup_dir, uuid, name=name, cluster=cluster, raw=raw, deleted_at=deleted_at
         )
         trim_to_newest_chain(backup_dir, uuid)

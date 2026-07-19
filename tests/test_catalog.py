@@ -7,7 +7,9 @@ from nc_backup import catalog
 UTC = datetime.UTC
 
 
-def _seed(tmp_path, uuid, rotation, chain, files=("vda.full.data", "vmconfig.full.xml")):
+def _seed(
+    tmp_path, uuid, rotation, chain, files=("vda.full.data", "vmconfig.full.xml")
+):
     d = tmp_path / uuid / rotation / chain
     d.mkdir(parents=True)
     for f in files:
@@ -18,20 +20,27 @@ def _seed(tmp_path, uuid, rotation, chain, files=("vda.full.data", "vmconfig.ful
 def test_restore_points_full_plus_increments():
     # Two disks; a full + two increments → checkpoint tokens 0..2, deduped.
     names = [
-        "vda.full.data", "vdb.full.data",
-        "vda.inc.virtnbdbackup.1.data", "vdb.inc.virtnbdbackup.1.data",
-        "vda.inc.virtnbdbackup.2.data", "vdb.inc.virtnbdbackup.2.data",
+        "vda.full.data",
+        "vdb.full.data",
+        "vda.inc.virtnbdbackup.1.data",
+        "vdb.inc.virtnbdbackup.1.data",
+        "vda.inc.virtnbdbackup.2.data",
+        "vdb.inc.virtnbdbackup.2.data",
         "vmconfig.virtnbdbackup.2.xml",  # non-.data ignored
     ]
     assert catalog._restore_points(names) == [
-        "virtnbdbackup.0", "virtnbdbackup.1", "virtnbdbackup.2",
+        "virtnbdbackup.0",
+        "virtnbdbackup.1",
+        "virtnbdbackup.2",
     ]
 
 
 def test_chain_disks_from_data_files():
     names = [
-        "vda.full.data", "vdb.full.data",
-        "vda.inc.virtnbdbackup.1.data", "vdb.inc.virtnbdbackup.1.data",
+        "vda.full.data",
+        "vdb.full.data",
+        "vda.inc.virtnbdbackup.1.data",
+        "vdb.inc.virtnbdbackup.1.data",
         "vmconfig.full.xml",  # non-.data ignored
     ]
     assert catalog._chain_disks(names) == ["vda", "vdb"]
@@ -39,19 +48,31 @@ def test_chain_disks_from_data_files():
 
 def test_chain_data_files_ordered_and_point_in_time(tmp_path):
     _seed(
-        tmp_path, "u1", "r", "c",
+        tmp_path,
+        "u1",
+        "r",
+        "c",
         files=(
-            "vda.full.data", "vdb.full.data",
-            "vda.inc.virtnbdbackup.1.data", "vda.inc.virtnbdbackup.2.data",
+            "vda.full.data",
+            "vdb.full.data",
+            "vda.inc.virtnbdbackup.1.data",
+            "vda.inc.virtnbdbackup.2.data",
         ),
     )
 
     def names(until):
-        return [p.name for p in catalog.chain_data_files(tmp_path, "u1", "r", "c", "vda", until=until)]
+        return [
+            p.name
+            for p in catalog.chain_data_files(
+                tmp_path, "u1", "r", "c", "vda", until=until
+            )
+        ]
 
     # Whole chain (latest): base first, then increments in checkpoint order.
     assert names(None) == [
-        "vda.full.data", "vda.inc.virtnbdbackup.1.data", "vda.inc.virtnbdbackup.2.data",
+        "vda.full.data",
+        "vda.inc.virtnbdbackup.1.data",
+        "vda.inc.virtnbdbackup.2.data",
     ]
     # Point-in-time truncates increments past the selected checkpoint.
     assert names("virtnbdbackup.1") == ["vda.full.data", "vda.inc.virtnbdbackup.1.data"]
@@ -63,8 +84,12 @@ def test_chain_data_files_ordered_and_point_in_time(tmp_path):
 
 def test_chain_data_files_copy_base_and_missing(tmp_path):
     _seed(tmp_path, "u2", "r", "c", files=("vda.copy.data",))
-    assert [p.name for p in catalog.chain_data_files(tmp_path, "u2", "r", "c", "vda")] == ["vda.copy.data"]
-    assert catalog.chain_data_files(tmp_path, "u2", "r", "c", "vdz") == []  # no such disk
+    assert [
+        p.name for p in catalog.chain_data_files(tmp_path, "u2", "r", "c", "vda")
+    ] == ["vda.copy.data"]
+    assert (
+        catalog.chain_data_files(tmp_path, "u2", "r", "c", "vdz") == []
+    )  # no such disk
 
 
 def test_restore_points_single_backup_has_none():
@@ -75,7 +100,10 @@ def test_restore_points_single_backup_has_none():
 
 def test_restore_points_in_chain_detail_and_list(tmp_path):
     _seed(
-        tmp_path, "u1", "20240701_000000", "20240701_000000",
+        tmp_path,
+        "u1",
+        "20240701_000000",
+        "20240701_000000",
         files=(
             "vda.full.data",
             "vda.inc.virtnbdbackup.1.data",
@@ -83,7 +111,10 @@ def test_restore_points_in_chain_detail_and_list(tmp_path):
         ),
     )
     points = ["virtnbdbackup.0", "virtnbdbackup.1", "virtnbdbackup.2"]
-    assert catalog.restore_points(tmp_path, "u1", "20240701_000000", "20240701_000000") == points
+    assert (
+        catalog.restore_points(tmp_path, "u1", "20240701_000000", "20240701_000000")
+        == points
+    )
     chains = catalog.list_chains(tmp_path, "u1")
     assert chains[0]["restore_points"] == points
     assert chains[0]["disks"] == ["vda"]
@@ -96,8 +127,13 @@ def test_restore_points_in_chain_detail_and_list(tmp_path):
 
 def test_list_chains_newest_first_skips_reserved(tmp_path):
     _seed(tmp_path, "u1", "20240701_000000", "20240701_000000")
-    _seed(tmp_path, "u1", "20240701_000000", "20240715_120000",
-          files=("vda.full.data", "vda.inc.c1.data"))
+    _seed(
+        tmp_path,
+        "u1",
+        "20240701_000000",
+        "20240715_120000",
+        files=("vda.full.data", "vda.inc.c1.data"),
+    )
     (tmp_path / "u1" / "checkpoints").mkdir()  # reserved — ignored
     (tmp_path / "u1" / "logs").mkdir()
 
@@ -170,7 +206,9 @@ def test_apply_retention_age_units_and_dry_run(tmp_path):
     _seed(tmp_path, "u1", "r", "20240710_000000")  # 5 days old
 
     # dry run: reports the victim, deletes nothing
-    victims = catalog.apply_retention(tmp_path, "u1", 2, "months", now=now, delete=False)
+    victims = catalog.apply_retention(
+        tmp_path, "u1", 2, "months", now=now, delete=False
+    )
     assert [v["chain"] for v in victims] == ["20240101_000000"]
     assert len(catalog.list_chains(tmp_path, "u1")) == 2
 
@@ -235,8 +273,9 @@ def test_trim_keeps_newest_functional_chain_not_a_broken_newer_one(tmp_path):
     # older, good chain (has a completed .data file)
     _seed(tmp_path, "u1", "20240601_000000", "20240601_000000")
     # newer chain dir from a run that never completed a backup — no .data
-    _seed(tmp_path, "u1", "20240701_000000", "20240701_000000",
-          files=("backup.full.log",))
+    _seed(
+        tmp_path, "u1", "20240701_000000", "20240701_000000", files=("backup.full.log",)
+    )
     assert catalog.trim_to_newest_chain(tmp_path, "u1") == 1
     chains = catalog.list_chains(tmp_path, "u1")
     assert [(c["rotation"], c["chain"]) for c in chains] == [
@@ -254,15 +293,23 @@ def test_trim_deletes_everything_when_no_chain_is_functional(tmp_path):
 
 def test_meta_roundtrip_and_corrupt(tmp_path):
     assert catalog.read_meta(tmp_path, "u1") is None  # nothing on disk
-    catalog.record_meta(
-        tmp_path, "u1", name="vm1", cluster="c1", raw=True,
+    catalog.write_meta(
+        tmp_path,
+        "u1",
+        name="vm1",
+        cluster="c1",
+        raw=True,
         deleted_at="2024-01-01T00:00:00+00:00",
     )
     assert catalog.read_meta(tmp_path, "u1") is None  # no dir → no meta written
 
     _seed(tmp_path, "u1", "r", "c")
-    catalog.record_meta(
-        tmp_path, "u1", name="vm1", cluster="c1", raw=True,
+    catalog.write_meta(
+        tmp_path,
+        "u1",
+        name="vm1",
+        cluster="c1",
+        raw=True,
         deleted_at="2024-01-01T00:00:00+00:00",
     )
     meta = catalog.read_meta(tmp_path, "u1")
@@ -276,35 +323,49 @@ def test_meta_roundtrip_and_corrupt(tmp_path):
     assert len(catalog.list_chains(tmp_path, "u1")) == 1
 
 
-def test_record_meta_merge_and_self_heal(tmp_path):
+def test_write_meta_merge_and_self_heal(tmp_path):
     # No dir → no-op (nothing on disk means no orphan).
-    catalog.record_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=False, deleted_at=None)
+    catalog.write_meta(
+        tmp_path, "u1", name="vm1", cluster="c1", raw=False, deleted_at=None
+    )
     assert catalog.read_meta(tmp_path, "u1") is None
 
     _seed(tmp_path, "u1", "r", "c")
     # A successful-backup write: identity recorded, not marked deleted.
-    catalog.record_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=True, deleted_at=None)
+    catalog.write_meta(
+        tmp_path, "u1", name="vm1", cluster="c1", raw=True, deleted_at=None
+    )
     meta = catalog.read_meta(tmp_path, "u1")
     assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is True
     assert meta["deleted_at"] is None
 
     # A later update with name/cluster=None must not clobber the known values.
-    catalog.record_meta(tmp_path, "u1", name=None, cluster=None, raw=False, deleted_at=None)
+    catalog.write_meta(
+        tmp_path, "u1", name=None, cluster=None, raw=False, deleted_at=None
+    )
     meta = catalog.read_meta(tmp_path, "u1")
     assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is False
 
     # Corrupt meta self-heals on the next write.
     (tmp_path / "u1" / "meta.json").write_text("{not json")
-    catalog.record_meta(tmp_path, "u1", name="vm2", cluster="c2", raw=False, deleted_at=None)
+    catalog.write_meta(
+        tmp_path, "u1", name="vm2", cluster="c2", raw=False, deleted_at=None
+    )
     meta = catalog.read_meta(tmp_path, "u1")
     assert meta["name"] == "vm2" and meta["cluster"] == "c2"
 
     # A delete-path write persists the supplied deleted_at stamp.
-    catalog.record_meta(
-        tmp_path, "u1", name="vm2", cluster="c2", raw=False,
+    catalog.write_meta(
+        tmp_path,
+        "u1",
+        name="vm2",
+        cluster="c2",
+        raw=False,
         deleted_at="2024-01-02T00:00:00+00:00",
     )
-    assert catalog.read_meta(tmp_path, "u1")["deleted_at"] == "2024-01-02T00:00:00+00:00"
+    assert (
+        catalog.read_meta(tmp_path, "u1")["deleted_at"] == "2024-01-02T00:00:00+00:00"
+    )
 
 
 def test_delete_vm_dir(tmp_path):
@@ -320,8 +381,12 @@ def test_list_orphans_excludes_configured_and_uses_meta(tmp_path):
     _seed(tmp_path, "configured", "r", "c")
     _seed(tmp_path, "orphan-1", "r", "c1")
     _seed(tmp_path, "orphan-1", "r", "c2")
-    catalog.record_meta(
-        tmp_path, "orphan-1", name="oldvm", cluster="c1", raw=False,
+    catalog.write_meta(
+        tmp_path,
+        "orphan-1",
+        name="oldvm",
+        cluster="c1",
+        raw=False,
         deleted_at="2024-01-01T00:00:00+00:00",
     )
     _seed(tmp_path, "orphan-2", "r", "c")  # no meta — bare uuid
@@ -379,7 +444,8 @@ def test_list_chains_all_tags_repository_and_sorts(tmp_path):
     chains = catalog.list_chains_all([("A", a), ("B", b)], "u1")
     # newest-first across repos, each tagged with its repository
     assert [(c["repository"], c["chain"]) for c in chains] == [
-        ("B", "20240201_000000"), ("A", "20240101_000000"),
+        ("B", "20240201_000000"),
+        ("A", "20240101_000000"),
     ]
 
 
@@ -392,8 +458,10 @@ def test_apply_retention_all_keeps_overall_newest_functional(tmp_path):
     assert {(v["repository"], v["chain"]) for v in victims} == {
         ("A", "20240101_000000")
     }
-    assert not (a / "u1" / "r" / "20240101_000000").exists()  # older pruned across repos
-    assert (b / "u1" / "r" / "20240201_000000").exists()      # newest functional kept
+    assert not (
+        a / "u1" / "r" / "20240101_000000"
+    ).exists()  # older pruned across repos
+    assert (b / "u1" / "r" / "20240201_000000").exists()  # newest functional kept
 
 
 # ---- dump parsing + stored bytes (authoritative sizes) -----------------------
@@ -459,16 +527,28 @@ def test_chain_meta_excluded_from_chain_listing_and_parsing(tmp_path):
     assert catalog.chain_stored_bytes(d) == 10  # only the one .data file
     # …and never appears in the user-facing chain detail file listing.
     detail = catalog.chain_detail(
-        tmp_path, "u1", "r", "c",
+        tmp_path,
+        "u1",
+        "r",
+        "c",
         runner=lambda argv: subprocess.CompletedProcess(argv, 1, "", ""),
     )
     assert all(f["name"] != catalog._CHAIN_META for f in detail["files"])
 
 
 def test_chain_stored_bytes_counts_only_data_files(tmp_path):
-    d = _seed(tmp_path, "u1", "r", "c",
-              files=("vda.full.data", "vda.inc.virtnbdbackup.1.data",
-                     "vmconfig.full.xml", "vda.full.data.chksum"))
+    d = _seed(
+        tmp_path,
+        "u1",
+        "r",
+        "c",
+        files=(
+            "vda.full.data",
+            "vda.inc.virtnbdbackup.1.data",
+            "vmconfig.full.xml",
+            "vda.full.data.chksum",
+        ),
+    )
     # Two 10-byte .data files; the xml and chksum don't count.
     assert catalog.chain_stored_bytes(d) == 20
     empty = tmp_path / "u1" / "r2" / "c2"

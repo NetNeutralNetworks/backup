@@ -33,6 +33,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=9.1.1",
+    "ruff>=0.15",
     "types-PyYAML>=6.0.12",
 ]
 
@@ -51,3 +52,7 @@ include = ["nc_backup*"]
 # Make src/ importable so `nc_backup` resolves when running pytest.
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88

@@ -3,6 +3,7 @@
 ## Coding
 - Security first. Where there is risk, choose the defensive option: validate inputs, fail closed, least privilege.
 - Keep comments terse and to the point. Avoid verbosity.
+- Format Python with `ruff format` before committing.
 
 ## Docs & writing
 - Document the system as it is now. Do not narrate history or compare past vs. present.
