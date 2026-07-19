@@ -3,7 +3,8 @@
 Generates the CA itself (``generate_ca``), the server certificate
 (``issue_server_cert``), and client certificates (``issue_client_cert``) — used
 by ``nbctl pki init`` bootstrap and ``nbctl pki issue`` (see ``pki.py``). All
-functions return PEM strings and never touch the filesystem.
+keys are Ed25519. All functions return PEM strings and never touch the
+filesystem.
 """
 
 from __future__ import annotations
@@ -12,8 +13,8 @@ import datetime
 import ipaddress
 
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
@@ -36,7 +37,6 @@ def issue_client_cert(
     sans: list[str] | None = None,
     days: int = 365,
     now: datetime.datetime | None = None,
-    key_size: int = 2048,
 ) -> tuple[str, str]:
     """Return (cert_pem, key_pem) for a new client cert signed by the CA.
 
@@ -55,7 +55,7 @@ def issue_client_cert(
     except (ValueError, TypeError) as exc:
         raise CertIssueError(f"could not load CA certificate/key: {exc}") from exc
 
-    client_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+    client_key = ed25519.Ed25519PrivateKey.generate()
     client_pub = client_key.public_key()
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
 
@@ -70,9 +70,10 @@ def issue_client_cert(
         .not_valid_after(now + datetime.timedelta(days=days))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
+            # RFC 8410 §3: Ed25519 is signature-only — keyEncipherment forbidden.
             x509.KeyUsage(
                 digital_signature=True,
-                key_encipherment=True,
+                key_encipherment=False,
                 content_commitment=False,
                 data_encipherment=False,
                 key_agreement=False,
@@ -103,7 +104,7 @@ def issue_client_cert(
             critical=False,
         )
 
-    cert = builder.sign(ca_key, hashes.SHA256())
+    cert = builder.sign(ca_key, None)
     return _cert_pem(cert), _key_pem(client_key)
 
 
@@ -111,7 +112,7 @@ def _cert_pem(cert: x509.Certificate) -> str:
     return cert.public_bytes(serialization.Encoding.PEM).decode()
 
 
-def _key_pem(key: rsa.RSAPrivateKey) -> str:
+def _key_pem(key: ed25519.Ed25519PrivateKey) -> str:
     return key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -122,7 +123,7 @@ def _key_pem(key: rsa.RSAPrivateKey) -> str:
 def generate_ca(cn: str = "nc-backup CA", days: int = 3650) -> tuple[str, str]:
     """Return (cert_pem, key_pem) for a fresh self-signed CA."""
     now = datetime.datetime.now(datetime.UTC)
-    key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+    key = ed25519.Ed25519PrivateKey.generate()
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     cert = (
         x509.CertificateBuilder()
@@ -150,7 +151,7 @@ def generate_ca(cn: str = "nc-backup CA", days: int = 3650) -> tuple[str, str]:
         .add_extension(
             x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False
         )
-        .sign(key, hashes.SHA256())
+        .sign(key, None)
     )
     return _cert_pem(cert), _key_pem(key)
 
@@ -161,7 +162,6 @@ def issue_server_cert(
     cn: str,
     sans: list[str] | None = None,
     days: int = 3650,
-    key_size: int = 2048,
 ) -> tuple[str, str]:
     """Return (cert_pem, key_pem) for a server cert (serverAuth) signed by the CA."""
     if not cn:
@@ -173,7 +173,7 @@ def issue_server_cert(
     except (ValueError, TypeError) as exc:
         raise CertIssueError(f"could not load CA certificate/key: {exc}") from exc
 
-    server_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+    server_key = ed25519.Ed25519PrivateKey.generate()
     server_pub = server_key.public_key()
     builder = (
         x509.CertificateBuilder()
@@ -204,5 +204,5 @@ def issue_server_cert(
     builder = builder.add_extension(
         x509.SubjectAlternativeName([_san_entry(s) for s in san_values]), critical=False
     )
-    cert = builder.sign(ca_key, hashes.SHA256())
+    cert = builder.sign(ca_key, None)
     return _cert_pem(cert), _key_pem(server_key)

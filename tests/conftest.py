@@ -1,8 +1,8 @@
 """Shared test fixtures/helpers.
 
 - `certs`: one session-scoped throwaway PKI for every TLS test, generated
-  in-process with nc_backup.ca itself (no openssl subprocess; RSA keygen is
-  the expensive part, so it happens once per session, not per module).
+  in-process with nc_backup.ca itself (no openssl subprocess; one shared
+  PKI per session keeps TLS tests uniform and cheap).
 - `fake_locate`: canonical discovery stub — the VM lives on the first
   hypervisor and its domain name is its uuid. Import it from conftest instead
   of redefining it per test file.

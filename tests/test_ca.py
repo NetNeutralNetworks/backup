@@ -6,8 +6,8 @@ import datetime
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from nc_backup.cli.ca import (
@@ -19,7 +19,7 @@ from nc_backup.cli.ca import (
 
 
 def _make_ca() -> tuple[bytes, bytes]:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key = ed25519.Ed25519PrivateKey.generate()
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-CA")])
     now = datetime.datetime.now(datetime.UTC)
     cert = (
@@ -31,7 +31,7 @@ def _make_ca() -> tuple[bytes, bytes]:
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=10))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(key, hashes.SHA256())
+        .sign(key, None)
     )
     return (
         cert.public_bytes(serialization.Encoding.PEM),
@@ -61,13 +61,14 @@ def test_issue_client_cert_is_signed_and_client_auth():
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert "a.example" in san.get_values_for_type(x509.DNSName)
 
+    # Ed25519 key; RFC 8410 forbids keyEncipherment on signature-only keys.
+    assert isinstance(cert.public_key(), ed25519.Ed25519PublicKey)
+    ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    assert ku.digital_signature is True
+    assert ku.key_encipherment is False
+
     # The signature verifies against the CA public key.
-    ca_cert.public_key().verify(
-        cert.signature,
-        cert.tbs_certificate_bytes,
-        padding.PKCS1v15(),
-        cert.signature_hash_algorithm,
-    )
+    ca_cert.public_key().verify(cert.signature, cert.tbs_certificate_bytes)
     # The returned private key parses.
     serialization.load_pem_private_key(key_pem.encode(), password=None)
 
@@ -90,13 +91,9 @@ def test_generate_ca_is_self_signed_ca():
     assert bc.ca is True
     ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
     assert ku.key_cert_sign is True
+    assert isinstance(cert.public_key(), ed25519.Ed25519PublicKey)
     # self-signature verifies with its own public key
-    cert.public_key().verify(
-        cert.signature,
-        cert.tbs_certificate_bytes,
-        padding.PKCS1v15(),
-        cert.signature_hash_algorithm,
-    )
+    cert.public_key().verify(cert.signature, cert.tbs_certificate_bytes)
     serialization.load_pem_private_key(key_pem.encode(), password=None)
 
 
@@ -110,9 +107,7 @@ def test_issue_server_cert_has_server_auth_and_sans():
     assert ExtendedKeyUsageOID.SERVER_AUTH in eku
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert "host.example" in san.get_values_for_type(x509.DNSName)
+    assert isinstance(cert.public_key(), ed25519.Ed25519PublicKey)
     x509.load_pem_x509_certificate(ca_cert_pem).public_key().verify(
-        cert.signature,
-        cert.tbs_certificate_bytes,
-        padding.PKCS1v15(),
-        cert.signature_hash_algorithm,
+        cert.signature, cert.tbs_certificate_bytes
     )
