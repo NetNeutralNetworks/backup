@@ -85,6 +85,16 @@ backup_server:
       port: 8443
       admin_cn: nc-backup-admin   # the ONLY cert allowed to issue client certs (localhost only)
       allowed_clients: []         # CN/SAN allowlist; empty = only built-in admin + ui-user certs (fail closed)
+      # Role-based access control. Roles are permission sets; built-in presets
+      # are viewer, operator, admin. The admin cert is always superuser; the
+      # management UI conveys per-user roles via signed assertions.
+      rbac:
+        # Override or add roles (an entry replaces that role's permission set):
+        # roles:
+        #   auditor: [all.read, audit.read]
+        client_roles: {}          # client cert CN/SAN -> role
+        default_client_role: viewer  # authorized client cert not in client_roles (fail closed)
+        ui_default_role: viewer   # ui-user peer presenting no user assertion
 
   # Where backups live. Storage is keyed by VM UUID within a repository:
   # {repository.dir}/{uuid}/...  Managed by the /repositories API (any client).
@@ -141,17 +151,28 @@ management:
 
   auth:
     mode: local                   # none | local | oauth
+    dev_role: admin               # role granted in mode=none (localhost dev only)
     local:
-      username: admin
-      # Enter a plaintext password; on first `serve-ui` start it is hashed
-      # (pbkdf2) and written back, so the plaintext never lingers in the file.
-      password: "changeme"
+      # Each user gets a backend role (viewer | operator | admin, or a custom
+      # role defined in backup_server.config.api.rbac). Enter a plaintext
+      # password; on first `serve-ui` start it is hashed (pbkdf2) and written
+      # back, so the plaintext never lingers in the file.
+      users:
+        - username: admin
+          password: "changeme"
+          role: admin
+        - username: operator
+          password: "changeme"
+          role: operator
     # oauth:
     #   issuer: "https://accounts.example.com"       # OIDC discovery base
     #   client_id: "<client-id>"
     #   client_secret: "<client-secret>"
     #   redirect_base: "https://backups.example.com" # + /auth/callback (register at the provider)
     #   scopes: [openid, email, profile]
+    #   groups_claim: groups                         # claim holding the user's groups
+    #   group_roles: {backup-admins: admin, backup-operators: operator}
+    #   default_role: viewer                         # no group match; omit to deny login
 
   # Backup servers the UI (and CLI) reach over mTLS. `id` is used in URLs and
   # `client --server <id>`; the certs are client bundles on the proxy host.

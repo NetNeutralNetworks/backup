@@ -33,35 +33,8 @@ def test_job_db_lives_under_state_dir(tmp_path):
     cfg = _repo_cfg(tmp_path)
     jm = JobManager(lambda: cfg)
     assert jm._job_store() is not None
-    assert (tmp_path / "state" / "jobs.db").is_file()
+    assert (tmp_path / "state" / "history.db").is_file()
     assert not (tmp_path / "repo" / "state").exists()  # nothing under the repo
-
-
-def test_job_db_imported_from_legacy_repo_location(tmp_path):
-    from nc_backup.store import JobStore
-
-    # a real pre-move DB under the (default) repo's state/ dir
-    legacy = JobStore(tmp_path / "repo" / "state" / "jobs.db")
-    legacy.upsert(
-        {
-            "id": "old1",
-            "uuid": "u1",
-            "cluster": "c",
-            "hypervisor": "h",
-            "kind": "backup",
-            "level": "copy",
-            "status": "succeeded",
-            "created_at": "2024-01-01T00:00:00",
-            "started_at": None,
-            "ended_at": None,
-            "exit_code": 0,
-            "error": None,
-        }
-    )
-    jm = JobManager(lambda: _repo_cfg(tmp_path))
-    assert jm._job_store() is not None
-    assert (tmp_path / "state" / "jobs.db").is_file()
-    assert jm.record("old1") is not None  # imported history is queryable
 
 
 def test_job_store_degrades_when_state_dir_unwritable(tmp_path):

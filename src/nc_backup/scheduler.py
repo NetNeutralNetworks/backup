@@ -69,12 +69,15 @@ class BackupScheduler:
         if cluster is None or vm is None:
             return
         try:
-            await self._jobs.submit_backup(cluster, vm, None)
+            await self._jobs.submit_backup(cluster, vm, None, requested_by="scheduler")
         except JobConflict:
             logger.info("scheduled backup for %s skipped: already running", uuid)
             try:
                 await self._jobs.record_skipped_backup(
-                    cluster, vm, "skipped: a backup is already running for this VM"
+                    cluster,
+                    vm,
+                    "skipped: a backup is already running for this VM",
+                    requested_by="scheduler",
                 )
             except Exception:  # pragma: no cover - defensive
                 logger.exception("could not record skipped backup for %s", uuid)
@@ -84,7 +87,9 @@ class BackupScheduler:
             # as a failed job so it shows in history and triggers the alert.
             logger.exception("scheduled backup for %s failed to start", uuid)
             try:
-                await self._jobs.record_failed_submission(cluster, vm, exc)
+                await self._jobs.record_failed_submission(
+                    cluster, vm, exc, requested_by="scheduler"
+                )
             except Exception:  # pragma: no cover - defensive
                 logger.exception("could not record failed submission for %s", uuid)
 

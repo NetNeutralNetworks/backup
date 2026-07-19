@@ -2003,9 +2003,9 @@ function vmTable(vms, clusterName) {
   if (!vms.length) return `<div class="empty">no VMs</div>`;
   const actions = (vm) => `<td class="row-actions" onclick="event.stopPropagation()">
     <div class="actions">
-      <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
-      <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-      <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+      <button class="slim" data-perm="backup.run" data-backup="${esc(vm.uuid)}">Backup</button>
+      <button class="slim" data-perm="inventory.write" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+      <button class="slim danger" data-perm="inventory.write" data-rm-vm="${esc(vm.uuid)}">Remove</button>
     </div></td>`;
   if (clusterView === "simple") {
     // Name (no uuid), type and a human-readable schedule; no uuid/rotation.
@@ -2037,6 +2037,7 @@ function wireBackupButtons(root = main) {
   root.querySelectorAll("[data-backup]").forEach((btn) => {
     btn.addEventListener("click", () => backupDialog(btn.dataset.backup));
   });
+  gatePerms(root);  // drop action buttons the caller can't use (UX only)
 }
 
 function backupDialog(uuid) {
@@ -2485,9 +2486,9 @@ async function renderVms() {
   const simple = vmView === "simple";
   const actions = (vm) => `<td class="row-actions" onclick="event.stopPropagation()">
     <div class="actions">
-      <button class="slim" data-backup="${esc(vm.uuid)}">Backup</button>
-      <button class="slim" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-      <button class="slim danger" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+      <button class="slim" data-perm="backup.run" data-backup="${esc(vm.uuid)}">Backup</button>
+      <button class="slim" data-perm="inventory.write" data-edit-vm="${esc(vm.uuid)}">Edit</button>
+      <button class="slim danger" data-perm="inventory.write" data-rm-vm="${esc(vm.uuid)}">Remove</button>
     </div></td>`;
   const vmsTable = simple
     ? `<table class="fixed-cols">
@@ -2539,8 +2540,8 @@ async function renderVms() {
             <td>${fmtBytes(o.size_bytes)}</td>
             <td class="row-actions" onclick="event.stopPropagation()">
               <div class="actions">
-                <button class="slim" data-restore-orphan="${esc(o.uuid)}">Restore</button>
-                <button class="slim danger" data-prune="${esc(o.uuid)}">Prune…</button>
+                <button class="slim" data-perm="restore.run" data-restore-orphan="${esc(o.uuid)}">Restore</button>
+                <button class="slim danger" data-perm="catalog.purge" data-prune="${esc(o.uuid)}">Prune…</button>
               </div>
             </td>
           </tr>`).join("")}</tbody></table>
@@ -2574,6 +2575,7 @@ function wireOrphanButtons(orphans, clusters, root = main) {
       pruneOrphanDialog(btn.dataset.prune, orphan?.name);
     });
   });
+  gatePerms(root);  // drop restore/prune buttons the caller can't use (UX only)
 }
 
 /* ---------------- VM detail ---------------- */
@@ -3886,12 +3888,34 @@ async function callerPerms() {
   const key = currentServer || "";
   if (!CALLER_PERMS[key]) {
     const st = await api("/status");
+    const caller = st.caller || {};
+    const permissions = caller.permissions || [];
     CALLER_PERMS[key] = {
-      admin: !!(st.caller && st.caller.admin),
+      permissions,
+      role: caller.role || null,
+      user: caller.user || null,
+      // Config-form gating keys on config.admin (unrestricted config edits).
+      admin: permissions.includes("config.admin"),
       editablePaths: st.config_editable_paths || [],
     };
   }
   return CALLER_PERMS[key];
+}
+
+/* Whether the current server's caller holds a permission (UX gating only — the
+ * backend is the real enforcer and 403s a request the caller may not make). */
+async function hasPerm(perm) {
+  const perms = await callerPerms();
+  return perms.permissions.includes(perm);
+}
+
+/* Remove any `[data-perm]` control the caller lacks the permission for. UX
+ * only; the backend still enforces every action. */
+async function gatePerms(root = main) {
+  const perms = await callerPerms();
+  root.querySelectorAll("[data-perm]").forEach((el) => {
+    if (!perms.permissions.includes(el.dataset.perm)) el.remove();
+  });
 }
 
 /* Mirrors the backend's `_non_admin_may_change`: a dotted config path is
@@ -4199,6 +4223,15 @@ async function boot() {
     return;
   }
   authMode = me.mode;
+  const chip = $("#user-chip");
+  if (chip) {
+    if (authMode === "none" || !me.user) {
+      chip.style.display = "none";
+    } else {
+      chip.textContent = me.role ? `${me.user} · ${me.role}` : me.user;
+      chip.style.display = "block";
+    }
+  }
   availableServers = me.servers || [];
   if (!availableServers.some((s) => s.id === currentServer)) {
     currentServer = availableServers[0]?.id || null;

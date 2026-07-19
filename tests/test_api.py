@@ -110,6 +110,21 @@ def test_put_config_persists_and_reloads(tmp_path):
     assert client.get("/api/v1/config").json()["api"]["port"] == 9000
 
 
+def test_config_write_records_an_audit_row(tmp_path):
+    # An in-process caller is a superuser; a config write should leave an audit
+    # trail readable via /audit (audit.read, held by the superuser).
+    cfg = AppConfig(config={"system": {"state_dir": str(tmp_path / "state")}})
+    app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    client = TestClient(app)
+    assert (
+        client.patch("/api/v1/config", json={"api": {"port": 9001}}).status_code == 200
+    )
+    rows = client.get("/api/v1/audit").json()
+    assert any(
+        r["action"] == "config.write" and r["mechanism"] == "in-process" for r in rows
+    )
+
+
 def test_put_config_rejects_invalid(tmp_path):
     app = create_api_app(config=AppConfig(), config_path=tmp_path / "config.yaml")
     resp = TestClient(app).put("/api/v1/config", json={"unknown_field": 1})

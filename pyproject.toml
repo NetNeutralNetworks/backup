@@ -26,7 +26,10 @@ dependencies = [
     "APScheduler>=3.11,<4",
     "cryptography>=44",
     "starlette>=0.40",
+    # authlib is the OIDC client only; joserfc (its RFC-strict successor for
+    # JOSE) signs/verifies the gateway→backend user assertions with Ed25519.
     "authlib>=1.6",
+    "joserfc>=1.0",
     "itsdangerous>=2.2",
 ]
 

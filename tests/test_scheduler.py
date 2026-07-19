@@ -35,20 +35,22 @@ def test_fire_submits_backup(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg)
     seen = {}
 
-    async def fake_submit(cluster, vm, level):
+    async def fake_submit(cluster, vm, level, *, requested_by=None):
         seen["uuid"] = vm.uuid
+        seen["requested_by"] = requested_by
 
     monkeypatch.setattr(jm, "submit_backup", fake_submit)
     sched = BackupScheduler(jm, lambda: cfg)
     asyncio.run(sched._fire("c1", "u-1"))
     assert seen["uuid"] == "u-1"
+    assert seen["requested_by"] == "scheduler"  # scheduled runs are attributed
 
 
 def test_fire_skips_busy_vm_records_skipped(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     jm = JobManager(lambda: cfg)
 
-    async def busy(cluster, vm, level):
+    async def busy(cluster, vm, level, *, requested_by=None):
         raise JobConflict(vm.uuid, "running-job")
 
     monkeypatch.setattr(jm, "submit_backup", busy)

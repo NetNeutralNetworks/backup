@@ -1,7 +1,7 @@
 """Backup catalog (filesystem-derived), retention cleanup, orphans, storage.
 
 Everything here reads `{backup_dir}/{uuid}/...` and the YAML config — never
-the job DB — so browsing/restore/delete keep working if `jobs.db` is lost.
+the history DB — so browsing/restore/delete keep working if `history.db` is lost.
 """
 
 from __future__ import annotations
@@ -10,13 +10,15 @@ import datetime
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .. import catalog, storage
 from ..config import AppConfig
-from ..security import is_admin
+from ..rbac import Permission
+from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
     all_vm_uuids,
+    audit,
     find_vm,
     repositories_for_uuid,
     resolve_chain_repo,
@@ -24,7 +26,9 @@ from .common import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
 
 
 @router.get("/vms/{uuid}/backups")
@@ -65,6 +69,7 @@ def delete_backup(
     chain: str,
     force: bool = False,
     repository: str | None = None,
+    ident: CallerIdentity = Depends(require_perm(Permission.CATALOG_DELETE)),
 ) -> None:
     """Delete a whole chain. Requires `?force=true`; 409 if a job is running for
     the VM. `?repository=` disambiguates a chain present in several repositories."""
@@ -74,33 +79,49 @@ def delete_backup(
     if state.jobs.is_active(uuid):
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
     repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
-    # A non-admin must not leave a VM with zero backups — counted across repos.
-    if not is_admin(request):
+    # Deleting a VM's LAST remaining chain is a purge — counted across repos.
+    if not ident.has(Permission.CATALOG_PURGE):
         total = len(catalog.list_chains_all(repositories_for_uuid(state, uuid), uuid))
         if total <= 1:
-            raise HTTPException(403, "only the admin may delete a VM's last backup")
+            raise HTTPException(
+                403, "catalog.purge required to delete a VM's last backup"
+            )
     if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
         raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
     logger.info(
-        "deleted backup chain %s/%s of VM %s in repository %s (forced)",
+        "deleted backup chain %s/%s of VM %s in repository %s (forced) by %s",
         rotation,
         chain,
         uuid,
         repo_name,
+        ident.subject,
+    )
+    audit(
+        state,
+        ident,
+        "catalog.delete",
+        target=uuid,
+        detail=f"{rotation}/{chain} @ {repo_name}",
     )
 
 
 @router.post("/cleanup")
-def run_cleanup(request: Request, delete: bool = False) -> Any:
+def run_cleanup(
+    request: Request,
+    delete: bool = False,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
     """Apply retention to every configured VM's chains.
 
     Dry run by default — the response lists what *would* go; `?delete=true`
-    actually deletes. Per VM the effective policy is its override else
-    `backup.retention` (None = keep forever → skipped). The newest functional
-    chain is never deleted. VMs with a running job are skipped (reported in
-    `skipped_busy`). Orphans are untouched — prune those explicitly.
+    actually deletes (and requires `catalog.delete`). Per VM the effective policy
+    is its override else `backup.retention` (None = keep forever → skipped). The
+    newest functional chain is never deleted. VMs with a running job are skipped
+    (reported in `skipped_busy`). Orphans are untouched — prune those explicitly.
     """
     state = request.app.state
+    if delete:
+        ident.require(Permission.CATALOG_DELETE)
     cfg: AppConfig = state.config
     if not cfg.repositories.repositories:
         raise HTTPException(400, "no backup repository is configured")
@@ -136,10 +157,18 @@ def run_cleanup(request: Request, delete: bool = False) -> Any:
                     }
                 )
     if delete and report:
+        n_chains = sum(len(r["chains"]) for r in report)
         logger.info(
-            "cleanup deleted %d chain(s) across %d VM(s)",
-            sum(len(r["chains"]) for r in report),
+            "cleanup deleted %d chain(s) across %d VM(s) by %s",
+            n_chains,
             len(report),
+            ident.subject,
+        )
+        audit(
+            state,
+            ident,
+            "catalog.cleanup",
+            detail=f"{n_chains} chain(s) across {len(report)} VM(s)",
         )
     return {"deleted": delete, "vms": report, "skipped_busy": skipped}
 
@@ -164,20 +193,22 @@ def list_orphans(request: Request) -> list[Any]:
 
 @router.delete("/vms/{uuid}/backups", status_code=204)
 def prune_vm_backups(
-    request: Request, uuid: str, force: bool = False, repository: str | None = None
+    request: Request,
+    uuid: str,
+    force: bool = False,
+    repository: str | None = None,
+    ident: CallerIdentity = Depends(require_perm(Permission.CATALOG_PURGE)),
 ) -> None:
     """Prune an orphan: delete ALL its backups including the `{uuid}` dir.
 
     Requires `?force=true`; refused for configured VMs (remove the VM first, or
     delete individual chains) and while a job is running. `?repository=` prunes
     only that repository's copy; omitted prunes the orphan from every repository.
+    Deletes every backup (always including the last), so it needs `catalog.purge`.
     """
     state = request.app.state
     if not force:
         raise HTTPException(409, "pruning a VM's backups requires ?force=true")
-    # Pruning deletes every backup (always including the last), so it's admin-only.
-    if not is_admin(request):
-        raise HTTPException(403, "only the admin may prune all of a VM's backups")
     if find_vm(state.config, uuid) is not None:
         raise HTTPException(
             409,
@@ -198,7 +229,13 @@ def prune_vm_backups(
     pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
     if not pruned:
         raise HTTPException(404, f"no backups on disk for '{uuid}'")
-    logger.info("pruned orphan %s in repositories %s (forced)", uuid, ", ".join(pruned))
+    logger.info(
+        "pruned orphan %s in repositories %s (forced) by %s",
+        uuid,
+        ", ".join(pruned),
+        ident.subject,
+    )
+    audit(state, ident, "catalog.purge", target=uuid, detail=", ".join(pruned))
 
 
 @router.get("/vms/{uuid}/storage")

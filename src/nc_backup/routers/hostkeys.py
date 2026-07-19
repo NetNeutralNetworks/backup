@@ -1,9 +1,8 @@
 """SSH host-key trust: scan hypervisors, review fingerprints, confirm/reject.
 
-Read/scan is open to any authorized client; **confirming or rejecting a key is
-a trust decision and requires the admin certificate** (`require_admin` — no
-loopback requirement, so the management UI's admin bundle works remotely).
-The scan itself never trusts anything; see `nc_backup.hostkeys`.
+Scanning stages fingerprints for review but trusts nothing (`hostkey.scan`);
+**confirming or rejecting a key is a trust decision and requires
+`hostkey.trust`** (admin-tier). See `nc_backup.hostkeys`.
 """
 
 from __future__ import annotations
@@ -18,10 +17,13 @@ from pydantic import BaseModel
 
 from .. import hostkeys
 from ..config import Hypervisor
-from ..security import require_admin
-from .common import child_or_404, cluster_or_404
+from ..rbac import Permission
+from ..security import CallerIdentity, require_perm
+from .common import audit, child_or_404, cluster_or_404
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
 
 
 class ScanRequest(BaseModel):
@@ -71,7 +73,10 @@ def list_pending(request: Request) -> Any:
     return [asdict(e) for e in hostkeys.list_pending(ssh_dir)]
 
 
-@router.post("/hostkeys/scan")
+@router.post(
+    "/hostkeys/scan",
+    dependencies=[Depends(require_perm(Permission.HOSTKEY_SCAN))],
+)
 async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     """Scan hypervisors' SSH host keys and stage unknown ones for review.
 
@@ -113,9 +118,13 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     }
 
 
-@router.post("/hostkeys/confirm", dependencies=[Depends(require_admin)])
-def confirm(request: Request, body: SelectRequest) -> Any:
-    """Trust selected pending keys (admin only): write them to known_hosts."""
+@router.post("/hostkeys/confirm")
+def confirm(
+    request: Request,
+    body: SelectRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+) -> Any:
+    """Trust selected pending keys: write them to known_hosts."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
     try:
         confirmed = hostkeys.confirm(ssh_dir, **_selection(body))
@@ -123,15 +132,25 @@ def confirm(request: Request, body: SelectRequest) -> Any:
         raise HTTPException(404, str(exc))
     except OSError as exc:
         raise HTTPException(500, f"could not write known_hosts: {exc}")
+    audit(
+        request.app.state,
+        ident,
+        "hostkey.confirm",
+        detail=", ".join(e.fingerprint for e in confirmed),
+    )
     return {
         "confirmed": [asdict(e) for e in confirmed],
         "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
     }
 
 
-@router.post("/hostkeys/reject", dependencies=[Depends(require_admin)])
-def reject(request: Request, body: SelectRequest) -> Any:
-    """Drop selected pending keys without trusting them (admin only)."""
+@router.post("/hostkeys/reject")
+def reject(
+    request: Request,
+    body: SelectRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+) -> Any:
+    """Drop selected pending keys without trusting them."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
     try:
         rejected = hostkeys.reject(ssh_dir, **_selection(body))
@@ -139,6 +158,12 @@ def reject(request: Request, body: SelectRequest) -> Any:
         raise HTTPException(404, str(exc))
     except OSError as exc:
         raise HTTPException(500, f"could not update the pending store: {exc}")
+    audit(
+        request.app.state,
+        ident,
+        "hostkey.reject",
+        detail=", ".join(e.fingerprint for e in rejected),
+    )
     return {
         "rejected": [asdict(e) for e in rejected],
         "remaining_pending": len(hostkeys.list_pending(ssh_dir)),

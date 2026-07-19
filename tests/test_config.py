@@ -444,7 +444,10 @@ def test_service_config_roundtrip(tmp_path):
                 "config": {"api": {"port": 9443}},
             },
             "management": {
-                "auth": {"mode": "local", "local": {"username": "a", "password": "p"}},
+                "auth": {
+                    "mode": "local",
+                    "local": {"users": [{"username": "a", "password": "p"}]},
+                },
                 "servers": [
                     {
                         "id": "local",
@@ -571,7 +574,9 @@ def test_load_service_config_initialize_hardens_management(tmp_path):
                     "management": {
                         "auth": {
                             "mode": "local",
-                            "local": {"username": "a", "password": "changeme"},
+                            "local": {
+                                "users": [{"username": "a", "password": "changeme"}]
+                            },
                         }
                     },
                 }
@@ -581,10 +586,12 @@ def test_load_service_config_initialize_hardens_management(tmp_path):
     svc = load_service_config(
         p, initialize=True
     )  # hashes pw + generates secret, persists
-    assert passwords.is_hashed(svc.management.auth.local.password)
+    assert passwords.is_hashed(svc.management.auth.local.users[0].password)
     assert svc.management.session_secret
     # persisted to disk (a plain reload sees the hashed password)
-    assert passwords.is_hashed(load_service_config(p).management.auth.local.password)
+    assert passwords.is_hashed(
+        load_service_config(p).management.auth.local.users[0].password
+    )
 
 
 def test_redaction_covers_management_secrets():
@@ -594,11 +601,46 @@ def test_redaction_covers_management_secrets():
             "session_secret": "top-secret",
             "auth": {
                 "mode": "local",
-                "local": {"username": "admin", "password": "pw"},
+                "local": {"users": [{"username": "admin", "password": "pw"}]},
             },
         }
     )
     data = redacted_dict(service)
     assert data["management"]["session_secret"] == "***"
-    assert data["management"]["auth"]["local"]["password"] == "***"
-    assert data["management"]["auth"]["local"]["username"] == "admin"
+    user = data["management"]["auth"]["local"]["users"][0]
+    assert user["password"] == "***"
+    assert user["username"] == "admin"
+
+
+def test_local_auth_requires_at_least_one_user():
+    with pytest.raises(ValidationError, match="at least one user"):
+        ServiceConfig(management={"auth": {"mode": "local", "local": {"users": []}}})
+
+
+def test_local_auth_rejects_duplicate_usernames():
+    with pytest.raises(ValidationError, match="duplicate username"):
+        ServiceConfig(
+            management={
+                "auth": {
+                    "mode": "local",
+                    "local": {
+                        "users": [
+                            {"username": "a", "password": "x"},
+                            {"username": "a", "password": "y"},
+                        ]
+                    },
+                }
+            }
+        )
+
+
+def test_local_user_role_defaults_to_viewer():
+    svc = ServiceConfig(
+        management={
+            "auth": {
+                "mode": "local",
+                "local": {"users": [{"username": "a", "password": "x"}]},
+            }
+        }
+    )
+    assert svc.management.auth.local.users[0].role == "viewer"

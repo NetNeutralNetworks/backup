@@ -13,10 +13,12 @@ from collections import Counter
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .. import hostkeys
 from ..config import Cluster, Hypervisor, Vm
+from ..rbac import Permission
+from ..security import require_perm
 from .common import (
     all_vm_uuids,
     child_or_404,
@@ -31,7 +33,12 @@ from .common import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
+
+# Cluster/hypervisor/VM mutations all edit the inventory.
+_INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
 
 
 @router.get("/clusters")
@@ -40,7 +47,7 @@ def list_clusters(request: Request) -> list[Any]:
     return [dump(c) for c in request.app.state.config.clusters]
 
 
-@router.post("/clusters", status_code=201)
+@router.post("/clusters", status_code=201, dependencies=_INVENTORY)
 def add_cluster(request: Request, cluster: Cluster) -> Any:
     """Add a cluster; 409 if the name already exists."""
     state = request.app.state
@@ -57,7 +64,7 @@ def get_cluster(request: Request, cluster: str) -> Any:
     return dump(cluster_or_404(request.app.state, cluster)[1])
 
 
-@router.put("/clusters/{cluster}")
+@router.put("/clusters/{cluster}", dependencies=_INVENTORY)
 def put_cluster(request: Request, cluster: str, body: Cluster) -> Any:
     """Replace a cluster (body name must match the URL)."""
     require_body_matches(body.name, cluster, "cluster name")
@@ -68,7 +75,7 @@ def put_cluster(request: Request, cluster: str, body: Cluster) -> Any:
     return dump(body)
 
 
-@router.delete("/clusters/{cluster}", status_code=204)
+@router.delete("/clusters/{cluster}", status_code=204, dependencies=_INVENTORY)
 def delete_cluster(request: Request, cluster: str) -> None:
     """Delete a cluster; its VMs' backups are trimmed to the newest chain
     and left on disk as orphans. 409 while any of its VMs has a job."""
@@ -133,7 +140,9 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     }
 
 
-@router.post("/clusters/{cluster}/hypervisors", status_code=201)
+@router.post(
+    "/clusters/{cluster}/hypervisors", status_code=201, dependencies=_INVENTORY
+)
 def add_hypervisor(request: Request, cluster: str, hypervisor: Hypervisor) -> Any:
     """Add a hypervisor to a cluster; 409 if the name exists.
 
@@ -164,7 +173,7 @@ def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
     return dump(child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)[1])
 
 
-@router.put("/clusters/{cluster}/hypervisors/{name}")
+@router.put("/clusters/{cluster}/hypervisors/{name}", dependencies=_INVENTORY)
 def put_hypervisor(request: Request, cluster: str, name: str, body: Hypervisor) -> Any:
     """Replace a hypervisor (body name must match the URL).
 
@@ -183,7 +192,9 @@ def put_hypervisor(request: Request, cluster: str, name: str, body: Hypervisor) 
     return {**dump(body), "hostkeys": _scan_hostkeys(state, body) if rescan else None}
 
 
-@router.delete("/clusters/{cluster}/hypervisors/{name}", status_code=204)
+@router.delete(
+    "/clusters/{cluster}/hypervisors/{name}", status_code=204, dependencies=_INVENTORY
+)
 def delete_hypervisor(request: Request, cluster: str, name: str) -> None:
     """Delete a hypervisor from a cluster; 404 if unknown."""
     state = request.app.state
@@ -200,7 +211,7 @@ def list_vms(request: Request, cluster: str) -> list[Any]:
     return [dump(v) for v in cluster_or_404(request.app.state, cluster)[1].vms]
 
 
-@router.post("/clusters/{cluster}/vms", status_code=201)
+@router.post("/clusters/{cluster}/vms", status_code=201, dependencies=_INVENTORY)
 def add_vm(request: Request, cluster: str, vm: Vm | list[Vm]) -> Any:
     """Add one VM or a batch to a cluster (all-or-nothing).
 
@@ -271,7 +282,7 @@ def get_vm(request: Request, cluster: str, uuid: str) -> Any:
     return dump(child_or_404(c.vms, "uuid", uuid, "VM", cluster)[1])
 
 
-@router.put("/clusters/{cluster}/vms/{uuid}")
+@router.put("/clusters/{cluster}/vms/{uuid}", dependencies=_INVENTORY)
 def put_vm(request: Request, cluster: str, uuid: str, body: Vm) -> Any:
     """Replace a VM (body uuid must match the URL)."""
     require_body_matches(body.uuid, uuid, "VM uuid")
@@ -285,7 +296,9 @@ def put_vm(request: Request, cluster: str, uuid: str, body: Vm) -> Any:
     return dump(body)
 
 
-@router.delete("/clusters/{cluster}/vms/{uuid}", status_code=204)
+@router.delete(
+    "/clusters/{cluster}/vms/{uuid}", status_code=204, dependencies=_INVENTORY
+)
 def delete_vm(request: Request, cluster: str, uuid: str) -> None:
     """Delete a VM from config; its backups are trimmed to the newest chain
     and left on disk as an orphan. 404 if unknown; 409 while a job is running

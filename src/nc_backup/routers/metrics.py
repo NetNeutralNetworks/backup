@@ -17,12 +17,16 @@ import asyncio
 import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.sse import EventSourceResponse
 
 from .. import storage
+from ..rbac import Permission
+from ..security import require_perm
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
 
 _SUMMARY_KINDS = frozenset({"backup", "verify", "restore"})
 

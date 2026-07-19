@@ -6,6 +6,7 @@ TLS, locks) via `request.app.state` — see `common.py` for the shared helpers.
 """
 
 from . import (
+    audit,
     catalog,
     clusters,
     config,
@@ -25,4 +26,5 @@ ALL_ROUTERS = (
     catalog.router,
     mounts.router,
     metrics.router,
+    audit.router,
 )

@@ -28,10 +28,11 @@ from .jobs import JobConflict, JobManager
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
+from .rbac import Permission
 from .routers import ALL_ROUTERS
-from .routers.common import NON_ADMIN_CONFIG_PATHS
+from .routers.common import CONFIG_SECTIONS, NON_ADMIN_CONFIG_PATHS
 from .scheduler import BackupScheduler
-from .security import require_client
+from .security import CallerIdentity, resolve_identity
 
 logger = logging.getLogger(__name__)
 
@@ -104,13 +105,14 @@ def create_api_app(
             if app.state.scheduler is not None:
                 app.state.scheduler.shutdown()
 
-    # `require_client` runs for every route: an allowlist check for mTLS
-    # callers; a no-op for in-process callers (TestClient — no peer cert).
+    # `resolve_identity` runs for every route: it authenticates the caller (mTLS
+    # cert identity, or trusted in-process) and resolves its permissions. Routes
+    # add `require_perm(...)` for the specific permission they need.
     app = FastAPI(
         title="nc-backup",
         version=__version__,
         lifespan=lifespan,
-        dependencies=[Depends(require_client)],
+        dependencies=[Depends(resolve_identity)],
     )
     app.state.config = config if config is not None else AppConfig()
     app.state.config_path = pathlib.Path(config_path) if config_path else None
@@ -189,12 +191,15 @@ def create_api_app(
         return {"status": "ok"}
 
     @app.get("/api/v1/status")
-    def status(identity: str | None = Depends(require_client)) -> dict[str, Any]:
+    def status(
+        identity: CallerIdentity = Depends(resolve_identity),
+    ) -> dict[str, Any]:
         """Service summary: version, config path/state, scheduler, mTLS.
 
-        The authorization roster (admin CN + allowlist) is included only for
-        the admin identity — any CA-signed cert may call /status, and the
-        roster shouldn't be broadcast to every client.
+        Also tells the caller who it is (user/role/permissions) so the UI can
+        gate controls. The authorization roster (admin CN + allowlist) is
+        included only for a `config.admin` caller — any authorized identity may
+        call /status, and the roster shouldn't be broadcast to every client.
         """
         config: AppConfig = app.state.config
         data = {
@@ -223,15 +228,25 @@ def create_api_app(
                 "mtls": True,
             },
         }
-        # `identity` is None for in-process callers (TestClient / the local
-        # CLI over the admin bundle resolves to the admin CN).
-        is_admin = identity is None or identity == config.config.api.admin_cn
-        # Tells the UI who it is and which config paths a non-admin may edit, so
-        # the config form can gate fields instead of failing the save with a 403.
-        # `config_editable_paths` is the same whitelist the backend enforces.
-        data["caller"] = {"admin": is_admin}
-        data["config_editable_paths"] = list(NON_ADMIN_CONFIG_PATHS)
-        if is_admin:
+        # Identity for the UI: role, the permissions it holds, and which config
+        # paths it may edit (so the config form gates fields instead of failing
+        # the save with a 403). A config.admin caller may edit anything (the
+        # top-level sections cover their subtrees); a config.write caller is
+        # limited to the NON_ADMIN whitelist the backend enforces.
+        if identity.has(Permission.CONFIG_ADMIN):
+            editable = list(CONFIG_SECTIONS)
+        elif identity.has(Permission.CONFIG_WRITE):
+            editable = list(NON_ADMIN_CONFIG_PATHS)
+        else:
+            editable = []
+        data["caller"] = {
+            "user": identity.user,
+            "role": identity.role,
+            "permissions": sorted(p.value for p in identity.permissions),
+            "mechanism": identity.mechanism,
+        }
+        data["config_editable_paths"] = editable
+        if identity.has(Permission.CONFIG_ADMIN):
             data["listeners"]["admin_cn"] = config.config.api.admin_cn
             data["listeners"]["allowed_clients"] = config.config.api.allowed_clients
         return data

@@ -17,7 +17,7 @@ import logging
 import pathlib
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.datastructures import State
 
@@ -31,7 +31,8 @@ from ..config import (
     masked_secret_fields,
     save_service_section,
 )
-from ..security import is_admin
+from ..rbac import Permission
+from ..security import CallerIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -84,17 +85,17 @@ def _non_admin_may_change(path: str) -> bool:
 
 
 def authorize_config_change(
-    request: Request, old_config: AppConfig, new_config: AppConfig
+    identity: CallerIdentity, old_config: AppConfig, new_config: AppConfig
 ) -> None:
-    """Reject a non-admin's config edit that touches any admin-only field.
+    """Reject a config edit touching an admin-only field without `config.admin`.
 
-    The admin (and in-process callers) may change anything. For everyone else,
-    every leaf that differs between the current and proposed `config` block must
-    be covered by `NON_ADMIN_CONFIG_PATHS`; otherwise 403. A no-op write (nothing
-    changed) is always allowed. Only the `config` block is diffed — `repositories`
-    and `clusters` are edited through their own resources, not `/config`.
+    A `config.admin` caller may change anything. For a caller with only
+    `config.write`, every leaf that differs between the current and proposed
+    `config` block must be covered by `NON_ADMIN_CONFIG_PATHS`; otherwise 403. A
+    no-op write (nothing changed) is always allowed. Only the `config` block is
+    diffed — `repositories` and `clusters` are edited through their own resources.
     """
-    if is_admin(request):
+    if identity.has(Permission.CONFIG_ADMIN):
         return
     changed = _changed_leaf_paths(
         old_config.config.model_dump(mode="json"),
@@ -105,10 +106,21 @@ def authorize_config_change(
         raise HTTPException(
             403,
             {
-                "detail": "admin certificate required to edit these fields",
+                "detail": "config.admin permission required to edit these fields",
                 "fields": forbidden,
             },
         )
+
+
+def audit(
+    state: State,
+    ident: CallerIdentity,
+    action: str,
+    target: str | None = None,
+    detail: str | None = None,
+) -> None:
+    """Record one audit row for a mutating action (best-effort; never raises)."""
+    state.jobs.record_audit(ident.subject, ident.mechanism, action, target, detail)
 
 
 def unknown_section(section: str) -> str:

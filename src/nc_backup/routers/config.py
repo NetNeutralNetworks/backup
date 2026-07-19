@@ -9,11 +9,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from ..config import redacted_dict
+from ..rbac import Permission
+from ..security import CallerIdentity, require_perm
 from .common import (
     CONFIG_SECTIONS,
+    audit,
     authorize_config_change,
     merge_patch,
     persist_config,
@@ -21,7 +24,13 @@ from .common import (
     validated_config,
 )
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
+
+# A config edit needs config.write; whether it may touch admin-only fields is
+# decided per-field by authorize_config_change (config.admin bypasses the limit).
+_config_writer = Depends(require_perm(Permission.CONFIG_WRITE))
 
 
 @router.get("/config")
@@ -31,7 +40,11 @@ def get_config(request: Request) -> dict[str, Any]:
 
 
 @router.put("/config")
-def put_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+def put_config(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    ident: CallerIdentity = _config_writer,
+) -> dict[str, Any]:
     """Replace the whole config block (validated, atomic write).
 
     A full replacement: the body must carry real secrets, not the redaction
@@ -43,13 +56,18 @@ def put_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, 
         data = state.config.model_dump(mode="json")
         data["config"] = body
         new_config = validated_config(state, data)
-        authorize_config_change(request, state.config, new_config)
+        authorize_config_change(ident, state.config, new_config)
         persist_config(state, new_config)
+    audit(state, ident, "config.write", target="config")
     return redacted_dict(new_config)["config"]
 
 
 @router.patch("/config")
-def patch_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+def patch_config(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    ident: CallerIdentity = _config_writer,
+) -> dict[str, Any]:
     """Partially update the config block via JSON Merge Patch (RFC 7386).
 
     The body carries only the fields to change, merged over the current config;
@@ -61,8 +79,9 @@ def patch_config(request: Request, body: dict[str, Any] = Body(...)) -> dict[str
         data = state.config.model_dump(mode="json")
         data["config"] = merge_patch(data["config"], body)
         new_config = validated_config(state, data)
-        authorize_config_change(request, state.config, new_config)
+        authorize_config_change(ident, state.config, new_config)
         persist_config(state, new_config)
+    audit(state, ident, "config.write", target="config")
     return redacted_dict(new_config)["config"]
 
 
@@ -75,7 +94,12 @@ def get_config_section(request: Request, section: str) -> Any:
 
 
 @router.put("/config/{section}")
-def put_config_section(request: Request, section: str, value: Any = Body(...)) -> Any:
+def put_config_section(
+    request: Request,
+    section: str,
+    value: Any = Body(...),
+    ident: CallerIdentity = _config_writer,
+) -> Any:
     """Replace one config section (full write); other sections preserved."""
     if section not in CONFIG_SECTIONS:
         raise HTTPException(404, unknown_section(section))
@@ -86,13 +110,19 @@ def put_config_section(request: Request, section: str, value: Any = Body(...)) -
         data = state.config.model_dump(mode="json")
         data["config"][section] = value
         new_config = validated_config(state, data)
-        authorize_config_change(request, state.config, new_config)
+        authorize_config_change(ident, state.config, new_config)
         persist_config(state, new_config)
+    audit(state, ident, "config.write", target=section)
     return redacted_dict(new_config)["config"][section]
 
 
 @router.patch("/config/{section}")
-def patch_config_section(request: Request, section: str, body: Any = Body(...)) -> Any:
+def patch_config_section(
+    request: Request,
+    section: str,
+    body: Any = Body(...),
+    ident: CallerIdentity = _config_writer,
+) -> Any:
     """Merge-patch (RFC 7386) one config section; omitted fields keep their value."""
     if section not in CONFIG_SECTIONS:
         raise HTTPException(404, unknown_section(section))
@@ -101,6 +131,7 @@ def patch_config_section(request: Request, section: str, body: Any = Body(...)) 
         data = state.config.model_dump(mode="json")
         data["config"][section] = merge_patch(data["config"].get(section), body)
         new_config = validated_config(state, data)
-        authorize_config_change(request, state.config, new_config)
+        authorize_config_change(ident, state.config, new_config)
         persist_config(state, new_config)
+    audit(state, ident, "config.write", target=section)
     return redacted_dict(new_config)["config"][section]

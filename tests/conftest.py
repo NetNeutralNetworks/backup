@@ -14,6 +14,7 @@ import pytest
 
 from nc_backup import discovery, hostkeys
 from nc_backup.cli.ca import generate_ca, issue_client_cert, issue_server_cert
+from nc_backup.config import UI_USER_CN
 from nc_backup.discovery import DomainLocation
 
 ADMIN_CN = "nc-backup-admin"  # matches ApiConfig.admin_cn default
@@ -92,6 +93,9 @@ def certs(tmp_path_factory) -> dict[str, str]:
     admin_cert, admin_key = issue_client_cert(
         ca_cert.encode(), ca_key.encode(), ADMIN_CN, days=2
     )
+    ui_cert, ui_key = issue_client_cert(
+        ca_cert.encode(), ca_key.encode(), UI_USER_CN, days=2
+    )
     pems = {
         "ca.crt": ca_cert,
         "ca.key": ca_key,
@@ -104,6 +108,10 @@ def certs(tmp_path_factory) -> dict[str, str]:
         "client.key": client_key,
         "admin.crt": admin_cert,
         "admin.key": admin_key,
+        # The management gateway's ui-user bundle: it signs user assertions with
+        # this key, which the backend verifies against the peer cert.
+        "ui-user.crt": ui_cert,
+        "ui-user.key": ui_key,
     }
     paths: dict[str, str] = {}
     for name, pem in pems.items():

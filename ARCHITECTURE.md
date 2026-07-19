@@ -97,10 +97,18 @@ one is a large change, not a tweak.
 
 - **Discovery & recovery via `virsh`, not `libvirt-python`.** See §3.
 
-- **Authorization is by certificate identity.** The admin is a certificate CN
-  (`api.admin_cn`), not a user record; `allowed_clients` grants *access* but no
-  admin rights. Config edits and destructive backup operations are gated on this
-  — see [SPEC §5 “Admin-only configuration & backups”](SPEC.md).
+- **Authentication is by certificate identity; authorization is permission-based
+  and enforced at the backend.** The mTLS peer identity is the authentication
+  boundary (admin CN, the `ui-user` CN, or an `allowed_clients` CN). On top of
+  that, each identity resolves to a *role* → a set of *permissions*, and every
+  route requires a specific permission. The admin cert is a break-glass
+  superuser; a client cert gets a configured role; the web UI conveys each
+  browser user's role to the backend as a **channel-bound signed assertion** (the
+  gateway signs with its `ui-user` Ed25519 key, the backend verifies against that
+  connection's peer cert and honors it only from the `ui-user` peer). This keeps
+  the security boundary at the API — the gateway authenticates users and mints
+  assertions, but grants nothing the backend's role model doesn't. See
+  [SPEC §5 “Permissions & roles”](SPEC.md) and §5 below.
 
 ---
 
@@ -141,6 +149,14 @@ so the rejected alternatives matter:
 - **`httpx2`** (httpx v2) is the single HTTP client (API client CLI now,
   notification providers later) — also what Starlette's `TestClient` uses.
   `pydantic` is transitive via FastAPI, not an added dependency.
+- **`joserfc` for the user assertion, `authlib` only for OIDC.** The
+  gateway→backend user assertion is a JWS signed/verified with `joserfc` — the
+  RFC-strict JOSE library from authlib's author (which documents `authlib.jose`
+  as the legacy path). It is secure-by-construction here: the algorithm allowlist
+  is `["Ed25519"]` on both sides, typed `OKPKey` blocks algorithm-confusion, and
+  claims validation is an explicit second step. Its only new transitive
+  dependency is `cryptography`, already present. `authlib` stays solely as the
+  OIDC Starlette client (FastAPI/Starlette ship no OIDC client).
 
 ---
 
@@ -218,14 +234,30 @@ Consequences that are easy to trip over (kept here because they're the *reasons*
 behind non-obvious code):
 
 - uvicorn doesn't expose the peer cert in the ASGI scope, so `ClientCertProtocol`
-  (an H11 subclass) injects the verified cert via a `scope` **property setter** —
-  a minimal seam that avoids reimplementing uvicorn's request loop.
+  (an H11 subclass) injects the verified cert — both the parsed dict and the raw
+  **DER** — via a `scope` **property setter**, a minimal seam that avoids
+  reimplementing uvicorn's request loop. The DER is what lets the backend recover
+  the peer's public key to verify a user assertion (the parsed dict has CN/SANs
+  but no key material).
 - CA/leaf certs must carry SubjectKeyIdentifier + AuthorityKeyIdentifier —
   Python's `ssl` rejects a chain without them even though `curl` is lenient.
 - The httpx client must build a single `ssl.SSLContext` (it can't mix
   `verify=<cafile>` with `cert=`).
 
-The resulting authorization roles and the CLI PKI commands are specified in
+**User assertions instead of a shared secret.** The web UI conveys each browser
+user's role to the backend as a JWS in `x-ncb-user-assertion`, signed with the
+gateway's `ui-user` Ed25519 key and verified against *this connection's* peer
+cert (channel binding). This reuses the PKI already in place — no shared HMAC
+secret to distribute — and is spoof-proof: forging an assertion needs the
+`ui-user` private key, which is exactly what authenticates the gateway's mTLS
+channel. The backend honors it only over the `ui-user` peer; the gateway always
+strips any browser-supplied header and re-mints. A stolen token is useless off
+that channel, so no revocation machinery is needed for its 120 s life. Keeping
+the same key for both TLS identity and assertion signing means one ui-user key
+across `management.servers`; per-server ui-user keys are the documented hardening
+if per-server assertion `aud` isolation is ever wanted.
+
+The resulting permissions/roles and the CLI PKI commands are specified in
 [SPEC §5](SPEC.md).
 
 **Known cost.** `ClientCertProtocol` is the one place coupled to a uvicorn
@@ -264,6 +296,3 @@ the full guarantees.
 - **Config in a database.** YAML stays the source of truth.
 - **Automatic expiry of orphaned backups.** Orphans are pruned manually today; a
   global "orphans older than N" sweep is a possible addition.
-- **Per-user roles in the web UI.** The gateway presents one non-admin cert for
-  all browser users; finer-grained UI roles would require a per-user cert or a
-  role model (see the admin-cert decision in §2).

@@ -2,10 +2,9 @@
 
 Repositories are the backup destinations (`backup_server.repositories`). Reads
 report per-repository volume usage (and, with `?vms=true`, a per-VM breakdown
-from the background storage cache). Any authenticated client may mutate them
-(they are outside the `/config` admin-enforcement); every write re-validates the
-whole config, so unique names, the default-repository rule, and VM references
-are all enforced before anything is persisted.
+from the background storage cache). Mutations require `inventory.write`; every
+write re-validates the whole config, so unique names, the default-repository
+rule, and VM references are all enforced before anything is persisted.
 """
 
 from __future__ import annotations
@@ -13,10 +12,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .. import storage
 from ..config import BackupRepository
+from ..rbac import Permission
+from ..security import require_perm
 from .common import (
     dump,
     index_by,
@@ -24,7 +25,11 @@ from .common import (
     save_repositories,
 )
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
+
+_INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
 
 
 async def _usage_buckets(
@@ -86,7 +91,7 @@ async def get_repository(
     return buckets[0]
 
 
-@router.post("/repositories", status_code=201)
+@router.post("/repositories", status_code=201, dependencies=_INVENTORY)
 def add_repository(request: Request, repository: BackupRepository) -> Any:
     """Add a repository. 409 if the name already exists."""
     state = request.app.state
@@ -102,7 +107,7 @@ def add_repository(request: Request, repository: BackupRepository) -> Any:
     return dump(repository)
 
 
-@router.put("/repositories/default")
+@router.put("/repositories/default", dependencies=_INVENTORY)
 def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -> Any:
     """Set the default repository by name."""
     name = body.get("name")
@@ -117,7 +122,7 @@ def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -
     return {"default_repository": name}
 
 
-@router.put("/repositories/{name}")
+@router.put("/repositories/{name}", dependencies=_INVENTORY)
 def put_repository(request: Request, name: str, body: BackupRepository) -> Any:
     """Replace a repository's settings. The name is the URL key and must match
     the body; edit `dir`/`max_concurrent`. 404 if absent."""
@@ -134,7 +139,7 @@ def put_repository(request: Request, name: str, body: BackupRepository) -> Any:
     return dump(body)
 
 
-@router.delete("/repositories/{name}", status_code=204)
+@router.delete("/repositories/{name}", status_code=204, dependencies=_INVENTORY)
 def delete_repository(request: Request, name: str) -> None:
     """Remove a repository.
 

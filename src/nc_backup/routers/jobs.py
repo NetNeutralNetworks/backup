@@ -16,9 +16,13 @@ from .. import catalog, discovery
 from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..config import Cluster, Vm
-from .common import find_vm, index_by, repositories_for_uuid
+from ..rbac import Permission
+from ..security import CallerIdentity, require_perm
+from .common import audit, find_vm, index_by, repositories_for_uuid
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
 
 
 class BackupRequest(BaseModel):
@@ -47,7 +51,10 @@ class RestoreRequest(BaseModel):
 
 @router.post("/vms/{uuid}/backup", status_code=202)
 async def trigger_backup(
-    request: Request, uuid: str, body: BackupRequest | None = None
+    request: Request,
+    uuid: str,
+    body: BackupRequest | None = None,
+    ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
 ) -> Any:
     """Start a backup of a VM (optional `level` overrides its type); 409 if busy."""
     state = request.app.state
@@ -57,7 +64,9 @@ async def trigger_backup(
     cluster, vm = found
     level = body.level.value if body and body.level else None
     try:
-        job = await state.jobs.submit_backup(cluster, vm, level)
+        job = await state.jobs.submit_backup(
+            cluster, vm, level, requested_by=ident.subject
+        )
     except DomainNotFound as exc:
         raise HTTPException(404, str(exc))
     except (DomainAmbiguous, HostKeyUnverified) as exc:
@@ -163,7 +172,10 @@ def _restore_target_vm(
     return matches[0][0], vm
 
 
-@router.get("/vms/{uuid}/restore-pools")
+@router.get(
+    "/vms/{uuid}/restore-pools",
+    dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
+)
 async def list_restore_pools(
     request: Request,
     uuid: str,
@@ -190,7 +202,12 @@ async def list_restore_pools(
 
 
 @router.post("/vms/{uuid}/restore", status_code=202)
-async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> Any:
+async def trigger_restore(
+    request: Request,
+    uuid: str,
+    body: RestoreRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.RESTORE_RUN)),
+) -> Any:
     """Restore a VM's backup chain into a libvirt storage pool; 409 if busy.
 
     Images are reconstructed under `<pool target path>/<uuid>` on the target
@@ -218,6 +235,7 @@ async def trigger_restore(request: Request, uuid: str, body: RestoreRequest) -> 
             mode=body.mode.value,
             redefine=body.redefine,
             disks=body.disks,
+            requested_by=ident.subject,
         )
     except discovery.PoolNotFound as exc:
         raise HTTPException(400, str(exc))
@@ -238,7 +256,10 @@ class VerifyRequest(BaseModel):
 
 @router.post("/vms/{uuid}/verify", status_code=202)
 async def trigger_verify(
-    request: Request, uuid: str, body: VerifyRequest | None = None
+    request: Request,
+    uuid: str,
+    body: VerifyRequest | None = None,
+    ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
 ) -> Any:
     """Verify a VM's backup chain (`virtnbdrestore -o verify`); default = latest. 409 if busy.
 
@@ -264,6 +285,7 @@ async def trigger_verify(
             rotation=body.rotation,
             chain=body.chain,
             repository=body.repository,
+            requested_by=ident.subject,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -368,11 +390,16 @@ async def stream_events(request: Request) -> Any:
 
 
 @router.post("/jobs/{job_id}/cancel", status_code=202)
-async def cancel_job(request: Request, job_id: str) -> Any:
+async def cancel_job(
+    request: Request,
+    job_id: str,
+    ident: CallerIdentity = Depends(require_perm(Permission.JOB_CANCEL)),
+) -> Any:
     """Request cancellation of a running job; 404 unknown, 409 already finished."""
     result = await request.app.state.jobs.cancel(job_id)
     if result is None:
         raise HTTPException(404, f"unknown job '{job_id}'")
     if result is False:
         raise HTTPException(409, f"job '{job_id}' has already finished")
+    audit(request.app.state, ident, "job.cancel", target=job_id)
     return {"status": "cancelling", "id": job_id}

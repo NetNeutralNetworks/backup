@@ -1,9 +1,10 @@
-"""Persistent job history (SQLite, stdlib `sqlite3`).
+"""Persistent job + audit history (SQLite, stdlib `sqlite3`).
 
 Operational history only — never the source of truth for what backups exist
-(that's the filesystem + YAML). Lives at `{backup_dir}/state/jobs.db`; recreated
-empty if absent. Job *log text* is kept on disk per job, not here. Schema
-evolves via a `PRAGMA user_version` migration runner (see `_MIGRATIONS`).
+(that's the filesystem + YAML). Lives at `{state_dir}/history.db`; recreated
+empty if absent. Job *log text* is kept on disk per job, not here. Holds job
+history plus an `audit` table (who did which mutating action). Schema evolves
+via a `PRAGMA user_version` migration runner (see `_MIGRATIONS`).
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ _COLUMNS = (
     "exit_code",
     "error",
     "commands",
+    "requested_by",
 )
 
 # Invariant over _COLUMNS — built once, not per upsert (fires every job transition).
@@ -53,12 +55,19 @@ _SCHEMA = """
       uuid TEXT, cluster TEXT, hypervisor TEXT, kind TEXT, level TEXT, status TEXT,
       created_at TEXT, started_at TEXT, ended_at TEXT, error TEXT,
       exit_code INTEGER,
-      commands TEXT
+      commands TEXT,
+      requested_by TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_uuid ON jobs(uuid);
     CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
+    CREATE TABLE IF NOT EXISTS audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, actor TEXT NOT NULL, mechanism TEXT NOT NULL,
+      action TEXT NOT NULL, target TEXT, detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
 """
-_VERSION = 2  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 4  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. The DB's
@@ -68,7 +77,7 @@ _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 # this window gets long, fold old deltas into _SCHEMA, raise _BASELINE, and
 # delete them — pre-baseline DBs are recreated (disposable), so the tuple
 # stays bounded instead of growing forever.
-# Migration 1 uses IF NOT EXISTS so it also adopts a pre-migration jobs.db.
+# Migration 1 uses IF NOT EXISTS so it also adopts a pre-migration DB.
 _MIGRATIONS: tuple[str, ...] = (
     # 1 — initial jobs table. FROZEN: do not edit; add columns via a new migration.
     """
@@ -83,6 +92,17 @@ _MIGRATIONS: tuple[str, ...] = (
     """,
     # 2 — executed-command visibility (JSON list of {phase, argv})
     "ALTER TABLE jobs ADD COLUMN commands TEXT",
+    # 3 — the acting identity that requested a job (RBAC audit)
+    "ALTER TABLE jobs ADD COLUMN requested_by TEXT",
+    # 4 — audit log of mutating actions
+    """
+    CREATE TABLE IF NOT EXISTS audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL, actor TEXT NOT NULL, mechanism TEXT NOT NULL,
+      action TEXT NOT NULL, target TEXT, detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
+    """,
 )
 
 # Non-terminal statuses: a row left in one of these by a crashed process is an
@@ -195,8 +215,51 @@ class JobStore:
                 version=_VERSION,
                 migrations=_MIGRATIONS,
                 floor=_BASELINE,
-                name="jobs.db",
+                name="history.db",
             )
+
+    def record_audit(
+        self,
+        actor: str,
+        mechanism: str,
+        action: str,
+        target: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Append one audit row (who did which mutating action, to what)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO audit (ts, actor, mechanism, action, target, detail) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (_now(), actor, mechanism, action, target, detail),
+            )
+            self._conn.commit()
+
+    def list_audit(
+        self,
+        *,
+        actor: str | None = None,
+        action: str | None = None,
+        since: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Audit rows newest-first, optionally filtered by actor/action/since."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        for col, val in (("actor", actor), ("action", action)):
+            if val is not None:
+                clauses.append(f"{col} = ?")
+                params.append(val)
+        if since is not None:
+            clauses.append("ts >= ?")
+            params.append(since)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 1000)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM audit{where} ORDER BY id DESC LIMIT ?", params
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def upsert(self, row: dict[str, Any]) -> None:
         values = [row.get(c) for c in _COLUMNS]

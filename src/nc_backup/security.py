@@ -5,30 +5,40 @@ is configured with ``ssl_cert_reqs=CERT_REQUIRED`` so the TLS handshake rejects
 any client without a CA-signed certificate (the authentication boundary). This
 module adds *identity* and *authorization*:
 
-* ``require_client`` — every route: the caller's cert identity must be a built-in
-  system identity (the admin ``api.admin_cn`` or the management-UI ``ui-user`` CN)
-  or listed in ``api.allowed_clients`` (empty = only the built-ins; fail closed).
-* ``require_admin`` — host-key trust decisions: the caller must present the admin
-  cert. Certificate issuance is a CLI action: the CLI mints certs from the
-  local CA (``nbctl pki issue``).
+* ``resolve_identity`` — every route: authenticates the caller and resolves the
+  permissions it holds (see :class:`CallerIdentity`). The admin ``api.admin_cn``
+  cert is a superuser; the management UI's ``ui-user`` cert carries per-user roles
+  via a signed assertion (else the ``ui_default_role``); an ``allowed_clients``
+  cert gets its ``rbac.client_roles`` role (else ``default_client_role``); an
+  in-process caller (Starlette ``TestClient``) is trusted.
+* ``require_perm(permission)`` — a route dependency requiring one permission.
+* ``verify_assertion`` — validates a gateway user assertion (Ed25519, pinned)
+  against the public key of *this connection's* peer cert (channel binding).
 
 uvicorn doesn't expose the peer cert in the ASGI scope by default. We capture it
-in a tiny ``H11Protocol`` subclass at ``connection_made`` and inject it into the
-per-request scope via a ``scope`` property setter — a minimal seam that avoids
-reimplementing uvicorn's request-parsing loop. Requests with no peer cert only
-occur in-process (Starlette ``TestClient``); they're treated as trusted since no
-network listener can produce them.
+(parsed dict + DER) in a tiny ``H11Protocol`` subclass at ``connection_made`` and
+inject it into the per-request scope via a ``scope`` property setter — a minimal
+seam that avoids reimplementing uvicorn's request-parsing loop. Requests with no
+peer cert only occur in-process (Starlette ``TestClient``); they're trusted since
+no network listener can produce them.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Any
 
-from fastapi import HTTPException, Request
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from fastapi import Depends, HTTPException, Request
+from joserfc import jwt
+from joserfc.errors import JoseError
+from joserfc.jwk import OKPKey
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .config import UI_USER_CN
+from .rbac import ALL_PERMISSIONS, Permission, effective_roles
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +47,28 @@ logger = logging.getLogger(__name__)
 # (were uvicorn to ship one) or other middleware. Its *presence* on a scope also
 # marks a request that came through the mTLS listener — see `_came_through_listener`.
 _TLS_CERT_EXT = "nc_backup.tls"
+# Companion key holding the peer cert's DER bytes (binary_form). Needed to
+# recover the peer's public key for user-assertion verification (the parsed dict
+# under _TLS_CERT_EXT carries CN/SANs but not the key).
+_TLS_DER_EXT = "nc_backup.tls_der"
+
+# Request header carrying the management gateway's signed user assertion.
+ASSERTION_HEADER = "x-ncb-user-assertion"
+# Audience the assertion must name (defence-in-depth against cross-JWT confusion).
+ASSERTION_AUD = "nc-backup-api"
+# The one JOSE algorithm accepted, pinned on both mint and verify. "Ed25519" is
+# the RFC 9864 name (the "EdDSA" alias is deprecated).
+ASSERTION_ALG = "Ed25519"
+# Clock-skew tolerance (seconds) when validating exp/iat.
+_ASSERTION_LEEWAY = 30
+
+_ASSERTION_CLAIMS = jwt.JWTClaimsRegistry(
+    sub={"essential": True},
+    role={"essential": True},
+    aud={"essential": True, "value": ASSERTION_AUD},
+    exp={"essential": True},
+    leeway=_ASSERTION_LEEWAY,
+)
 
 
 class ClientCertProtocol(H11Protocol):
@@ -69,6 +101,13 @@ class ClientCertProtocol(H11Protocol):
         self._peer_cert: dict[str, Any] | None = (
             ssl_object.getpeercert() or None if ssl_object is not None else None
         )
+        # DER form of the same cert, for recovering the peer public key when
+        # verifying a user assertion (the parsed dict has no key material).
+        self._peer_cert_der: bytes | None = (
+            ssl_object.getpeercert(binary_form=True) or None
+            if ssl_object is not None
+            else None
+        )
 
     @property
     def scope(self) -> dict[str, Any]:
@@ -81,6 +120,7 @@ class ClientCertProtocol(H11Protocol):
         if isinstance(value, dict):
             extensions = value.setdefault("extensions", {})
             extensions[_TLS_CERT_EXT] = getattr(self, "_peer_cert", None)
+            extensions[_TLS_DER_EXT] = getattr(self, "_peer_cert_der", None)
         self._scope = value
 
 
@@ -114,6 +154,11 @@ def peer_cert_from_scope(request: Request) -> dict[str, Any] | None:
     return request.scope.get("extensions", {}).get(_TLS_CERT_EXT)
 
 
+def peer_cert_der_from_scope(request: Request) -> bytes | None:
+    """The verified peer cert's DER bytes for this request, or None."""
+    return request.scope.get("extensions", {}).get(_TLS_DER_EXT)
+
+
 def _came_through_listener(request: Request) -> bool:
     """True if this request passed through ClientCertProtocol (the mTLS listener).
 
@@ -125,38 +170,146 @@ def _came_through_listener(request: Request) -> bool:
     return _TLS_CERT_EXT in request.scope.get("extensions", {})
 
 
-def require_client(request: Request) -> str | None:
-    """Authorize the caller; return its identity label (None = in-process test).
+# ---- RBAC: user assertions + permission resolution --------------------------
 
-    - Request never went through the mTLS listener (extension key absent) → an
-      in-process caller (Starlette TestClient). Trusted: no network listener can
-      produce such a request (mTLS is mandatory).
-    - Otherwise it came through the listener. Under CERT_REQUIRED it carries a
-      CA-verified cert; allowed only if it presents a built-in system identity
-      (the admin CN, or the management-UI `ui-user` CN) or its CN/SAN is listed
-      in `allowed_clients`. An empty `allowed_clients` authorizes *no* extra
-      identities — the server accepts only the two built-ins (fail closed). A
-      listener request with no usable identity is rejected (can't happen under
-      CERT_REQUIRED — defensive, so it fails safe if a plaintext transport is
-      ever added).
+
+def verify_assertion(token: str, peer_der: bytes | None) -> tuple[str, str]:
+    """Verify a gateway user assertion against the connection's peer key.
+
+    Returns ``(user, role)``. The signature is checked against the public key of
+    the *TLS peer certificate this request arrived on* (channel binding): a
+    stolen assertion is useless without the ui-user private key at the TLS layer.
+    The algorithm is pinned to Ed25519 and the claims (sub/role/aud/exp) are
+    validated. Any failure raises 403 — the reason is logged, never the token.
+    """
+    if not peer_der:
+        # No channel key to bind to (can't happen on the real listener).
+        raise HTTPException(status_code=403, detail="invalid user assertion")
+    try:
+        public_key = x509.load_der_x509_certificate(peer_der).public_key()
+        pem = public_key.public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        decoded = jwt.decode(token, OKPKey.import_key(pem), algorithms=[ASSERTION_ALG])
+        _ASSERTION_CLAIMS.validate(decoded.claims)
+        return str(decoded.claims["sub"]), str(decoded.claims["role"])
+    except (JoseError, ValueError, TypeError, KeyError) as exc:
+        logger.warning("rejected user assertion: %s", type(exc).__name__)
+        raise HTTPException(status_code=403, detail="invalid user assertion") from exc
+
+
+@dataclasses.dataclass(frozen=True)
+class CallerIdentity:
+    """The authenticated caller and the permissions it holds.
+
+    ``role``/``user`` are None for a superuser (in-process or the admin cert).
+    ``subject`` is a human-readable audit label. ``mechanism`` records how the
+    identity was established (for audit/diagnostics).
+    """
+
+    subject: str
+    user: str | None
+    role: str | None
+    permissions: frozenset[Permission]
+    mechanism: str
+
+    def has(self, perm: Permission) -> bool:
+        return perm in self.permissions
+
+    def require(self, perm: Permission) -> None:
+        if perm not in self.permissions:
+            raise HTTPException(
+                status_code=403, detail=f"permission '{perm.value}' required"
+            )
+
+
+_SUPERUSER = frozenset(ALL_PERMISSIONS)
+
+
+def resolve_identity(request: Request) -> CallerIdentity:
+    """Authenticate the caller and resolve its role → permissions.
+
+    Order (fail closed):
+      1. In-process (no mTLS listener) → superuser. No network caller can forge
+         this (mTLS is mandatory).
+      2. No cert identity → 403.
+      3. Admin cert (`api.admin_cn`) → superuser; the assertion header is never
+         read for it (break-glass).
+      4. ui-user cert → the role named in a valid signed assertion, else
+         `rbac.ui_default_role` when no assertion is presented.
+      5. Authorized `allowed_clients` cert → `rbac.client_roles[cn]`, else
+         `rbac.default_client_role`; any assertion header is ignored.
+      6. Otherwise → 403.
     """
     if not _came_through_listener(request):
-        return None  # in-process — trusted
+        return CallerIdentity(
+            subject="in-process",
+            user=None,
+            role=None,
+            permissions=_SUPERUSER,
+            mechanism="in-process",
+        )
 
     identities = cert_identities(peer_cert_from_scope(request))
     if not identities:
         logger.warning("rejected mTLS request presenting no client-cert identity")
         raise HTTPException(status_code=403, detail="client certificate required")
+
     api = request.app.state.config.config.api
     if api.admin_cn in identities:
-        return api.admin_cn
-    # ui-user is a built-in, system-minted non-admin identity (the UI proxy);
-    # always authorized, independent of the operator-managed allowlist.
+        return CallerIdentity(
+            subject=api.admin_cn,
+            user=None,
+            role=None,
+            permissions=_SUPERUSER,
+            mechanism="admin-cert",
+        )
+
+    roles = effective_roles(api.rbac.roles)
+
     if UI_USER_CN in identities:
-        return UI_USER_CN
-    for identity in identities:
-        if identity in api.allowed_clients:
-            return identity
+        token = request.headers.get(ASSERTION_HEADER)
+        if token:
+            user, role = verify_assertion(token, peer_cert_der_from_scope(request))
+            perms = roles.get(role)
+            if perms is None:
+                logger.warning("user assertion names unknown role %r", role)
+                raise HTTPException(status_code=403, detail="unknown role")
+            return CallerIdentity(
+                subject=f"{user} (via {UI_USER_CN})",
+                user=user,
+                role=role,
+                permissions=perms,
+                mechanism="ui-assertion",
+            )
+        role = api.rbac.ui_default_role
+        return CallerIdentity(
+            subject=f"{UI_USER_CN} (no assertion)",
+            user=None,
+            role=role,
+            permissions=roles.get(role, frozenset()),
+            mechanism="ui-default",
+        )
+
+    authorized = next((i for i in identities if i in api.allowed_clients), None)
+    if authorized is not None:
+        role = next(
+            (
+                api.rbac.client_roles[i]
+                for i in identities
+                if i in api.rbac.client_roles
+            ),
+            api.rbac.default_client_role,
+        )
+        return CallerIdentity(
+            subject=authorized,
+            user=None,
+            role=role,
+            permissions=roles.get(role, frozenset()),
+            mechanism="client-cert",
+        )
+
     logger.warning(
         "rejected client cert %s: not a built-in identity nor in allowed_clients",
         identities,
@@ -167,40 +320,19 @@ def require_client(request: Request) -> str | None:
     )
 
 
-def is_admin(request: Request) -> bool:
-    """Whether the caller is the admin — a non-raising counterpart to `require_admin`.
+def require_perm(perm: Permission):
+    """A dependency that resolves the caller and requires `perm`.
 
-    A genuine in-process caller (request never went through the mTLS listener —
-    Starlette TestClient) is trusted as admin. A network caller counts as admin
-    only if it presents the admin certificate (`api.admin_cn`); merely being in
-    `allowed_clients` grants access but confers no admin rights.
+    Depends on `resolve_identity` (FastAPI caches it per request, so the caller is
+    resolved once regardless of how many permission checks a route composes).
+    Returns the `CallerIdentity` so a handler can read the actor for audit.
     """
-    if not _came_through_listener(request):
-        return True  # in-process — trusted
-    admin_cn = request.app.state.config.config.api.admin_cn
-    return admin_cn in cert_identities(peer_cert_from_scope(request))
 
+    def dependency(
+        identity: CallerIdentity = Depends(resolve_identity),
+    ) -> CallerIdentity:
+        identity.require(perm)
+        return identity
 
-def require_admin(request: Request) -> str | None:
-    """Authorize an admin-only action (host-key trust decisions).
-
-    Like `require_client`, a genuine in-process caller (request never went through
-    the mTLS listener — Starlette TestClient) is trusted. Any network caller must
-    present the admin certificate; there is no loopback requirement, so a remote
-    admin (or the management UI's admin bundle) can confirm keys.
-    """
-    if not _came_through_listener(request):
-        return None  # in-process — trusted
-    admin_cn = request.app.state.config.config.api.admin_cn
-    identities = cert_identities(peer_cert_from_scope(request))
-    if admin_cn not in identities:
-        logger.warning(
-            "refused admin action: caller %s from %s is not the admin",
-            identities or "(no CN/SAN)",
-            request.scope.get("client"),
-        )
-        raise HTTPException(
-            status_code=403,
-            detail="only the admin certificate may perform this action",
-        )
-    return admin_cn
+    dependency.__name__ = f"require_{perm.name.lower()}"
+    return dependency

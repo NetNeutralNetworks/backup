@@ -34,15 +34,35 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from joserfc import jwt
+from joserfc.jwk import OKPKey
+
 from ..config import AuthMode, CoreConfig, ManagementConfig
-from ..passwords import verify_password
+from ..passwords import hash_password, verify_password
+from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
 
-# End-to-end hop-by-hop headers we must not blindly copy through.
-_SKIP_REQUEST_HEADERS = {"host", "connection", "keep-alive", "transfer-encoding"}
+# A valid hash to verify against when a login names an unknown user, so the
+# response time doesn't reveal whether the username exists.
+_DUMMY_PW_HASH = hash_password(secrets.token_hex(16))
+
+# The signed assertion lives at most this long; re-mint when under _MINT_SKEW.
+_ASSERTION_TTL = 120
+_MINT_SKEW = 30
+
+# End-to-end hop-by-hop headers we must not blindly copy through. The user
+# assertion is always stripped from the inbound request and re-minted by the
+# gateway, so a browser can never smuggle one to the backend.
+_SKIP_REQUEST_HEADERS = {
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    ASSERTION_HEADER,
+}
 # Hop-by-hop headers only. Content-Length is END-TO-END and must be forwarded:
 # dropping it forced every proxied response (including file downloads) into
 # chunked framing with no definite length, which some browsers mishandle on
@@ -142,6 +162,52 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         for s in mgmt.servers
     }
 
+    # The ui-user private key each backend authenticates us with is also the key
+    # we sign that backend's user assertions with (channel binding). A server
+    # whose key can't be loaded proxies without an assertion — the backend then
+    # applies its ui_default_role (degraded to read-only), rather than failing.
+    signing_keys: dict[str, OKPKey] = {}
+    for s in mgmt.servers:
+        try:
+            signing_keys[s.id] = OKPKey.import_key(pathlib.Path(s.key).read_bytes())
+        except (OSError, ValueError) as exc:
+            logger.error(
+                "management: no signing key for server '%s' (%s); its requests "
+                "will carry no user assertion",
+                s.id,
+                exc,
+            )
+
+    # One cached token per (server, user, role); re-minted when near expiry.
+    _mint_cache: dict[tuple[str, str, str], tuple[str, int]] = {}
+
+    def _mint_assertion(server_id: str, user: str, role: str) -> str | None:
+        key = signing_keys.get(server_id)
+        if key is None:
+            return None
+        now = int(time.time())
+        cache_key = (server_id, user, role)
+        cached = _mint_cache.get(cache_key)
+        if cached is not None and cached[1] - now > _MINT_SKEW:
+            return cached[0]
+        token = jwt.encode(
+            {"alg": ASSERTION_ALG, "typ": "JWT"},
+            {
+                "sub": user,
+                "role": role,
+                "aud": ASSERTION_AUD,
+                "server": server_id,
+                "iat": now,
+                "exp": now + _ASSERTION_TTL,
+            },
+            key,
+            algorithms=[ASSERTION_ALG],
+        )
+        _mint_cache[cache_key] = (token, now + _ASSERTION_TTL)
+        return token
+
+    dev_role = mgmt.auth.dev_role
+
     # OIDC client (prod). Registered lazily so `local`/`none` need no authlib.
     oauth_client = None
     if mode == AuthMode.OAUTH:
@@ -157,6 +223,21 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             client_kwargs={"scope": " ".join(oa.scopes)},
         )
         oauth_client = oauth.oidc
+
+    def _oidc_role(claims: dict) -> str | None:
+        """Map an OIDC user's groups to a role (first declared match wins).
+
+        No match → `default_role`, or None to deny login (fail closed).
+        """
+        oa = mgmt.auth.oauth
+        groups = claims.get(oa.groups_claim) or []
+        if isinstance(groups, str):
+            groups = [groups]
+        group_set = set(groups)
+        for group, role in oa.group_roles.items():
+            if group in group_set:
+                return role
+        return oa.default_role
 
     # Idle-session timeout (seconds) for local auth; 0 disables it.
     idle_timeout = mgmt.session_idle_timeout_minutes * 60
@@ -196,6 +277,15 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             for k, v in request.headers.items()
             if k.lower() not in _SKIP_REQUEST_HEADERS
         }
+        # Convey this session's user + role to the backend as a signed assertion
+        # (mode=none has no session → the dev user/role). The backend honors it
+        # only over our ui-user channel, and any inbound header was stripped above.
+        server_id = request.path_params["server"]
+        user = request.session.get("user") or "dev"
+        role = request.session.get("role") or dev_role
+        token = _mint_assertion(server_id, user, role)
+        if token is not None:
+            headers[ASSERTION_HEADER] = token
         # A body-less request can be rebuilt and retried; one carrying a body
         # streams it straight through (consumed once) and is not retried.
         retriable = request.method in _RETRIABLE_METHODS
@@ -290,6 +380,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         return JSONResponse(
             {
                 "user": request.session.get("user", "dev"),
+                "role": request.session.get("role", dev_role),
                 "mode": mode.value,
                 "servers": servers_meta,
             }
@@ -298,21 +389,24 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     async def auth_login(request: Request) -> Response:
         if mode == AuthMode.LOCAL:
             body = await request.json()
-            cfg = mgmt.auth.local
-            ok = body.get("username") == cfg.username and verify_password(
-                str(body.get("password", "")), str(cfg.password)
+            username = str(body.get("username", ""))
+            user = next(
+                (u for u in mgmt.auth.local.users if u.username == username), None
             )
-            if not ok:
+            # Verify against the user's hash, or a fixed dummy when the username
+            # is unknown, so a bad username and a bad password cost the same time.
+            stored = user.password if user is not None else _DUMMY_PW_HASH
+            ok = verify_password(str(body.get("password", "")), stored)
+            if user is None or not ok:
                 client_host = request.client.host if request.client else "?"
                 logger.warning(
-                    "failed login for user '%s' from %s",
-                    body.get("username", ""),
-                    client_host,
+                    "failed login for user '%s' from %s", username, client_host
                 )
                 return JSONResponse({"detail": "invalid credentials"}, status_code=401)
-            request.session["user"] = cfg.username
+            request.session["user"] = user.username
+            request.session["role"] = user.role
             request.session["last_seen"] = int(time.time())  # start the idle clock
-            return JSONResponse({"user": cfg.username})
+            return JSONResponse({"user": user.username, "role": user.role})
         if mode == AuthMode.OAUTH:
             redirect_uri = mgmt.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
             return await oauth_client.authorize_redirect(request, redirect_uri)
@@ -323,7 +417,15 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             return JSONResponse({"detail": "auth disabled"}, status_code=400)
         token = await oauth_client.authorize_access_token(request)
         claims = token.get("userinfo") or {}
+        role = _oidc_role(claims)
+        if role is None:
+            logger.warning(
+                "denied OIDC login for '%s': no group mapped to a role",
+                claims.get("email") or claims.get("sub") or "?",
+            )
+            return JSONResponse({"detail": "no role for your groups"}, status_code=401)
         request.session["user"] = claims.get("email") or claims.get("sub") or "user"
+        request.session["role"] = role
         # Bound the session by the access token's lifetime (absolute epoch, if the
         # IdP provided one); _authed expires the session when it passes.
         request.session["token_expires_at"] = token.get("expires_at")

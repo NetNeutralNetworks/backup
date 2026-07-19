@@ -96,7 +96,7 @@ clusters:
                                  # a `copy` uses its own per-backup dir instead)
     logs/{job_id}.log            # per-job captured output
     meta.json                    # last-known {name,cluster,raw,deleted_at} (orphans)
-  state/jobs.db                  # SQLite job history (reserved top-level dir)
+  state/history.db               # SQLite job + audit history (reserved top-level dir)
 ```
 
 - **rotation** — the rotation-cron period folder (`%Y%m%d_%H%M%S` of the period
@@ -364,35 +364,51 @@ management:
   absent (pointing to `pki init`); in Docker, set `NC_BACKUP_INIT_CERTS=1` to run
   `pki init` from the entrypoint before serving.
 
-### Authorization roles (`security.py`)
+### Permissions & roles (`security.py`, `rbac.py`)
 
-- `require_client` (every route): the caller's cert identity (CN or any
-  DNS/URI/IP SAN) must be a built-in system identity (the admin CN or the
-  management-UI `ui-user` CN), or in `api.allowed_clients`. An **empty allowlist
-  authorizes only the built-ins** (fail closed) — a CA-signed cert with any
-  other CN is rejected.
-- `require_admin` (host-key trust): the caller must present the admin cert
-  (`api.admin_cn`) from any address.
-- `is_admin` (non-raising): whether the caller presents the admin cert — used to
-  gate the *degree* of config/backup access below. Being in `allowed_clients`
-  grants access but confers **no** admin rights.
+Authorization is **permission-based**. A *permission* is the atomic unit each
+route requires; a *role* is a named permission set. `resolve_identity` runs on
+every route (the app-wide dependency) and yields a `CallerIdentity`
+(user/role/permissions/mechanism); `require_perm(<permission>)` gates a route on
+one permission. `all.read` is every router's baseline (any read, incl. config
+reads, SSE and metrics), so every role includes it.
 
-### Admin-only configuration & backups
+Built-in roles (`rbac.BUILTIN_ROLES`, overridable via `api.rbac.roles`):
 
-Editing the server config block (`backup_server.config`) is restricted to the
-admin cert. A non-admin (any authorized `allowed_clients` identity — including
-the web UI's shared `ui-user` bundle) may change only an operational whitelist;
-anything else is admin-only. Enforced in the backup API on every config write
-(`PUT /config` and `PUT /config/{section}`, `routers/config.py` →
-`authorize_config_change` in `routers/common.py`) by diffing the current vs.
-proposed `config` block: every changed leaf must be covered by
-`NON_ADMIN_CONFIG_PATHS`, else **403** with the offending `fields`. A no-op
-resubmission (nothing changed) always passes, so a non-admin's full-section save
-succeeds as long as it only alters whitelisted fields. `repositories` and
-`clusters` are data resources with their own endpoints, outside `/config` and
-this enforcement — any authorized client may edit them.
+- **viewer** — `all.read`.
+- **operator** — viewer + `backup.run` (backup + verify), `restore.run`,
+  `mount.run`, `job.cancel`, `catalog.delete`, `inventory.write`,
+  `hostkey.scan`, `config.write`.
+- **admin** — every permission (adds `catalog.purge`, `config.admin`,
+  `hostkey.trust`, `audit.read`).
 
-Non-admin-editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to the `config` block):
+Identity → permissions resolution order (fail closed):
+
+1. **In-process** (Starlette `TestClient`, no listener) → superuser.
+2. No cert identity → **403**.
+3. **Admin cert** (`api.admin_cn`) → superuser (all permissions); the user
+   assertion header is never read for it (break-glass).
+4. **`ui-user` cert** → the role named in a valid signed user assertion (§Web UI
+   authentication), else `api.rbac.ui_default_role` when no assertion is
+   presented (a bare gateway → read-only).
+5. **`allowed_clients` cert** → `api.rbac.client_roles[<cn/san>]`, else
+   `api.rbac.default_client_role` (default `viewer`, fail closed); any assertion
+   header is ignored.
+6. Otherwise → **403**.
+
+An unknown/expired/malformed assertion, or a role not defined on the backend, is
+**403** — never a silent downgrade to a lesser role.
+
+### Permission per action
+
+Config edits need `config.write`; `authorize_config_change` (`routers/common.py`)
+then limits a `config.write`-only caller to `NON_ADMIN_CONFIG_PATHS`, while a
+`config.admin` caller may edit anything. Enforced on every config write by
+diffing current vs. proposed `config`: a changed leaf outside the whitelist →
+**403** with the offending `fields`. A no-op resubmission always passes.
+
+Non-admin (`config.write`) editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to
+the `config` block):
 
 - `system`: `max_workers`, `max_concurrent_backups_per_hypervisor`,
   `repository_refresh_seconds`, `metrics_sample_seconds`,
@@ -401,16 +417,29 @@ Non-admin-editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to the `config` blo
 - `runner`: `discovery_timeout`, `job_timeout`
 - `notifications` (whole section)
 
-Everything else in `system`/`backup`/`runner`, and the **entire `api` section**,
-is admin-only. Backup deletion is likewise guarded: a non-admin may not delete a
-VM's **last remaining** backup chain (`delete_backup`) nor prune all of an
-orphan's backups (`prune_vm_backups`) — both are admin-only (**403**). Retention
-cleanup already never removes the newest chain.
+Everything else in `system`/`backup`/`runner`, and the **entire `api` section**
+(including `api.rbac`), needs `config.admin`. Other notable gates:
+`inventory.write` for all clusters/hypervisors/vms/repositories mutations;
+`catalog.delete` for deleting a chain (and `cleanup?delete=true`), `catalog.purge`
+for deleting a VM's **last** chain or pruning an orphan; `hostkey.scan` to scan,
+`hostkey.trust` to confirm/reject; `audit.read` for `GET /audit`.
 
-`GET /api/v1/status` advertises the caller's role to the UI: `caller.admin`
-(bool) and `config_editable_paths` (the whitelist). The web UI caches these per
-server and renders admin-only fields disabled + hides the fully-admin `api` tab,
-so a non-admin never hits a surprise save-time 403 (the backend still enforces).
+`GET /api/v1/status` advertises the caller's identity to the UI:
+`caller = {user, role, permissions[], mechanism}` and `config_editable_paths`
+(full section list for `config.admin`, the whitelist for `config.write`, else
+empty). The admin roster (`admin_cn` + `allowed_clients`) is included only for a
+`config.admin` caller. The web UI caches these per server and gates controls, so
+a caller rarely hits a surprise 403 (the backend still enforces).
+
+### Audit log
+
+Mutating actions are recorded to the `audit` table in `history.db`
+(`ts, actor, mechanism, action, target, detail`) — config edits, chain
+delete/purge/cleanup, host-key confirm/reject, job cancel. Backup/restore/verify
+jobs carry the acting identity in their `requested_by` job field; scheduled runs
+record `"scheduler"`. `GET /api/v1/audit` (needs `audit.read`) reads it back with
+`actor`/`action`/`since`/`limit` filters. Audit is operational history — losing
+`history.db` never affects backups (§14).
 
 ### Client-cert issuance (local, via the CLI)
 
@@ -466,24 +495,35 @@ behalf. Config: `management.auth = {mode, local, oauth}` with
 `mode ∈ none | local | oauth`. Validation rejects `mode: local` without a
 `local` block and `mode: oauth` without an `oauth` block.
 
-Because the gateway presents the **same non-admin `ui-user` cert for every**
-browser user (there is no per-user role model — session login only gates *access*
-to the UI), all UI users are non-admin at the backup API. Admin-only actions
-(§Admin-only configuration & backups) therefore cannot be performed through the
-web UI at all; they require the admin cert directly — e.g. the `client` CLI
-pointed at the admin bundle. The UI simply presents those fields read-only.
+The gateway presents the same `ui-user` cert for every browser user, but conveys
+each user's **role** to the backend as a signed assertion (below), so per-user
+RBAC is enforced at the API. A user's role comes from the login: a local user's
+configured `role`, or an OIDC group mapped to a role.
 
 | Mode | Behaviour |
 |---|---|
-| `none` | No login; every request is treated as authenticated (dev only — bind to localhost). |
-| `local` | A single fixed user: `local = {username, password}`. |
-| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes}`. |
+| `none` | No login; every request is treated as authenticated with `auth.dev_role` (default `admin`; dev only — bind to localhost). |
+| `local` | A users list: `local.users = [{username, password, role}, …]`. |
+| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). |
+
+**User assertion (gateway → backend).** On each proxied request the gateway
+attaches header `x-ncb-user-assertion`: a compact JWS, `alg` pinned to `Ed25519`
+(RFC 9864), signed with the server's `ui-user` **private key** (the same key that
+is its mTLS client identity). Claims: `sub` (user), `role`, `aud`
+= `nc-backup-api`, `iat`, `exp` = iat+120s, plus informational `server`. The
+backend (`verify_assertion`) verifies the signature against the public key of the
+**TLS peer certificate the request arrived on** (channel binding), and honors the
+assertion **only** when that peer identity is `ui-user`; from any other peer the
+header is ignored, and the gateway always strips a browser-supplied one. Claims
+are validated with 30 s leeway. Any inbound assertion header is stripped and
+re-minted by the gateway. Caveat: an SSE stream checks the assertion once at
+open, so a long stream can outlive `exp` (same lifetime as its mTLS connection).
 
 **Session.** A signed cookie via Starlette `SessionMiddleware`
 (`same_site=lax`, `https_only=false`), keyed by `management.session_secret`. If
 unset, a random secret is generated on startup (logins don't survive a restart)
 and persisted back to the config so they do.
-Authentication state is a `user` value stored in the session.
+Authentication state is a `user` + `role` value stored in the session.
 
 **Idle timeout.** `management.session_idle_timeout_minutes` (default 30, 0
 disables) expires a session after that many minutes without a request. It is
@@ -494,18 +534,21 @@ and applies to both `local` and `oauth` sessions (`none` has no session). An
 first. On expiry the session is cleared and the next request gets **401** — the
 SPA maps that to the login screen.
 
-**Local passwords.** Stored as `pbkdf2_sha256$iterations$salt$hash`
-(PBKDF2-HMAC-SHA256, 200 000 iterations, 16-byte salt). A plaintext `password`
-in the config is accepted and **hashed in place on first `serve-ui` startup**.
-Verification is constant-time and accepts either a hash or plaintext.
+**Local passwords.** Each `local.users[]` password is stored as
+`pbkdf2_sha256$iterations$salt$hash` (PBKDF2-HMAC-SHA256, 200 000 iterations,
+16-byte salt). A plaintext password in the config is accepted and **hashed in
+place on first `serve-ui` startup**. Verification is constant-time (an unknown
+username is checked against a dummy hash, so it can't be distinguished by
+timing) and accepts either a hash or plaintext.
 
 **Endpoints** (served by the UI process, not the backup API):
 
 | Method & path | Purpose |
 |---|---|
-| `GET /auth/me` | current user + `mode` + configured `servers`; 401 if not authenticated |
-| `POST /auth/login` | `local`: `{username, password}` → sets the session (401 on bad creds). `oauth`: redirects to the provider. |
-| `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` from `email`/`sub`. |
+| `GET /auth/me` | current user + `role` + `mode` + configured `servers`; 401 if not authenticated |
+| `POST /auth/login` | `local`: `{username, password}` → sets the session with the user's role (401 on bad creds). `oauth`: redirects to the provider. |
+| `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` (`email`/`sub`) + the group-mapped `role` (401 if no group maps and no `default_role`). |
+| `GET /audit` (proxied) | the backend audit log; needs `audit.read` |
 | `POST /auth/logout` | clears the session |
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
 | `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped) |
@@ -756,7 +799,7 @@ distinct `command` events on the stream; suppressed by
   backup finishes (`job.finished`); a `ChainSizeCache` keyed on each chain dir's
   mtime skips re-stat'ing unchanged (immutable, completed) chains. The response
   carries `vms_as_of`; `?refresh=true` forces a fresh walk. The cache is
-  in-memory and always rebuildable — it never touches `jobs.db`, keeping the
+  in-memory and always rebuildable — it never touches `history.db`, keeping the
   catalog filesystem-derived.
 - **Scheduling:** APScheduler `AsyncIOScheduler` in the `serve-api` lifespan —
   one `CronTrigger.from_crontab(vm.schedule, timezone=UTC)` per scheduled VM
@@ -984,14 +1027,15 @@ behaviour.
 
 ## 14. Durability invariants
 
-- SQLite (`state/jobs.db`) is **only** operational history. Catalog, restore,
-  delete, and storage are filesystem-derived — losing/deleting `jobs.db` still
-  lets you browse, restore, and delete backups (recreated empty at next boot).
+- SQLite (`state/history.db`) is **only** operational history (job records +
+  the audit log). Catalog, restore, delete, and storage are filesystem-derived —
+  losing/deleting `history.db` still lets you browse, restore, and delete backups
+  (recreated empty at next boot); only run/audit history is lost.
 - Backups for a UUID **missing from config** still list (as orphans); config only
   enriches names/labels.
 - Per-job logs on disk and virtnbdbackup's own logfiles survive DB loss.
 - A running/interrupted job found at boot is marked `interrupted`.
-- **Schema versioning** (`jobs.db` + `metrics.db`, shared
+- **Schema versioning** (`history.db` + `metrics.db`, shared
   `store.open_versioned`): `PRAGMA user_version`, no migration library. A
   fresh DB executes the store's full current `_SCHEMA` directly; existing DBs
   upgrade through a **bounded window** of `_MIGRATIONS` deltas (a

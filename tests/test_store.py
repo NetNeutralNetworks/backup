@@ -25,6 +25,26 @@ def _row(
     }
 
 
+def test_audit_round_trip_and_filters(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    store.record_audit("alice", "ui-assertion", "config.write", target="api")
+    store.record_audit("bob", "admin-cert", "catalog.purge", target="u1", detail="x")
+    rows = store.list_audit()
+    assert [r["actor"] for r in rows] == ["bob", "alice"]  # newest first
+    assert rows[0]["action"] == "catalog.purge" and rows[0]["target"] == "u1"
+    # filters
+    assert len(store.list_audit(actor="alice")) == 1
+    assert store.list_audit(action="config.write")[0]["actor"] == "alice"
+
+
+def test_requested_by_persists(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    row = _row("j1", "u1")
+    row["requested_by"] = "alice (via nc-backup-ui)"
+    store.upsert(row)
+    assert store.get("j1")["requested_by"] == "alice (via nc-backup-ui)"
+
+
 def test_upsert_and_update(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     store.upsert(_row("j1", "u1", status="running"))

@@ -7,19 +7,29 @@ it was handed (proving the `/s/{id}` prefix is stripped).
 
 from __future__ import annotations
 
+import pathlib
+
 import httpx2 as httpx
 import pytest
+from joserfc import jwt
+from joserfc.jwk import OKPKey
 from starlette.testclient import TestClient
 
 from nc_backup.config import ManagementConfig
 from nc_backup.management import app as mgmt
+from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
 
 def _cfg(mode="local"):
     return ManagementConfig.model_validate(
         {
             "session_secret": "test-secret",
-            "auth": {"mode": mode, "local": {"username": "admin", "password": "pw"}},
+            "auth": {
+                "mode": mode,
+                "local": {
+                    "users": [{"username": "admin", "password": "pw", "role": "admin"}]
+                },
+            },
             "servers": [
                 {
                     "id": "a",
@@ -297,7 +307,7 @@ def test_login_works_against_a_hashed_stored_password(monkeypatch):
 
     monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg()
-    cfg.auth.local.password = hash_password("pw")
+    cfg.auth.local.users[0].password = hash_password("pw")
     with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
         assert (
             c.post(
@@ -317,3 +327,188 @@ def test_login_works_against_a_hashed_stored_password(monkeypatch):
             ).status_code
             == 401
         )
+
+
+# ---- user assertions minted for the backend ---------------------------------
+
+
+def _cfg_signed(certs, role="operator"):
+    """A gateway config with one server whose ui-user key really signs tokens."""
+    return ManagementConfig.model_validate(
+        {
+            "session_secret": "test-secret",
+            "auth": {
+                "mode": "local",
+                "local": {"users": [{"username": "u", "password": "pw", "role": role}]},
+            },
+            "servers": [
+                {
+                    "id": "a",
+                    "label": "A",
+                    "url": "https://a.example:8443",
+                    "cert": certs["ui-user.crt"],
+                    "key": certs["ui-user.key"],
+                    "cacert": certs["cacert.pem"],
+                }
+            ],
+        }
+    )
+
+
+def _capture_headers(app):
+    """Stub every backend client to record the forwarded request headers."""
+    seen: dict[str, dict] = {}
+
+    def make(base_url):
+        def handler(request):
+            seen["headers"] = dict(request.headers)
+            return httpx.Response(
+                200,
+                stream=_ByteStream(b"{}"),
+                headers={"content-type": "application/json"},
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    for sid, client in list(app.state.clients.items()):
+        app.state.clients[sid] = make(client.base_url)
+    return seen
+
+
+def _decode(certs, token):
+    key = OKPKey.import_key(pathlib.Path(certs["ui-user.key"]).read_bytes())
+    return jwt.decode(token, key, algorithms=[ASSERTION_ALG]).claims
+
+
+def test_proxy_mints_signed_user_assertion(certs, monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    app = mgmt.create_app(_cfg_signed(certs, role="operator"))
+    seen = _capture_headers(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        tc.post("/auth/login", json={"username": "u", "password": "pw"})
+        tc.get("/s/a/api/v1/status")
+    claims = _decode(certs, seen["headers"][ASSERTION_HEADER])
+    assert claims["sub"] == "u"
+    assert claims["role"] == "operator"
+    assert claims["aud"] == ASSERTION_AUD
+    assert claims["server"] == "a"
+
+
+def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    app = mgmt.create_app(_cfg_signed(certs, role="viewer"))
+    seen = _capture_headers(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        tc.post("/auth/login", json={"username": "u", "password": "pw"})
+        tc.get("/s/a/api/v1/status", headers={ASSERTION_HEADER: "forged.header.value"})
+    token = seen["headers"][ASSERTION_HEADER]
+    assert token != "forged.header.value"  # stripped, re-minted
+    assert _decode(certs, token)["role"] == "viewer"  # the session's real role
+
+
+def test_auth_me_includes_role(app):
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        assert tc.get("/auth/me").json()["role"] == "admin"
+
+
+def test_local_users_each_get_their_role(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    cfg = ManagementConfig.model_validate(
+        {
+            "session_secret": "s",
+            "auth": {
+                "mode": "local",
+                "local": {
+                    "users": [
+                        {"username": "a", "password": "pw", "role": "admin"},
+                        {"username": "o", "password": "pw", "role": "operator"},
+                    ]
+                },
+            },
+            "servers": [],
+        }
+    )
+    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
+        body = c.post("/auth/login", json={"username": "o", "password": "pw"}).json()
+        assert body["role"] == "operator"
+        assert c.get("/auth/me").json()["role"] == "operator"
+
+
+def _oauth_cfg(default_role=None):
+    return ManagementConfig.model_validate(
+        {
+            "session_secret": "s",
+            "auth": {
+                "mode": "oauth",
+                "oauth": {
+                    "issuer": "https://idp.example",
+                    "client_id": "c",
+                    "client_secret": "x",
+                    "redirect_base": "https://ui.example",
+                    "group_roles": {
+                        "backup-admins": "admin",
+                        "backup-operators": "operator",
+                    },
+                    "default_role": default_role,
+                },
+            },
+            "servers": [],
+        }
+    )
+
+
+def _stub_oauth(monkeypatch, token):
+    # authlib's starlette client pulls in `httpx` (the project ships `httpx2`),
+    # so it can't be imported here; inject a fake module exposing OAuth instead.
+    import sys
+    import types
+
+    class _Client:
+        async def authorize_access_token(self, request):
+            return token
+
+        async def authorize_redirect(self, request, uri):
+            return None
+
+    class _OAuth:
+        oidc = _Client()
+
+        def register(self, **kwargs):
+            return None
+
+    fake = types.ModuleType("authlib.integrations.starlette_client")
+    fake.OAuth = lambda: _OAuth()
+    monkeypatch.setitem(sys.modules, "authlib.integrations.starlette_client", fake)
+
+
+def test_oidc_group_maps_to_role(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {"userinfo": {"email": "x@e", "groups": ["backup-operators"]}},
+    )
+    app = mgmt.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").json()["role"] == "operator"
+
+
+def test_oidc_no_group_match_denies_when_no_default(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
+    app = mgmt.create_app(_oauth_cfg(default_role=None))
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 401
+        assert c.get("/auth/me").status_code == 401  # no session established
+
+
+def test_oidc_no_group_match_uses_default_role(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
+    app = mgmt.create_app(_oauth_cfg(default_role="viewer"))
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").json()["role"] == "viewer"

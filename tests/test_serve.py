@@ -178,7 +178,7 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
             "management": {  # plaintext pw, no session_secret
                 "auth": {
                     "mode": "local",
-                    "local": {"username": "admin", "password": "changeme"},
+                    "local": {"users": [{"username": "admin", "password": "changeme"}]},
                 }
             },
         }
@@ -188,7 +188,7 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
     serve_management(p)
 
     reloaded = load_service_config(p)
-    stored = reloaded.management.auth.local.password
+    stored = reloaded.management.auth.local.users[0].password
     assert passwords.is_hashed(stored)  # plaintext hashed + written back
     assert passwords.verify_password("changeme", stored)  # still verifies
     assert reloaded.management.session_secret  # generated + persisted
@@ -197,7 +197,7 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
     # Idempotent: a second start doesn't re-hash or regenerate.
     serve_management(p)
     reloaded2 = load_service_config(p)
-    assert reloaded2.management.auth.local.password == stored
+    assert reloaded2.management.auth.local.users[0].password == stored
     assert reloaded2.management.session_secret == secret1
 
 
@@ -224,7 +224,10 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
                 }
             },
             "management": {
-                "auth": {"mode": "local", "local": {"username": "a", "password": "p"}}
+                "auth": {
+                    "mode": "local",
+                    "local": {"users": [{"username": "a", "password": "p"}]},
+                }
             },
         }
     )

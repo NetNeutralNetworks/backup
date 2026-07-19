@@ -20,7 +20,6 @@ import platform
 import re
 import shutil
 import signal
-import sqlite3
 import subprocess
 import threading
 import time
@@ -256,6 +255,9 @@ class Job:
     level: str
     name: str | None = None  # last-known VM display name (informational)
     hypervisor: str | None = None
+    # The identity that requested this job (RBAC audit): a user "via nc-backup-ui",
+    # a client cert CN, or "scheduler" for a scheduled run. None if unknown.
+    requested_by: str | None = None
     # The backup repository this job reads from / writes to (name + resolved
     # dir). For a backup: the VM's write destination; for restore/verify: the
     # repository that holds the targeted chain. Keys the per-repository gate and
@@ -321,6 +323,7 @@ class Job:
             "ended_at",
             "exit_code",
             "error",
+            "requested_by",
         )
         data = {k: getattr(self, k) for k in keys}
         data["commands"] = list(self.commands)
@@ -464,10 +467,9 @@ class JobManager:
             if not self._store_initialized:
                 self._store_initialized = True
                 cfg = self._config()
-                db_path = cfg.config.system.state_dir / "jobs.db"
+                db_path = cfg.config.system.state_dir / "history.db"
                 try:
                     db_path.parent.mkdir(parents=True, exist_ok=True)
-                    self._maybe_import_legacy_db(cfg, db_path)
                     self._store = JobStore(db_path)
                     # A prior crash left jobs "active" — surface it, or the
                     # interrupted runs would only be discoverable in history.
@@ -488,40 +490,25 @@ class JobManager:
                     self._store = None
         return self._store
 
-    @staticmethod
-    def _maybe_import_legacy_db(cfg: AppConfig, db_path: pathlib.Path) -> None:
-        """One-time best-effort copy of a pre-state_dir job DB.
-
-        Older installs kept the DB under the default repository's dir
-        (`<repo>/state/jobs.db`); on the first start after the move, seed the new
-        state dir from it if present. Best-effort — history is disposable (the
-        catalog is filesystem-derived), so a copy failure is only logged.
-        """
-        if db_path.exists():
-            return
-        default = cfg.repositories.default_repo()
-        if default is None:
-            return
-        legacy = default.dir / "state" / "jobs.db"
-        if not legacy.is_file():
-            return
-        # Use SQLite's online backup API, not a file copy — the DB runs in WAL
-        # mode, so recent commits may still live in the -wal file that a plain
-        # copyfile would miss. The backup API produces a consistent snapshot.
-        try:
-            src = sqlite3.connect(str(legacy))
+    def record_audit(
+        self,
+        actor: str,
+        mechanism: str,
+        action: str,
+        target: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Append an audit row (no-op if the history DB is unavailable)."""
+        store = self._job_store()
+        if store is not None:
             try:
-                dst = sqlite3.connect(str(db_path))
-                try:
-                    src.backup(dst)
-                finally:
-                    dst.close()
-            finally:
-                src.close()
-            logger.info("migrated job history DB %s -> %s", legacy, db_path)
-        except (OSError, sqlite3.Error) as exc:  # pragma: no cover - best effort
-            logger.warning("could not migrate legacy job DB from %s: %s", legacy, exc)
-            db_path.unlink(missing_ok=True)  # don't leave a half-written copy
+                store.record_audit(actor, mechanism, action, target, detail)
+            except Exception:  # pragma: no cover - audit must never break an action
+                logger.exception("could not record audit row for %s", action)
+
+    def list_audit(self, **kwargs: Any) -> list[dict[str, Any]]:
+        store = self._job_store()
+        return store.list_audit(**kwargs) if store is not None else []
 
     # ---- lookups -----------------------------------------------------------
 
@@ -674,7 +661,14 @@ class JobManager:
 
     # ---- submission --------------------------------------------------------
 
-    async def submit_backup(self, cluster: Cluster, vm: Vm, level: str | None) -> Job:
+    async def submit_backup(
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        level: str | None,
+        *,
+        requested_by: str | None = None,
+    ) -> Job:
         if vm.uuid in self._active:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
         cfg = self._config()
@@ -757,6 +751,7 @@ class JobManager:
             kind="backup",
             level=eff_level,
             hypervisor=location.hypervisor.name,
+            requested_by=requested_by,
             repository=repo.name,
             repository_dir=repo.dir,
             nbd_port=spec.nbd_port,
@@ -785,7 +780,12 @@ class JobManager:
         return job
 
     async def record_failed_submission(
-        self, cluster: Cluster, vm: Vm, error: Exception
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        error: Exception,
+        *,
+        requested_by: str | None = None,
     ) -> Job:
         """Record a backup that could not even start as a `failed` job.
 
@@ -803,6 +803,7 @@ class JobManager:
             kind="backup",
             level=str(vm.type),
             status="failed",
+            requested_by=requested_by,
             ended_at=_now(),  # never started; created_at/ended_at bound it
             error=f"failed to start: {error}",
         )
@@ -817,7 +818,14 @@ class JobManager:
         self._evict_finished()
         return job
 
-    async def record_skipped_backup(self, cluster: Cluster, vm: Vm, reason: str) -> Job:
+    async def record_skipped_backup(
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        reason: str,
+        *,
+        requested_by: str | None = None,
+    ) -> Job:
         """Record a backup that was intentionally not run as a `skipped` job.
 
         Used for *scheduled* runs the scheduler declines to start (e.g. a backup
@@ -833,6 +841,7 @@ class JobManager:
             kind="backup",
             level=str(vm.type),
             status="skipped",
+            requested_by=requested_by,
             ended_at=_now(),  # never started; created_at/ended_at bound it
             error=reason,
         )
@@ -864,6 +873,7 @@ class JobManager:
         mode: str = "define",
         redefine: bool = False,
         disks: list[str] | None = None,
+        requested_by: str | None = None,
     ) -> Job:
         if vm.uuid in self._active:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
@@ -945,6 +955,7 @@ class JobManager:
             kind="restore",
             level=mode,
             hypervisor=hv.name,
+            requested_by=requested_by,
             repository=src_repo.name,
             repository_dir=src_repo.dir,
             nbd_port=rspec.nbd_port,
@@ -968,6 +979,7 @@ class JobManager:
         rotation: str | None = None,
         chain: str | None = None,
         repository: str | None = None,
+        requested_by: str | None = None,
     ) -> Job:
         """Verify a backup chain on demand (`virtnbdrestore -o verify`).
 
@@ -1000,6 +1012,7 @@ class JobManager:
             name=vm.name,
             cluster=cluster.name,
             kind="verify",
+            requested_by=requested_by,
             repository=src_repo.name,
             repository_dir=src_repo.dir,
             level=f"{rot}/{ch}",  # which chain, for display

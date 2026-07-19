@@ -31,6 +31,7 @@ from croniter import croniter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .passwords import hash_password, is_hashed
+from .rbac import Permission, effective_roles
 
 logger = logging.getLogger(__name__)
 
@@ -55,9 +56,10 @@ DEFAULT_QEMU_TLS_DIR = pathlib.Path("/etc/ncubed/backup/api/qemu-tls")
 # defaults to.
 DEFAULT_MGMT_MTLS_DIR = pathlib.Path("/etc/ncubed/backup/management/mtls")
 # CN of the non-admin client cert minted for the management UI. A built-in
-# system identity (like the admin CN): always authorized by `require_client`,
-# independent of `api.allowed_clients`. Defined here (core) so both the CLI PKI
-# tooling and the server's authorization layer share one source of truth.
+# system identity (like the admin CN): always authenticated, independent of
+# `api.allowed_clients`; it carries per-user roles via a signed assertion.
+# Defined here (core) so both the CLI PKI tooling and the server's authorization
+# layer share one source of truth.
 UI_USER_CN = "nc-backup-ui"
 # Operational state (job/history DB), independent of the backup volumes.
 DEFAULT_STATE_DIR = pathlib.Path("/var/lib/nc-backup")
@@ -275,6 +277,39 @@ class TlsConfig(_Model):
         return all(pathlib.Path(p).exists() for p in (self.cert, self.key, self.cacert))
 
 
+class RbacConfig(_Model):
+    """Role→permission definitions and cert-identity role assignment.
+
+    Roles map to permission sets (built-in presets, optionally overridden). Each
+    non-UI identity is assigned a role: `client_roles` maps a client cert's
+    CN/SAN to a role, and `default_client_role` covers any authorized client cert
+    not listed. `ui_default_role` is the role granted to the management UI's peer
+    when it presents no signed user assertion (a bare gateway → read-only).
+    """
+
+    # Override or add role presets; an entry replaces that role's permission set.
+    roles: dict[str, list[Permission]] = Field(default_factory=dict)
+    # Client cert CN/SAN → role name.
+    client_roles: dict[str, str] = Field(default_factory=dict)
+    # Role for an authorized client cert not named in client_roles (fail closed).
+    default_client_role: str = "viewer"
+    # Role for the ui-user peer presenting no user assertion.
+    ui_default_role: str = "viewer"
+
+    @model_validator(mode="after")
+    def _validate_role_refs(self) -> RbacConfig:
+        defined = set(effective_roles(self.roles))
+        referenced = {
+            self.default_client_role,
+            self.ui_default_role,
+            *self.client_roles.values(),
+        }
+        unknown = sorted(referenced - defined)
+        if unknown:
+            raise ValueError(f"rbac references undefined role(s): {', '.join(unknown)}")
+        return self
+
+
 class ApiConfig(_Model):
     # Server TLS is shared at the service level (ServiceConfig.tls), not here.
     # The API runs whenever `serve-api` is started.
@@ -285,6 +320,7 @@ class ApiConfig(_Model):
     # identities. Empty = only the built-ins are accepted (fail closed).
     allowed_clients: list[str] = Field(default_factory=list)
     expose_commands: bool = True  # include executed commands in job detail/stream
+    rbac: RbacConfig = Field(default_factory=RbacConfig)
 
 
 class JiraServiceManagementConfig(_Model):
@@ -555,15 +591,29 @@ class BackupServerConfig(AppConfig):
 
 class AuthMode(enum.StrEnum):
     NONE = "none"  # no login (dev; bind to localhost)
-    LOCAL = "local"  # a single fixed user
+    LOCAL = "local"  # a users list authenticated against local passwords
     OAUTH = "oauth"  # OpenID Connect
 
 
-class LocalAuthConfig(_Model):
+class LocalUser(_Model):
     username: str
-    password: str  # plaintext (dev) or a "pbkdf2_sha256$iters$salt$hash" string
+    password: str  # plaintext (hashed on load) or "pbkdf2_sha256$iters$salt$hash"
+    role: str = "viewer"  # backend role; validated (fail closed) at the API, not here
 
     secret_fields: ClassVar[tuple[str, ...]] = ("password",)
+
+
+class LocalAuthConfig(_Model):
+    users: list[LocalUser] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_unique_users(self) -> LocalAuthConfig:
+        if not self.users:
+            raise ValueError("auth.local requires at least one user")
+        names = [u.username for u in self.users]
+        if len(names) != len(set(names)):
+            raise ValueError("duplicate username in auth.local.users")
+        return self
 
 
 class OAuthConfig(_Model):
@@ -572,6 +622,12 @@ class OAuthConfig(_Model):
     client_secret: str
     redirect_base: str  # + /auth/callback (must be registered at the provider)
     scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
+    # Claim holding the user's groups, mapped to a role via group_roles (first
+    # match in declaration order). No match → default_role, or login is denied
+    # when default_role is None (fail closed).
+    groups_claim: str = "groups"
+    group_roles: dict[str, str] = Field(default_factory=dict)
+    default_role: str | None = None
 
     secret_fields: ClassVar[tuple[str, ...]] = ("client_secret",)
 
@@ -580,6 +636,8 @@ class AuthConfig(_Model):
     mode: AuthMode = AuthMode.NONE
     local: LocalAuthConfig | None = None
     oauth: OAuthConfig | None = None
+    # Role granted in mode=none (localhost dev only).
+    dev_role: str = "admin"
 
     @model_validator(mode="after")
     def _mode_requires_block(self) -> AuthConfig:
@@ -698,14 +756,15 @@ def _harden_management(service: ServiceConfig, path: pathlib.Path) -> None:
     mgmt = service.management
     changed = False
     local = mgmt.auth.local
-    if (
-        mgmt.auth.mode == AuthMode.LOCAL
-        and local is not None
-        and not is_hashed(local.password)
-    ):
-        local.password = hash_password(local.password)
-        changed = True
-        logger.info("hashed the plaintext management password")
+    if mgmt.auth.mode == AuthMode.LOCAL and local is not None:
+        hashed = 0
+        for user in local.users:
+            if not is_hashed(user.password):
+                user.password = hash_password(user.password)
+                hashed += 1
+        if hashed:
+            changed = True
+            logger.info("hashed %d plaintext management password(s)", hashed)
     if not mgmt.session_secret:
         mgmt.session_secret = secrets.token_hex(32)
         changed = True

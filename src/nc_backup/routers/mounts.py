@@ -19,9 +19,17 @@ from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
 from ..mount import MountNotFound, tar_gz_stream
+from ..rbac import Permission
+from ..security import require_perm
 from .common import find_vm, resolve_chain_repo
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
+
+# Opening a mount and reading its files (ls/download) all need mount.run;
+# listing/detail/stream are covered by the read baseline.
+_MOUNT_RUN = [Depends(require_perm(Permission.MOUNT_RUN))]
 
 
 class MountRequest(BaseModel):
@@ -44,7 +52,7 @@ def _owned_mount_or_404(request: Request, uuid: str, mount_id: str) -> Any:
     return session
 
 
-@router.post("/vms/{uuid}/mounts", status_code=201)
+@router.post("/vms/{uuid}/mounts", status_code=201, dependencies=_MOUNT_RUN)
 async def open_mount(request: Request, uuid: str, body: MountRequest) -> Any:
     """Map a chain read-only and mount its filesystems; returns the mount summary."""
     state = request.app.state
@@ -105,7 +113,7 @@ async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
         yield {"type": kind, "data": data}
 
 
-@router.get("/vms/{uuid}/mounts/{mount_id}/ls")
+@router.get("/vms/{uuid}/mounts/{mount_id}/ls", dependencies=_MOUNT_RUN)
 def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
     """List a directory within the mount (`path` relative to the mount root)."""
     _owned_mount_or_404(request, uuid, mount_id)
@@ -119,7 +127,7 @@ def _safe_filename(name: str, fallback: str = "restore") -> str:
     return (base or fallback)[:100]
 
 
-@router.get("/vms/{uuid}/mounts/{mount_id}/download")
+@router.get("/vms/{uuid}/mounts/{mount_id}/download", dependencies=_MOUNT_RUN)
 def download_from_mount(
     request: Request,
     uuid: str,
@@ -147,7 +155,9 @@ def download_from_mount(
     )
 
 
-@router.delete("/vms/{uuid}/mounts/{mount_id}", status_code=204)
+@router.delete(
+    "/vms/{uuid}/mounts/{mount_id}", status_code=204, dependencies=_MOUNT_RUN
+)
 async def close_mount(request: Request, uuid: str, mount_id: str) -> None:
     """Unmount, tear down the mapper, and free the device."""
     _owned_mount_or_404(request, uuid, mount_id)

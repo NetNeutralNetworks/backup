@@ -116,8 +116,8 @@ nbctl hostkeys list         # what known_hosts currently trusts
 - Adding a hypervisor (API/UI) scans it automatically; the response and the
   web UI's clusters page show the pending fingerprints until an admin
   confirms. Connections to that host fail until then.
-- `confirm`/`reject` require the **admin certificate** (from anywhere — not
-  localhost-only like cert issuance).
+- `confirm`/`reject` require the **`hostkey.trust`** permission (the admin role,
+  or the admin certificate) — a trust decision, unlike the open `scan`.
 
 **Client key for authentication.** The private key in `{system.qemu_ssh}`
 (`id_ed25519`, else `id_ecdsa`/`id_rsa`) authenticates every ssh connection.

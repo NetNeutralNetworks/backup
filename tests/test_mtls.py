@@ -19,6 +19,8 @@ import httpx2 as httpx
 import pytest
 import uvicorn
 from conftest import ADMIN_CN
+from joserfc import jwt
+from joserfc.jwk import OKPKey
 
 from nc_backup.api import create_api_app
 from nc_backup.config import (
@@ -29,7 +31,20 @@ from nc_backup.config import (
     RepositoriesConfig,
     TlsConfig,
 )
+from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from nc_backup.serve import https_config
+
+
+def _mint_assertion(certs, *, sub="alice", role="operator"):
+    """Sign a user assertion with the ui-user key, as the gateway does."""
+    key = OKPKey.import_key(pathlib.Path(certs["ui-user.key"]).read_bytes())
+    now = int(time.time())
+    return jwt.encode(
+        {"alg": ASSERTION_ALG, "typ": "JWT"},
+        {"sub": sub, "role": role, "aud": ASSERTION_AUD, "iat": now, "exp": now + 120},
+        key,
+        algorithms=[ASSERTION_ALG],
+    )
 
 
 class _ServerThread:
@@ -149,9 +164,19 @@ def test_admin_cert_always_allowed_even_with_allowlist(certs):
 
 
 def _rw_app(tmp_path):
-    """A servable app whose config persists to a real file (so PUTs succeed)."""
+    """A servable app whose config persists to a real file (so PUTs succeed).
+
+    The `client` cert is mapped to the operator role, so it exercises the
+    "authorized non-admin" boundary (config.write / inventory.write / catalog
+    .delete, but not config.admin / catalog.purge).
+    """
     cfg = AppConfig(
-        config=CoreConfig(api=ApiConfig(allowed_clients=["dashboard.ncubed.internal"])),
+        config=CoreConfig(
+            api=ApiConfig(
+                allowed_clients=["dashboard.ncubed.internal"],
+                rbac={"client_roles": {"dashboard.ncubed.internal": "operator"}},
+            )
+        ),
         repositories=RepositoriesConfig(
             repositories=[BackupRepository(name="primary", dir=tmp_path / "backups")]
         ),
@@ -317,11 +342,62 @@ def test_status_reports_caller_permissions(certs, tmp_path):
     with server:
         non_admin = _status(certs, port, "client")
         admin = _status(certs, port, "admin")
-    # A non-admin learns it isn't admin + which paths it may edit (and the
-    # admin-only roster is withheld from it).
-    assert non_admin["caller"]["admin"] is False
+    # A non-admin (operator) learns its role + permissions and which paths it may
+    # edit; the admin-only roster is withheld from it.
+    assert non_admin["caller"]["role"] == "operator"
+    assert "config.write" in non_admin["caller"]["permissions"]
+    assert "config.admin" not in non_admin["caller"]["permissions"]
     assert "system.max_workers" in non_admin["config_editable_paths"]
     assert "admin_cn" not in non_admin["listeners"]
-    # The admin is flagged as such and still sees the roster.
-    assert admin["caller"]["admin"] is True
+    # The admin cert is a superuser (no named role) and still sees the roster.
+    assert admin["caller"]["role"] is None
+    assert admin["caller"]["mechanism"] == "admin-cert"
     assert admin["listeners"]["admin_cn"] == ADMIN_CN
+
+
+# ---- ui-user signed assertions (channel-bound, over real mTLS) ---------------
+
+
+def test_ui_user_assertion_grants_role_over_real_tls(certs, tmp_path):
+    server, port = _serve_https(_rw_app(tmp_path), certs)
+    token = _mint_assertion(certs, role="operator")
+    base = f"https://127.0.0.1:{port}"
+    with server:
+        with httpx.Client(verify=_ctx(certs, "ui-user")) as c:
+            # The DER peer cert flows through uvicorn and the operator assertion
+            # verifies against it: a whitelisted config edit is allowed.
+            r = c.put(
+                f"{base}/api/v1/config/system",
+                json={"max_workers": 3},
+                headers={ASSERTION_HEADER: token},
+            )
+            assert r.status_code == 200
+            # ...but an admin-only trust action is refused (operator lacks it).
+            r2 = c.post(
+                f"{base}/api/v1/hostkeys/confirm",
+                json={"all": True},
+                headers={ASSERTION_HEADER: token},
+            )
+            assert r2.status_code == 403
+            # With no assertion the ui-user is ui_default_role (viewer): reads
+            # succeed, writes are denied.
+            assert c.get(f"{base}/api/v1/status").status_code == 200
+            assert (
+                c.put(f"{base}/api/v1/config/system", json={"max_workers": 4})
+            ).status_code == 403
+
+
+def test_forged_assertion_over_client_cert_is_ignored_real_tls(certs, tmp_path):
+    # A forged *admin* assertion carried over the (non-ui-user) client cert is
+    # ignored: the client keeps its mapped operator role, so an admin-only
+    # action still 403s.
+    server, port = _serve_https(_rw_app(tmp_path), certs)
+    token = _mint_assertion(certs, role="admin")
+    with server:
+        with httpx.Client(verify=_ctx(certs, "client")) as c:
+            r = c.post(
+                f"https://127.0.0.1:{port}/api/v1/hostkeys/confirm",
+                json={"all": True},
+                headers={ASSERTION_HEADER: token},
+            )
+            assert r.status_code == 403
