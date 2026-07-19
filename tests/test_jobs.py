@@ -459,6 +459,47 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
     assert catalog.read_chain_meta(job.output_dir)["compress_level"] == 5
 
 
+def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
+    """A successful backup refreshes {uuid}/meta.json with the VM's last-known
+    identity (deleted_at=None), so it survives config removal and DB loss, and a
+    rename is reflected on the next run."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    ok = tmp_path / "ok"  # stands in for virtnbdbackup and the verify pass
+    ok.write_text("#!/bin/bash\necho done\nexit 0\n")
+    ok.chmod(0o755)
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]},
+        config={"runner": {"backup_command": str(ok), "restore_command": str(ok)}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "name": "web-01", "type": "copy", "raw": True}],
+            }
+        ],
+    )
+
+    from nc_backup import catalog
+
+    async def run_one():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(run_one())
+    assert job.status == "succeeded", job.error
+    meta = catalog.read_meta(job.repository_dir, "u-1")
+    assert meta["name"] == "web-01" and meta["cluster"] == "c1"
+    assert meta["raw"] is True and meta["deleted_at"] is None
+
+    cfg.clusters[0].vms[0].name = "web-01-renamed"
+    job2 = asyncio.run(run_one())
+    assert job2.status == "succeeded", job2.error
+    assert catalog.read_meta(job2.repository_dir, "u-1")["name"] == "web-01-renamed"
+
+
 def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()

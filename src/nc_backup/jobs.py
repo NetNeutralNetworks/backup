@@ -291,6 +291,9 @@ class Job:
     # chains can be denied and a compression toggle can force a fresh chain.
     compress: bool = False
     compress_level: int | None = None
+    # Whether this backup also covers raw (non-qcow2) disks; recorded into the
+    # per-VM meta.json on success so an orphan's last-known identity is complete.
+    raw: bool = False
     lines: list[str] = field(default_factory=list)
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
@@ -726,6 +729,7 @@ class JobManager:
             output_dir=output_dir,
             compress=vm.compress,
             compress_level=vm.compress_level,
+            raw=vm.raw,
         )
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
@@ -2044,6 +2048,20 @@ class JobManager:
                         await asyncio.to_thread(
                             catalog.write_chain_meta,
                             job.output_dir, job.compress, job.compress_level,
+                        )
+                    # Refresh the per-VM last-known identity (any level), so a
+                    # VM later removed from config still shows a name as an
+                    # orphan and finished-job views can label it. deleted_at=None
+                    # because a successful backup proves the VM is live.
+                    if job.repository_dir is not None:
+                        await asyncio.to_thread(
+                            catalog.record_meta,
+                            job.repository_dir,
+                            job.uuid,
+                            name=job.name,
+                            cluster=job.cluster,
+                            raw=job.raw,
+                            deleted_at=None,
                         )
                     # Retention runs while the per-VM lock is still held, so
                     # it can never race another job for this VM.

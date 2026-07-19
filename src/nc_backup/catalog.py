@@ -159,7 +159,9 @@ class ChainSizeCache:
         self._cur[key] = (mtime, entry)
 
 
-def chain_path(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> pathlib.Path:
+def chain_path(
+    backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str
+) -> pathlib.Path:
     return pathlib.Path(backup_dir) / uuid / rotation / chain
 
 
@@ -277,7 +279,9 @@ def _restore_points(names: Iterable[str]) -> list[str]:
     return _points_from_matches(_parse_data_files(names))
 
 
-def restore_points(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> list[str]:
+def restore_points(
+    backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str
+) -> list[str]:
     """`_restore_points` for a chain on disk (empty if it doesn't exist)."""
     if not _components_safe(uuid, rotation, chain):
         return []
@@ -326,7 +330,9 @@ def chain_data_files(
     limit: int | None = None
     if until is not None:
         try:
-            limit = int(until.rsplit(".", 1)[1])  # "virtnbdbackup.2" → 2; base "….0" → 0
+            limit = int(
+                until.rsplit(".", 1)[1]
+            )  # "virtnbdbackup.2" → 2; base "….0" → 0
         except (IndexError, ValueError):
             limit = None
     ordered = [base]
@@ -362,7 +368,10 @@ def list_chains(
         for chain in _subdirs(period.path):
             mtime = chain.stat().st_mtime
             key = (uuid, period.name, chain.name)
-            if size_cache is not None and (hit := size_cache.get(key, mtime)) is not None:
+            if (
+                size_cache is not None
+                and (hit := size_cache.get(key, mtime)) is not None
+            ):
                 chains.append(hit)
                 continue
             files = _scandir_files(chain.path)  # [(name, size)] — one stat each
@@ -422,7 +431,8 @@ def chain_detail(
         (
             {"name": f.name, "size_bytes": f.stat().st_size}
             for f in cdir.iterdir()
-            if f.is_file() and f.name != _CHAIN_META  # internal marker, not a chain file
+            if f.is_file()
+            and f.name != _CHAIN_META  # internal marker, not a chain file
         ),
         key=lambda f: str(f["name"]),
     )
@@ -520,7 +530,9 @@ def chain_stored_bytes(chain_dir: pathlib.Path | str) -> int | None:
     return total if found else None
 
 
-def delete_chain(backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str) -> bool:
+def delete_chain(
+    backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str
+) -> bool:
     """Delete a whole chain folder; returns False if it doesn't exist."""
     if not _components_safe(uuid, rotation, chain):
         return False
@@ -710,23 +722,9 @@ def vm_dirs(backup_dir: pathlib.Path) -> list[str]:
     )
 
 
-def write_meta(
-    backup_dir: pathlib.Path, uuid: str, *, name: str | None, cluster: str, raw: bool
-) -> None:
-    """Record a deleted VM's last-known identity in `{uuid}/meta.json`.
-
-    No-op when the VM has no backup dir (nothing on disk → no orphan). Written
-    atomically (tmp + rename) so a crash can't leave a half-written file.
-    """
-    root = pathlib.Path(backup_dir) / uuid
-    if not root.is_dir():
-        return
-    payload = {
-        "name": name,
-        "cluster": cluster,
-        "raw": raw,
-        "deleted_at": datetime.datetime.now(datetime.UTC).isoformat(),
-    }
+def _persist_meta(root: pathlib.Path, payload: dict[str, Any]) -> None:
+    """Atomically write `payload` to `{root}/meta.json` (tmp + rename), so a
+    crash can't leave a half-written file."""
     fd, tmp = tempfile.mkstemp(dir=root, prefix=".meta-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -735,6 +733,37 @@ def write_meta(
     except BaseException:
         pathlib.Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def record_meta(
+    backup_dir: pathlib.Path,
+    uuid: str,
+    *,
+    name: str | None,
+    cluster: str | None,
+    raw: bool,
+    deleted_at: str | None,
+) -> None:
+    """Merge last-known identity into `{uuid}/meta.json` (atomic).
+
+    No-op when the VM has no backup dir (nothing on disk → no orphan). Merges
+    over any existing meta so a partial update never drops known fields: a
+    `None` name/cluster keeps the previously recorded value (never clobbers a
+    good name with a blank); `raw`/`deleted_at` are set as given. The
+    `{**existing, ...}` base also preserves any field a later version adds.
+    """
+    root = pathlib.Path(backup_dir) / uuid
+    if not root.is_dir():
+        return
+    existing = read_meta(backup_dir, uuid) or {}
+    payload: dict[str, Any] = {
+        **existing,
+        "name": name if name is not None else existing.get("name"),
+        "cluster": cluster or existing.get("cluster"),
+        "raw": raw,
+        "deleted_at": deleted_at,
+    }
+    _persist_meta(root, payload)
 
 
 def read_meta(backup_dir: pathlib.Path, uuid: str) -> dict[str, Any] | None:
@@ -784,7 +813,10 @@ def orphan_vm(
     string instead of raising so a cluster deletion can attempt every VM.
     """
     try:
-        write_meta(backup_dir, uuid, name=name, cluster=cluster, raw=raw)
+        deleted_at = datetime.datetime.now(datetime.UTC).isoformat()
+        record_meta(
+            backup_dir, uuid, name=name, cluster=cluster, raw=raw, deleted_at=deleted_at
+        )
         trim_to_newest_chain(backup_dir, uuid)
     except OSError as exc:
         # Also log it: the API surfaces this as a 500 to the caller, but a

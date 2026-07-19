@@ -1100,6 +1100,14 @@ function indexVmNames(vms) {
 }
 async function loadVmNames() {
   try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
+  // Also seed from the repository read-model: it unions configured VMs and
+  // orphans (names from meta.json) across every repository, so historical jobs,
+  // mounts, and orphaned backups resolve a name instead of a raw uuid. A null
+  // orphan name never overwrites a good config name (indexVmNames skips nulls).
+  try {
+    const buckets = await api("/repositories?vms=true");
+    for (const b of buckets || []) indexVmNames(b.vms || []);
+  } catch { /* keep last-known names on error */ }
 }
 
 /* The standard VM identity cell used across every table: the name over the

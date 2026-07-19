@@ -270,6 +270,34 @@ def test_meta_roundtrip_and_corrupt(tmp_path):
     assert len(catalog.list_chains(tmp_path, "u1")) == 1
 
 
+def test_record_meta_merge_and_self_heal(tmp_path):
+    # No dir → no-op (nothing on disk means no orphan).
+    catalog.record_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=False, deleted_at=None)
+    assert catalog.read_meta(tmp_path, "u1") is None
+
+    _seed(tmp_path, "u1", "r", "c")
+    # A successful-backup write: identity recorded, not marked deleted.
+    catalog.record_meta(tmp_path, "u1", name="vm1", cluster="c1", raw=True, deleted_at=None)
+    meta = catalog.read_meta(tmp_path, "u1")
+    assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is True
+    assert meta["deleted_at"] is None
+
+    # A later update with name/cluster=None must not clobber the known values.
+    catalog.record_meta(tmp_path, "u1", name=None, cluster=None, raw=False, deleted_at=None)
+    meta = catalog.read_meta(tmp_path, "u1")
+    assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is False
+
+    # Corrupt meta self-heals on the next write.
+    (tmp_path / "u1" / "meta.json").write_text("{not json")
+    catalog.record_meta(tmp_path, "u1", name="vm2", cluster="c2", raw=False, deleted_at=None)
+    meta = catalog.read_meta(tmp_path, "u1")
+    assert meta["name"] == "vm2" and meta["cluster"] == "c2"
+
+    # write_meta (delete path) still stamps deleted_at (backward compat).
+    catalog.write_meta(tmp_path, "u1", name="vm2", cluster="c2", raw=False)
+    assert catalog.read_meta(tmp_path, "u1")["deleted_at"]
+
+
 def test_delete_vm_dir(tmp_path):
     _seed(tmp_path, "u1", "r", "c")
     (tmp_path / "state").mkdir()
