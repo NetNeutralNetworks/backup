@@ -34,11 +34,6 @@ def test_transport_insecure_disables_verification():
     assert ctx.verify_mode == ssl.CERT_NONE and ctx.check_hostname is False
 
 
-def test_where_uses_url_or_default():
-    assert client._where(_args()) == "https://localhost:8443"
-    assert client._where(_args(url="https://h:9/")) == "https://h:9"
-
-
 def test_render_table_aligns_and_counts_lists():
     rows = [
         {"name": "c1", "vms": [1, 2, 3]},

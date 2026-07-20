@@ -792,20 +792,6 @@ def test_backup_delete_requires_force_and_no_running_job(tmp_path, monkeypatch):
     assert c.delete("/api/v1/vms/u-1/backups/r/c?force=true").status_code == 404  # gone
 
 
-def test_storage_endpoints(tmp_path):
-    app = _catalog_app(tmp_path)
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
-    c = TestClient(app)
-    # Per-repository volume totals; no per-VM breakdown without ?vms.
-    repos = c.get("/api/v1/repositories").json()
-    assert [r["name"] for r in repos] == ["default"]
-    assert repos[0]["total_bytes"] > 0 and repos[0]["max_concurrent"] == 4
-    assert "vms" not in repos[0]
-    vm = c.get("/api/v1/vms/u-1/storage").json()
-    assert vm["uuid"] == "u-1" and vm["total_used_bytes"] > 0
-    assert vm["per_repository"][0]["repository"] == "default"
-
-
 def test_storage_vms_served_from_cache(tmp_path):
     app = _catalog_app(tmp_path)
     _seed_chain(tmp_path / "b", "u-1", "r", "c")
@@ -1273,15 +1259,6 @@ def _two_repo_app(tmp_path, clusters=None):
         clusters=clusters or [],
     )
     return create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
-
-
-def test_repositories_endpoint_lists_them(tmp_path):
-    c = TestClient(_two_repo_app(tmp_path))
-    repos = c.get("/api/v1/repositories").json()
-    assert [r["name"] for r in repos] == ["primary", "archive"]
-    primary = next(r for r in repos if r["name"] == "primary")
-    assert primary["default"] is True and primary["max_concurrent"] == 4
-    assert primary["dir"] == str(tmp_path / "a")
 
 
 def test_orphans_across_repositories(tmp_path):

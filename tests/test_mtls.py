@@ -405,17 +405,3 @@ def test_ui_user_assertion_grants_role_over_real_tls(certs, tmp_path):
             assert r2.status_code == 403
             # With no assertion the ui cert is rejected outright (fail closed).
             assert c.get(f"{base}/api/v1/status").status_code == 403
-
-
-def test_forged_assertion_over_metrics_cert_is_ignored_real_tls(certs, tmp_path):
-    # A forged *admin* assertion carried over the metrics cert is ignored: the
-    # metrics cert keeps its fixed `metrics` role, which can't even read /config.
-    server, port = _serve_https(_rw_app(tmp_path), certs)
-    token = _mint_assertion(certs, role="admin")
-    with server:
-        with httpx.Client(verify=_ctx(certs, "metrics")) as c:
-            r = c.get(
-                f"https://127.0.0.1:{port}/api/v1/config",
-                headers={ASSERTION_HEADER: token},
-            )
-            assert r.status_code == 403

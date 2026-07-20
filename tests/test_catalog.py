@@ -291,38 +291,6 @@ def test_trim_deletes_everything_when_no_chain_is_functional(tmp_path):
     assert catalog.list_chains(tmp_path, "u1") == []
 
 
-def test_meta_roundtrip_and_corrupt(tmp_path):
-    assert catalog.read_meta(tmp_path, "u1") is None  # nothing on disk
-    catalog.write_meta(
-        tmp_path,
-        "u1",
-        name="vm1",
-        cluster="c1",
-        raw=True,
-        deleted_at="2024-01-01T00:00:00+00:00",
-    )
-    assert catalog.read_meta(tmp_path, "u1") is None  # no dir → no meta written
-
-    _seed(tmp_path, "u1", "r", "c")
-    catalog.write_meta(
-        tmp_path,
-        "u1",
-        name="vm1",
-        cluster="c1",
-        raw=True,
-        deleted_at="2024-01-01T00:00:00+00:00",
-    )
-    meta = catalog.read_meta(tmp_path, "u1")
-    assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is True
-    assert meta["deleted_at"]
-
-    (tmp_path / "u1" / "meta.json").write_text("{not json")
-    assert catalog.read_meta(tmp_path, "u1") is None  # corrupt → None
-
-    # meta.json (a file) must not confuse the chain listing
-    assert len(catalog.list_chains(tmp_path, "u1")) == 1
-
-
 def test_write_meta_merge_and_self_heal(tmp_path):
     # No dir → no-op (nothing on disk means no orphan).
     catalog.write_meta(
@@ -338,6 +306,8 @@ def test_write_meta_merge_and_self_heal(tmp_path):
     meta = catalog.read_meta(tmp_path, "u1")
     assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is True
     assert meta["deleted_at"] is None
+    # meta.json (a file) must not confuse the chain listing.
+    assert len(catalog.list_chains(tmp_path, "u1")) == 1
 
     # A later update with name/cluster=None must not clobber the known values.
     catalog.write_meta(
@@ -346,8 +316,9 @@ def test_write_meta_merge_and_self_heal(tmp_path):
     meta = catalog.read_meta(tmp_path, "u1")
     assert meta["name"] == "vm1" and meta["cluster"] == "c1" and meta["raw"] is False
 
-    # Corrupt meta self-heals on the next write.
+    # Corrupt meta reads as None, then self-heals on the next write.
     (tmp_path / "u1" / "meta.json").write_text("{not json")
+    assert catalog.read_meta(tmp_path, "u1") is None
     catalog.write_meta(
         tmp_path, "u1", name="vm2", cluster="c2", raw=False, deleted_at=None
     )
