@@ -329,7 +329,7 @@ management:
   session_secret:                               # unset → generated + written back on first start
   session_idle_timeout_minutes: 30              # idle logout (local+oauth); 0 = never
   auth:
-    mode: local                                 # none | local | oauth
+    mode: local                                 # none | local | oauth (default: local)
     dev_role: admin                             # role granted in mode=none (localhost dev only)
     local:
       users:                                    # each user gets a backend role; plaintext hashed on first start
@@ -520,8 +520,9 @@ API's mTLS — the UI holds the `ui` client cert (the `ui-user.pem`/`.key` bundl
 by default, from `management.servers`, defaulting under
 `/etc/ncubed/backup/management/mtls`) and proxies to the backup API on the user's
 behalf. Config: `management.auth = {mode, local, oauth}` with
-`mode ∈ none | local | oauth`. Validation rejects `mode: local` without a
-`local` block and `mode: oauth` without an `oauth` block.
+`mode ∈ none | local | oauth` (default `local`). `mode: local` without any
+configured users rejects every login (fail closed) until `auth.local.users`
+is set; validation rejects `mode: oauth` without an `oauth` block.
 
 The gateway presents the same `ui` cert for every browser user, but conveys
 each user's **role** to the backend as a signed assertion (below), so per-user
@@ -530,7 +531,7 @@ configured `role`, or an OIDC group mapped to a role.
 
 | Mode | Behaviour |
 |---|---|
-| `none` | No login; every request is treated as authenticated with `auth.dev_role` (default `admin`; dev only — bind to localhost). |
+| `none` | No login; every request is treated as authenticated with `auth.dev_role` (default `admin`; dev only). Enforced loopback-only — the gateway 401s `none`-mode requests from any non-loopback peer, whatever the bind address. |
 | `local` | A users list: `local.users = [{username, password, role}, …]`. |
 | `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). |
 
@@ -581,8 +582,10 @@ timing) and accepts either a hash or plaintext.
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
 | `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped) |
 
-All `/ui/*` and `/s/*` routes require an authenticated session (or `mode: none`);
-unauthenticated requests get **401** `{"detail": …}`. `management.servers` lists
+All `/ui/*` and `/s/*` routes require an authenticated session (or `mode: none`
+from a loopback peer — the gateway 401s `none`-mode requests from any
+non-loopback address); unauthenticated requests get **401** `{"detail": …}`.
+`management.servers` lists
 the backends the UI/CLI can reach (`{id, label, url, cert, key, cacert,
 default}`); the failed-login source address is logged.
 

@@ -4,6 +4,7 @@ from pydantic import ValidationError
 from nc_backup.config import (
     ApiServiceConfig,
     AppConfig,
+    AuthMode,
     BackupRepository,
     Hypervisor,
     ManagementServiceConfig,
@@ -628,3 +629,10 @@ def test_local_user_role_defaults_to_viewer():
         }
     )
     assert svc.management.auth.local.users[0].role == "viewer"
+
+
+def test_auth_mode_defaults_to_local():
+    # An absent auth block must not fall back to no-auth (fail closed).
+    svc = ManagementServiceConfig(management={})
+    assert svc.management.auth.mode is AuthMode.LOCAL
+    assert svc.management.auth.local is None  # no users → every login rejected

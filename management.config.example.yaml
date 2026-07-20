@@ -28,7 +28,7 @@ management:
   session_idle_timeout_minutes: 30
 
   auth:
-    mode: local                   # none | local | oauth
+    mode: local                   # none | local | oauth (default: local)
     dev_role: admin               # role granted in mode=none (localhost dev only)
     local:
       # Each user gets a backend role (viewer | operator | admin, or a custom role

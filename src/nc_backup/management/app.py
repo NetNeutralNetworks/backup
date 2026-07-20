@@ -12,6 +12,7 @@ schema is served at ``/ui/schema`` for the SPA's typed forms.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 import pathlib
 import secrets
@@ -148,8 +149,32 @@ def _ssl_context(cert: str, key: str, cacert: str) -> ssl.SSLContext:
     return ctx
 
 
+def _client_is_loopback(request: Request) -> bool:
+    """True only when the request's transport peer is a loopback address.
+
+    Uses the real connection peer (``request.client``), never a forwarded
+    header, so it can't be spoofed. IPv4-mapped IPv6 peers (``::ffff:127.0.0.1``,
+    as a dual-stack ``::`` bind reports v4 clients) are unwrapped first. Fails
+    closed when the peer is unknown or unparseable.
+    """
+    if request.client is None:
+        return False
+    try:
+        ip = ipaddress.ip_address(request.client.host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
 def create_app(mgmt: ManagementConfig) -> Starlette:
     mode = mgmt.auth.mode
+    if mode == AuthMode.LOCAL and not (mgmt.auth.local and mgmt.auth.local.users):
+        logger.warning(
+            "auth.mode=local with no users configured — every login is rejected; "
+            "add auth.local.users to the management config"
+        )
     servers_meta = [{"id": s.id, "label": s.label, "url": s.url} for s in mgmt.servers]
 
     # One mTLS client per configured backend, keyed by id.
@@ -245,13 +270,14 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     def _authed(request: Request) -> bool:
         """Whether the request carries a still-valid session.
 
-        `none` is always authed (no session). Both `local` and `oauth` sessions
-        expire after `idle_timeout` seconds of inactivity (sliding — reset on each
-        request); `oauth` is additionally capped by the IdP access token's expiry,
-        whichever comes first.
+        `none` (dev only) has no session and is authed only for loopback peers,
+        so a wide bind can't expose the unauthenticated UI to the network. Both
+        `local` and `oauth` sessions expire after `idle_timeout` seconds of
+        inactivity (sliding — reset on each request); `oauth` is additionally
+        capped by the IdP access token's expiry, whichever comes first.
         """
         if mode == AuthMode.NONE:
-            return True
+            return _client_is_loopback(request)
         if not request.session.get("user"):
             return False
         now = int(time.time())
@@ -390,9 +416,8 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         if mode == AuthMode.LOCAL:
             body = await request.json()
             username = str(body.get("username", ""))
-            user = next(
-                (u for u in mgmt.auth.local.users if u.username == username), None
-            )
+            users = mgmt.auth.local.users if mgmt.auth.local else []
+            user = next((u for u in users if u.username == username), None)
             # Verify against the user's hash, or a fixed dummy when the username
             # is unknown, so a bad username and a bad password cost the same time.
             stored = user.password if user is not None else _DUMMY_PW_HASH

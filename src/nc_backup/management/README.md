@@ -43,7 +43,7 @@ management:
   port: 9443                          # always HTTPS over the shared tls cert
   session_secret: "<random hex>"      # signs the session cookie
   auth:
-    mode: local                       # none | local | oauth
+    mode: local                       # none | local | oauth (default: local)
     dev_role: admin                   # role granted in mode=none (localhost dev only)
     local:
       users:                          # each user gets a backend role
@@ -55,11 +55,13 @@ management:
     - { id: local, label: "Local", url: "https://localhost:8443", default: true }
 ```
 
-- **`mode: none`** disables the login entirely (dev; bind to localhost only);
-  every request is granted `auth.dev_role`.
-- **`mode: local`** is a users list, each with a backend role
+- **`mode: none`** disables the login entirely (dev); every request is granted
+  `auth.dev_role`. The gateway serves it only to loopback clients — requests from
+  any non-loopback peer get 401 regardless of bind address.
+- **`mode: local`** (the default) is a users list, each with a backend role
   (`viewer | operator | admin`, or a custom role from the API file's
-  `backup_server.config.api.rbac`). Store a hash instead of plaintext:
+  `backup_server.config.api.rbac`). With no users configured every login is
+  rejected (fail closed). Store a hash instead of plaintext:
   `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`.
 - **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
   at your provider); `group_roles` maps the user's groups to a backend role.

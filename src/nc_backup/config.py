@@ -571,7 +571,7 @@ class BackupServerConfig(AppConfig):
 
 
 class AuthMode(enum.StrEnum):
-    NONE = "none"  # no login (dev; bind to localhost)
+    NONE = "none"  # no login (dev); the gateway serves it to loopback peers only
     LOCAL = "local"  # a users list authenticated against local passwords
     OAUTH = "oauth"  # OpenID Connect
 
@@ -614,7 +614,10 @@ class OAuthConfig(_Model):
 
 
 class AuthConfig(_Model):
-    mode: AuthMode = AuthMode.NONE
+    # Defaults to local login. With no `local` block there are no users, so
+    # every login is rejected (fail closed) until users are configured;
+    # `none` must be opted into explicitly (localhost dev only).
+    mode: AuthMode = AuthMode.LOCAL
     local: LocalAuthConfig | None = None
     oauth: OAuthConfig | None = None
     # Role granted in mode=none (localhost dev only).
@@ -622,8 +625,6 @@ class AuthConfig(_Model):
 
     @model_validator(mode="after")
     def _mode_requires_block(self) -> AuthConfig:
-        if self.mode == AuthMode.LOCAL and self.local is None:
-            raise ValueError("auth.mode=local requires auth.local")
         if self.mode == AuthMode.OAUTH and self.oauth is None:
             raise ValueError("auth.mode=oauth requires auth.oauth")
         return self

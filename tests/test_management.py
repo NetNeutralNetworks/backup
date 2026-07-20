@@ -245,11 +245,45 @@ def test_session_cookie_is_secure(monkeypatch):
         assert "secure" in set_cookie
 
 
-def test_mode_none_needs_no_login(monkeypatch):
+def test_mode_none_authes_loopback_but_rejects_remote(monkeypatch):
+    # `none` (dev only) grants access without a session, but only when the
+    # connection peer is loopback — a wide bind must not expose it to the network.
     monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    cfg = _cfg(mode="none")
-    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
+    app = mgmt.create_app(_cfg(mode="none"))
+    with TestClient(
+        app, base_url="https://testserver", client=("127.0.0.1", 40000)
+    ) as local:
+        assert local.get("/auth/me").status_code == 200
+        assert local.get("/ui/schema").status_code == 200
+    with TestClient(
+        app, base_url="https://testserver", client=("203.0.113.7", 40000)
+    ) as remote:
+        assert remote.get("/auth/me").status_code == 401
+        assert remote.get("/ui/schema").status_code == 401
+        assert remote.get("/s/a/api/v1/status").status_code == 401
+
+
+def test_mode_none_accepts_ipv4_mapped_ipv6_loopback(monkeypatch):
+    # A dual-stack `::` bind reports v4 loopback clients as ::ffff:127.0.0.1.
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    app = mgmt.create_app(_cfg(mode="none"))
+    with TestClient(
+        app, base_url="https://testserver", client=("::ffff:127.0.0.1", 40000)
+    ) as client:
         assert client.get("/auth/me").status_code == 200
+
+
+def test_local_mode_with_no_users_rejects_every_login(monkeypatch):
+    # Fail closed: mode=local (the default) with no configured users must not
+    # authenticate anyone, and must not crash on a missing local block.
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    cfg = ManagementConfig.model_validate(
+        {"session_secret": "s", "auth": {"mode": "local"}, "servers": []}
+    )
+    assert cfg.auth.local is None
+    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
+        assert _login(client).status_code == 401
+        assert client.get("/auth/me").status_code == 401
 
 
 def test_local_session_expires_after_idle_timeout(monkeypatch):
