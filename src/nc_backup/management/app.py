@@ -165,7 +165,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     # The ui-user private key each backend authenticates us with is also the key
     # we sign that backend's user assertions with (channel binding). A server
     # whose key can't be loaded proxies without an assertion — the backend then
-    # applies its ui_default_role (degraded to read-only), rather than failing.
+    # rejects those requests (403), since a ui cert must carry an assertion.
     signing_keys: dict[str, OKPKey] = {}
     for s in mgmt.servers:
         try:

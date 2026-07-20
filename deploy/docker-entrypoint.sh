@@ -7,12 +7,15 @@
 #   docker run <image> api --log-level debug    → extra args pass through
 #   docker run <image> nbctl status   → anything else is exec'd as-is
 #
-# The config file defaults to /etc/ncubed/backup/config/config.yaml; override
-# with NC_BACKUP_CONFIG. Set NC_BACKUP_INIT_CERTS=1 to generate the PKI (via
-# `nbctl pki init`) before serving (api/both modes).
+# Each service reads its own config file: the API from
+# /etc/ncubed/backup/api/config.yaml (override with NC_BACKUP_API_CONFIG), the UI
+# from /etc/ncubed/backup/management/config.yaml (override with
+# NC_BACKUP_MGMT_CONFIG). Set NC_BACKUP_INIT_CERTS=1 to generate the PKI (via
+# `nbctl pki init`, which reads the API file) before serving (api/both modes).
 set -euo pipefail
 
-config_file="${NC_BACKUP_CONFIG:-/etc/ncubed/backup/config/config.yaml}"
+api_config="${NC_BACKUP_API_CONFIG:-/etc/ncubed/backup/api/config.yaml}"
+mgmt_config="${NC_BACKUP_MGMT_CONFIG:-/etc/ncubed/backup/management/config.yaml}"
 
 # Point ~/.ssh/known_hosts at nc-backup's managed host-key store.
 #
@@ -24,7 +27,7 @@ config_file="${NC_BACKUP_CONFIG:-/etc/ncubed/backup/config/config.yaml}"
 # (An operator-provided real file at ~/.ssh/known_hosts is left untouched.)
 link_known_hosts() {
     local ssh_dir home target
-    ssh_dir="$(python3 - "$config_file" <<'PY' 2>/dev/null || true
+    ssh_dir="$(python3 - "$api_config" <<'PY' 2>/dev/null || true
 import sys, yaml
 try:
     cfg = yaml.safe_load(open(sys.argv[1])) or {}
@@ -45,15 +48,15 @@ PY
 link_known_hosts
 
 # The server no longer generates any PKI — it only consumes it. When
-# NC_BACKUP_INIT_CERTS is set (1/true), generate the CA + server/admin/ui-user
-# certs via the client CLI before serving. Idempotent: existing certs are never
-# overwritten, and it also stages the UI's client bundle. Leave it unset to
-# supply your own PKI (or run `nbctl pki init` yourself).
+# NC_BACKUP_INIT_CERTS is set (1/true), generate the CA + server + admin/ui/metrics
+# certs via the client CLI (reading the API config) before serving. Idempotent:
+# existing certs are never overwritten, and it also stages the UI's client bundle.
+# Leave it unset to supply your own PKI (or run `nbctl pki init` yourself).
 init_certs() {
     case "${NC_BACKUP_INIT_CERTS:-}" in
     1 | true | TRUE | yes)
         echo "docker-entrypoint: generating certificates (NC_BACKUP_INIT_CERTS set)" >&2
-        nbctl --config "$config_file" pki init
+        nbctl --config "$api_config" pki init
         ;;
     esac
 }
@@ -66,10 +69,10 @@ fi
 case "$mode" in
 api)
     init_certs
-    exec nc-backup serve-api --config-file "$config_file" "$@"
+    exec nc-backup serve-api --config-file "$api_config" "$@"
     ;;
 ui)
-    exec nc-backup serve-ui --config-file "$config_file" "$@"
+    exec nc-backup serve-ui --config-file "$mgmt_config" "$@"
     ;;
 both)
     init_certs
@@ -77,9 +80,9 @@ both)
     # SSE-stream ceiling); this shell only has to forward the signal and
     # collect both. If either server dies on its own, take the other down too
     # so the container never limps along half-up.
-    nc-backup serve-api --config-file "$config_file" "$@" &
+    nc-backup serve-api --config-file "$api_config" "$@" &
     api_pid=$!
-    nc-backup serve-ui --config-file "$config_file" "$@" &
+    nc-backup serve-ui --config-file "$mgmt_config" "$@" &
     ui_pid=$!
 
     forward() { kill -TERM "$api_pid" "$ui_pid" 2>/dev/null || true; }

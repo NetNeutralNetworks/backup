@@ -23,7 +23,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .config import AppConfig
+from .config import ADMIN_CN, METRICS_CN, UI_CN, AppConfig
 from .jobs import JobConflict, JobManager
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
@@ -197,9 +197,9 @@ def create_api_app(
         """Service summary: version, config path/state, scheduler, mTLS.
 
         Also tells the caller who it is (user/role/permissions) so the UI can
-        gate controls. The authorization roster (admin CN + allowlist) is
+        gate controls. The fixed client identities (admin/ui/metrics CNs) are
         included only for a `config.admin` caller — any authorized identity may
-        call /status, and the roster shouldn't be broadcast to every client.
+        call /status, and they shouldn't be broadcast to every client.
         """
         config: AppConfig = app.state.config
         data = {
@@ -247,8 +247,11 @@ def create_api_app(
         }
         data["config_editable_paths"] = editable
         if identity.has(Permission.CONFIG_ADMIN):
-            data["listeners"]["admin_cn"] = config.config.api.admin_cn
-            data["listeners"]["allowed_clients"] = config.config.api.allowed_clients
+            data["listeners"]["client_identities"] = {
+                "admin": ADMIN_CN,
+                "ui": UI_CN,
+                "metrics": METRICS_CN,
+            }
         return data
 
     for router in ALL_ROUTERS:

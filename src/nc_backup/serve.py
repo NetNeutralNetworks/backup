@@ -26,9 +26,9 @@ from pydantic import ValidationError
 
 from .api import create_api_app
 from .config import (
-    ManagementConfig,
     TlsConfig,
-    load_service_config,
+    load_api_config,
+    load_management_config,
 )
 from .security import ClientCertProtocol
 
@@ -163,7 +163,7 @@ def _require_tls_present(tls: TlsConfig) -> None:
     """Fail fast if the server's TLS material is missing.
 
     The server only consumes TLS material; it never generates PKI. The CA +
-    server/admin/ui-user certs are generated (idempotently) by the CLI:
+    server + admin/ui/metrics certs are generated (idempotently) by the CLI:
     `nbctl pki init` (or set NC_BACKUP_INIT_CERTS=1 in the container),
     which also stages the UI's client bundle. Refuse to start otherwise.
     """
@@ -212,9 +212,9 @@ def serve_api(
 ) -> None:
     """Run the backup control-plane API (a separate process from the web UI)."""
     path = pathlib.Path(config_path)
-    _require_config_dir(path)  # API persists TLS/config here; must be writable
+    _require_config_dir(path)  # API persists config here; must be writable
     try:
-        service = load_service_config(path, initialize=True)
+        service = load_api_config(path, initialize=True)
     except ValidationError as exc:
         logger.error("Invalid configuration in '%s':\n%s", path, exc)
         raise SystemExit(1)
@@ -258,34 +258,25 @@ def serve_management(
     path = pathlib.Path(config_path)
     _require_config_dir(path)  # generates + hardens the config here
     try:
-        service = load_service_config(path, initialize=True)
+        service = load_management_config(path, initialize=True)
     except ValidationError as exc:
         logger.error("Invalid configuration in '%s':\n%s", path, exc)
         raise SystemExit(1)
 
-    mgmt: ManagementConfig = service.management
-    app = create_ui_app(mgmt)
-    bind_host = host or mgmt.host
-    bind_port = port or mgmt.port
+    config = service.management
+    _require_tls_present(service.tls)
 
-    # Management is HTTPS-only (no plain-HTTP transport), so the shared TLS
-    # cert/key must be present.
-    tls = service.tls
-    if not (pathlib.Path(tls.cert).exists() and pathlib.Path(tls.key).exists()):
-        logger.error(
-            "management is served over HTTPS but the server cert/key are missing "
-            "(%s). Generate TLS with `nbctl pki init` or point tls.cert/key at "
-            "existing files.",
-            tls.cert,
-        )
-        raise SystemExit(1)
-    ssl_kwargs: dict[str, object] = {
-        "ssl_certfile": str(tls.cert),
-        "ssl_keyfile": str(tls.key),
-    }
+    app = create_ui_app(config)
 
-    logger.info("management UI on https://%s:%s", bind_host, bind_port)
-    _quiet_shutdown_cancellations()
+    bind_host = host or config.host
+    bind_port = port or config.port
+    logger.info(
+        "listening on https://%s:%s (CA=%s)",
+        bind_host,
+        bind_port,
+        service.tls.cacert,
+    )
+
     # Bind through _listen_sockets (as serve_api does), not uvicorn's own
     # host binding: an IPv6 wildcard ("::") is then created with IPV6_V6ONLY=0
     # so it also accepts IPv4. uvicorn.run(host="::") binds IPv6-only, which
@@ -300,9 +291,11 @@ def serve_management(
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
             server_header=False,  # don't advertise the server software (least disclosure)
             proxy_headers=False,  # no proxy in front; don't trust X-Forwarded-*
-            **ssl_kwargs,
+            ssl_certfile=str(service.tls.cert),
+            ssl_keyfile=str(service.tls.key),
         )
     )
+    _quiet_shutdown_cancellations()
     try:
         server.run(sockets=_listen_sockets(bind_host, bind_port))
     except KeyboardInterrupt:

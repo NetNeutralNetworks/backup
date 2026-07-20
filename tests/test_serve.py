@@ -65,7 +65,7 @@ def test_serve_api_exits_when_tls_material_missing(tmp_path):
     # The server does not generate PKI; it must fail fast (with the pki-init
     # hint) when the cert/key/cacert aren't present.
     config_path = tmp_path / "config.yaml"
-    service = cfgmod.ServiceConfig(
+    service = cfgmod.ApiServiceConfig(
         backup_server={"config": {"system": {"pki": str(tmp_path / "pki")}}},
         tls={
             "cert": str(tmp_path / "tls" / "server.pem"),
@@ -86,10 +86,10 @@ def test_serve_api_exits_when_tls_material_missing(tmp_path):
 
 def _service_file(tmp_path, mgmt):
     import yaml
-    from nc_backup.config import ServiceConfig
+    from nc_backup.config import ManagementServiceConfig
 
     p = tmp_path / "config.yaml"
-    svc = ServiceConfig.model_validate({"management": mgmt})
+    svc = ManagementServiceConfig.model_validate({"management": mgmt})
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     return p
 
@@ -121,7 +121,7 @@ def test_serve_ui_without_cert_exits(tmp_path):
 
 def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     import yaml
-    from nc_backup.config import ServiceConfig
+    from nc_backup.config import ManagementServiceConfig
     from nc_backup.serve import serve_management
 
     # a service with the shared tls cert set (files must exist) — management is HTTPS-only
@@ -132,7 +132,7 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     cacert = tmp_path / "cacert.pem"
     cacert.write_text("x")
     p = tmp_path / "config.yaml"
-    svc = ServiceConfig.model_validate(
+    svc = ManagementServiceConfig.model_validate(
         {
             "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
             "management": {
@@ -164,17 +164,19 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
 def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeypatch):
     import yaml
     from nc_backup import passwords
-    from nc_backup.config import ServiceConfig, load_service_config
+    from nc_backup.config import ManagementServiceConfig, load_management_config
     from nc_backup.serve import serve_management
 
     cert = tmp_path / "server.pem"
     cert.write_text("x")
     key = tmp_path / "server.key"
     key.write_text("x")
+    cacert = tmp_path / "cacert.pem"
+    cacert.write_text("x")
     p = tmp_path / "config.yaml"
-    svc = ServiceConfig.model_validate(
+    svc = ManagementServiceConfig.model_validate(
         {
-            "tls": {"cert": str(cert), "key": str(key)},
+            "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
             "management": {  # plaintext pw, no session_secret
                 "auth": {
                     "mode": "local",
@@ -187,7 +189,7 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
     _stub_ui_server(monkeypatch)
     serve_management(p)
 
-    reloaded = load_service_config(p)
+    reloaded = load_management_config(p)
     stored = reloaded.management.auth.local.users[0].password
     assert passwords.is_hashed(stored)  # plaintext hashed + written back
     assert passwords.verify_password("changeme", stored)  # still verifies
@@ -196,32 +198,32 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
 
     # Idempotent: a second start doesn't re-hash or regenerate.
     serve_management(p)
-    reloaded2 = load_service_config(p)
+    reloaded2 = load_management_config(p)
     assert reloaded2.management.auth.local.users[0].password == stored
     assert reloaded2.management.session_secret == secret1
 
 
-def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
+def test_serve_ui_hardening_preserves_tls(tmp_path, monkeypatch):
+    # serve-ui hardens (writes) only the `management` section; the co-resident
+    # `tls` section in the management file is preserved.
     import yaml
-    from nc_backup.config import ServiceConfig, load_service_config
+    from nc_backup.config import ManagementServiceConfig, load_management_config
     from nc_backup.serve import serve_management
 
     cert = tmp_path / "server.pem"
     cert.write_text("x")
     key = tmp_path / "server.key"
     key.write_text("x")
+    cacert = tmp_path / "cacert.pem"
+    cacert.write_text("x")
     p = tmp_path / "config.yaml"
-    svc = ServiceConfig.model_validate(
+    svc = ManagementServiceConfig.model_validate(
         {
             "tls": {
                 "cert": str(cert),
                 "key": str(key),
+                "cacert": str(cacert),
                 "server_names": ["keep.example"],
-            },
-            "backup_server": {
-                "repositories": {
-                    "repositories": [{"name": "default", "dir": "/keep-backup"}]
-                }
             },
             "management": {
                 "auth": {
@@ -234,9 +236,9 @@ def test_serve_ui_persists_only_management(tmp_path, monkeypatch):
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     _stub_ui_server(monkeypatch)
     serve_management(p)
-    got = load_service_config(p)
-    assert got.tls.server_names == ["keep.example"]  # other sections preserved
-    assert str(got.backup_server.repositories.default_repo().dir) == "/keep-backup"
+    got = load_management_config(p)
+    assert got.tls.server_names == ["keep.example"]  # tls preserved across harden
+    assert got.management.session_secret  # management section was written
 
 
 def test_shutdown_cancelled_filter_drops_only_shutdown_noise():

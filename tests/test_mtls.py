@@ -1,10 +1,12 @@
-"""mTLS transport + admin-only cert issuance tests.
+"""mTLS transport + authorization tests over a real HTTPS listener.
 
 Stands up the real ASGI app behind a real uvicorn HTTPS listener in a
 background thread, with the session-scoped throwaway PKI from conftest
-(generated with nc_backup.ca itself), and exercises the boundary: HTTPS
-rejects no-cert clients at the handshake, enforces the CN/SAN allowlist, and
-only the admin cert (from loopback) may mint new client certs.
+(generated with nc_backup.ca itself), and exercises the boundary: HTTPS rejects
+no-cert clients at the handshake; only the three fixed client certs
+(admin/ui/metrics) authenticate; the admin cert is a superuser; the ui cert
+carries a per-user role via a signed assertion (and is rejected without one);
+the metrics cert reaches only the /metrics/* router.
 """
 
 from __future__ import annotations
@@ -18,12 +20,12 @@ import time
 import httpx2 as httpx
 import pytest
 import uvicorn
-from conftest import ADMIN_CN
 from joserfc import jwt
 from joserfc.jwk import OKPKey
 
 from nc_backup.api import create_api_app
 from nc_backup.config import (
+    ADMIN_CN,
     ApiConfig,
     AppConfig,
     BackupRepository,
@@ -35,16 +37,21 @@ from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from nc_backup.serve import https_config
 
 
-def _mint_assertion(certs, *, sub="alice", role="operator"):
-    """Sign a user assertion with the ui-user key, as the gateway does."""
-    key = OKPKey.import_key(pathlib.Path(certs["ui-user.key"]).read_bytes())
+def _mint_assertion(certs, *, sub="alice", role="operator", key="ui-user.key"):
+    """Sign a user assertion with the given key, as the gateway does."""
+    signing_key = OKPKey.import_key(pathlib.Path(certs[key]).read_bytes())
     now = int(time.time())
     return jwt.encode(
         {"alg": ASSERTION_ALG, "typ": "JWT"},
         {"sub": sub, "role": role, "aud": ASSERTION_AUD, "iat": now, "exp": now + 120},
-        key,
+        signing_key,
         algorithms=[ASSERTION_ALG],
     )
+
+
+def _op_headers(certs, role="operator"):
+    """The ui gateway's assertion header for a given role."""
+    return {ASSERTION_HEADER: _mint_assertion(certs, role=role)}
 
 
 class _ServerThread:
@@ -70,9 +77,8 @@ class _ServerThread:
         self._thread.join(timeout=10)
 
 
-def _app(allowed=None):
-    cfg = AppConfig(config=CoreConfig(api=ApiConfig(allowed_clients=allowed or [])))
-    return create_api_app(config=cfg)
+def _app():
+    return create_api_app(config=AppConfig(config=CoreConfig(api=ApiConfig())))
 
 
 def _tcp_socket() -> tuple[socket.socket, int]:
@@ -106,25 +112,15 @@ def _serve_https(app, certs):
     return _ServerThread(cfg, [sock]), port
 
 
-# ---- transport / allowlist ---------------------------------------------------
+# ---- transport / the three fixed identities ---------------------------------
 
 
-def test_https_valid_client_cert_ok(certs):
-    server, port = _serve_https(_app(allowed=["dashboard.ncubed.internal"]), certs)
+def test_https_admin_cert_ok(certs):
+    server, port = _serve_https(_app(), certs)
     with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
+        with httpx.Client(verify=_ctx(certs, "admin")) as c:
             r = c.get(f"https://127.0.0.1:{port}/health")
     assert r.status_code == 200
-
-
-def test_https_empty_allowlist_rejects_non_builtin(certs):
-    # Fail closed: an empty allowlist authorizes only the built-in admin/ui-user
-    # identities, so a valid CA-signed cert with any other CN is refused.
-    server, port = _serve_https(_app(allowed=[]), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
-            r = c.get(f"https://127.0.0.1:{port}/health")
-    assert r.status_code == 403
 
 
 def test_https_without_client_cert_refused(certs):
@@ -135,29 +131,33 @@ def test_https_without_client_cert_refused(certs):
                 c.get(f"https://127.0.0.1:{port}/health")
 
 
-def test_https_cn_not_in_allowlist_forbidden(certs):
-    server, port = _serve_https(_app(allowed=["someone-else.internal"]), certs)
+def test_https_unauthorized_cert_forbidden(certs):
+    # A valid CA-signed cert whose CN is not one of the three fixed identities is
+    # authenticated at the TLS layer but rejected at authorization (fail closed).
+    server, port = _serve_https(_app(), certs)
     with server:
         with httpx.Client(verify=_ctx(certs, "client")) as c:
             r = c.get(f"https://127.0.0.1:{port}/health")
     assert r.status_code == 403
 
 
-def test_https_cn_in_allowlist_ok(certs):
-    server, port = _serve_https(_app(allowed=["dashboard.ncubed.internal"]), certs)
+def test_https_ui_cert_without_assertion_forbidden(certs):
+    server, port = _serve_https(_app(), certs)
     with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
+        with httpx.Client(verify=_ctx(certs, "ui-user")) as c:
             r = c.get(f"https://127.0.0.1:{port}/health")
-    assert r.status_code == 200
+    assert r.status_code == 403
 
 
-def test_admin_cert_always_allowed_even_with_allowlist(certs):
-    # admin is allowed to connect regardless of allowed_clients
-    server, port = _serve_https(_app(allowed=["someone-else.internal"]), certs)
+def test_https_metrics_cert_reaches_metrics_only(certs):
+    server, port = _serve_https(_app(), certs)
+    base = f"https://127.0.0.1:{port}"
     with server:
-        with httpx.Client(verify=_ctx(certs, "admin")) as c:
-            r = c.get(f"https://127.0.0.1:{port}/health")
-    assert r.status_code == 200
+        with httpx.Client(verify=_ctx(certs, "metrics")) as c:
+            # the metrics router is reachable...
+            assert c.get(f"{base}/api/v1/metrics/prometheus").status_code == 200
+            # ...but nothing else (no all.read).
+            assert c.get(f"{base}/api/v1/config").status_code == 403
 
 
 # ---- admin-only config editing (over real mTLS) ------------------------------
@@ -166,17 +166,12 @@ def test_admin_cert_always_allowed_even_with_allowlist(certs):
 def _rw_app(tmp_path):
     """A servable app whose config persists to a real file (so PUTs succeed).
 
-    The `client` cert is mapped to the operator role, so it exercises the
-    "authorized non-admin" boundary (config.write / inventory.write / catalog
-    .delete, but not config.admin / catalog.purge).
+    The non-admin boundary is exercised with the ui cert + a signed operator
+    assertion (config.write / inventory.write / catalog.delete, but not
+    config.admin / catalog.purge / hostkey.trust).
     """
     cfg = AppConfig(
-        config=CoreConfig(
-            api=ApiConfig(
-                allowed_clients=["dashboard.ncubed.internal"],
-                rbac={"client_roles": {"dashboard.ncubed.internal": "operator"}},
-            )
-        ),
+        config=CoreConfig(api=ApiConfig()),
         repositories=RepositoriesConfig(
             repositories=[BackupRepository(name="primary", dir=tmp_path / "backups")]
         ),
@@ -184,15 +179,24 @@ def _rw_app(tmp_path):
     return create_api_app(config=cfg, config_path=tmp_path / "service.yaml")
 
 
-def _put(certs, port, path, body, who):
+def _put(certs, port, path, body, who, headers=None):
     with httpx.Client(verify=_ctx(certs, who)) as c:
-        return c.put(f"https://127.0.0.1:{port}{path}", json=body)
+        return c.put(
+            f"https://127.0.0.1:{port}{path}", json=body, headers=headers or {}
+        )
 
 
 def test_non_admin_may_edit_whitelisted_config(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        r = _put(certs, port, "/api/v1/config/system", {"max_workers": 3}, "client")
+        r = _put(
+            certs,
+            port,
+            "/api/v1/config/system",
+            {"max_workers": 3},
+            "ui-user",
+            _op_headers(certs),
+        )
     assert r.status_code == 200
     assert r.json()["max_workers"] == 3
 
@@ -205,7 +209,8 @@ def test_non_admin_may_edit_whole_notifications_section(certs, tmp_path):
             port,
             "/api/v1/config/notifications",
             {"enabled": False},
-            "client",
+            "ui-user",
+            _op_headers(certs),
         )
     assert r.status_code == 200
     assert r.json()["enabled"] is False
@@ -215,7 +220,12 @@ def test_non_admin_cannot_edit_admin_only_field(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
         r = _put(
-            certs, port, "/api/v1/config/system", {"pki": "/tmp/other-pki"}, "client"
+            certs,
+            port,
+            "/api/v1/config/system",
+            {"pki": "/tmp/other-pki"},
+            "ui-user",
+            _op_headers(certs),
         )
     assert r.status_code == 403
     assert "system.pki" in r.json()["detail"]["fields"]
@@ -225,7 +235,12 @@ def test_non_admin_cannot_edit_api_section(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
         r = _put(
-            certs, port, "/api/v1/config/api", {"expose_commands": False}, "client"
+            certs,
+            port,
+            "/api/v1/config/api",
+            {"expose_commands": False},
+            "ui-user",
+            _op_headers(certs),
         )
     assert r.status_code == 403
     assert "api.expose_commands" in r.json()["detail"]["fields"]
@@ -236,19 +251,23 @@ def test_non_admin_cannot_edit_api_section(certs, tmp_path):
 
 def test_authorized_non_admin_may_mutate_clusters(certs, tmp_path):
     # Clusters/hypervisors/repositories are managed by the (non-admin) UI, so an
-    # authorized client may create them. The hypervisor-URI injection surface is
-    # closed by config validation; host-key *trust* stays admin-only.
+    # operator may create them. The hypervisor-URI injection surface is closed by
+    # config validation; host-key *trust* stays admin-only.
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
-            r = c.post(f"https://127.0.0.1:{port}/api/v1/clusters", json={"name": "c1"})
+        with httpx.Client(verify=_ctx(certs, "ui-user")) as c:
+            r = c.post(
+                f"https://127.0.0.1:{port}/api/v1/clusters",
+                json={"name": "c1"},
+                headers=_op_headers(certs),
+            )
     assert r.status_code == 201
 
 
 def test_authorized_non_admin_may_edit_repository(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
+        with httpx.Client(verify=_ctx(certs, "ui-user")) as c:
             r = c.put(
                 f"https://127.0.0.1:{port}/api/v1/repositories/primary",
                 json={
@@ -256,6 +275,7 @@ def test_authorized_non_admin_may_edit_repository(certs, tmp_path):
                     "dir": str(tmp_path / "backups"),
                     "max_concurrent": 8,
                 },
+                headers=_op_headers(certs),
             )
     assert r.status_code == 200
     assert r.json()["max_concurrent"] == 8
@@ -281,11 +301,12 @@ def _seed_chain(backup_dir, rotation, chain):
     (d / "vmconfig.full.xml").write_text("<domain/>")
 
 
-def _delete_chain(certs, port, rotation, chain, who):
+def _delete_chain(certs, port, rotation, chain, who, headers=None):
     with httpx.Client(verify=_ctx(certs, who)) as c:
         return c.delete(
             f"https://127.0.0.1:{port}/api/v1/vms/{_UUID}/backups/{rotation}/{chain}",
             params={"force": True},
+            headers=headers or {},
         )
 
 
@@ -293,7 +314,7 @@ def test_non_admin_cannot_delete_last_backup(certs, tmp_path):
     _seed_chain(tmp_path / "backups", "2026-07", "c1")  # the only chain
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        r = _delete_chain(certs, port, "2026-07", "c1", "client")
+        r = _delete_chain(certs, port, "2026-07", "c1", "ui-user", _op_headers(certs))
     assert r.status_code == 403
     assert "last backup" in r.text
 
@@ -305,7 +326,7 @@ def test_non_admin_may_delete_non_last_backup(certs, tmp_path):
     )  # two chains → deleting one is ok
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        r = _delete_chain(certs, port, "2026-06", "c1", "client")
+        r = _delete_chain(certs, port, "2026-06", "c1", "ui-user", _op_headers(certs))
     assert r.status_code == 204
 
 
@@ -321,10 +342,11 @@ def test_non_admin_cannot_prune_all_backups(certs, tmp_path):
     _seed_chain(tmp_path / "backups", "2026-07", "c1")
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
+        with httpx.Client(verify=_ctx(certs, "ui-user")) as c:
             r = c.delete(
                 f"https://127.0.0.1:{port}/api/v1/vms/{_UUID}/backups",
                 params={"force": True},
+                headers=_op_headers(certs),
             )
     assert r.status_code == 403
 
@@ -332,30 +354,32 @@ def test_non_admin_cannot_prune_all_backups(certs, tmp_path):
 # ---- /status advertises caller permissions to the UI -------------------------
 
 
-def _status(certs, port, who):
+def _status(certs, port, who, headers=None):
     with httpx.Client(verify=_ctx(certs, who)) as c:
-        return c.get(f"https://127.0.0.1:{port}/api/v1/status").json()
+        return c.get(
+            f"https://127.0.0.1:{port}/api/v1/status", headers=headers or {}
+        ).json()
 
 
 def test_status_reports_caller_permissions(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        non_admin = _status(certs, port, "client")
+        non_admin = _status(certs, port, "ui-user", _op_headers(certs))
         admin = _status(certs, port, "admin")
     # A non-admin (operator) learns its role + permissions and which paths it may
-    # edit; the admin-only roster is withheld from it.
+    # edit; the fixed-identity roster is withheld from it.
     assert non_admin["caller"]["role"] == "operator"
     assert "config.write" in non_admin["caller"]["permissions"]
     assert "config.admin" not in non_admin["caller"]["permissions"]
     assert "system.max_workers" in non_admin["config_editable_paths"]
-    assert "admin_cn" not in non_admin["listeners"]
+    assert "client_identities" not in non_admin["listeners"]
     # The admin cert is a superuser (no named role) and still sees the roster.
     assert admin["caller"]["role"] is None
     assert admin["caller"]["mechanism"] == "admin-cert"
-    assert admin["listeners"]["admin_cn"] == ADMIN_CN
+    assert admin["listeners"]["client_identities"]["admin"] == ADMIN_CN
 
 
-# ---- ui-user signed assertions (channel-bound, over real mTLS) ---------------
+# ---- ui signed assertions (channel-bound, over real mTLS) --------------------
 
 
 def test_ui_user_assertion_grants_role_over_real_tls(certs, tmp_path):
@@ -379,25 +403,19 @@ def test_ui_user_assertion_grants_role_over_real_tls(certs, tmp_path):
                 headers={ASSERTION_HEADER: token},
             )
             assert r2.status_code == 403
-            # With no assertion the ui-user is ui_default_role (viewer): reads
-            # succeed, writes are denied.
-            assert c.get(f"{base}/api/v1/status").status_code == 200
-            assert (
-                c.put(f"{base}/api/v1/config/system", json={"max_workers": 4})
-            ).status_code == 403
+            # With no assertion the ui cert is rejected outright (fail closed).
+            assert c.get(f"{base}/api/v1/status").status_code == 403
 
 
-def test_forged_assertion_over_client_cert_is_ignored_real_tls(certs, tmp_path):
-    # A forged *admin* assertion carried over the (non-ui-user) client cert is
-    # ignored: the client keeps its mapped operator role, so an admin-only
-    # action still 403s.
+def test_forged_assertion_over_metrics_cert_is_ignored_real_tls(certs, tmp_path):
+    # A forged *admin* assertion carried over the metrics cert is ignored: the
+    # metrics cert keeps its fixed `metrics` role, which can't even read /config.
     server, port = _serve_https(_rw_app(tmp_path), certs)
     token = _mint_assertion(certs, role="admin")
     with server:
-        with httpx.Client(verify=_ctx(certs, "client")) as c:
-            r = c.post(
-                f"https://127.0.0.1:{port}/api/v1/hostkeys/confirm",
-                json={"all": True},
+        with httpx.Client(verify=_ctx(certs, "metrics")) as c:
+            r = c.get(
+                f"https://127.0.0.1:{port}/api/v1/config",
                 headers={ASSERTION_HEADER: token},
             )
             assert r.status_code == 403

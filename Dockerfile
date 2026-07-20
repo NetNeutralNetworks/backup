@@ -72,8 +72,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
 VOLUME ["/etc/ncubed/backup", "/mnt/backup"]
 
 # API (mTLS HTTPS) and web UI. NOTE: both bind localhost by default — set
-# `backup_server.api.host: "::"` / `management.host: "::"` in config.yaml (or
-# run the container with --network host) to reach them from outside.
+# `backup_server.api.host: "::"` in the API config and `management.host: "::"` in
+# the management config (or run with --network host) to reach them from outside.
 EXPOSE 8443 9443
 
 ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]

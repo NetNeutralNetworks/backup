@@ -6,11 +6,11 @@ any client without a CA-signed certificate (the authentication boundary). This
 module adds *identity* and *authorization*:
 
 * ``resolve_identity`` — every route: authenticates the caller and resolves the
-  permissions it holds (see :class:`CallerIdentity`). The admin ``api.admin_cn``
-  cert is a superuser; the management UI's ``ui-user`` cert carries per-user roles
-  via a signed assertion (else the ``ui_default_role``); an ``allowed_clients``
-  cert gets its ``rbac.client_roles`` role (else ``default_client_role``); an
-  in-process caller (Starlette ``TestClient``) is trusted.
+  permissions it holds (see :class:`CallerIdentity`). Exactly three client certs
+  are accepted: the ``admin`` cert is a superuser; the ``ui`` cert carries a
+  per-user role via a signed assertion (and is rejected without one); the
+  ``metrics`` cert holds the ``metrics`` role (the /metrics/* router only). An
+  in-process caller (Starlette ``TestClient``) is trusted. Any other cert → 403.
 * ``require_perm(permission)`` — a route dependency requiring one permission.
 * ``verify_assertion`` — validates a gateway user assertion (Ed25519, pinned)
   against the public key of *this connection's* peer cert (channel binding).
@@ -37,7 +37,7 @@ from joserfc.errors import JoseError
 from joserfc.jwk import OKPKey
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from .config import UI_USER_CN
+from .config import ADMIN_CN, METRICS_CN, UI_CN
 from .rbac import ALL_PERMISSIONS, Permission, effective_roles
 
 logger = logging.getLogger(__name__)
@@ -234,12 +234,12 @@ def resolve_identity(request: Request) -> CallerIdentity:
       1. In-process (no mTLS listener) → superuser. No network caller can forge
          this (mTLS is mandatory).
       2. No cert identity → 403.
-      3. Admin cert (`api.admin_cn`) → superuser; the assertion header is never
-         read for it (break-glass).
-      4. ui-user cert → the role named in a valid signed assertion, else
-         `rbac.ui_default_role` when no assertion is presented.
-      5. Authorized `allowed_clients` cert → `rbac.client_roles[cn]`, else
-         `rbac.default_client_role`; any assertion header is ignored.
+      3. `admin` cert → superuser; the assertion header is never read for it
+         (break-glass).
+      4. `ui` cert → the role named in a valid signed assertion; **rejected (403)
+         when no assertion is presented**.
+      5. `metrics` cert → the `metrics` role (the /metrics/* router only); no
+         assertion header is read.
       6. Otherwise → 403.
     """
     if not _came_through_listener(request):
@@ -256,64 +256,45 @@ def resolve_identity(request: Request) -> CallerIdentity:
         logger.warning("rejected mTLS request presenting no client-cert identity")
         raise HTTPException(status_code=403, detail="client certificate required")
 
-    api = request.app.state.config.config.api
-    if api.admin_cn in identities:
+    if ADMIN_CN in identities:
         return CallerIdentity(
-            subject=api.admin_cn,
+            subject=ADMIN_CN,
             user=None,
             role=None,
             permissions=_SUPERUSER,
             mechanism="admin-cert",
         )
 
-    roles = effective_roles(api.rbac.roles)
+    roles = effective_roles(request.app.state.config.config.api.rbac.roles)
 
-    if UI_USER_CN in identities:
+    if UI_CN in identities:
         token = request.headers.get(ASSERTION_HEADER)
-        if token:
-            user, role = verify_assertion(token, peer_cert_der_from_scope(request))
-            perms = roles.get(role)
-            if perms is None:
-                logger.warning("user assertion names unknown role %r", role)
-                raise HTTPException(status_code=403, detail="unknown role")
-            return CallerIdentity(
-                subject=f"{user} (via {UI_USER_CN})",
-                user=user,
-                role=role,
-                permissions=perms,
-                mechanism="ui-assertion",
-            )
-        role = api.rbac.ui_default_role
+        if not token:
+            logger.warning("rejected ui cert presenting no user assertion")
+            raise HTTPException(status_code=403, detail="user assertion required")
+        user, role = verify_assertion(token, peer_cert_der_from_scope(request))
+        perms = roles.get(role)
+        if perms is None:
+            logger.warning("user assertion names unknown role %r", role)
+            raise HTTPException(status_code=403, detail="unknown role")
         return CallerIdentity(
-            subject=f"{UI_USER_CN} (no assertion)",
-            user=None,
+            subject=f"{user} (via {UI_CN})",
+            user=user,
             role=role,
-            permissions=roles.get(role, frozenset()),
-            mechanism="ui-default",
+            permissions=perms,
+            mechanism="ui-assertion",
         )
 
-    authorized = next((i for i in identities if i in api.allowed_clients), None)
-    if authorized is not None:
-        role = next(
-            (
-                api.rbac.client_roles[i]
-                for i in identities
-                if i in api.rbac.client_roles
-            ),
-            api.rbac.default_client_role,
-        )
+    if METRICS_CN in identities:
         return CallerIdentity(
-            subject=authorized,
+            subject=METRICS_CN,
             user=None,
-            role=role,
-            permissions=roles.get(role, frozenset()),
-            mechanism="client-cert",
+            role="metrics",
+            permissions=roles.get("metrics", frozenset()),
+            mechanism="metrics-cert",
         )
 
-    logger.warning(
-        "rejected client cert %s: not a built-in identity nor in allowed_clients",
-        identities,
-    )
+    logger.warning("rejected client cert %s: not a built-in identity", identities)
     raise HTTPException(
         status_code=403,
         detail=f"client certificate {identities} is not authorized",

@@ -8,7 +8,11 @@ All read-only; the data is disposable (never source of truth).
 
 `GET /metrics/prometheus` renders the current state in Prometheus/OpenMetrics
 text exposition for external scrapers (behind the same mTLS as every route —
-mint a scrape identity with `nbctl pki issue --cn prometheus --authorize`).
+present the metrics client cert minted by `nbctl pki init`).
+
+The whole router requires `metrics.read`, held by the `metrics` cert's role and
+by viewer/operator/admin — so a scrape identity reaches these routes and nothing
+else.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from ..rbac import Permission
 from ..security import require_perm
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.METRICS_READ))]
 )
 
 _SUMMARY_KINDS = frozenset({"backup", "verify", "restore"})

@@ -15,7 +15,8 @@ import enum
 
 
 class Permission(enum.StrEnum):
-    ALL_READ = "all.read"  # base "use the API": every read incl. config/SSE/metrics
+    ALL_READ = "all.read"  # base "use the API": every read incl. config/SSE
+    METRICS_READ = "metrics.read"  # the /api/v1/metrics/* router (scrape + UI trends)
     BACKUP_RUN = "backup.run"  # backup + verify
     RESTORE_RUN = "restore.run"
     MOUNT_RUN = "mount.run"  # open/ls/download/close a file-restore mount
@@ -32,7 +33,9 @@ class Permission(enum.StrEnum):
 
 ALL_PERMISSIONS: frozenset[Permission] = frozenset(Permission)
 
-_VIEWER: frozenset[Permission] = frozenset({Permission.ALL_READ})
+_VIEWER: frozenset[Permission] = frozenset(
+    {Permission.ALL_READ, Permission.METRICS_READ}
+)
 _OPERATOR: frozenset[Permission] = _VIEWER | {
     Permission.BACKUP_RUN,
     Permission.RESTORE_RUN,
@@ -43,12 +46,15 @@ _OPERATOR: frozenset[Permission] = _VIEWER | {
     Permission.HOSTKEY_SCAN,
     Permission.CONFIG_WRITE,
 }
+# The metrics scrape identity: the /metrics/* router and nothing else.
+_METRICS: frozenset[Permission] = frozenset({Permission.METRICS_READ})
 
 # Built-in role presets. `admin` always holds every permission.
 BUILTIN_ROLES: dict[str, frozenset[Permission]] = {
     "viewer": _VIEWER,
     "operator": _OPERATOR,
     "admin": ALL_PERMISSIONS,
+    "metrics": _METRICS,
 }
 
 

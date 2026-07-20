@@ -1,0 +1,118 @@
+# nc-backup — the backup control-plane API config (YAML is the source of truth).
+#
+# Read by `nc-backup serve-api` (and by `nbctl pki ...`). The management UI has
+# its own file (management.config.example.yaml). Default location:
+#   /etc/ncubed/backup/api/config.yaml
+
+# ---- shared server TLS ------------------------------------------------------
+# The server cert both listeners present (the API adds mandatory mTLS). The same
+# `tls` section appears in the management file; with these defaults both point at
+# the shared /etc/ncubed/backup/tls dir, so there is nothing to duplicate.
+# `nbctl pki init` generates the material (server.pem/server.key/cacert.pem under
+# /etc/ncubed/backup/tls, and the CA + admin/ui/metrics client certs under
+# backup_server.system.pki); serve-api only consumes it and refuses to start if
+# it's missing. Point cert/key/cacert at existing files to supply your own.
+tls:
+  server_names: []    # extra SANs for the auto-generated cert (add the hostname browsers use)
+  # cert: /etc/ncubed/backup/tls/server.pem
+  # key: /etc/ncubed/backup/tls/server.key
+  # cacert: /etc/ncubed/backup/tls/cacert.pem
+
+# ---- the backup control-plane API service (runs when `serve-api` starts) ----
+backup_server:
+  # Tunable settings edited through the `/config` API (admin-enforced). The
+  # `repositories` and `clusters` data resources live outside it, below.
+  config:
+    # How the backup server runs and connects to hypervisors.
+    system:
+      # The API's private PKI dir: CA key + the admin/ui/metrics client certs are
+      # bootstrapped here on first 'serve-api' (default /etc/ncubed/backup/api/pki).
+      pki: /etc/ncubed/backup/api/pki
+      # SSH identity + trust store for qemu+ssh:// connections (default
+      # /etc/ncubed/backup/api/qemu-ssh). Connections are pinned to
+      # {qemu_ssh}/known_hosts — populate it via the hostkeys API/CLI.
+      qemu_ssh: /etc/ncubed/backup/api/qemu-ssh
+      # Client certs for qemu+tls:// connections (default /etc/ncubed/backup/api/qemu-tls).
+      qemu_tls: /etc/ncubed/backup/api/qemu-tls
+      max_workers: 4                             # max simultaneous backups (default: CPU count)
+      # Operational state (job/history DB), kept off the backup volumes.
+      state_dir: /var/lib/nc-backup
+
+    # How backups behave.
+    backup:
+      # Default retention (omit → 2 months; null → keep forever).
+      # unit: rotations | days | weeks | months
+      retention:
+        count: 2
+        unit: months
+      # Free space (% of the backup volume) that must remain after this and every
+      # running/queued backup completes; a backup that would breach it is refused.
+      # 0 disables the check. (default: 10)
+      min_free_percent: 10
+      misfire_grace_time: 3600    # seconds a missed scheduled run may still fire late (coalesced)
+
+    # How virtnbdbackup/virtnbdrestore are invoked (global).
+    runner:
+      backup_command: virtnbdbackup
+      restore_command: virtnbdrestore
+      virsh_command: virsh          # discovery + recovery (same privilege)
+      keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
+      start_domain: true            # append --start-domain to backups (default)
+      scratch_dir: /var/tmp         # --scratchdir (fleecing data)
+      discovery_timeout: 30         # seconds per virsh probe (unreachable-host bound)
+      job_timeout:                  # optional wall-clock ceiling (s) per backup/restore run
+
+    # Optional: an alert is sent when a backup fails. Secrets are redacted in API responses.
+    notifications:
+      enabled: false
+      # provider:
+      #   type: jira_service_management
+      #   api_key: "<jsm-integration-api-key>"
+      #   region: us                # us | eu
+
+    # Control-plane API — HTTPS with MANDATORY mTLS (uses the shared `tls` above).
+    # Exactly three client certs are accepted, minted by `nbctl pki init`:
+    #   admin   → superuser        ui → per-user roles (signed assertion)
+    #   metrics → the /metrics/* router only
+    api:
+      host: localhost             # loopback only (safe default); "::" = all interfaces (remote access)
+      port: 8443
+      # Role→permission definitions. Built-in roles: viewer, operator, admin,
+      # metrics. Each cert's role is fixed (admin → superuser, metrics → the
+      # `metrics` role) or, for the UI, carried in a signed assertion. Override or
+      # add roles here (an entry replaces that role's permission set):
+      rbac:
+        roles: {}
+        # roles:
+        #   auditor: [all.read, audit.read]
+
+  # Where backups live. Storage is keyed by VM UUID within a repository:
+  # {repository.dir}/{uuid}/...  Managed by the /repositories API (any client).
+  repositories:
+    repositories:
+      - name: primary
+        dir: /mnt/backup
+        max_concurrent: 4          # max simultaneous backups to this repo (default: 4)
+    default_repository: primary
+
+  # KVM/QEMU clusters. A VM is defined on the cluster (not pinned to a host) and
+  # identified by its libvirt domain UUID.
+  clusters:
+    - name: cluster-a
+      hypervisors:
+        - name: hv101
+          fqdn: hv101.example.com
+          uri: "qemu+ssh://root@{fqdn}/system"   # {fqdn} substituted
+          nbd_ip: 10.0.0.101                     # optional; --nbd-ip, falls back to fqdn
+          nbd_tls: false
+      vms:
+        - uuid: 550e8400-e29b-41d4-a716-446655440000
+          name: FW02
+          type: auto                             # auto (full+incremental) | copy
+          compress: true                         # toggling on/off starts a new chain; compressed chains can't be file-mounted (restore only)
+          compress_level: 8                      # optional lz4 level 1-16 (default 8); needs compress: true
+          raw: false
+          disks: []                              # empty = all
+          schedule: "* * 2,15 * *"
+          rotation: "0 0 1 * *"
+          retention: { count: 12, unit: rotations }   # optional per-VM override

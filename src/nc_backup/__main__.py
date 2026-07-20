@@ -50,16 +50,16 @@ def cmd_serve_ui(args: argparse.Namespace) -> None:
     )
 
 
-def _add_serve_args(p: argparse.ArgumentParser, what: str) -> None:
+def _add_serve_args(p: argparse.ArgumentParser, default_config: pathlib.Path) -> None:
     """Common bind/config/log options shared by both service subcommands."""
     p.add_argument(
         "--config-file",
         type=pathlib.Path,
-        default=config_mod.DEFAULT_CONFIG_PATH,
-        help="Configuration file path",
+        default=default_config,
+        help=f"Configuration file path (default: {default_config})",
     )
-    p.add_argument("--host", help=f"Override the {what} bind address.")
-    p.add_argument("--port", type=int, help=f"Override the {what} port.")
+    p.add_argument("--host", help="Override the server bind address.")
+    p.add_argument("--port", type=int, help="Override the server port.")
     p.add_argument(
         "--log-level",
         default="info",
@@ -79,13 +79,13 @@ def main(argv: list[str] | None = None) -> int:
     parser_serve = subparsers.add_parser(
         "serve-api", help="Run the backup control-plane API service."
     )
-    _add_serve_args(parser_serve, "HTTPS")
+    _add_serve_args(parser_serve, config_mod.DEFAULT_API_CONFIG_PATH)
     parser_serve.set_defaults(func=cmd_serve_api)
 
     parser_ui = subparsers.add_parser(
         "serve-ui", help="Run the management web UI service."
     )
-    _add_serve_args(parser_ui, "UI")
+    _add_serve_args(parser_ui, config_mod.DEFAULT_MGMT_CONFIG_PATH)
     parser_ui.set_defaults(func=cmd_serve_ui)
 
     args = parser.parse_args(argv)

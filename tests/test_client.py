@@ -314,71 +314,18 @@ def test_crud_path_templating_and_method(monkeypatch):
     assert captured["kwargs"]["json"] == {"uuid": "u-2"}
 
 
-# ---- config-based server/cert resolution ------------------------------------
+# ---- url / cert resolution --------------------------------------------------
 
 
-def _write_service(tmp_path, servers, default_idx=None):
-    import yaml
-
-    srvs = []
-    for i, (sid, url) in enumerate(servers):
-        srvs.append(
-            {
-                "id": sid,
-                "label": sid,
-                "url": url,
-                "cert": f"/certs/{sid}.crt",
-                "key": f"/certs/{sid}.key",
-                "cacert": "/certs/ca.crt",
-                "default": (i == default_idx),
-            }
-        )
-    data = {"management": {"servers": srvs}}
-    p = tmp_path / "config.yaml"
-    p.write_text(yaml.safe_dump(data))
-    return p
+def test_base_url_defaults_when_url_omitted():
+    # nbctl talks to one server; no --url → the localhost default.
+    assert client._base_url(_args()) == client.DEFAULT_URL
 
 
-def test_server_default_resolution(tmp_path):
-    p = _write_service(
-        tmp_path, [("a", "https://a:8443"), ("b", "https://b:8443")], default_idx=1
-    )
-    args = _args(config=str(p), server=None)
-    assert client._base_url(args) == "https://b:8443"  # marked default
-    assert client._client_identity(args) == ("/certs/b.crt", "/certs/b.key")
-
-
-def test_server_explicit_and_first_fallback(tmp_path):
-    p = _write_service(tmp_path, [("a", "https://a:8443"), ("b", "https://b:8443")])
-    assert client._base_url(_args(config=str(p), server="a")) == "https://a:8443"
-    # no default marked → first
-    assert client._base_url(_args(config=str(p), server=None)) == "https://a:8443"
-
-
-def test_explicit_flags_override_config(tmp_path):
-    p = _write_service(tmp_path, [("a", "https://a:8443")])
-    args = _args(
-        config=str(p),
-        server=None,
-        url="https://override:9",
-        cert="/x.crt",
-        key="/x.key",
-    )
+def test_explicit_flags_override_defaults():
+    args = _args(url="https://override:9", cert="/x.crt", key="/x.key")
     assert client._base_url(args) == "https://override:9"
     assert client._client_identity(args) == ("/x.crt", "/x.key")
-
-
-def test_unknown_server_errors(tmp_path):
-    p = _write_service(tmp_path, [("a", "https://a:8443")])
-    import pytest
-
-    with pytest.raises(SystemExit):
-        client._base_url(_args(config=str(p), server="nope"))
-
-
-def test_no_config_falls_back(tmp_path):
-    args = _args(config=str(tmp_path / "absent.yaml"), server=None)
-    assert client._base_url(args) == client.DEFAULT_URL
 
 
 def test_hostkeys_cli_paths_and_selectors(monkeypatch):
@@ -579,7 +526,7 @@ def test_normalize_sizes_converts_threshold_string():
     ]  # list body: skipped
 
 
-# ---- local PKI commands (pki init / pki issue) ------------------------------
+# ---- local PKI command (pki init) -------------------------------------------
 
 
 def _pki_cfg(tmp_path):
@@ -593,8 +540,6 @@ def _pki_cfg(tmp_path):
         f"  config:\n"
         f"    system:\n"
         f"      pki: {tmp_path}/pki\n"
-        f"    api:\n"
-        f"      admin_cn: nc-backup-admin\n"
     )
     return cfg
 
@@ -602,15 +547,7 @@ def _pki_cfg(tmp_path):
 def _pki_args(cfg, **kw):
     import argparse
 
-    base = dict(
-        config=str(cfg),
-        raw=False,
-        cn=None,
-        san=None,
-        days=365,
-        authorize=False,
-        out_dir=None,
-    )
+    base = dict(config=str(cfg), raw=False)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -620,7 +557,14 @@ def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
 
     assert client._cmd_pki_init(_pki_args(cfg)) == 0
-    for f in ("cacert.pem", "cacert.key", "admin.pem", "ui-user.pem"):
+    # CA + the three fixed client certs land in the private PKI dir.
+    for f in (
+        "cacert.pem",
+        "cacert.key",
+        "admin.pem",
+        "ui-user.pem",
+        "nc-backup-metrics.pem",
+    ):
         assert (tmp_path / "pki" / f).is_file()
     for f in ("server.pem", "server.key", "cacert.pem"):
         assert (tmp_path / "tls" / f).is_file()
@@ -629,46 +573,6 @@ def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
     ca_before = (tmp_path / "pki" / "cacert.pem").read_bytes()
     assert client._cmd_pki_init(_pki_args(cfg)) == 0  # re-run
     assert (tmp_path / "pki" / "cacert.pem").read_bytes() == ca_before  # no overwrite
-
-
-def test_pki_issue_writes_bundle_and_authorizes(tmp_path, monkeypatch):
-    import yaml
-
-    cfg = _pki_cfg(tmp_path)
-    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
-    client._cmd_pki_init(_pki_args(cfg))
-
-    rc = client._cmd_pki_issue(
-        _pki_args(
-            cfg, cn="dash.internal", authorize=True, out_dir=str(tmp_path / "out")
-        )
-    )
-    assert rc == 0
-    assert (tmp_path / "out" / "dash.internal.pem").is_file()
-    key = tmp_path / "out" / "dash.internal.key"
-    assert key.is_file()
-    import stat
-
-    assert stat.S_IMODE(key.stat().st_mode) == 0o600  # private key locked down
-    allowed = yaml.safe_load(cfg.read_text())["backup_server"]["config"]["api"][
-        "allowed_clients"
-    ]
-    assert allowed == ["dash.internal"]
-
-
-def test_pki_issue_refuses_admin_cn(tmp_path, monkeypatch):
-    cfg = _pki_cfg(tmp_path)
-    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
-    client._cmd_pki_init(_pki_args(cfg))
-    assert client._cmd_pki_issue(_pki_args(cfg, cn="nc-backup-admin")) == 2
-
-
-def test_pki_issue_refuses_ui_cn(tmp_path, monkeypatch):
-    # The management UI's identity is reserved (owned by `pki init`).
-    cfg = _pki_cfg(tmp_path)
-    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
-    client._cmd_pki_init(_pki_args(cfg))
-    assert client._cmd_pki_issue(_pki_args(cfg, cn="nc-backup-ui")) == 2
 
 
 def test_load_body_reports_malformed_input_cleanly():

@@ -276,8 +276,8 @@ def persist_config(state: State, new_config: AppConfig) -> None:
             400, "No config file path configured; cannot persist changes."
         )
     try:
-        # Write only the backup_server section so the shared `tls` and the
-        # `management` section (owned by the config file) are preserved.
+        # Write only the backup_server section so the co-resident `tls` section
+        # in the API config file is preserved.
         save_service_section(path, "backup_server", new_config.model_dump(mode="json"))
     except OSError as exc:
         raise HTTPException(500, f"Failed to write config to {path}: {exc}")

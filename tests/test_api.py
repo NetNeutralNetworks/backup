@@ -4,13 +4,13 @@ import time
 from fastapi.testclient import TestClient
 
 from nc_backup.api import create_api_app
-from nc_backup.config import AppConfig, load_service_config
+from nc_backup.config import AppConfig, load_api_config
 
 
 def load_config(path):
-    """The backup API persists into the `backup_server` section of the
-    unified file; load that subtree for assertions."""
-    return load_service_config(path).backup_server
+    """The backup API persists into the `backup_server` section of its config
+    file; load that subtree for assertions."""
+    return load_api_config(path).backup_server
 
 
 def test_health():
@@ -30,7 +30,13 @@ def test_status_defaults():
     # Single transport: HTTPS with mandatory mTLS.
     assert data["listeners"]["mtls"] is True
     assert data["listeners"]["https"] == {"host": "localhost", "port": 8443}
-    assert data["listeners"]["admin_cn"] == "nc-backup-admin"
+    # In-process TestClient caller is a superuser (config.admin), so the fixed
+    # client identities are reported.
+    assert data["listeners"]["client_identities"] == {
+        "admin": "nc-backup-admin",
+        "ui": "nc-backup-ui",
+        "metrics": "nc-backup-metrics",
+    }
 
 
 def test_status_shows_scheduler_running(tmp_path):

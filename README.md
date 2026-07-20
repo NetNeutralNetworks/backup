@@ -42,15 +42,22 @@ truth for configuration.
    `qemu+ssh://root@{fqdn}/system`). Host keys are managed by the service —
    see **SSH host keys** below.
 
-3. Copy `config.example.yaml` to `/etc/ncubed/backup/config/config.yaml` and fill in
-   at least one `backup_server.repositories.repositories` entry and one cluster.
+3. Copy the example configs into place — one per service:
+
+   ```bash
+   cp api.config.example.yaml        /etc/ncubed/backup/api/config.yaml
+   cp management.config.example.yaml /etc/ncubed/backup/management/config.yaml
+   ```
+
+   Fill in at least one `backup_server.repositories.repositories` entry and one
+   cluster in the API file.
 
 4. Run the service — directly, or via the systemd units in `deploy/`:
 
    ```bash
-   nc-backup serve-api --config-file /etc/ncubed/backup/config/config.yaml
-   # optional web UI (separate process, same config file):
-   nc-backup serve-ui  --config-file /etc/ncubed/backup/config/config.yaml
+   nc-backup serve-api --config-file /etc/ncubed/backup/api/config.yaml
+   # optional web UI (separate process, its own config file):
+   nc-backup serve-ui  --config-file /etc/ncubed/backup/management/config.yaml
    ```
 
    ```bash
@@ -68,32 +75,27 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
   nbctl pki init      # idempotent — never overwrites existing certs
   ```
 
-  It creates a CA, server certificate, and **admin** + **ui-user** client certs,
-  and stages the ui-user bundle for the web UI. The CA (`cacert.pem` +
-  `cacert.key`) and the `admin`/`ui-user` bundles go under `system.pki` (default
+  It creates a CA, a server certificate, and **exactly three client certs** with
+  fixed common names — **admin** (`nc-backup-admin`), **ui** (`nc-backup-ui`, for
+  the web UI), and **metrics** (`nc-backup-metrics`, the Prometheus scrape
+  identity) — and stages the `ui` bundle for the web UI. The CA (`cacert.pem` +
+  `cacert.key`) and the three client bundles go under `system.pki` (default
   `/etc/ncubed/backup/api/pki`); the server cert (`server.pem`/`server.key`) plus
   a copy of `cacert.pem` go under `/etc/ncubed/backup/tls`. Keep the admin bundle
   (`api/pki/admin.pem` + `.key` + `api/pki/cacert.pem`) safe (keys are `0600`). In
   Docker, set `NC_BACKUP_INIT_CERTS=1` to run this from the entrypoint on first
   boot. The server **refuses to start** if the material is absent. To supply your
   own PKI, drop the files in place instead of running `pki init`.
-- **Every client must present a certificate** signed by the CA; connections
-  without one are rejected at the TLS handshake. `api.allowed_clients`
-  optionally restricts which CNs/SANs may connect (empty = any CA-signed
-  cert); the admin certificate is always allowed.
+- **The API accepts only those three certs**, matched by fixed common name; a
+  connection without a CA-signed cert is rejected at the TLS handshake, and a
+  recognised cert's role is fixed by its identity (admin → superuser, metrics →
+  the `metrics` role, ui → a per-user role carried in a signed assertion). There
+  is no configurable client allow-list.
 - **The local CLI just works** on the server host: `nbctl status`
   auto-loads the admin bundle from the default PKI dir and connects to
   `https://localhost:8443`.
 - **Remote clients** connect with
   `nbctl --url https://host:8443 --cert client.pem --key client.key --cacert cacert.pem`.
-- **Issuing more client certificates** is a local operation on the CA host:
-
-  ```bash
-  nbctl pki issue --cn dashboard.example --out-dir ./certs --authorize
-  ```
-
-  `--authorize` also adds the CN to `api.allowed_clients` (removing it later
-  revokes access).
 
 ## SSH host keys
 
@@ -166,13 +168,16 @@ only backed up manually.
 
 ## Configuration
 
-See [config.example.yaml](config.example.yaml) — one file with the shared
-`tls` section, the `backup_server` section (a `config` block of
-system/backup/runner/notifications/api, plus the `repositories` and `clusters`
-data resources) and the `management` UI section. The API writes config changes
-back to this file atomically; comments in the example describe every field. A
-flat top-level AppConfig (`config`/`repositories`/`clusters`) is normalized into
-the `backup_server` section on load.
+Two files, one per service, each with a shared `tls` section:
+
+- [api.config.example.yaml](api.config.example.yaml) — `tls` + `backup_server`
+  (a `config` block of system/backup/runner/notifications/api, plus the
+  `repositories` and `clusters` data resources). Read by `serve-api` and
+  `nbctl pki`; the API writes config changes back to it atomically.
+- [management.config.example.yaml](management.config.example.yaml) — `tls` +
+  `management` (the web UI). Read by `serve-ui`.
+
+Comments in each example describe every field.
 
 To run virtnbdbackup from its container instead of a native install, set a
 docker template as the runner (placeholders `{backup_dir}`, `{ssh_dir}`,

@@ -2,12 +2,14 @@ import pytest
 from pydantic import ValidationError
 
 from nc_backup.config import (
+    ApiServiceConfig,
     AppConfig,
     BackupRepository,
     Hypervisor,
-    ServiceConfig,
+    ManagementServiceConfig,
     Vm,
-    load_service_config,
+    load_api_config,
+    load_management_config,
     redacted_dict,
     save_service_config,
 )
@@ -142,16 +144,21 @@ def test_unknown_vm_repository_rejected():
 
 
 def _load(path):
-    """Load through the production service loader; a flat AppConfig file is
-    auto-wrapped into the `backup_server` section."""
-    return load_service_config(path).backup_server
+    """Parse a backup_server (AppConfig) YAML file, or defaults if absent."""
+    import pathlib
+
+    import yaml
+
+    path = pathlib.Path(path)
+    if path.exists():
+        return AppConfig.model_validate(yaml.safe_load(path.read_text()) or {})
+    return AppConfig()
 
 
 def test_missing_file_returns_defaults(tmp_path):
     config = _load(tmp_path / "does-not-exist.yaml")
     assert config.config.api.host == "localhost"
     assert config.config.api.port == 8443
-    assert config.config.api.admin_cn == "nc-backup-admin"
     assert config.clusters == []
 
 
@@ -359,7 +366,7 @@ def test_rejects_duplicate_vm_uuid_across_clusters():
 
 def test_save_load_roundtrip(tmp_path):
     path = tmp_path / "c.yaml"
-    service = ServiceConfig(
+    service = ApiServiceConfig(
         backup_server={
             "repositories": {"repositories": [{"name": "default", "dir": "/data"}]},
             "config": {
@@ -375,7 +382,7 @@ def test_save_load_roundtrip(tmp_path):
         }
     )
     save_service_config(service, path)
-    assert load_service_config(path) == service
+    assert load_api_config(path) == service
     # No leftover temp files from the atomic write.
     assert [p.name for p in tmp_path.iterdir()] == ["c.yaml"]
 
@@ -428,21 +435,35 @@ def test_redaction_without_provider_is_noop():
     assert data["config"]["notifications"]["provider"] is None
 
 
-# ---- unified service config -------------------------------------------------
+# ---- service config files (api + management) --------------------------------
 
 
-def test_service_config_roundtrip(tmp_path):
-    from nc_backup.config import ServiceConfig, load_service_config
+def test_api_config_roundtrip(tmp_path):
     import yaml
 
-    p = tmp_path / "config.yaml"
-    service = ServiceConfig.model_validate(
+    p = tmp_path / "api.yaml"
+    service = ApiServiceConfig.model_validate(
         {
             "tls": {"server_names": ["s.example"]},
             "backup_server": {
                 "repositories": {"repositories": [{"name": "default", "dir": "/b"}]},
                 "config": {"api": {"port": 9443}},
             },
+        }
+    )
+    p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
+    got = load_api_config(p)
+    assert got.backup_server.config.api.port == 9443
+    assert got.tls.server_names == ["s.example"]
+
+
+def test_management_config_roundtrip(tmp_path):
+    import yaml
+
+    p = tmp_path / "management.yaml"
+    service = ManagementServiceConfig.model_validate(
+        {
+            "tls": {"server_names": ["s.example"]},
             "management": {
                 "auth": {
                     "mode": "local",
@@ -463,50 +484,29 @@ def test_service_config_roundtrip(tmp_path):
         }
     )
     p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
-    got = load_service_config(p)
-    assert got.backup_server.config.api.port == 9443
-    assert not hasattr(got.backup_server.config.api, "tls")  # tls promoted to top level
+    got = load_management_config(p)
     assert got.tls.server_names == ["s.example"]
-    assert got.management.default_server().id == "local"
+    assert got.management.servers[0].id == "local"
 
 
-def test_legacy_flat_config_autowraps(tmp_path):
-    from nc_backup.config import load_service_config
+def test_api_config_rejects_management_section(tmp_path):
+    # Each file holds only its own service section (extra="forbid").
     import yaml
 
-    p = tmp_path / "config.yaml"
-    # A flat AppConfig file with config.api.tls (auto-wrapped on load).
-    p.write_text(
-        yaml.safe_dump(
-            {
-                "repositories": {"repositories": [{"name": "default", "dir": "/b"}]},
-                "config": {
-                    "api": {"port": 7443, "tls": {"server_names": ["legacy.example"]}}
-                },
-                "clusters": [],
-            }
-        )
-    )
-    service = load_service_config(p)
-    assert service.backup_server.config.api.port == 7443
-    assert service.tls.server_names == [
-        "legacy.example"
-    ]  # config.api.tls lifted to shared tls
+    p = tmp_path / "api.yaml"
+    p.write_text(yaml.safe_dump({"management": {}}))
+    with pytest.raises(ValidationError):
+        load_api_config(p)
 
 
-def test_save_service_section_preserves_others(tmp_path):
-    from nc_backup.config import (
-        BackupServerConfig,
-        ServiceConfig,
-        load_service_config,
-        save_service_section,
-    )
+def test_save_service_section_preserves_tls(tmp_path):
+    from nc_backup.config import BackupServerConfig, save_service_section
     import yaml
 
-    p = tmp_path / "config.yaml"
+    p = tmp_path / "api.yaml"
     p.write_text(
         yaml.safe_dump(
-            ServiceConfig.model_validate(
+            ApiServiceConfig.model_validate(
                 {
                     "tls": {"server_names": ["s.example"]},
                     "backup_server": {
@@ -514,24 +514,11 @@ def test_save_service_section_preserves_others(tmp_path):
                             "repositories": [{"name": "default", "dir": "/old"}]
                         }
                     },
-                    "management": {
-                        "session_secret": "SECRET",
-                        "servers": [
-                            {
-                                "id": "s",
-                                "label": "S",
-                                "url": "https://x",
-                                "cert": "/c",
-                                "key": "/k",
-                                "cacert": "/ca",
-                            }
-                        ],
-                    },
                 }
             ).model_dump(mode="json")
         )
     )
-    # A backup-API edit must not clobber tls/management.
+    # A backup-API edit must not clobber the co-resident tls section.
     save_service_section(
         p,
         "backup_server",
@@ -539,37 +526,32 @@ def test_save_service_section_preserves_others(tmp_path):
             repositories={"repositories": [{"name": "default", "dir": "/new"}]}
         ).model_dump(mode="json"),
     )
-    got = load_service_config(p)
+    got = load_api_config(p)
     assert str(got.backup_server.repositories.default_repo().dir) == "/new"
-    assert got.management.session_secret == "SECRET"
-    assert got.management.servers[0].id == "s"
     assert got.tls.server_names == ["s.example"]
 
 
-def test_load_service_config_initialize_writes_default(tmp_path):
-    from nc_backup.config import load_service_config
-
-    p = tmp_path / "config.yaml"
+def test_load_api_config_initialize_writes_default(tmp_path):
+    p = tmp_path / "api.yaml"
     # No file, plain read → defaults, no file created.
     assert not p.exists()
-    load_service_config(p)
+    load_api_config(p)
     assert not p.exists()
 
     # initialize=True → a default config file is written.
-    svc = load_service_config(p, initialize=True)
+    svc = load_api_config(p, initialize=True)
     assert p.exists()
     assert svc.backup_server.config.api.port == 8443  # defaults populated
 
 
-def test_load_service_config_initialize_hardens_management(tmp_path):
+def test_load_management_config_initialize_hardens_management(tmp_path):
     import yaml
-    from nc_backup.config import ServiceConfig, load_service_config
     from nc_backup import passwords
 
-    p = tmp_path / "config.yaml"
+    p = tmp_path / "management.yaml"
     p.write_text(
         yaml.safe_dump(
-            ServiceConfig.model_validate(
+            ManagementServiceConfig.model_validate(
                 {
                     "management": {
                         "auth": {
@@ -583,20 +565,20 @@ def test_load_service_config_initialize_hardens_management(tmp_path):
             ).model_dump(mode="json")
         )
     )
-    svc = load_service_config(
+    svc = load_management_config(
         p, initialize=True
     )  # hashes pw + generates secret, persists
     assert passwords.is_hashed(svc.management.auth.local.users[0].password)
     assert svc.management.session_secret
     # persisted to disk (a plain reload sees the hashed password)
     assert passwords.is_hashed(
-        load_service_config(p).management.auth.local.users[0].password
+        load_management_config(p).management.auth.local.users[0].password
     )
 
 
 def test_redaction_covers_management_secrets():
     # Generic: every model's secret_fields is honored, wherever it nests.
-    service = ServiceConfig(
+    service = ManagementServiceConfig(
         management={
             "session_secret": "top-secret",
             "auth": {
@@ -614,12 +596,14 @@ def test_redaction_covers_management_secrets():
 
 def test_local_auth_requires_at_least_one_user():
     with pytest.raises(ValidationError, match="at least one user"):
-        ServiceConfig(management={"auth": {"mode": "local", "local": {"users": []}}})
+        ManagementServiceConfig(
+            management={"auth": {"mode": "local", "local": {"users": []}}}
+        )
 
 
 def test_local_auth_rejects_duplicate_usernames():
     with pytest.raises(ValidationError, match="duplicate username"):
-        ServiceConfig(
+        ManagementServiceConfig(
             management={
                 "auth": {
                     "mode": "local",
@@ -635,7 +619,7 @@ def test_local_auth_rejects_duplicate_usernames():
 
 
 def test_local_user_role_defaults_to_viewer():
-    svc = ServiceConfig(
+    svc = ManagementServiceConfig(
         management={
             "auth": {
                 "mode": "local",

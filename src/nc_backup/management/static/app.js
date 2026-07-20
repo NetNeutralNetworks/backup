@@ -1801,8 +1801,7 @@ async function renderServers() {
         <dt>Scheduler</dt><dd>${st.scheduler?.running ? "running" : "stopped"} · ${nextRuns} scheduled VM${nextRuns === 1 ? "" : "s"}</dd>
         <dt>Notifications</dt><dd>${st.notifications?.enabled ? "enabled" : "off"}</dd>
         <dt>mTLS listener</dt><dd class="mono small">${esc(st.listeners?.https?.host || "?")}:${esc(st.listeners?.https?.port || "?")}</dd>
-        <dt>Admin CN</dt><dd class="mono small">${esc(st.listeners?.admin_cn || "—")}</dd>
-        <dt>Allowed clients</dt><dd class="small">${(st.listeners?.allowed_clients || []).map(esc).join(", ") || "built-in admin + ui-user only"}</dd>`
+        <dt>Client certs</dt><dd class="mono small">${st.listeners?.client_identities ? Object.values(st.listeners.client_identities).map(esc).join(", ") : "—"}</dd>`
         : `<dt>Status</dt><dd style="color:var(--err)">${esc(st?._error || "unreachable")}</dd>`}
       </dl>
     </div>`;

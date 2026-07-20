@@ -6,8 +6,8 @@ import datetime
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from nc_backup.cli.ca import (
@@ -18,8 +18,14 @@ from nc_backup.cli.ca import (
 )
 
 
+def _verify_ecdsa(ca_pub, cert) -> None:
+    """Verify an ECDSA-P256/SHA-256 signature on `cert` by the CA public key."""
+    ca_pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(hashes.SHA256()))
+
+
 def _make_ca() -> tuple[bytes, bytes]:
-    key = ed25519.Ed25519PrivateKey.generate()
+    # The production CA is ECDSA P-256 (browsers reject Ed25519 chains).
+    key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-CA")])
     now = datetime.datetime.now(datetime.UTC)
     cert = (
@@ -31,7 +37,7 @@ def _make_ca() -> tuple[bytes, bytes]:
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=10))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(key, None)
+        .sign(key, hashes.SHA256())
     )
     return (
         cert.public_bytes(serialization.Encoding.PEM),
@@ -45,9 +51,7 @@ def _make_ca() -> tuple[bytes, bytes]:
 
 def test_issue_client_cert_is_signed_and_client_auth():
     ca_cert_pem, ca_key_pem = _make_ca()
-    cert_pem, key_pem = issue_client_cert(
-        ca_cert_pem, ca_key_pem, "dash", sans=["a.example", "10.0.0.1"], days=30
-    )
+    cert_pem, key_pem = issue_client_cert(ca_cert_pem, ca_key_pem, "dash", days=30)
     cert = x509.load_pem_x509_certificate(cert_pem.encode())
     ca_cert = x509.load_pem_x509_certificate(ca_cert_pem)
 
@@ -58,17 +62,18 @@ def test_issue_client_cert_is_signed_and_client_auth():
     assert (
         cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is False
     )
-    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-    assert "a.example" in san.get_values_for_type(x509.DNSName)
+    # Client certs are CN-only (no SANs).
+    with pytest.raises(x509.ExtensionNotFound):
+        cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
 
-    # Ed25519 key; RFC 8410 forbids keyEncipherment on signature-only keys.
+    # Client key stays Ed25519; RFC 8410 forbids keyEncipherment on it.
     assert isinstance(cert.public_key(), ed25519.Ed25519PublicKey)
     ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
     assert ku.digital_signature is True
     assert ku.key_encipherment is False
 
-    # The signature verifies against the CA public key.
-    ca_cert.public_key().verify(cert.signature, cert.tbs_certificate_bytes)
+    # The Ed25519 client cert is signed by the ECDSA CA.
+    _verify_ecdsa(ca_cert.public_key(), cert)
     # The returned private key parses.
     serialization.load_pem_private_key(key_pem.encode(), password=None)
 
@@ -91,9 +96,10 @@ def test_generate_ca_is_self_signed_ca():
     assert bc.ca is True
     ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
     assert ku.key_cert_sign is True
-    assert isinstance(cert.public_key(), ed25519.Ed25519PublicKey)
-    # self-signature verifies with its own public key
-    cert.public_key().verify(cert.signature, cert.tbs_certificate_bytes)
+    # ECDSA P-256 CA (browser-compatible), self-signed with SHA-256.
+    assert isinstance(cert.public_key(), ec.EllipticCurvePublicKey)
+    assert isinstance(cert.public_key().curve, ec.SECP256R1)
+    _verify_ecdsa(cert.public_key(), cert)
     serialization.load_pem_private_key(key_pem.encode(), password=None)
 
 
@@ -107,7 +113,7 @@ def test_issue_server_cert_has_server_auth_and_sans():
     assert ExtendedKeyUsageOID.SERVER_AUTH in eku
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert "host.example" in san.get_values_for_type(x509.DNSName)
-    assert isinstance(cert.public_key(), ed25519.Ed25519PublicKey)
-    x509.load_pem_x509_certificate(ca_cert_pem).public_key().verify(
-        cert.signature, cert.tbs_certificate_bytes
-    )
+    # Server cert is ECDSA P-256 so browsers accept it.
+    assert isinstance(cert.public_key(), ec.EllipticCurvePublicKey)
+    assert isinstance(cert.public_key().curve, ec.SECP256R1)
+    _verify_ecdsa(x509.load_pem_x509_certificate(ca_cert_pem).public_key(), cert)

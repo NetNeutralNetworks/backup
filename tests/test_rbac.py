@@ -15,9 +15,16 @@ from nc_backup.rbac import (
 
 
 def test_builtin_role_presets():
-    assert BUILTIN_ROLES["viewer"] == frozenset({Permission.ALL_READ})
+    assert BUILTIN_ROLES["viewer"] == frozenset(
+        {Permission.ALL_READ, Permission.METRICS_READ}
+    )
     assert BUILTIN_ROLES["admin"] == ALL_PERMISSIONS
-    # operator is between the two: strictly more than viewer, strictly less than admin.
+    # metrics reaches only the /metrics/* router.
+    assert BUILTIN_ROLES["metrics"] == frozenset({Permission.METRICS_READ})
+    # viewer/operator/admin all inherit metrics access.
+    for role in ("viewer", "operator", "admin"):
+        assert Permission.METRICS_READ in BUILTIN_ROLES[role]
+    # operator is between viewer and admin: strictly more than viewer, less than admin.
     assert BUILTIN_ROLES["viewer"] < BUILTIN_ROLES["operator"] < BUILTIN_ROLES["admin"]
     # operator holds the mutating perms but not the admin-only ones.
     assert Permission.BACKUP_RUN in BUILTIN_ROLES["operator"]
@@ -49,19 +56,13 @@ def test_rbacconfig_rejects_unknown_permission_string():
         RbacConfig(roles={"auditor": ["all.read", "not.a.permission"]})
 
 
-def test_rbacconfig_rejects_undefined_role_reference():
-    with pytest.raises(ValidationError, match="undefined role"):
-        RbacConfig(client_roles={"someone": "ghost"})
-    with pytest.raises(ValidationError, match="undefined role"):
-        RbacConfig(default_client_role="ghost")
-    with pytest.raises(ValidationError, match="undefined role"):
-        RbacConfig(ui_default_role="ghost")
+def test_rbacconfig_rejects_removed_cert_role_fields():
+    # cert→role mapping is gone; only role definitions remain (extra="forbid").
+    for bad in ("client_roles", "default_client_role", "ui_default_role", "allowed"):
+        with pytest.raises(ValidationError):
+            RbacConfig(**{bad: {}})
 
 
-def test_rbacconfig_accepts_custom_role_reference():
-    cfg = RbacConfig(
-        roles={"auditor": [Permission.ALL_READ, Permission.AUDIT_READ]},
-        client_roles={"dash": "auditor"},
-        default_client_role="viewer",
-    )
-    assert cfg.client_roles["dash"] == "auditor"
+def test_rbacconfig_accepts_custom_role_definitions():
+    cfg = RbacConfig(roles={"auditor": [Permission.ALL_READ, Permission.AUDIT_READ]})
+    assert cfg.roles["auditor"] == [Permission.ALL_READ, Permission.AUDIT_READ]

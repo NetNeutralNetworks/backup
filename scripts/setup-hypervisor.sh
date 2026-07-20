@@ -42,8 +42,9 @@
 #     create virtnbdbackup's NBD sockets under /var/tmp (else the backup fails)
 #   * loads the nbd kernel module (max_part) so nc-backup can map a backup chain
 #     to /dev/nbdN and mount it read-only for file-level restores (Browse files)
-#   * copies the example config (scripts/hypervisor-config.yaml) — naming the
-#     cluster + all four guests — to the nc-backup config path
+#   * copies the example configs (scripts/hypervisor-api-config.yaml naming the
+#     cluster + all four guests, and hypervisor-management-config.yaml) to the
+#     nc-backup api/ and management/ config paths
 set -euo pipefail
 
 # Directory this script lives in — used to find the config template alongside it
@@ -67,9 +68,11 @@ MAN_DISK_SIZE="${MAN_DISK_SIZE:-2G}"           # guest-manual's data disk
 DATA_FILL="${DATA_FILL:-}"
 CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
-CONFIG_OUT="${CONFIG_OUT:-/etc/ncubed/backup/config/config.yaml}"   # nc-backup's default config path
-CONFIG_SRC="${CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-config.yaml}"   # copied → CONFIG_OUT
-# Backup storage (matches the default repository's dir in hypervisor-config.yaml). Wiped by teardown.
+API_CONFIG_OUT="${API_CONFIG_OUT:-/etc/ncubed/backup/api/config.yaml}"           # serve-api's default config path
+MGMT_CONFIG_OUT="${MGMT_CONFIG_OUT:-/etc/ncubed/backup/management/config.yaml}"  # serve-ui's default config path
+API_CONFIG_SRC="${API_CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-api-config.yaml}"          # copied → API_CONFIG_OUT
+MGMT_CONFIG_SRC="${MGMT_CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-management-config.yaml}" # copied → MGMT_CONFIG_OUT
+# Backup storage (matches the default repository's dir in hypervisor-api-config.yaml). Wiped by teardown.
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
 URI="qemu:///system"              # this script's own virsh calls (local root)
 SSH_DIR="${SSH_DIR:-/etc/ncubed/backup/api/qemu-ssh}"   # nc-backup's client key / known_hosts / authorized_keys (system.qemu_ssh)
@@ -611,34 +614,39 @@ HOST_IP="${HOST_IP:-<this-host-ip>}"
 # to. The dirs that hold private keys are 0700 (root-only); `nbctl pki init`
 # re-asserts 0700 on tls/pki when it runs. qemu-ssh is created by the SSH step
 # above; re-created here idempotently in case that was skipped.
-CONFIG_DIR="$(dirname "$CONFIG_OUT")"
-install -d -m 700 "$CONFIG_DIR" "$SSH_DIR" "$PKI_DIR" "$QEMU_TLS_DIR" "$TLS_DIR" "$MGMT_MTLS_DIR"
+install -d -m 700 "$(dirname "$API_CONFIG_OUT")" "$(dirname "$MGMT_CONFIG_OUT")" \
+  "$SSH_DIR" "$PKI_DIR" "$QEMU_TLS_DIR" "$TLS_DIR" "$MGMT_MTLS_DIR"
 
 # ---- example nc-backup config ------------------------------------------------
-if [ ! -f "$CONFIG_SRC" ]; then
-  warn "config file not found (${CONFIG_SRC}) — skipping config generation."
-else
-  # Always overwrite: the config is a copy of the in-repo example, so a re-run
-  # picks up its latest form (edit the source, not the installed copy). 0600:
-  # it carries the UI's session secret + local password (hashed on first serve).
-  log "Installing nc-backup config ${CONFIG_SRC} → ${CONFIG_OUT}"
-  install -m 600 "$CONFIG_SRC" "$CONFIG_OUT"
-fi
+# Each service reads its own file. Always overwrite: the configs are copies of
+# the in-repo examples, so a re-run picks up their latest form (edit the source,
+# not the installed copy). 0600: the management file carries the UI's session
+# secret + local password (hashed on first serve).
+install_config() {  # <src> <dst>
+  if [ ! -f "$1" ]; then
+    warn "config file not found ($1) — skipping."
+  else
+    log "Installing nc-backup config $1 → $2"
+    install -m 600 "$1" "$2"
+  fi
+}
+install_config "$API_CONFIG_SRC" "$API_CONFIG_OUT"
+install_config "$MGMT_CONFIG_SRC" "$MGMT_CONFIG_OUT"
 
 # ---- TLS/PKI bootstrap -------------------------------------------------------
-# The API + UI require mTLS material: a CA and server/admin/ui-user certs.
-# serve-api never generates PKI — `nbctl pki init` does (idempotent; existing
-# certs are left untouched). It also stages the UI's mTLS bundle
-# (management/mtls/{ui-user.pem,ui-user.key,cacert.pem}) by copying the ui-user
-# cert/key + CA cert out of the API's private PKI so the UI never reads the PKI
-# itself. Run it here when nc-backup is importable; otherwise generate the certs
-# manually before starting serve-api (it refuses to start without them).
+# The API + UI require mTLS material: a CA and server + admin/ui/metrics certs.
+# serve-api never generates PKI — `nbctl pki init` does (reading the API config;
+# idempotent, existing certs are left untouched). It also stages the UI's mTLS
+# bundle (management/mtls/{ui-user.pem,ui-user.key,cacert.pem}) by copying the
+# ui-user cert/key + CA cert out of the API's private PKI so the UI never reads
+# the PKI itself. Run it here when nc-backup is importable; otherwise generate the
+# certs manually before starting serve-api (it refuses to start without them).
 if python -c 'import nc_backup' >/dev/null 2>&1; then
   log "Bootstrapping TLS/PKI (nbctl pki init)…"
-  python -m nc_backup.cli --config "${CONFIG_OUT}" pki init \
-    || warn "pki init failed — run 'python -m nc_backup.cli --config ${CONFIG_OUT} pki init' before serve-api."
+  python -m nc_backup.cli --config "${API_CONFIG_OUT}" pki init \
+    || warn "pki init failed — run 'python -m nc_backup.cli --config ${API_CONFIG_OUT} pki init' before serve-api."
 else
-  warn "nc-backup not importable — run 'python -m nc_backup.cli --config ${CONFIG_OUT} pki init' before serve-api to generate the TLS certs."
+  warn "nc-backup not importable — run 'python -m nc_backup.cli --config ${API_CONFIG_OUT} pki init' before serve-api to generate the TLS certs."
 fi
 
 cat <<EOF
@@ -649,7 +657,8 @@ cat <<EOF
     ${RAW_NAME}  (${RAW_UUID})  $(virsh -c "$URI" domstate "$RAW_NAME" 2>/dev/null)   vda qcow2 + vdb raw
     ${MAN_NAME}  (${MAN_UUID})  $(virsh -c "$URI" domstate "$MAN_NAME" 2>/dev/null)   vda qcow2 + vdb ${MAN_DISK_SIZE} (manual)
     accel:       ${DOMTYPE}
-    config:      ${CONFIG_OUT}
+    api config:  ${API_CONFIG_OUT}
+    ui config:   ${MGMT_CONFIG_OUT}
     sudoers:     $( [ "$SETUP_SUDOERS" = "1" ] && { [ -f "$SUDOERS_FILE" ] && echo "${SUDOERS_FILE} (${SUDO_USER:-?} → NOPASSWD virsh/virtnbdbackup/virtnbdrestore)" || echo "not written (see warnings above)"; } || echo "skipped (--no-sudoers)" )
     local URI:   qemu+ssh://root@localhost/system  (key ${NCB_KEY}, host keys pre-trusted)
     remote URI:  qemu+ssh://root@${HOST_IP}/system  $( [ -n "$AUTHORIZED_KEY" ] && echo "(key authorized)" || echo "(pass --key to enable)" )
@@ -657,9 +666,9 @@ cat <<EOF
 Back them up with nc-backup (sudo: the ssh client key in ${SSH_DIR} is root-only):
 
   # TLS certs were bootstrapped above (nbctl pki init); serve-api can start.
-  sudo python -m nc_backup serve-api --config-file ${CONFIG_OUT} &   # API on https://localhost:8443
-  # Optional web UI (management.enabled is already true): https://localhost:9443
-  # sudo python -m nc_backup serve-ui --config-file ${CONFIG_OUT} &
+  sudo python -m nc_backup serve-api --config-file ${API_CONFIG_OUT} &   # API on https://localhost:8443
+  # Optional web UI: https://localhost:9443
+  # sudo python -m nc_backup serve-ui --config-file ${MGMT_CONFIG_OUT} &
   sudo python -m nc_backup.cli backup ${OFF_UUID} --level copy    # offline copy
   sudo python -m nc_backup.cli backup ${TWO_UUID} --level full    # then --level inc
   sudo python -m nc_backup.cli backup ${RAW_UUID} --level full    # raw disk full-copied

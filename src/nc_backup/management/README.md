@@ -1,8 +1,9 @@
 # nc-backup management web UI
 
 The web UI is part of the `nc_backup` package (module `nc_backup.management`).
-It runs as a **separate process** from the backup API but reads the **same
-config file** — the `management:` section.
+It runs as a **separate process** from the backup API and reads its **own
+config file** (`/etc/ncubed/backup/management/config.yaml`) — a shared `tls`
+section plus the `management:` section.
 
 ## How it works
 
@@ -23,45 +24,48 @@ Installed with the package (`pip install -e .`) — no separate extra.
 ## Run
 
 ```sh
-nc-backup serve-ui --config-file /etc/ncubed/backup/config/config.yaml
+nc-backup serve-ui --config-file /etc/ncubed/backup/management/config.yaml
 ```
 
-Started separately from `nc-backup serve-api` (the backup API). With
-`management.https: true` the UI serves HTTPS using the **shared `tls`
-certificate** — the same cert the backup API presents. Bootstrapping that PKI
-is done by the backup service (`nc-backup serve-api`); if the UI is on a host
-without it, point `tls.cert/key` at existing certs or set `https: false`.
-`--host`/`--port` override the listener.
+Started separately from `nc-backup serve-api` (the backup API). The UI always
+serves HTTPS using the **shared `tls` certificate** — the same cert the backup
+API presents. That PKI is created by `nbctl pki init`; if the UI is on a host
+without it, point `tls.cert/key` at existing certs. `--host`/`--port` override
+the listener.
 
 ### Config (the `management:` section)
 
 ```yaml
+tls:                                  # shared server cert (same as the API presents)
+  server_names: []
 management:
-  enabled: true
   host: "::"
-  port: 9443
-  https: true                         # serve over the shared tls cert
+  port: 9443                          # always HTTPS over the shared tls cert
   session_secret: "<random hex>"      # signs the session cookie
   auth:
     mode: local                       # none | local | oauth
-    local: { username: admin, password: "changeme" }   # plaintext or a pbkdf2_sha256$… hash
-    # oauth: { issuer, client_id, client_secret, redirect_base, scopes }
+    dev_role: admin                   # role granted in mode=none (localhost dev only)
+    local:
+      users:                          # each user gets a backend role
+        - { username: admin, password: "changeme", role: admin }   # plaintext or a pbkdf2_sha256$… hash
+    # oauth: { issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role }
   servers:
-    # cert/key/cacert default to the ui-user bundle under
+    # cert/key/cacert default to the ui client bundle (ui-user.pem/.key) under
     # /etc/ncubed/backup/management/mtls — set them only to override.
     - { id: local, label: "Local", url: "https://localhost:8443", default: true }
 ```
 
-- **`mode: none`** disables the login entirely (dev; bind to localhost only).
-- **`mode: local`** is one fixed user. Store a hash instead of plaintext:
+- **`mode: none`** disables the login entirely (dev; bind to localhost only);
+  every request is granted `auth.dev_role`.
+- **`mode: local`** is a users list, each with a backend role
+  (`viewer | operator | admin`, or a custom role from the API file's
+  `backup_server.config.api.rbac`). Store a hash instead of plaintext:
   `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`.
 - **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
-  at your provider). Behind real TLS, set the session cookie to `https_only`
-  (a one-line change in `management/app.py`).
-- Each backend needs its own mTLS client cert. Mint one per server with
-  `nbctl pki issue --cn dashboard --authorize` and point the server entry's
-  `cert`/`key`/`cacert` at it. The **CLI** reads the same `servers` list —
-  `nbctl --server <id> …`, defaulting to the entry marked `default: true`.
+  at your provider); `group_roles` maps the user's groups to a backend role.
+- Every backend is reached with the single `ui` client bundle staged under
+  `/etc/ncubed/backup/management/mtls` by `nbctl pki init`; point a server
+  entry's `cert`/`key`/`cacert` elsewhere only to use a different bundle.
 
 Light/dark theme toggle in the sidebar footer (first visit follows the OS
 `prefers-color-scheme`; the choice persists in `localStorage`).
@@ -71,7 +75,7 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
 - **Dashboard** — service/scheduler status, storage gauge, recent jobs, next
   scheduled runs, live event feed (SSE).
 - **Servers** — every managed backend and its live status (version, scheduler,
-  backup dir, mTLS listener, allowed clients, reachability); switch the active
+  backup dir, mTLS listener, client identities, reachability); switch the active
   server from here or the sidebar picker.
 - **Clusters** — hypervisors + VMs per cluster (labelled with the active backup
   server + each hypervisor's resolved connection URI), with add, edit and remove

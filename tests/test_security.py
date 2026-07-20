@@ -16,7 +16,15 @@ from joserfc import jwt
 from joserfc.jwk import OctKey, OKPKey
 from starlette.requests import Request
 
-from nc_backup.config import UI_USER_CN, ApiConfig, AppConfig, CoreConfig, RbacConfig
+from nc_backup.config import (
+    ADMIN_CN,
+    METRICS_CN,
+    UI_CN,
+    ApiConfig,
+    AppConfig,
+    CoreConfig,
+    RbacConfig,
+)
 from nc_backup.rbac import ALL_PERMISSIONS, BUILTIN_ROLES, Permission
 from nc_backup.routers.common import authorize_config_change
 from nc_backup.security import (
@@ -36,7 +44,7 @@ _OPERATOR_IDENT = CallerIdentity(
     "op", "op", "operator", BUILTIN_ROLES["operator"], "ui-assertion"
 )
 
-ADMIN = "nc-backup-admin"
+ADMIN = ADMIN_CN
 
 _ABSENT = object()
 
@@ -45,8 +53,6 @@ def _req(
     peer_cn=None,
     client=("127.0.0.1", 5000),
     *,
-    admin_cn=ADMIN,
-    allowed=None,
     cert=_ABSENT,
     der=None,
     headers=None,
@@ -59,13 +65,12 @@ def _req(
     if cert is _ABSENT:
         cert = {"subject": ((("commonName", peer_cn),),)} if peer_cn else _ABSENT
     extensions = {} if cert is _ABSENT else {_TLS_CERT_EXT: cert, _TLS_DER_EXT: der}
-    api = ApiConfig(admin_cn=admin_cn, allowed_clients=allowed or [])
+    api_kwargs = {}
     if rbac is not None:
-        api = ApiConfig(
-            admin_cn=admin_cn,
-            allowed_clients=allowed or [],
-            rbac=rbac if isinstance(rbac, RbacConfig) else RbacConfig(**rbac),
+        api_kwargs["rbac"] = (
+            rbac if isinstance(rbac, RbacConfig) else RbacConfig(**rbac)
         )
+    api = ApiConfig(**api_kwargs)
     app = types.SimpleNamespace(
         state=types.SimpleNamespace(config=AppConfig(config=CoreConfig(api=api)))
     )
@@ -83,7 +88,7 @@ def _req(
 # ---- assertion minting helpers (mirror what the gateway does) ----------------
 
 
-def _ui_keypair(cn=UI_USER_CN):
+def _ui_keypair(cn=UI_CN):
     """(private-key PEM, cert DER) for a fake ui-user peer."""
     priv = ed25519.Ed25519PrivateKey.generate()
     priv_pem = priv.private_bytes(
@@ -164,7 +169,7 @@ def _cfg(**overrides) -> AppConfig:
 
 def test_authorize_config_admin_may_change_anything():
     old = _cfg()
-    new = _cfg(api=ApiConfig(admin_cn=ADMIN, expose_commands=False))
+    new = _cfg(api=ApiConfig(expose_commands=False))
     # a config.admin caller may change anything → no exception
     authorize_config_change(_ADMIN_IDENT, old, new)
 
@@ -229,7 +234,7 @@ def test_resolve_ui_user_with_valid_assertion_gets_role_perms():
     priv, der = _ui_keypair()
     token = _mint(priv, sub="alice", role="operator")
     ident = resolve_identity(
-        _req(peer_cn=UI_USER_CN, der=der, headers={ASSERTION_HEADER: token})
+        _req(peer_cn=UI_CN, der=der, headers={ASSERTION_HEADER: token})
     )
     assert ident.mechanism == "ui-assertion"
     assert ident.user == "alice"
@@ -238,45 +243,31 @@ def test_resolve_ui_user_with_valid_assertion_gets_role_perms():
     assert not ident.has(Permission.CONFIG_ADMIN)
 
 
-def test_resolve_ui_user_without_assertion_gets_ui_default_role():
-    ident = resolve_identity(_req(peer_cn=UI_USER_CN))
-    assert ident.mechanism == "ui-default"
-    assert ident.role == "viewer"
-    assert ident.permissions == {Permission.ALL_READ}
-    # a configured non-default ui role is honored
-    ident2 = resolve_identity(
-        _req(peer_cn=UI_USER_CN, rbac={"ui_default_role": "operator"})
-    )
-    assert ident2.role == "operator"
+def test_resolve_ui_user_without_assertion_is_403():
+    # A ui cert must carry an assertion — no read-only fallback (fail closed).
+    with pytest.raises(HTTPException) as e:
+        resolve_identity(_req(peer_cn=UI_CN))
+    assert e.value.status_code == 403
 
 
-def test_resolve_allowed_client_uses_client_roles_then_default():
-    # explicit per-CN mapping
-    ident = resolve_identity(
-        _req(
-            peer_cn="dash",
-            allowed=["dash"],
-            rbac={"client_roles": {"dash": "operator"}},
-        )
-    )
-    assert ident.mechanism == "client-cert"
-    assert ident.role == "operator"
-    # default (fail closed = viewer) for an authorized cert with no mapping
-    ident2 = resolve_identity(_req(peer_cn="auto", allowed=["auto"]))
-    assert ident2.role == "viewer"
-    assert ident2.permissions == {Permission.ALL_READ}
+def test_resolve_metrics_cert_gets_metrics_role():
+    ident = resolve_identity(_req(peer_cn=METRICS_CN))
+    assert ident.mechanism == "metrics-cert"
+    assert ident.role == "metrics"
+    assert ident.permissions == {Permission.METRICS_READ}
+    assert not ident.has(Permission.ALL_READ)  # metrics cert reaches /metrics/* only
 
 
 def test_resolve_unauthorized_cert_is_403():
     with pytest.raises(HTTPException) as e:
-        resolve_identity(_req(peer_cn="stranger", allowed=[]))
+        resolve_identity(_req(peer_cn="stranger"))
     assert e.value.status_code == 403
 
 
 def test_require_perm_enforces_and_returns_identity():
     priv, der = _ui_keypair()
     token = _mint(priv, role="operator")
-    req = _req(peer_cn=UI_USER_CN, der=der, headers={ASSERTION_HEADER: token})
+    req = _req(peer_cn=UI_CN, der=der, headers={ASSERTION_HEADER: token})
     dep = require_perm(Permission.BACKUP_RUN)
     # the FastAPI dependency injects the resolved identity; call it directly here
     ident = resolve_identity(req)
@@ -289,20 +280,15 @@ def test_require_perm_enforces_and_returns_identity():
 # ---- RBAC: assertion verification negatives (fail closed) -------------------
 
 
-def test_forged_assertion_over_allowed_client_cert_is_ignored():
-    # A non-ui-user cert may carry the header, but resolve_identity never reads
-    # it: the caller keeps its cert-derived (default) role, not the forged one.
-    priv, der = _ui_keypair(cn="dash")
+def test_forged_assertion_over_metrics_cert_is_ignored():
+    # The metrics cert may carry the header, but resolve_identity never reads it:
+    # the caller keeps the fixed `metrics` role, not the forged one.
+    priv, der = _ui_keypair(cn=METRICS_CN)
     forged = _mint(priv, role="admin")
     ident = resolve_identity(
-        _req(
-            peer_cn="dash",
-            allowed=["dash"],
-            der=der,
-            headers={ASSERTION_HEADER: forged},
-        )
+        _req(peer_cn=METRICS_CN, der=der, headers={ASSERTION_HEADER: forged})
     )
-    assert ident.role == "viewer"  # default_client_role, not the forged "admin"
+    assert ident.role == "metrics"  # fixed role, not the forged "admin"
 
 
 def test_verify_assertion_rejects_expired_beyond_leeway():
@@ -362,6 +348,6 @@ def test_resolve_ui_user_unknown_role_is_403():
     token = _mint(priv, role="ghost")
     with pytest.raises(HTTPException) as e:
         resolve_identity(
-            _req(peer_cn=UI_USER_CN, der=der, headers={ASSERTION_HEADER: token})
+            _req(peer_cn=UI_CN, der=der, headers={ASSERTION_HEADER: token})
         )
     assert e.value.status_code == 403
