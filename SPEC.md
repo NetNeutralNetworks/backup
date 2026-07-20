@@ -467,11 +467,16 @@ UI caches these per server and gates controls, so a caller rarely hits a surpris
 
 Mutating actions are recorded to the `audit` table in `history.db`
 (`ts, actor, mechanism, action, target, detail`) — config edits, chain
-delete/purge/cleanup, host-key confirm/reject, job cancel. Backup/restore/verify
+delete/purge/cleanup, host-key confirm/reject, job cancel. A config edit's
+`detail` lists the changed field paths (names only, never values, so secrets
+can't leak); a job cancel's names the job's kind and VM. Backup/restore/verify
 jobs carry the acting identity in their `requested_by` job field; scheduled runs
 record `"scheduler"`. `GET /api/v1/audit` (needs `audit.read`) reads it back with
-`actor`/`action`/`since`/`limit` filters. Audit is operational history — losing
-`history.db` never affects backups (§14).
+`actor`/`action`/`category`/`since`/`limit` filters (`category` matches the
+action's dotted prefix: `config` → `config.*`). Surfaced in the web UI's Audit
+page (per-category tabs + an All tab, same filters; nav shown only to
+`audit.read` holders) and via `nbctl audit`. Audit is operational history —
+losing `history.db` never affects backups (§14).
 
 ### Client certs (fixed set, minted by `pki init`)
 
@@ -952,7 +957,9 @@ Commands: `health`, `status`, `config get/set`, `pki init`,
 `clusters|hypervisors|vms list/get/add/update/rm`, `domains`, `backup`
 (`--level`, `--follow`), `verify` (`--rotation`, `--chain`, `--follow`),
 `locate`, `hostkeys scan/list/pending/confirm/reject`,
-`jobs list/get/log/stream/cancel`, `events`, `backups list/get/rm`, `restore`
+`jobs list/get/log/stream/cancel`, `events`,
+`audit` (`--actor`, `--action`, `--category`, `--since`, `--limit`),
+`backups list/get/rm`, `restore`
 (`--until`, `--disk` repeatable, `--mode`, …), `cleanup`, `orphans list/prune`,
 `storage`.
 

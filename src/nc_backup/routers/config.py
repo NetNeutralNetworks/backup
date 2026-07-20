@@ -18,6 +18,7 @@ from .common import (
     CONFIG_SECTIONS,
     audit,
     authorize_config_change,
+    config_change_detail,
     merge_patch,
     persist_config,
     unknown_section,
@@ -53,12 +54,19 @@ def put_config(
     """
     state = request.app.state
     with state.config_lock:
-        data = state.config.model_dump(mode="json")
+        old = state.config
+        data = old.model_dump(mode="json")
         data["config"] = body
         new_config = validated_config(state, data)
-        authorize_config_change(ident, state.config, new_config)
+        authorize_config_change(ident, old, new_config)
         persist_config(state, new_config)
-    audit(state, ident, "config.write", target="config")
+    audit(
+        state,
+        ident,
+        "config.write",
+        target="config",
+        detail=config_change_detail(old, new_config),
+    )
     return redacted_dict(new_config)["config"]
 
 
@@ -76,12 +84,19 @@ def patch_config(
     """
     state = request.app.state
     with state.config_lock:
-        data = state.config.model_dump(mode="json")
+        old = state.config
+        data = old.model_dump(mode="json")
         data["config"] = merge_patch(data["config"], body)
         new_config = validated_config(state, data)
-        authorize_config_change(ident, state.config, new_config)
+        authorize_config_change(ident, old, new_config)
         persist_config(state, new_config)
-    audit(state, ident, "config.write", target="config")
+    audit(
+        state,
+        ident,
+        "config.write",
+        target="config",
+        detail=config_change_detail(old, new_config),
+    )
     return redacted_dict(new_config)["config"]
 
 
@@ -107,12 +122,19 @@ def put_config_section(
     # re-validate the whole thing (so cross-field rules still hold).
     state = request.app.state
     with state.config_lock:
-        data = state.config.model_dump(mode="json")
+        old = state.config
+        data = old.model_dump(mode="json")
         data["config"][section] = value
         new_config = validated_config(state, data)
-        authorize_config_change(ident, state.config, new_config)
+        authorize_config_change(ident, old, new_config)
         persist_config(state, new_config)
-    audit(state, ident, "config.write", target=section)
+    audit(
+        state,
+        ident,
+        "config.write",
+        target=section,
+        detail=config_change_detail(old, new_config),
+    )
     return redacted_dict(new_config)["config"][section]
 
 
@@ -128,10 +150,17 @@ def patch_config_section(
         raise HTTPException(404, unknown_section(section))
     state = request.app.state
     with state.config_lock:
-        data = state.config.model_dump(mode="json")
+        old = state.config
+        data = old.model_dump(mode="json")
         data["config"][section] = merge_patch(data["config"].get(section), body)
         new_config = validated_config(state, data)
-        authorize_config_change(ident, state.config, new_config)
+        authorize_config_change(ident, old, new_config)
         persist_config(state, new_config)
-    audit(state, ident, "config.write", target=section)
+    audit(
+        state,
+        ident,
+        "config.write",
+        target=section,
+        detail=config_change_detail(old, new_config),
+    )
     return redacted_dict(new_config)["config"][section]

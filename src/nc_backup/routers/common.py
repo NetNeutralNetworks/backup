@@ -123,6 +123,23 @@ def audit(
     state.jobs.record_audit(ident.subject, ident.mechanism, action, target, detail)
 
 
+def config_change_detail(old: AppConfig, new: AppConfig) -> str | None:
+    """Audit detail for a config write: the changed dotted paths.
+
+    Field names only — never values, so secrets can't leak into the audit log.
+    Capped so a sweeping edit doesn't balloon the row.
+    """
+    changed = sorted(
+        _changed_leaf_paths(
+            old.config.model_dump(mode="json"), new.config.model_dump(mode="json")
+        )
+    )
+    if not changed:
+        return None
+    head, rest = changed[:8], len(changed) - 8
+    return ", ".join(head) + (f", … +{rest} more" if rest > 0 else "")
+
+
 def unknown_section(section: str) -> str:
     return f"unknown config section '{section}'; valid: {', '.join(CONFIG_SECTIONS)}"
 

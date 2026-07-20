@@ -343,14 +343,18 @@ function buildBarOption(data, opts) {
     legend: labeled > 1
       ? { show: true, top: 0, itemWidth: 10, itemHeight: 10 }
       : { show: false },
-    tooltip: { trigger: "axis", axisPointer: { type: "shadow" }, confine: true,
-      valueFormatter: (v) => fy(v) },
+    tooltip: {
+      trigger: "axis", axisPointer: { type: "shadow" }, confine: true,
+      valueFormatter: (v) => fy(v)
+    },
     xAxis: { type: "category", data: cats, axisLabel: { hideOverlap: true, interval: "auto" } },
     yAxis: { type: "value", min: 0, axisLabel: { formatter: (v) => fy(v) }, splitNumber: 3 },
     dataZoom: [
       { type: "inside", xAxisIndex: 0, startValue: many ? cats.length - 40 : 0 },
-      { type: "slider", xAxisIndex: 0, height: 16, bottom: 6, showDetail: false,
-        brushSelect: false, startValue: many ? cats.length - 40 : 0 },
+      {
+        type: "slider", xAxisIndex: 0, height: 16, bottom: 6, showDetail: false,
+        brushSelect: false, startValue: many ? cats.length - 40 : 0
+      },
     ],
     series: ecSeries,
   };
@@ -389,7 +393,7 @@ function ncChart(parent, loader, opts = {}) {
     <div class="metric-head">
       <h3>${opts.title || ""}</h3>
       ${opts.noRange ? "" : `<select class="slim metric-range">${rangeOpts.map(([l, s]) =>
-        `<option value="${s == null ? "" : s}"${s === def ? " selected" : ""}>${l}</option>`).join("")}</select>`}
+    `<option value="${s == null ? "" : s}"${s === def ? " selected" : ""}>${l}</option>`).join("")}</select>`}
     </div>
     <div class="metric-body"><div class="echart" style="height:${opts.height || 200}px"></div></div>`;
   parent.appendChild(card);
@@ -1043,6 +1047,7 @@ const routes = {
   jobs: renderJobs,
   metrics: renderMetrics,
   config: renderConfig,
+  audit: renderAudit,
 };
 
 /* Fetch from a specific backup server (not necessarily the selected one) —
@@ -1132,12 +1137,12 @@ async function renderDashboard() {
   // Aggregate volume usage across every repository (each reports its volume).
   const storage = repos?.length
     ? repos.reduce(
-        (a, r) => ({
-          total_bytes: a.total_bytes + (r.total_bytes || 0),
-          used_bytes: a.used_bytes + (r.used_bytes || 0),
-          free_bytes: a.free_bytes + (r.free_bytes || 0),
-        }),
-        { total_bytes: 0, used_bytes: 0, free_bytes: 0 })
+      (a, r) => ({
+        total_bytes: a.total_bytes + (r.total_bytes || 0),
+        used_bytes: a.used_bytes + (r.used_bytes || 0),
+        free_bytes: a.free_bytes + (r.free_bytes || 0),
+      }),
+      { total_bytes: 0, used_bytes: 0, free_bytes: 0 })
     : null;
   const usedPct = storage && storage.total_bytes ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : null;
   const barClass = usedPct > 90 ? "err" : usedPct > 75 ? "warn" : "";
@@ -1196,10 +1201,9 @@ async function renderDashboard() {
     <div style="display:flex; gap:16px; flex-wrap:wrap;">
       <div class="panel" style="flex:1; min-width:320px;">
         <h2 style="margin-top:0">Next scheduled runs</h2>
-        ${nextRuns.length ? `<table><thead><tr><th>VM</th><th>Next run</th></tr></thead><tbody>${
-          nextRuns.map(([uuid, at]) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(uuid)}'">
+        ${nextRuns.length ? `<table><thead><tr><th>VM</th><th>Next run</th></tr></thead><tbody>${nextRuns.map(([uuid, at]) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(uuid)}'">
             <td>${vmCell(vmNames[uuid], uuid)}</td><td>${fmtTime(at)}</td></tr>`).join("")
-        }</tbody></table>` : `<div class="empty">no scheduled VMs</div>`}
+      }</tbody></table>` : `<div class="empty">no scheduled VMs</div>`}
       </div>
       <div class="panel" style="flex:1; min-width:320px;">
         <h2 style="margin-top:0">Live events</h2>
@@ -1298,18 +1302,24 @@ function loadVmCharts(uuid) {
   ncChart(el, async (since) => {
     const d = await cachedApi(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
     return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
-  }, { title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
-       live: true, kind: "repository" });
+  }, {
+    title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
+    live: true, kind: "repository"
+  });
   ncChart(el, async (since) => {
     const d = await cachedApi(backupsUrl(since));
     return [{ label: "avg write", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_disk_write_bps || 0 })) }];
-  }, { title: `Disk throughput <span class="muted small">(avg write / backup)</span>`,
-       defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary" });
+  }, {
+    title: `Disk throughput <span class="muted small">(avg write / backup)</span>`,
+    defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary"
+  });
   ncChart(el, async (since) => {
     const d = await cachedApi(backupsUrl(since));
     return [{ label: "avg net", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
-  }, { title: `Network throughput <span class="muted small">(avg / backup)</span>`,
-       defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary" });
+  }, {
+    title: `Network throughput <span class="muted small">(avg / backup)</span>`,
+    defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary"
+  });
 
   // Per-backup bars (one bar per backup, newest right).
   ncChart(el, async (since) => {
@@ -1322,8 +1332,10 @@ function loadVmCharts(uuid) {
         { label: "chains", color: "#e2725b", data: rows.map((s) => s.chains ?? null) },
       ],
     };
-  }, { type: "groupedBar", title: "Restore points & chains", defaultRange: 2592000,
-       fmtY: (v) => String(Math.round(v)), live: true, kind: "repository" });
+  }, {
+    type: "groupedBar", title: "Restore points & chains", defaultRange: 2592000,
+    fmtY: (v) => String(Math.round(v)), live: true, kind: "repository"
+  });
   ncChart(el, async (since) => {
     const d = await cachedApi(backupsUrl(since));
     const rows = (d.samples || []).filter((s) => s.duration_seconds != null);
@@ -1331,8 +1343,10 @@ function loadVmCharts(uuid) {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.level) })),
       series: [{ label: "duration", data: rows.map((s) => s.duration_seconds) }],
     };
-  }, { type: "bar", title: `Duration <span class="muted small">(per backup)</span>`,
-       defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary" });
+  }, {
+    type: "bar", title: `Duration <span class="muted small">(per backup)</span>`,
+    defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary"
+  });
   ncChart(el, async (since) => {
     const d = await cachedApi(backupsUrl(since));
     const rows = (d.samples || []).filter((s) => s.compression_ratio != null);
@@ -1340,8 +1354,10 @@ function loadVmCharts(uuid) {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.level) })),
       series: [{ label: "compression", color: "#5cb85c", data: rows.map((s) => s.compression_ratio) }],
     };
-  }, { type: "bar", title: `Compression <span class="muted small">(per backup)</span>`,
-       defaultRange: 2592000, fmtY: (v) => `${v.toFixed(2)}×`, live: true, kind: "summary" });
+  }, {
+    type: "bar", title: `Compression <span class="muted small">(per backup)</span>`,
+    defaultRange: 2592000, fmtY: (v) => `${v.toFixed(2)}×`, live: true, kind: "summary"
+  });
 }
 
 /* Age-based coloring for "last backup/verify" values: stale = attention. */
@@ -1407,9 +1423,11 @@ function loadRepoChart(name, vms) {
         points: (results[i].samples || []).map((p) => ({ x: Date.parse(p.ts), y: p.used_bytes })),
       }))
       .filter((series) => series.points.length);
-  }, { title: "Usage over time (per VM)", defaultRange: 604800, fmtY: fmtBytes,
-       type: "stacked", live: true, kind: "repository",
-       onInit: (inst) => { repoUsageInst = inst; } });
+  }, {
+    title: "Usage over time (per VM)", defaultRange: 604800, fmtY: fmtBytes,
+    type: "stacked", live: true, kind: "repository",
+    onInit: (inst) => { repoUsageInst = inst; }
+  });
 
   // Per-device throughput + IOPS (raw cumulative counters → client rates).
   // Hidden when the repository is on network storage (no local block device).
@@ -1422,14 +1440,18 @@ function loadRepoChart(name, vms) {
   ncChart(el, ioLoader([
     { field: "read_bytes", label: "read" },
     { field: "write_bytes", label: "write", color: "#e2725b" },
-  ]), { title: "Repository throughput <span class='muted small'>(disk)</span>",
-        defaultRange: 3600, fmtY: fmtRate, zeroFill: true, live: true, kind: "host_detail" });
+  ]), {
+    title: "Repository throughput <span class='muted small'>(disk)</span>",
+    defaultRange: 3600, fmtY: fmtRate, zeroFill: true, live: true, kind: "host_detail"
+  });
   ncChart(el, ioLoader([
     { field: "reads", label: "read" },
     { field: "writes", label: "write", color: "#e2725b" },
-  ]), { title: "Repository IOPS <span class='muted small'>(disk)</span>",
-        defaultRange: 3600, fmtY: (v) => `${Math.round(v)}/s`, zeroFill: true,
-        live: true, kind: "host_detail" });
+  ]), {
+    title: "Repository IOPS <span class='muted small'>(disk)</span>",
+    defaultRange: 3600, fmtY: (v) => `${Math.round(v)}/s`, zeroFill: true,
+    live: true, kind: "host_detail"
+  });
 }
 
 /* Emphasize one VM's band in the repository usage chart (null = clear). The
@@ -1488,14 +1510,14 @@ function loadJobCharts(job) {
     const s = data?.samples || [];
     return data && data.block_io
       ? [{ label: "write", points: ratePoints(s, "write_bytes") },
-         { label: "read", color: "#e2725b", points: ratePoints(s, "read_bytes") }]
+      { label: "read", color: "#e2725b", points: ratePoints(s, "read_bytes") }]
       : [{ label: "write", points: ratePoints(s.map((x) => ({ ts: x.ts, w: x.wchar - x.sock_tx })), "w") },
-         { label: "read", color: "#e2725b", points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r") }];
+      { label: "read", color: "#e2725b", points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r") }];
   }, { ...opts, title: "Disk throughput", fmtY: fmtRate, zeroFill: true });
   ncChart(chartsEl, async () => {
     const s = (await fetchJobMetrics(jobId))?.samples || [];
     return [{ label: "in", points: ratePoints(s, "sock_rx") },
-            { label: "out", color: "#e2725b", points: ratePoints(s, "sock_tx") }];
+    { label: "out", color: "#e2725b", points: ratePoints(s, "sock_tx") }];
   }, { ...opts, title: "Network throughput", fmtY: fmtRate, zeroFill: true });
   ncChart(chartsEl, async () => {
     const s = (await fetchJobMetrics(jobId))?.samples || [];
@@ -1569,8 +1591,10 @@ function loadDashboardTrends(repos) {
       label: r.name,
       points: (results[i].samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })),
     })).filter((s) => s.points.length);
-  }, { title: "Repository usage", defaultRange: 2592000, fmtY: fmtBytes,
-       type: "stacked", connectGaps: true, live: true, kind: "repository" });
+  }, {
+    title: "Repository usage", defaultRange: 2592000, fmtY: fmtBytes,
+    type: "stacked", connectGaps: true, live: true, kind: "repository"
+  });
 
   // Backup duration trend across all VMs.
   ncChart(el, async (since) => {
@@ -1695,8 +1719,10 @@ async function renderMetrics() {
   ncChart(devEl, deviceLoader("nets", "iface", "tx_bytes", true),
     { ...devOpts, title: "Network out (per interface)", fmtY: fmtRate });
   ncChart(devEl, deviceLoader("fs", "mount", "used_bytes", false),
-    { ...devOpts, defaultRange: 604800, title: "Filesystem used (per mount)",
-      fmtY: fmtBytes, connectGaps: true });
+    {
+      ...devOpts, defaultRange: 604800, title: "Filesystem used (per mount)",
+      fmtY: fmtBytes, connectGaps: true
+    });
 
   // Per-job throughput + CPU + memory aggregated across jobs — 24-hour default,
   // live. All zero-fill: they read 0 whenever no backup is running.
@@ -1737,8 +1763,10 @@ async function renderMetrics() {
     ncChart(reposEl, async (since) => {
       const d = await cachedApi(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`);
       return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
-    }, { title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
-         live: true, kind: "repository" });
+    }, {
+      title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
+      live: true, kind: "repository"
+    });
   }
 
   // Backup performance — the last 20 backups across all VMs.
@@ -1786,7 +1814,7 @@ async function renderServers() {
       <div class="toolbar" style="margin-bottom:8px">
         <h2 style="margin:0">${esc(s.label)}
           ${isCurrent ? `<span class="pill pill-running">active</span>`
-            : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`}
+        : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`}
         </h2>
         <span class="spacer"></span>
         ${isCurrent ? "" : `<button class="slim" data-switch="${esc(s.id)}">Switch to this server</button>`}
@@ -1849,7 +1877,7 @@ function pendingKeysBanner(pending) {
         <tbody>${keys.map((k) => `<tr${k.status === "changed" ? ` class="hostkey-changed"` : ""}>
           <td class="mono small">${esc(k.key_type)}</td>
           <td class="mono small">${esc(k.fingerprint)}${k.status === "changed"
-            ? `<br><span class="hostkey-mitm">CHANGED — was ${esc(k.old_fingerprint || "?")} (possible MITM)</span>` : ""}</td>
+      ? `<br><span class="hostkey-mitm">CHANGED — was ${esc(k.old_fingerprint || "?")} (possible MITM)</span>` : ""}</td>
           <td class="row-actions"><div class="actions">
             <button class="slim" data-hk-confirm="${esc(k.fingerprint)}">Confirm</button>
             <button class="slim danger" data-hk-reject="${esc(k.fingerprint)}">Reject</button>
@@ -1867,7 +1895,7 @@ function pendingKeysBanner(pending) {
       </div>
       <p class="muted small">Connections to these hosts are refused until their key is
       confirmed. Verify each fingerprint out-of-band before trusting it${anyChanged
-        ? " — one or more keys CHANGED, which may indicate a man-in-the-middle." : "."}</p>
+      ? " — one or more keys CHANGED, which may indicate a man-in-the-middle." : "."}</p>
       ${[...byHost].map(([host, keys]) => hostSection(host, keys)).join("")}
     </div>`;
 }
@@ -2372,9 +2400,9 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
   const backdrop = openModal(
     isNew ? `Add hypervisor to ${clusterName}` : `Edit hypervisor ${hv.name}`, `
     ${isNew
-      ? `<label class="field"><span>Name</span>
+    ? `<label class="field"><span>Name</span>
           <input type="text" id="h-name" class="mono" placeholder="hv101" autocomplete="off"></label>`
-      : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(hv.name)}</span></label>`}
+    : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(hv.name)}</span></label>`}
     <label class="field"><span>FQDN</span>
       <input type="text" id="h-fqdn" class="mono" value="${esc(hv.fqdn || "")}"></label>
     <label class="field"><span>Libvirt URI ({fqdn} substituted; no query params; qemu, qemu+ssh, qemu+tls)</span>
@@ -2608,10 +2636,10 @@ async function renderVmDetail(uuid) {
           <dt>Cluster</dt><dd>${esc(vm?.cluster || "not in config")}</dd>
           <dt>Type / schedule</dt><dd>${esc(vm?.type || "—")} · <span class="mono">${esc(vm?.schedule || "manual")}</span></dd>
           <dt>Retention</dt><dd>${vm?.retention
-            ? `${esc(fmtRetention(vm.retention))} <span class="muted small">(this VM)</span>`
-            : backupCfg
-              ? `${esc(fmtRetention(backupCfg.retention))} <span class="muted small">(default)</span>`
-              : "—"}</dd>`}
+      ? `${esc(fmtRetention(vm.retention))} <span class="muted small">(this VM)</span>`
+      : backupCfg
+        ? `${esc(fmtRetention(backupCfg.retention))} <span class="muted small">(default)</span>`
+        : "—"}</dd>`}
           <dt>Storage used</dt><dd>${fmtBytes(storage?.used_bytes)}</dd>
           <dt>Last backup</dt><dd id="vm-last-backup" class="muted">—</dd>
           <dt>Last verify</dt><dd id="vm-last-verify" class="muted">—</dd>
@@ -3247,14 +3275,14 @@ function restoreDialog(uuid, chains, opts = {}) {
   const clusterOptions = (opts.orphan
     ? `<option value="">— choose a cluster —</option>` : "")
     + clusters.map((c) =>
-        `<option value="${esc(c.name)}"${c.name === opts.defaultCluster ? " selected" : ""}>${esc(c.name)}</option>`
-      ).join("");
+      `<option value="${esc(c.name)}"${c.name === opts.defaultCluster ? " selected" : ""}>${esc(c.name)}</option>`
+    ).join("");
   const targetOptionsFor = (clusterName) =>
     (autoAllowed(clusterName)
       ? `<option value="">auto (current owner)</option>`
       : `<option value="">— choose a hypervisor —</option>`)
     + hypervisorsOf(clusterName).map((hv) =>
-        `<option value="${esc(hv.name)}">${esc(hv.name)}</option>`).join("");
+      `<option value="${esc(hv.name)}">${esc(hv.name)}</option>`).join("");
   const backdrop = openModal(opts.orphan ? "Restore orphaned VM" : "Restore VM", `
     ${opts.orphan ? `<p class="muted small">This VM is no longer in the config; pick the
       cluster and hypervisor to restore onto explicitly.</p>` : ""}
@@ -3744,6 +3772,104 @@ async function renderJobs() {
   await refresh();
 }
 
+/* ---------------- audit log ---------------- */
+
+/* Tabs: one per action category (the dotted prefix of `action`), plus All.
+ * The category is filtered server-side (`?category=`), as are the toolbar
+ * filters — the table never holds more than the requested page. */
+const AUDIT_TABS = [
+  { key: "", label: "All" },
+  { key: "config", label: "Config" },
+  { key: "catalog", label: "Catalog" },
+  { key: "hostkey", label: "Host keys" },
+  { key: "job", label: "Jobs" },
+];
+
+/* One audit row, full and untruncated, in a modal (click any table row). */
+function auditDetailModal(r) {
+  openModal("Audit entry", `<dl class="kv">
+    <dt>Time</dt><dd>${fmtTime(r.ts)}<br><span class="mono small muted">${esc(r.ts)}</span></dd>
+    <dt>Actor</dt><dd>${esc(r.actor)}</dd>
+    <dt>Mechanism</dt><dd>${esc(r.mechanism)}</dd>
+    <dt>Action</dt><dd class="mono">${esc(r.action)}</dd>
+    <dt>Target</dt><dd class="mono">${esc(r.target || "—")}</dd>
+    <dt>Detail</dt><dd style="white-space:pre-wrap; overflow-wrap:anywhere">${esc(r.detail || "—")}</dd>
+  </dl>`);
+}
+
+async function renderAudit() {
+  let category = "";
+  main.innerHTML = `<h1>Audit</h1>
+    <p class="muted small">Who performed which mutating action, newest first.</p>
+    <div class="tabs" id="audit-tabs">${AUDIT_TABS.map((t) =>
+    `<button class="tab ${t.key === category ? "active" : ""}" data-tab="${esc(t.key)}">${esc(t.label)}</button>`).join("")}</div>
+    <div class="toolbar">
+      <input type="text" id="f-actor" placeholder="actor" style="max-width:160px">
+      <input type="text" id="f-action" placeholder="action (exact, e.g. config.write)" style="max-width:230px">
+      <input type="datetime-local" id="f-since" title="only entries at or after this time">
+      <select id="f-limit" title="max entries">
+        <option>50</option><option selected>100</option><option>250</option><option>500</option>
+      </select>
+      <span class="spacer"></span>
+      <span class="muted small" id="audit-count"></span>
+    </div>
+    <div class="panel" id="audit-panel"><div class="empty">loading…</div></div>`;
+
+  async function refresh() {
+    const params = new URLSearchParams({ limit: $("#f-limit").value });
+    if (category) params.set("category", category);
+    const actor = $("#f-actor").value.trim();
+    const action = $("#f-action").value.trim();
+    const since = $("#f-since").value;
+    if (actor) params.set("actor", actor);
+    if (action) params.set("action", action);
+    if (since) params.set("since", new Date(since).toISOString());
+    let rows;
+    try {
+      rows = await api(`/audit?${params}`);
+    } catch (err) {
+      const panel = $("#audit-panel");
+      if (panel) panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const panel = $("#audit-panel");
+    if (!panel) return; // view changed while fetching
+    $("#audit-count").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"}`;
+    panel.innerHTML = rows.length
+      ? `<table>
+          <thead><tr><th>Time</th><th>Actor</th><th>Mechanism</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
+          <tbody>${rows.map((r, i) => `
+            <tr class="clickable" data-idx="${i}" title="click for detail">
+              <td class="small">${fmtTime(r.ts)}</td>
+              <td>${esc(r.actor)}</td>
+              <td class="muted small">${esc(r.mechanism)}</td>
+              <td class="mono small">${esc(r.action)}</td>
+              <td class="mono small">${esc(r.target || "—")}</td>
+              <td class="small">${esc(r.detail || "")}</td>
+            </tr>`).join("")}</tbody></table>`
+      : `<div class="empty">no audit entries</div>`;
+    panel.querySelectorAll("tr.clickable").forEach((tr) => {
+      tr.onclick = () => auditDetailModal(rows[Number(tr.dataset.idx)]);
+    });
+  }
+
+  main.querySelectorAll("#audit-tabs [data-tab]").forEach((tab) => {
+    tab.onclick = () => {
+      category = tab.dataset.tab;
+      main.querySelectorAll("#audit-tabs .tab").forEach((t) =>
+        t.classList.toggle("active", t === tab));
+      refresh();
+    };
+  });
+  let typeTimer;
+  const debounced = () => { clearTimeout(typeTimer); typeTimer = setTimeout(refresh, 300); };
+  $("#f-actor").oninput = debounced;
+  $("#f-action").oninput = debounced;
+  $("#f-since").onchange = refresh;
+  $("#f-limit").onchange = refresh;
+  await refresh();
+}
+
 /* ---------------- job detail ---------------- */
 
 async function renderJobDetail(jobId) {
@@ -3777,7 +3903,7 @@ async function renderJobDetail(jobId) {
     const vmName = j.name || vmNames[j.uuid];
     const vmField = vmName
       ? `<a href="#/vms/${esc(j.uuid)}">${esc(vmName)}</a>`
-        + `<br><span class="mono small muted">${esc(j.uuid)}</span>`
+      + `<br><span class="mono small muted">${esc(j.uuid)}</span>`
       : `<a href="#/vms/${esc(j.uuid)}" class="mono">${esc(j.uuid)}</a>`;
     kv.innerHTML = `
       <dt>Status</dt><dd>${pill(j.status)}${j.error ? ` <span class="small" style="color:var(--err)">${esc(j.error)}</span>` : ""}</dd>
@@ -3854,7 +3980,7 @@ async function renderJobDetail(jobId) {
         renderKv(fresh);
         renderCommands(fresh.commands);
         if (!["queued", "running", "cancelling"].includes(fresh.status)) $("#cancel-btn").disabled = true;
-      }).catch(() => {});
+      }).catch(() => { });
     }
   };
   source.onerror = () => source.close(); // finished-job streams just end
@@ -3906,6 +4032,16 @@ async function callerPerms() {
 async function hasPerm(perm) {
   const perms = await callerPerms();
   return perms.permissions.includes(perm);
+}
+
+/* Show the Audit nav item only when this server's caller holds audit.read
+ * (UX only — the endpoint 403s without it). Hidden when /status is unreachable. */
+async function updateAuditNav() {
+  const item = $("#nav-audit");
+  if (!item) return;
+  let visible = false;
+  try { visible = await hasPerm("audit.read"); } catch { /* keep hidden */ }
+  item.style.display = visible ? "" : "none";
 }
 
 /* Remove any `[data-perm]` control the caller lacks the permission for. UX
@@ -4131,7 +4267,7 @@ async function renderConfig() {
       server-side, other sections untouched). Secrets are shown redacted — re-enter them before
       saving a section that contains any.${gateNote}</p>
       <div class="tabs">${sections.map((s) =>
-        `<button class="tab ${s === active ? "active" : ""}" data-tab="${esc(s)}">${esc(s)}</button>`).join("")}</div>
+      `<button class="tab ${s === active ? "active" : ""}" data-tab="${esc(s)}">${esc(s)}</button>`).join("")}</div>
       <div class="panel" id="cfg-body">${tabBody()}</div>`;
     wireSchemaForm($("#cfg-body"));
     gateFields($("#cfg-body"));
@@ -4205,6 +4341,7 @@ function switchServer(id) {
   if (id === currentServer) return;
   currentServer = id;
   localStorage.setItem("nc-server", id);
+  updateAuditNav();  // audit.read can differ per backend
   connectEvents();   // close+reopen the streams against the new backend
   connectMetricsStream();
   route();           // re-render the current view with the new server's data
@@ -4242,6 +4379,7 @@ async function boot() {
   }
   showAppChrome(true);
   populateServerPicker();
+  updateAuditNav();
   connectEvents();
   connectMetricsStream();
   route();
@@ -4299,7 +4437,7 @@ function renderLogin() {
 }
 
 async function logout() {
-  await fetch("/auth/logout", { method: "POST" }).catch(() => {});
+  await fetch("/auth/logout", { method: "POST" }).catch(() => { });
   authMode = "local";
   CALLER_PERMS = {};  // drop cached per-server permissions
   renderLogin();

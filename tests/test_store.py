@@ -35,6 +35,13 @@ def test_audit_round_trip_and_filters(tmp_path):
     # filters
     assert len(store.list_audit(actor="alice")) == 1
     assert store.list_audit(action="config.write")[0]["actor"] == "alice"
+    # category = dotted action prefix; "config" must not match "configx.*"
+    store.record_audit("eve", "ui-assertion", "configx.write", target="x")
+    assert [r["action"] for r in store.list_audit(category="config")] == [
+        "config.write"
+    ]
+    assert store.list_audit(category="catalog")[0]["actor"] == "bob"
+    assert store.list_audit(category="hostkey") == []
 
 
 def test_requested_by_persists(tmp_path):

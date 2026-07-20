@@ -401,5 +401,12 @@ async def cancel_job(
         raise HTTPException(404, f"unknown job '{job_id}'")
     if result is False:
         raise HTTPException(409, f"job '{job_id}' has already finished")
-    audit(request.app.state, ident, "job.cancel", target=job_id)
+    job = request.app.state.jobs.get(job_id)
+    audit(
+        request.app.state,
+        ident,
+        "job.cancel",
+        target=job_id,
+        detail=f"{job.kind} of {job.uuid}" if job is not None else None,
+    )
     return {"status": "cancelling", "id": job_id}

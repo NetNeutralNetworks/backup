@@ -23,10 +23,14 @@ def list_audit(
     request: Request,
     actor: str | None = None,
     action: str | None = None,
+    category: str | None = None,
     since: str | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """Audit rows newest-first, optionally filtered by actor/action/since."""
+    """Audit rows newest-first, filtered by actor/action/category/since.
+
+    `category` matches the action's dotted prefix (`config` → `config.*`).
+    """
     return request.app.state.jobs.list_audit(
-        actor=actor, action=action, since=since, limit=limit
+        actor=actor, action=action, category=category, since=since, limit=limit
     )

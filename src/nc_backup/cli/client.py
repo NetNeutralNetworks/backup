@@ -559,6 +559,21 @@ def _cmd_events(args: argparse.Namespace) -> int:
     return _stream_sse(args, "/api/v1/events")
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    params = {
+        k: v
+        for k, v in (
+            ("actor", args.actor),
+            ("action", args.action),
+            ("category", args.category),
+            ("since", args.since),
+            ("limit", args.limit),
+        )
+        if v is not None
+    }
+    return _emit(args, _api_request(args, "GET", "/api/v1/audit", params=params))
+
+
 def _cmd_jobs_cancel(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "POST", f"/api/v1/jobs/{args.id}/cancel"))
 
@@ -862,6 +877,22 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
     events = subparsers.add_parser("events", help="follow global job events (SSE)")
     events.set_defaults(func=_cmd_events)
+
+    audit = subparsers.add_parser(
+        "audit", help="audit log: who did which mutating action (needs audit.read)"
+    )
+    audit.add_argument("--actor", help="filter by acting identity (exact)")
+    audit.add_argument("--action", help="filter by action (exact, e.g. config.write)")
+    audit.add_argument(
+        "--category",
+        help="filter by action category (prefix, e.g. config | catalog | hostkey | job)",
+    )
+    audit.add_argument("--since", help="ISO timestamp lower bound")
+    audit.add_argument("--limit", type=int)
+    audit.set_defaults(
+        func=_cmd_audit,
+        table_columns=["ts", "actor", "mechanism", "action", "target", "detail"],
+    )
 
     backups = subparsers.add_parser("backups", help="browse/delete a VM's backups")
     b_sub = backups.add_subparsers(dest="op", required=True)

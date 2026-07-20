@@ -248,6 +248,22 @@ def test_restore_list_pools_with_cluster(monkeypatch):
     )
 
 
+def test_audit_sends_only_set_filters(monkeypatch):
+    captured = {}
+
+    def fake_req(args, method, path, **kw):
+        captured.update(method=method, path=path, params=kw.get("params"))
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    rc = client._cmd_audit(
+        _args(actor="alice", action=None, category="config", since=None, limit=50)
+    )
+    assert rc == 0
+    assert captured["method"] == "GET" and captured["path"] == "/api/v1/audit"
+    assert captured["params"] == {"actor": "alice", "category": "config", "limit": 50}
+
+
 def test_restore_sends_target_cluster(monkeypatch):
     captured = {}
 

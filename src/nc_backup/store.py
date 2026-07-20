@@ -240,16 +240,26 @@ class JobStore:
         *,
         actor: str | None = None,
         action: str | None = None,
+        category: str | None = None,
         since: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Audit rows newest-first, optionally filtered by actor/action/since."""
+        """Audit rows newest-first, filtered by actor/action/category/since.
+
+        `category` matches the action's dotted prefix (`config` → `config.*`).
+        """
         clauses: list[str] = []
         params: list[Any] = []
         for col, val in (("actor", actor), ("action", action)):
             if val is not None:
                 clauses.append(f"{col} = ?")
                 params.append(val)
+        if category is not None:
+            clauses.append("action LIKE ? ESCAPE '\\'")
+            escaped = (
+                category.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+            )
+            params.append(f"{escaped}.%")
         if since is not None:
             clauses.append("ts >= ?")
             params.append(since)

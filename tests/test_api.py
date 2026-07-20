@@ -126,9 +126,16 @@ def test_config_write_records_an_audit_row(tmp_path):
         client.patch("/api/v1/config", json={"api": {"port": 9001}}).status_code == 200
     )
     rows = client.get("/api/v1/audit").json()
-    assert any(
-        r["action"] == "config.write" and r["mechanism"] == "in-process" for r in rows
+    row = next(
+        r
+        for r in rows
+        if r["action"] == "config.write" and r["mechanism"] == "in-process"
     )
+    # detail names the changed field paths (never values — no secret leakage)
+    assert row["detail"] == "api.port"
+    # category filters server-side on the action's dotted prefix
+    assert client.get("/api/v1/audit?category=config").json()
+    assert client.get("/api/v1/audit?category=catalog").json() == []
 
 
 def test_put_config_rejects_invalid(tmp_path):
