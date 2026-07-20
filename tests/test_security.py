@@ -48,6 +48,10 @@ ADMIN = ADMIN_CN
 
 _ABSENT = object()
 
+# The backend's own TLS cert names, as serve.py stashes them on app.state; the
+# `server` assertion claim must name one of them.
+_SERVERS = frozenset({"backup.test"})
+
 
 def _req(
     peer_cn=None,
@@ -72,7 +76,10 @@ def _req(
         )
     api = ApiConfig(**api_kwargs)
     app = types.SimpleNamespace(
-        state=types.SimpleNamespace(config=AppConfig(config=CoreConfig(api=api)))
+        state=types.SimpleNamespace(
+            config=AppConfig(config=CoreConfig(api=api)),
+            assertion_servers=_SERVERS,
+        )
     )
     raw_headers = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
     scope = {
@@ -118,9 +125,12 @@ def _mint(
     aud=ASSERTION_AUD,
     alg=ASSERTION_ALG,
     exp_delta=120,
+    server="backup.test",
 ):
     now = int(time.time())
     claims = {"sub": sub, "role": role, "aud": aud, "iat": now, "exp": now + exp_delta}
+    if server is not None:
+        claims["server"] = server
     return jwt.encode(
         {"alg": alg, "typ": "JWT"},
         claims,
@@ -295,21 +305,39 @@ def test_verify_assertion_rejects_expired_beyond_leeway():
     priv, der = _ui_keypair()
     token = _mint(priv, exp_delta=-100)  # expired well past the 30s leeway
     with pytest.raises(HTTPException) as e:
-        verify_assertion(token, der)
+        verify_assertion(token, der, _SERVERS)
     assert e.value.status_code == 403
 
 
 def test_verify_assertion_allows_within_leeway():
     priv, der = _ui_keypair()
     token = _mint(priv, exp_delta=-10)  # expired 10s ago, inside 30s leeway
-    assert verify_assertion(token, der) == ("alice", "operator")
+    assert verify_assertion(token, der, _SERVERS) == ("alice", "operator")
 
 
 def test_verify_assertion_rejects_wrong_aud():
     priv, der = _ui_keypair()
     token = _mint(priv, aud="some-other-service")
     with pytest.raises(HTTPException):
-        verify_assertion(token, der)
+        verify_assertion(token, der, _SERVERS)
+
+
+def test_verify_assertion_rejects_other_servers_assertion():
+    # Audience binding: an assertion minted for another backend (its `server`
+    # claim names a host this backend's TLS cert doesn't carry) is rejected.
+    priv, der = _ui_keypair()
+    token = _mint(priv, server="other-backend.test")
+    with pytest.raises(HTTPException) as e:
+        verify_assertion(token, der, _SERVERS)
+    assert e.value.status_code == 403
+
+
+def test_verify_assertion_rejects_missing_server_claim():
+    priv, der = _ui_keypair()
+    token = _mint(priv, server=None)
+    with pytest.raises(HTTPException) as e:
+        verify_assertion(token, der, _SERVERS)
+    assert e.value.status_code == 403
 
 
 def test_verify_assertion_rejects_wrong_algorithm():
@@ -324,7 +352,7 @@ def test_verify_assertion_rejects_wrong_algorithm():
     )
     _, der = _ui_keypair()
     with pytest.raises(HTTPException):
-        verify_assertion(hs, der)
+        verify_assertion(hs, der, _SERVERS)
 
 
 def test_verify_assertion_channel_binding_rejects_foreign_key():
@@ -334,13 +362,13 @@ def test_verify_assertion_channel_binding_rejects_foreign_key():
     _, peer_der = _ui_keypair()  # different key in the peer cert
     token = _mint(signer_priv)
     with pytest.raises(HTTPException):
-        verify_assertion(token, peer_der)
+        verify_assertion(token, peer_der, _SERVERS)
 
 
 def test_verify_assertion_rejects_garbage():
     _, der = _ui_keypair()
     with pytest.raises(HTTPException):
-        verify_assertion("not.a.jwt", der)
+        verify_assertion("not.a.jwt", der, _SERVERS)
 
 
 def test_resolve_ui_user_unknown_role_is_403():

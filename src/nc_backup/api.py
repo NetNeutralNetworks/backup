@@ -32,7 +32,7 @@ from .rbac import Permission
 from .routers import ALL_ROUTERS
 from .routers.common import CONFIG_SECTIONS, NON_ADMIN_CONFIG_PATHS
 from .scheduler import BackupScheduler
-from .security import CallerIdentity, resolve_identity
+from .security import CallerIdentity, require_perm, resolve_identity
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,7 @@ async def _prune_loop(app: FastAPI) -> None:
 def create_api_app(
     config: AppConfig | None = None,
     config_path: pathlib.Path | None = None,
+    assertion_servers: frozenset[str] | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -116,6 +117,9 @@ def create_api_app(
     )
     app.state.config = config if config is not None else AppConfig()
     app.state.config_path = pathlib.Path(config_path) if config_path else None
+    # Names this backend's TLS cert carries (serve.py); a ui assertion's `server`
+    # claim must name one of them. Empty → every ui assertion rejected (fail closed).
+    app.state.assertion_servers = frozenset(assertion_servers or ())
     # Serializes every config mutation (read → splice → validate → persist →
     # swap). Mutating endpoints are sync `def`s running in the threadpool, so
     # two concurrent writes would otherwise both splice the same old config
@@ -192,14 +196,15 @@ def create_api_app(
 
     @app.get("/api/v1/status")
     def status(
-        identity: CallerIdentity = Depends(resolve_identity),
+        identity: CallerIdentity = Depends(require_perm(Permission.ALL_READ)),
     ) -> dict[str, Any]:
         """Service summary: version, config path/state, scheduler, mTLS.
 
         Also tells the caller who it is (user/role/permissions) so the UI can
-        gate controls. The fixed client identities (admin/ui/metrics CNs) are
-        included only for a `config.admin` caller — any authorized identity may
-        call /status, and they shouldn't be broadcast to every client.
+        gate controls. Requires `all.read` (so the metrics scrape identity can't
+        read service internals). The fixed client identities (admin/ui/metrics
+        CNs) are included only for a `config.admin` caller — they shouldn't be
+        broadcast to every client.
         """
         config: AppConfig = app.state.config
         data = {

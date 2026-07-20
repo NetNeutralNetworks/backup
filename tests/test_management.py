@@ -427,7 +427,8 @@ def test_proxy_mints_signed_user_assertion(certs, monkeypatch):
     assert claims["sub"] == "u"
     assert claims["role"] == "operator"
     assert claims["aud"] == ASSERTION_AUD
-    assert claims["server"] == "a"
+    # The claim names the TLS-verified backend host, not the config entry id.
+    assert claims["server"] == "a.example"
 
 
 def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):

@@ -30,7 +30,7 @@ from .config import (
     load_api_config,
     load_management_config,
 )
-from .security import ClientCertProtocol
+from .security import ClientCertProtocol, server_cert_names
 
 # Handler/format/level setup is central (log.configure_logging, called once by
 # __main__); modules — this one included — only ever name themselves.
@@ -222,7 +222,12 @@ def serve_api(
     config = service.backup_server
     _require_tls_present(service.tls)
 
-    app = create_api_app(config=config, config_path=path)
+    app = create_api_app(
+        config=config,
+        config_path=path,
+        # Audience binding for ui assertions: the names our own TLS cert carries.
+        assertion_servers=server_cert_names(service.tls.cert),
+    )
 
     bind_host = host or config.config.api.host
     bind_port = port or config.config.api.port

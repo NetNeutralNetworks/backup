@@ -19,6 +19,7 @@ import secrets
 import ssl
 import time
 from collections.abc import AsyncIterator
+from urllib.parse import urlsplit
 
 import httpx2 as httpx
 from starlette.applications import Starlette
@@ -203,6 +204,14 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 exc,
             )
 
+    # The `server` assertion claim: the hostname we TLS-verify the backend as.
+    # The backend accepts only its own TLS cert names, so an assertion minted
+    # for one backend is rejected by every other. An unparseable URL yields ""
+    # which matches no backend (fail closed).
+    server_hosts: dict[str, str] = {
+        s.id: (urlsplit(s.url).hostname or "").lower() for s in mgmt.servers
+    }
+
     # One cached token per (server, user, role); re-minted when near expiry.
     _mint_cache: dict[tuple[str, str, str], tuple[str, int]] = {}
 
@@ -221,7 +230,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 "sub": user,
                 "role": role,
                 "aud": ASSERTION_AUD,
-                "server": server_id,
+                "server": server_hosts.get(server_id, ""),
                 "iat": now,
                 "exp": now + _ASSERTION_TTL,
             },
@@ -307,8 +316,13 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         # (mode=none has no session → the dev user/role). The backend honors it
         # only over our ui-user channel, and any inbound header was stripped above.
         server_id = request.path_params["server"]
-        user = request.session.get("user") or "dev"
-        role = request.session.get("role") or dev_role
+        user = request.session.get("user")
+        role = request.session.get("role")
+        if mode == AuthMode.NONE and not user:
+            user, role = "dev", dev_role
+        if not user or not role:
+            # Unreachable behind _authed (login always sets both); fail closed.
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
         token = _mint_assertion(server_id, user, role)
         if token is not None:
             headers[ASSERTION_HEADER] = token

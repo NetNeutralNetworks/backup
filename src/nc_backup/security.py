@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import pathlib
 from typing import Any
 
 from cryptography import x509
@@ -66,6 +67,7 @@ _ASSERTION_CLAIMS = jwt.JWTClaimsRegistry(
     sub={"essential": True},
     role={"essential": True},
     aud={"essential": True, "value": ASSERTION_AUD},
+    server={"essential": True},
     exp={"essential": True},
     leeway=_ASSERTION_LEEWAY,
 )
@@ -173,14 +175,40 @@ def _came_through_listener(request: Request) -> bool:
 # ---- RBAC: user assertions + permission resolution --------------------------
 
 
-def verify_assertion(token: str, peer_der: bytes | None) -> tuple[str, str]:
+def server_cert_names(cert_path: pathlib.Path | str) -> frozenset[str]:
+    """The names (CN + DNS/IP SANs, lowercased) this server's TLS cert carries.
+
+    These are the hostnames a gateway can have TLS-verified this backend as, so
+    they are the values its `server` assertion claim may name (audience binding).
+    """
+    cert = x509.load_pem_x509_certificate(pathlib.Path(cert_path).read_bytes())
+    names = {
+        str(attr.value).lower()
+        for attr in cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+    }
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    except x509.ExtensionNotFound:
+        return frozenset(names)
+    names.update(n.lower() for n in san.value.get_values_for_type(x509.DNSName))
+    names.update(
+        str(ip).lower() for ip in san.value.get_values_for_type(x509.IPAddress)
+    )
+    return frozenset(names)
+
+
+def verify_assertion(
+    token: str, peer_der: bytes | None, allowed_servers: frozenset[str]
+) -> tuple[str, str]:
     """Verify a gateway user assertion against the connection's peer key.
 
     Returns ``(user, role)``. The signature is checked against the public key of
     the *TLS peer certificate this request arrived on* (channel binding): a
     stolen assertion is useless without the ui-user private key at the TLS layer.
-    The algorithm is pinned to Ed25519 and the claims (sub/role/aud/exp) are
-    validated. Any failure raises 403 — the reason is logged, never the token.
+    The algorithm is pinned to Ed25519 and the claims (sub/role/aud/server/exp)
+    are validated; `server` must name one of this backend's own TLS cert names
+    (`allowed_servers`), so an assertion minted for another backend is rejected.
+    Any failure raises 403 — the reason is logged, never the token.
     """
     if not peer_der:
         # No channel key to bind to (can't happen on the real listener).
@@ -193,6 +221,10 @@ def verify_assertion(token: str, peer_der: bytes | None) -> tuple[str, str]:
         )
         decoded = jwt.decode(token, OKPKey.import_key(pem), algorithms=[ASSERTION_ALG])
         _ASSERTION_CLAIMS.validate(decoded.claims)
+        server = str(decoded.claims["server"]).lower()
+        if server not in allowed_servers:
+            logger.warning("rejected user assertion for other server %r", server)
+            raise HTTPException(status_code=403, detail="invalid user assertion")
         return str(decoded.claims["sub"]), str(decoded.claims["role"])
     except (JoseError, ValueError, TypeError, KeyError) as exc:
         logger.warning("rejected user assertion: %s", type(exc).__name__)
@@ -272,7 +304,10 @@ def resolve_identity(request: Request) -> CallerIdentity:
         if not token:
             logger.warning("rejected ui cert presenting no user assertion")
             raise HTTPException(status_code=403, detail="user assertion required")
-        user, role = verify_assertion(token, peer_cert_der_from_scope(request))
+        # This backend's own TLS cert names (set at serve start); empty set →
+        # every assertion's `server` claim mismatches → fail closed.
+        allowed = getattr(request.app.state, "assertion_servers", frozenset())
+        user, role = verify_assertion(token, peer_cert_der_from_scope(request), allowed)
         perms = roles.get(role)
         if perms is None:
             logger.warning("user assertion names unknown role %r", role)

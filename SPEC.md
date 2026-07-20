@@ -454,7 +454,8 @@ Everything else in `system`/`backup`/`runner`, and the **entire `api` section**
 for deleting a VM's **last** chain or pruning an orphan; `hostkey.scan` to scan,
 `hostkey.trust` to confirm/reject; `audit.read` for `GET /audit`.
 
-`GET /api/v1/status` advertises the caller's identity to the UI:
+`GET /api/v1/status` (needs `all.read` — the `metrics` identity cannot read
+service internals) advertises the caller's identity to the UI:
 `caller = {user, role, permissions[], mechanism}` and `config_editable_paths`
 (full section list for `config.admin`, the whitelist for `config.write`, else
 empty). For a `config.admin` caller it also reports the three fixed client
@@ -539,9 +540,12 @@ configured `role`, or an OIDC group mapped to a role.
 attaches header `x-ncb-user-assertion`: a compact JWS, `alg` pinned to `Ed25519`
 (RFC 9864), signed with the server's `ui` **private key** (the same key that
 is its mTLS client identity). Claims: `sub` (user), `role`, `aud`
-= `nc-backup-api`, `iat`, `exp` = iat+120s, plus informational `server`. The
+= `nc-backup-api`, `server` (the hostname the gateway TLS-verified the backend
+as, from the `management.servers` URL), `iat`, `exp` = iat+120s. The
 backend (`verify_assertion`) verifies the signature against the public key of the
-**TLS peer certificate the request arrived on** (channel binding), and honors the
+**TLS peer certificate the request arrived on** (channel binding), requires
+`server` to name one of its **own TLS cert's names** (CN/SANs — so an assertion
+minted for one backend is rejected by every other), and honors the
 assertion **only** when that peer identity is `ui`; from any other peer the
 header is ignored, and the gateway always strips a browser-supplied one. Claims
 are validated with 30 s leeway. Any inbound assertion header is stripped and

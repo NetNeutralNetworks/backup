@@ -37,13 +37,27 @@ from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from nc_backup.serve import https_config
 
 
-def _mint_assertion(certs, *, sub="alice", role="operator", key="ui-user.key"):
+# The server names the test apps accept in an assertion's `server` claim —
+# clients reach the listener as 127.0.0.1.
+_SERVERS = frozenset({"127.0.0.1"})
+
+
+def _mint_assertion(
+    certs, *, sub="alice", role="operator", key="ui-user.key", server="127.0.0.1"
+):
     """Sign a user assertion with the given key, as the gateway does."""
     signing_key = OKPKey.import_key(pathlib.Path(certs[key]).read_bytes())
     now = int(time.time())
     return jwt.encode(
         {"alg": ASSERTION_ALG, "typ": "JWT"},
-        {"sub": sub, "role": role, "aud": ASSERTION_AUD, "iat": now, "exp": now + 120},
+        {
+            "sub": sub,
+            "role": role,
+            "aud": ASSERTION_AUD,
+            "server": server,
+            "iat": now,
+            "exp": now + 120,
+        },
         signing_key,
         algorithms=[ASSERTION_ALG],
     )
@@ -78,7 +92,10 @@ class _ServerThread:
 
 
 def _app():
-    return create_api_app(config=AppConfig(config=CoreConfig(api=ApiConfig())))
+    return create_api_app(
+        config=AppConfig(config=CoreConfig(api=ApiConfig())),
+        assertion_servers=_SERVERS,
+    )
 
 
 def _tcp_socket() -> tuple[socket.socket, int]:
@@ -156,8 +173,9 @@ def test_https_metrics_cert_reaches_metrics_only(certs):
         with httpx.Client(verify=_ctx(certs, "metrics")) as c:
             # the metrics router is reachable...
             assert c.get(f"{base}/api/v1/metrics/prometheus").status_code == 200
-            # ...but nothing else (no all.read).
+            # ...but nothing else (no all.read), /status included.
             assert c.get(f"{base}/api/v1/config").status_code == 403
+            assert c.get(f"{base}/api/v1/status").status_code == 403
 
 
 # ---- admin-only config editing (over real mTLS) ------------------------------
@@ -176,7 +194,11 @@ def _rw_app(tmp_path):
             repositories=[BackupRepository(name="primary", dir=tmp_path / "backups")]
         ),
     )
-    return create_api_app(config=cfg, config_path=tmp_path / "service.yaml")
+    return create_api_app(
+        config=cfg,
+        config_path=tmp_path / "service.yaml",
+        assertion_servers=_SERVERS,
+    )
 
 
 def _put(certs, port, path, body, who, headers=None):
