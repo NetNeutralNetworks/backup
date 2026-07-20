@@ -67,9 +67,10 @@ COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
-# Config + bootstrapped TLS PKI; backup storage; SSH keys/known_hosts for the
-# default qemu+ssh://root@{fqdn}/system URIs.
-VOLUME ["/etc/ncubed/backup", "/mnt/backup"]
+# Config + bootstrapped TLS PKI; operational state (SQLite job/audit history +
+# metrics DBs, API only); backup storage; SSH keys/known_hosts for the default
+# qemu+ssh://root@{fqdn}/system URIs.
+VOLUME ["/etc/ncubed/nc-backup", "/var/lib/nc-backup", "/mnt/backup"]
 
 # API (mTLS HTTPS) and web UI. NOTE: both bind localhost by default — set
 # `backup_server.api.host: "::"` in the API config and `management.host: "::"` in

@@ -45,8 +45,8 @@ truth for configuration.
 3. Copy the example configs into place — one per service:
 
    ```bash
-   cp api.config.example.yaml        /etc/ncubed/backup/api/config.yaml
-   cp management.config.example.yaml /etc/ncubed/backup/management/config.yaml
+   cp api.config.example.yaml        /etc/ncubed/nc-backup/api/config.yaml
+   cp management.config.example.yaml /etc/ncubed/nc-backup/management/config.yaml
    ```
 
    Fill in at least one `backup_server.repositories.repositories` entry and one
@@ -55,9 +55,9 @@ truth for configuration.
 4. Run the service — directly, or via the systemd units in `deploy/`:
 
    ```bash
-   nc-backup serve-api --config-file /etc/ncubed/backup/api/config.yaml
+   nc-backup serve-api --config-file /etc/ncubed/nc-backup/api/config.yaml
    # optional web UI (separate process, its own config file):
-   nc-backup serve-ui  --config-file /etc/ncubed/backup/management/config.yaml
+   nc-backup serve-ui  --config-file /etc/ncubed/nc-backup/management/config.yaml
    ```
 
    ```bash
@@ -80,8 +80,8 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
   the web UI), and **metrics** (`nc-backup-metrics`, the Prometheus scrape
   identity) — and stages the `ui` bundle for the web UI. The CA (`cacert.pem` +
   `cacert.key`) and the three client bundles go under `system.pki` (default
-  `/etc/ncubed/backup/api/pki`); the server cert (`server.pem`/`server.key`) plus
-  a copy of `cacert.pem` go under `/etc/ncubed/backup/tls`. Keep the admin bundle
+  `/etc/ncubed/nc-backup/api/pki`); the server cert (`server.pem`/`server.key`) plus
+  a copy of `cacert.pem` go under `/etc/ncubed/nc-backup/tls`. Keep the admin bundle
   (`api/pki/admin.pem` + `.key` + `api/pki/cacert.pem`) safe (keys are `0600`). In
   Docker, set `NC_BACKUP_INIT_CERTS=1` to run this from the entrypoint on first
   boot. The server **refuses to start** if the material is absent. To supply your
@@ -129,7 +129,7 @@ nc-backup passes it as `--ssh-private-key` on backups and restores (needs
 virtnbdbackup >= 2.47), auto-resolved from `system.qemu_ssh`.
 - A key that *differs* from the trusted one is flagged `changed` (possible
   MITM) and shows the old fingerprint; confirming it replaces the stale key.
-- Existing deployments: with the default `qemu_ssh` (`/etc/ncubed/backup/api/qemu-ssh`)
+- Existing deployments: with the default `qemu_ssh` (`/etc/ncubed/nc-backup/api/qemu-ssh`)
   nothing changes — already-trusted hosts stay trusted. If you point `qemu_ssh`
   elsewhere, seed it by copying your known_hosts or scan + confirm each host
   once.
@@ -187,12 +187,12 @@ docker template as the runner (placeholders `{backup_dir}`, `{ssh_dir}`,
 runner:
   backup_command: >-
     docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/api/qemu-ssh
+    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/nc-backup/api/qemu-ssh
     --hostname {hostname} --network host --name nc-backup-{uuid}
     ghcr.io/abbbi/virtnbdbackup virtnbdbackup
   restore_command: >-
     docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/backup/api/qemu-ssh
+    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/nc-backup/api/qemu-ssh
     --hostname {hostname} --network host --name nc-backup-{uuid}
     ghcr.io/abbbi/virtnbdbackup virtnbdrestore
 ```

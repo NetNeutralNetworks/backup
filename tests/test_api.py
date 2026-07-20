@@ -65,11 +65,11 @@ def test_status_reports_config():
         config=AppConfig(
             repositories={"repositories": [{"name": "default", "dir": "/mnt/backup"}]}
         ),
-        config_path=pathlib.Path("/etc/ncubed/backup/config.yaml"),
+        config_path=pathlib.Path("/etc/ncubed/nc-backup/config.yaml"),
     )
     data = TestClient(app).get("/api/v1/status").json()
     assert data["backup_dir"] == "/mnt/backup"  # flat status summary key
-    assert data["config_file"] == "/etc/ncubed/backup/config.yaml"
+    assert data["config_file"] == "/etc/ncubed/nc-backup/config.yaml"
 
 
 def test_get_config_redacts_secrets():

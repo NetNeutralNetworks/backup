@@ -547,7 +547,7 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
         },
         config={
             "backup": {"min_free_percent": 0},
-            "system": {"qemu_tls": "/etc/ncubed/backup/api/qemu-tls"},
+            "system": {"qemu_tls": "/etc/ncubed/nc-backup/api/qemu-tls"},
             "runner": {"backup_command": str(backup), "restore_command": str(verify)},
         },
         clusters=[
@@ -573,7 +573,7 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     assert backup_cmds, job.commands
     argv = backup_cmds[0]["argv"]
     uri = argv[argv.index("--uri") + 1]
-    assert uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/backup/api/qemu-tls", (
+    assert uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/nc-backup/api/qemu-tls", (
         uri
     )
 

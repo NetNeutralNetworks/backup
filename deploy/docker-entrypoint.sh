@@ -8,14 +8,14 @@
 #   docker run <image> nbctl status   → anything else is exec'd as-is
 #
 # Each service reads its own config file: the API from
-# /etc/ncubed/backup/api/config.yaml (override with NC_BACKUP_API_CONFIG), the UI
-# from /etc/ncubed/backup/management/config.yaml (override with
+# /etc/ncubed/nc-backup/api/config.yaml (override with NC_BACKUP_API_CONFIG), the UI
+# from /etc/ncubed/nc-backup/management/config.yaml (override with
 # NC_BACKUP_MGMT_CONFIG). Set NC_BACKUP_INIT_CERTS=1 to generate the PKI (via
 # `nbctl pki init`, which reads the API file) before serving (api/both modes).
 set -euo pipefail
 
-api_config="${NC_BACKUP_API_CONFIG:-/etc/ncubed/backup/api/config.yaml}"
-mgmt_config="${NC_BACKUP_MGMT_CONFIG:-/etc/ncubed/backup/management/config.yaml}"
+api_config="${NC_BACKUP_API_CONFIG:-/etc/ncubed/nc-backup/api/config.yaml}"
+mgmt_config="${NC_BACKUP_MGMT_CONFIG:-/etc/ncubed/nc-backup/management/config.yaml}"
 
 # Point ~/.ssh/known_hosts at nc-backup's managed host-key store.
 #
@@ -34,10 +34,10 @@ try:
 except Exception:
     cfg = {}
 system = (cfg.get("backup_server") or {}).get("system") or {}
-print(system.get("qemu_ssh") or "/etc/ncubed/backup/api/qemu-ssh")
+print(system.get("qemu_ssh") or "/etc/ncubed/nc-backup/api/qemu-ssh")
 PY
 )"
-    target="${ssh_dir:-/etc/ncubed/backup/api/qemu-ssh}"
+    target="${ssh_dir:-/etc/ncubed/nc-backup/api/qemu-ssh}"
     target="${target%/}/known_hosts"
     home="${HOME:-/root}"
     mkdir -p "$home/.ssh" && chmod 700 "$home/.ssh"

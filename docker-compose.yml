@@ -2,24 +2,27 @@
 #   nc-backup-api : control-plane API + scheduler (does the backups)   :8443
 #   nc-backup-ui  : management web UI (reverse-proxies to the API)      :9443
 #
-#   mkdir -p ../volumes/{tls,api,management} /mnt/NFS/Backup/nc-backup
+#   mkdir -p ../volumes/{tls,api,management,state} /mnt/NFS/Backup/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
 #   cp management.config.example.yaml ../volumes/management/config.yaml
 #   docker compose up -d --build
 #   docker compose logs -f
 #   docker compose down                                    # volume dirs stay
 #
-# Layout under /etc/ncubed/backup is split into three volumes:
+# Layout under /etc/ncubed/nc-backup is split into three volumes:
 #   tls         server cert/key + cacert.pem        (both containers)
 #   api         config.yaml, private PKI (CA + admin/ui/metrics certs),
 #               qemu-ssh, qemu-tls                   (API only)
 #   management  config.yaml + the UI's mTLS client bundle  (API writes the bundle,
 #               UI reads both)
 # Each service reads its own config.yaml from its own volume; only `tls` is shared.
+# The API also gets a `state` volume at /var/lib/nc-backup for its SQLite
+# job/audit history + metrics DBs (disposable read-models, but worth persisting
+# so history/charts survive a container recreate). UI-less: the UI has no DB.
 #
 # The UI talks to the API over mTLS with the non-admin `ui-user` client cert.
 # The API owns the CA, so on start it copies JUST the ui-user bundle + cacert.pem
-# into the `management` volume (/etc/ncubed/backup/management/mtls) — the UI reads
+# into the `management` volume (/etc/ncubed/nc-backup/management/mtls) — the UI reads
 # only that and never sees the API's private PKI (admin cert, CA key). The API
 # therefore mounts `management` (to write the bundle); the UI mounts it (to read
 # the bundle + its own config).
@@ -76,9 +79,10 @@ services:
       - "b 43:* rmw"                              # nbd major — base devices + partitions
     volumes:
       - /dev:/dev                                 # nbd device + partition nodes (see note above)
-      - tls:/etc/ncubed/backup/tls                # server cert/key + cacert.pem
-      - api:/etc/ncubed/backup/api                # config.yaml + private PKI + qemu-ssh/qemu-tls
-      - management:/etc/ncubed/backup/management  # API stages the UI's ui-user bundle here
+      - tls:/etc/ncubed/nc-backup/tls                # server cert/key + cacert.pem
+      - api:/etc/ncubed/nc-backup/api                # config.yaml + private PKI + qemu-ssh/qemu-tls
+      - management:/etc/ncubed/nc-backup/management  # API stages the UI's ui-user bundle here
+      - state:/var/lib/nc-backup                  # SQLite job/audit history + metrics DBs
       - backup:/mnt/backup                        # backup storage (match backup.dir)
     healthcheck:
       # mTLS liveness probe. The API is mandatory-mTLS, so the probe must present
@@ -88,9 +92,9 @@ services:
       # --url/--cert/--cacert keep it independent of config's management.servers.
       test: ["CMD", "nbctl",
               "--url", "https://localhost:8443",
-              "--cert", "/etc/ncubed/backup/api/pki/admin.pem",
-              "--key", "/etc/ncubed/backup/api/pki/admin.key",
-              "--cacert", "/etc/ncubed/backup/tls/cacert.pem",
+              "--cert", "/etc/ncubed/nc-backup/api/pki/admin.pem",
+              "--key", "/etc/ncubed/nc-backup/api/pki/admin.key",
+              "--cacert", "/etc/ncubed/nc-backup/tls/cacert.pem",
               "status"]
       interval: 15s
       timeout: 10s
@@ -115,8 +119,8 @@ services:
     #ports:
     #  - "9443:9443"              # management web UI (HTTPS)
     volumes:
-      - tls:/etc/ncubed/backup/tls                # server cert (https) + cacert.pem
-      - management:/etc/ncubed/backup/management  # config.yaml (writes pw hash / session_secret) + mTLS bundle
+      - tls:/etc/ncubed/nc-backup/tls                # server cert (https) + cacert.pem
+      - management:/etc/ncubed/nc-backup/management  # config.yaml (writes pw hash / session_secret) + mTLS bundle
     stop_grace_period: 30s
 
 # Named volumes bound to local directories. The directories must already exist
@@ -140,6 +144,12 @@ volumes:
       type: none
       o: bind
       device: ../volumes/management
+  state:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../volumes/state
   backup:
     driver: local
     driver_opts:

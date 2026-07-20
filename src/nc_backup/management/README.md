@@ -2,7 +2,7 @@
 
 The web UI is part of the `nc_backup` package (module `nc_backup.management`).
 It runs as a **separate process** from the backup API and reads its **own
-config file** (`/etc/ncubed/backup/management/config.yaml`) — a shared `tls`
+config file** (`/etc/ncubed/nc-backup/management/config.yaml`) — a shared `tls`
 section plus the `management:` section.
 
 ## How it works
@@ -24,7 +24,7 @@ Installed with the package (`pip install -e .`) — no separate extra.
 ## Run
 
 ```sh
-nc-backup serve-ui --config-file /etc/ncubed/backup/management/config.yaml
+nc-backup serve-ui --config-file /etc/ncubed/nc-backup/management/config.yaml
 ```
 
 Started separately from `nc-backup serve-api` (the backup API). The UI always
@@ -51,7 +51,7 @@ management:
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role }
   servers:
     # cert/key/cacert default to the ui client bundle (ui-user.pem/.key) under
-    # /etc/ncubed/backup/management/mtls — set them only to override.
+    # /etc/ncubed/nc-backup/management/mtls — set them only to override.
     - { id: local, label: "Local", url: "https://localhost:8443", default: true }
 ```
 
@@ -66,7 +66,7 @@ management:
 - **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
   at your provider); `group_roles` maps the user's groups to a backend role.
 - Every backend is reached with the single `ui` client bundle staged under
-  `/etc/ncubed/backup/management/mtls` by `nbctl pki init`; point a server
+  `/etc/ncubed/nc-backup/management/mtls` by `nbctl pki init`; point a server
   entry's `cert`/`key`/`cacert` elsewhere only to use a different bundle.
 
 Light/dark theme toggle in the sidebar footer (first visit follows the OS
