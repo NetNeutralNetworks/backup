@@ -867,6 +867,8 @@ return 503 and nothing records).
   CPU and RSS counters are sampled every `metrics_sample_seconds` (fine
   series); one coarse summary per succeeded job (avg/peak disk + network rates,
   duration, byte totals) — recorded for backups, verifies and restores (`kind`).
+  The summary carries `verify_seconds` — the stamped `verify` phase time of a
+  backup's inline verify or of a standalone verify job; NULL when no verify ran.
 - *Authoritative sizes (compute-once):* after every successful backup the just-
   written chain is measured exactly once — `virtnbdrestore -o dump` for the
   logical (`dataSize`) bytes and an `os.stat` of the chain's `.data` files for

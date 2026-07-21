@@ -1626,6 +1626,14 @@ class JobManager:
             net_in = sizes["logical_bytes"]
         avg_disk_write = disk_write / duration if duration > 0 else 0.0
         avg_net = (net_in + net_out) / duration if duration > 0 else 0.0
+        # Verify time for this run: the stamped `verify` phase(s) — a backup's
+        # inline verify or a standalone verify job. None when no verify ran.
+        verify_seconds = sum(
+            c["duration_seconds"]
+            for c in job.commands
+            if c.get("phase") == "verify" and c.get("duration_seconds") is not None
+        )
+        ran_verify = any(c.get("phase") == "verify" for c in job.commands)
         row = {
             "job_id": job.id,
             "uuid": job.uuid,
@@ -1647,6 +1655,7 @@ class JobManager:
             "logical_bytes": sizes.get("logical_bytes"),
             "stored_bytes": sizes.get("stored_bytes"),
             "compression_ratio": sizes.get("compression_ratio"),
+            "verify_seconds": verify_seconds if ran_verify else None,
         }
         metrics.record_summary(row)
         return row
@@ -2055,8 +2064,10 @@ class JobManager:
                     # Checked here (slot acquired), against all live reservations.
                     self._check_free_space(job)
                 # Sample the data-moving process's disk/network counters for the
-                # duration of this phase only (excludes the later verify phase).
-                if phase in ("backup", "restore"):
+                # duration of this phase only (a backup's later inline verify
+                # phase is excluded). Standalone verify jobs are sampled too —
+                # without a sampler no summary (and no verify_seconds) records.
+                if phase in ("backup", "restore", "verify"):
                     sampler = self._start_sampler(job, phase)
                 rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
                 if sampler is not None:

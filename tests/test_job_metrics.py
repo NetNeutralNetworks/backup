@@ -59,6 +59,67 @@ def test_summary_local_uses_block_counters(tmp_path, monkeypatch):
     assert s["avg_disk_write_bps"] == 48.0  # 480 / 10s
 
 
+def test_summary_verify_seconds_from_verify_phase(tmp_path, monkeypatch):
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
+    )
+    jm = JobManager(lambda: cfg, metrics=lambda: store)
+    monkeypatch.setattr(
+        storage, "filesystem_info", lambda p: storage.FilesystemInfo("ext4", True)
+    )
+
+    def job(job_id, kind, commands):
+        j = Job(
+            id=job_id,
+            uuid="u1",
+            cluster="c1",
+            kind=kind,
+            level="full",
+            repository="r1",
+            repository_dir=tmp_path,
+        )
+        j.ended_at = "2026-01-01T00:00:00+00:00"
+        j.commands = commands
+        return j
+
+    # Backup with an inline verify phase → the phase's stamped duration.
+    jm._record_summary(
+        store,
+        job(
+            "j-b",
+            "backup",
+            [
+                {"phase": "backup", "argv": [], "duration_seconds": 30.0},
+                {"phase": "verify", "argv": [], "duration_seconds": 12.5},
+            ],
+        ),
+        _SAMPLES,
+        42.5,
+    )
+    assert store.get_summary("j-b")["verify_seconds"] == 12.5
+    # Standalone (manual) verify job → its verify phase duration.
+    jm._record_summary(
+        store,
+        job(
+            "j-v", "verify", [{"phase": "verify", "argv": [], "duration_seconds": 7.0}]
+        ),
+        _SAMPLES,
+        7.0,
+    )
+    assert store.get_summary("j-v")["verify_seconds"] == 7.0
+    # No verify ran (per-VM verify disabled) → NULL, not 0.
+    jm._record_summary(
+        store,
+        job(
+            "j-n", "backup", [{"phase": "backup", "argv": [], "duration_seconds": 30.0}]
+        ),
+        _SAMPLES,
+        30.0,
+    )
+    assert store.get_summary("j-n")["verify_seconds"] is None
+
+
 def test_summary_share_uses_syscall_minus_socket(tmp_path, monkeypatch):
     s = _summary_for(tmp_path, monkeypatch, block_io=False, job_id="j-nfs")
     assert s["block_io"] == 0
@@ -106,6 +167,29 @@ def test_succeeded_backup_records_summary_and_last_backup(tmp_path, monkeypatch)
     assert vm["hypervisor"] == "h"  # recorded on locate
     # A summary row exists for the succeeded backup.
     assert store.get_summary(job.id) is not None
+
+
+def test_succeeded_manual_verify_records_summary_with_verify_seconds(tmp_path):
+    """A standalone (manual) verify job records a kind='verify' summary row
+    carrying verify_seconds, so the VM page's verify-duration chart sees it."""
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = _backup_cfg(tmp_path)
+    (tmp_path / "b" / "u-1" / "20240101_000000" / "20240101_000000").mkdir(parents=True)
+
+    async def scenario():
+        jm = JobManager(
+            lambda: cfg, recover=lambda *a, **k: None, metrics=lambda: store
+        )
+        cluster = cfg.clusters[0]
+        job = await jm.submit_verify(cluster, cluster.vms[0])
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded"
+    s = store.get_summary(job.id)
+    assert s is not None and s["kind"] == "verify"
+    assert s["verify_seconds"] is not None
 
 
 def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):

@@ -271,7 +271,8 @@ function buildTimeOption(series, opts, domainMin, domainMax) {
       showSymbol: false,
       smooth: false,
       connectNulls: false,
-      sampling: "lttb",
+      // No `sampling`: LTTB would drop the zero/null markers zeroFillGaps and
+      // gapsToNulls insert, turning quiet gaps into long interpolated ramps.
       lineStyle: { width: 1.5, color },
       itemStyle: { color },
       emphasis: { focus: "series" },
@@ -801,13 +802,13 @@ function cronFieldHtml(id, label, value, placeholder, helpHtml, mode) {
              autocomplete="off" spellcheck="false"></label>
     <div class="cron-builder" id="${esc(id)}-builder">
       <span class="cb-inline">Type
-        <select id="${esc(id)}-freq"><option value="day">day</option><option value="week">week</option><option value="month">month</option>${manualOpt}</select>
+        <select id="${esc(id)}-freq"><option value="day">day</option><option value="week">week</option><option value="month">month</option>${manualOpt}<option value="custom">custom</option></select>
       </span>
       <span class="cb-inline" id="${esc(id)}-time-wrap">at <input type="time" id="${esc(id)}-time" value="02:00"></span>
       <span class="cb-inline cb-multi" id="${esc(id)}-days-wrap" hidden>on ${days}</span>
       <span class="cb-inline cb-multi" id="${esc(id)}-doms-wrap" hidden>on day ${doms}</span>
     </div>
-    <div class="cron-note" id="${esc(id)}-note" hidden>Advanced cron — the picker can’t represent this schedule; edit the cron field directly.</div>
+    <div class="cron-note" id="${esc(id)}-note" hidden>Custom cron — the picker can’t represent this schedule; edit the cron field directly.</div>
     <div class="help-pop" id="${esc(id)}-help" hidden>${helpHtml}</div>
     <div class="cron-preview" id="${esc(id)}-preview"></div>`;
 }
@@ -839,7 +840,7 @@ function wireCronField(backdrop, id, mode) {
     const single = c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar;
     return single && c.monthStar && (c.domStar || c.dowStar);
   };
-  // Flag advanced cron so it's obvious the picker above no longer matches the schedule.
+  // Flag custom cron so it's obvious the boxes above don't drive the schedule.
   const refreshNote = () => {
     note.hidden = !input.value.trim() || isRepresentable(input.value);
   };
@@ -853,12 +854,14 @@ function wireCronField(backdrop, id, mode) {
 
   const syncRows = () => {
     const f = freq.value;
-    timeWrap.hidden = f === "manual";
+    // manual = no schedule; custom = raw cron only — neither uses the boxes.
+    timeWrap.hidden = f === "manual" || f === "custom";
     daysWrap.hidden = f !== "week";     // weekly → pick weekdays
     domsWrap.hidden = f !== "month";    // monthly → pick days of the month
   };
   const checked = (wrap) => [...wrap.querySelectorAll("input:checked")].map((c) => c.value);
   const buildCron = () => {
+    if (freq.value === "custom") return input.value; // raw cron is the editor
     if (freq.value === "manual") return "";
     const [h, m] = (time.value || "02:00").split(":");
     const hh = +h || 0, mm = +m || 0;
@@ -874,14 +877,16 @@ function wireCronField(backdrop, id, mode) {
   };
   const fromBuilder = () => { input.value = buildCron(); update(); };
 
-  // Load the current cron into the builder; return false if it can't be faithfully
-  // represented (then we keep the raw editor rather than silently rewriting it).
+  // Load the current cron into the builder. A schedule the picker can't
+  // faithfully represent selects "custom": the boxes hide and the raw cron
+  // field is the editor (never silently rewritten).
+  const toCustom = () => { freq.value = "custom"; syncRows(); return false; };
   const loadBuilder = () => {
     const raw = input.value.trim();
     if (!raw) { if (hasManual) { freq.value = "manual"; syncRows(); return true; } return false; }
-    let c; try { c = parseCron(raw); } catch { return false; }
+    let c; try { c = parseCron(raw); } catch { return toCustom(); }
     const single = c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar;
-    if (!single || !c.monthStar || (!c.domStar && !c.dowStar)) return false;
+    if (!single || !c.monthStar || (!c.domStar && !c.dowStar)) return toCustom();
     time.value = `${pad([...c.hour][0])}:${pad([...c.minute][0])}`;
     if (!c.domStar) {
       freq.value = "month";
@@ -901,8 +906,8 @@ function wireCronField(backdrop, id, mode) {
   daysWrap.addEventListener("change", fromBuilder);
   domsWrap.addEventListener("change", fromBuilder);
 
-  // Populate the picker from the current cron (leaves defaults if not representable),
-  // then render the preview + advanced-cron note.
+  // Populate the picker from the current cron ("custom" if not representable),
+  // then render the preview + custom-cron note.
   loadBuilder();
   update();
 
@@ -1324,7 +1329,15 @@ function loadVmCharts(uuid) {
   // Per-backup bars (one bar per backup, newest right).
   ncChart(el, async (since) => {
     const d = await cachedApi(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
-    const rows = (d.samples || []).filter((s) => s.points != null || s.chains != null);
+    // Usage samples are recorded whenever used_bytes changes (several times
+    // during one backup); keep a bar only when the charted counts change.
+    const rows = [];
+    for (const s of d.samples || []) {
+      if (s.points == null && s.chains == null) continue;
+      const prev = rows[rows.length - 1];
+      if (prev && prev.points === s.points && prev.chains === s.chains) continue;
+      rows.push(s);
+    }
     return {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts) })),
       series: [
@@ -1345,6 +1358,21 @@ function loadVmCharts(uuid) {
     };
   }, {
     type: "bar", title: `Duration <span class="muted small">(per backup)</span>`,
+    defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary"
+  });
+  ncChart(el, async (since) => {
+    // All kinds: a backup's inline verify phase and standalone (manual) verify
+    // jobs both carry verify_seconds; older verify rows fall back to duration.
+    const d = await cachedApi(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    const rows = (d.samples || [])
+      .map((s) => ({ ...s, verify: s.verify_seconds ?? (s.kind === "verify" ? s.duration_seconds : null) }))
+      .filter((s) => s.verify != null);
+    return {
+      categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.kind === "verify" ? "manual" : s.level) })),
+      series: [{ label: "verify", color: "#c9a227", data: rows.map((s) => s.verify) }],
+    };
+  }, {
+    type: "bar", title: `Verify duration <span class="muted small">(per run)</span>`,
     defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary"
   });
   ncChart(el, async (since) => {
@@ -1416,16 +1444,33 @@ function loadRepoChart(name, vms) {
     const results = await Promise.all(list.map((v) =>
       cachedApi(`/metrics/repository/vms/${encodeURIComponent(v.uuid)}?repository=${encodeURIComponent(name)}${s}`)
         .catch(() => ({ samples: [] }))));
+    // Samples are change-deduped: each row's value persists until the next
+    // one. Resample every VM onto the union time grid with carry-forward so
+    // the bands are continuous over the whole window and stack correctly
+    // (ECharts stacks by data index, so all series need aligned x values).
+    const perVm = list.map((_, i) => (results[i].samples || [])
+      .map((p) => ({ x: Date.parse(p.ts), y: p.used_bytes }))
+      .sort((a, b) => a.x - b.x));
+    const grid = [...new Set(perVm.flat().map((p) => p.x))].sort((a, b) => a - b);
+    grid.push(Date.now()); // trailing edge: the values still hold now
     return list
-      .map((v, i) => ({
-        key: v.uuid,
-        label: vmNames[v.uuid] || v.uuid.slice(0, 8),
-        points: (results[i].samples || []).map((p) => ({ x: Date.parse(p.ts), y: p.used_bytes })),
-      }))
-      .filter((series) => series.points.length);
+      .map((v, i) => {
+        const pts = perVm[i];
+        if (!pts.length) return null;
+        let j = 0, last = 0;
+        return {
+          key: v.uuid,
+          label: vmNames[v.uuid] || v.uuid.slice(0, 8),
+          points: grid.map((x) => {
+            while (j < pts.length && pts[j].x <= x) last = pts[j++].y;
+            return { x, y: last }; // 0 before the VM's first sample
+          }),
+        };
+      })
+      .filter(Boolean);
   }, {
     title: "Usage over time (per VM)", defaultRange: 604800, fmtY: fmtBytes,
-    type: "stacked", live: true, kind: "repository",
+    type: "stacked", connectGaps: true, live: true, kind: "repository",
     onInit: (inst) => { repoUsageInst = inst; }
   });
 

@@ -105,11 +105,13 @@ def test_metrics_endpoints(tmp_path):
     vm = client.get("/api/v1/metrics/repository/vms/u1").json()
     assert [s["used_bytes"] for s in vm["samples"]] == [100, 150]
 
-    # since filter drops the earlier point.
+    # since keeps in-window points and prepends the newest pre-window sample
+    # (the anchor: the value in force entering the window).
     vm_since = client.get(
         "/api/v1/metrics/repository/vms/u1", params={"since": _T1}
     ).json()
-    assert [s["used_bytes"] for s in vm_since["samples"]] == [150]
+    assert [s["used_bytes"] for s in vm_since["samples"]] == [100, 150]
+    assert vm_since["samples"][0]["ts"] == _T0
 
     backups = client.get("/api/v1/metrics/backups/u1").json()
     assert backups["samples"][0]["disk_write_bytes"] == 7

@@ -85,7 +85,8 @@ _SCHEMA = """
       avg_disk_write_bps REAL, peak_disk_write_bps REAL,
       avg_net_bps REAL, peak_net_bps REAL,
       kind TEXT,
-      logical_bytes INTEGER, stored_bytes INTEGER, compression_ratio REAL
+      logical_bytes INTEGER, stored_bytes INTEGER, compression_ratio REAL,
+      verify_seconds REAL
     );
     CREATE INDEX IF NOT EXISTS idx_summary_uuid_ts ON backup_summary(uuid, ts);
     CREATE INDEX IF NOT EXISTS idx_summary_ts ON backup_summary(ts);
@@ -154,7 +155,7 @@ _SCHEMA = """
     CREATE INDEX IF NOT EXISTS idx_hostfs_ts ON host_fs_samples(ts);
     CREATE INDEX IF NOT EXISTS idx_hostfs_mount_ts ON host_fs_samples(mount, ts);
 """
-_VERSION = 3  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 4  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see store.open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION (see store.py for the
@@ -297,6 +298,10 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_hostfs_ts ON host_fs_samples(ts);
     CREATE INDEX IF NOT EXISTS idx_hostfs_mount_ts ON host_fs_samples(mount, ts);
     """,
+    # 4 — per-run verify duration on summaries.
+    """
+    ALTER TABLE backup_summary ADD COLUMN verify_seconds REAL;
+    """,
 )
 
 # Discovery columns owned by the discovery writer; last-backup/last-verify
@@ -380,6 +385,7 @@ _SUMMARY_COLS = (
     "logical_bytes",
     "stored_bytes",
     "compression_ratio",
+    "verify_seconds",
 )
 _HOST_DISK_COLS = (
     "ts",
@@ -644,7 +650,13 @@ class MetricsStore:
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
-        """A VM's usage over time (optionally within one repository)."""
+        """A VM's usage over time (optionally within one repository).
+
+        Samples are change-deduped (a row is written when the value changes),
+        so with `since` the newest sample before the window is prepended per
+        repository — the value in force entering the window; without it a VM
+        with no changes in the window would have no points at all.
+        """
         sql = (
             "SELECT ts, repository, used_bytes, chains, points FROM repository_samples "
             "WHERE uuid = ?"
@@ -653,7 +665,23 @@ class MetricsStore:
         if repository is not None:
             sql += " AND repository = ?"
             params.append(repository)
-        return self._series(sql, params, since, until)
+        rows = self._series(sql, params, since, until)
+        if since is None:
+            return rows
+        repo_cond = " AND repository = ?" if repository is not None else ""
+        anchor_sql = (
+            "SELECT r.ts, r.repository, r.used_bytes, r.chains, r.points "
+            "FROM repository_samples r JOIN ("
+            f"  SELECT MAX(id) AS mid FROM repository_samples"
+            f"  WHERE uuid = ? AND ts < ?{repo_cond} GROUP BY repository"
+            ") m ON r.id = m.mid ORDER BY r.repository"
+        )
+        aparams: list[Any] = [uuid, since]
+        if repository is not None:
+            aparams.append(repository)
+        with self._lock:
+            anchors = self._conn.execute(anchor_sql, aparams).fetchall()
+        return [dict(r) for r in anchors] + rows
 
     def latest_repository(self) -> list[dict[str, Any]]:
         """Newest repo-total point per repository (dashboard/overview tiles)."""
