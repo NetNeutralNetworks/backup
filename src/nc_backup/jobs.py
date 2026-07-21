@@ -169,7 +169,7 @@ _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
 )
 
 _NBD_PORT_BASE = 20000
-_CANCEL_GRACE_SECONDS = 10.0
+_CANCEL_GRACE_SECONDS = 60.0
 # Finished jobs kept in the live registry for cheap detail/stream replay;
 # older ones are evicted (their record + log live on in the store / on disk).
 _FINISHED_JOBS_KEPT = 100
