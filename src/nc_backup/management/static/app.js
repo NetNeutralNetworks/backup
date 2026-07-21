@@ -3626,7 +3626,7 @@ function repositoryRemoveDialog(repo) {
 
 async function setDefaultRepository(name) {
   try {
-    await api("/repositories/default", { method: "PUT", body: { name } });
+    await api(`/repositories/${encodeURIComponent(name)}/default`, { method: "PUT" });
     toast(`default repository set to ${name}`, "success");
     route();
   } catch (err) {

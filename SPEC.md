@@ -928,7 +928,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /vms/{uuid}/mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
 | `DELETE /vms/{uuid}/mounts/{id}` | close a mount (unmap + unmount) |
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
-| `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{name}`, `PUT /repositories/default` | repository CRUD + usage (`?vms=`); writes are admin-only |
+| `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{name}`, `PUT /repositories/{name}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{name}` the default; writes are admin-only |
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
 | `GET /jobs`, `GET /vms/{uuid}/jobs`, `GET /jobs/{id}` | history + detail |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /events` | log / SSE |

@@ -113,17 +113,33 @@ def test_set_default(tmp_path):
             default="primary",
         )
     )
-    assert (
-        c.put("/api/v1/repositories/default", json={"name": "archive"}).status_code
-        == 200
-    )
+    assert c.put("/api/v1/repositories/archive/default").status_code == 200
     repos = {r["name"]: r for r in c.get("/api/v1/repositories").json()}
     assert repos["archive"]["default"] is True and repos["primary"]["default"] is False
     # unknown name
-    assert (
-        c.put("/api/v1/repositories/default", json={"name": "ghost"}).status_code == 404
+    assert c.put("/api/v1/repositories/ghost/default").status_code == 404
+
+
+def test_edit_repository_named_default_is_not_swallowed_by_set_default(tmp_path):
+    # Regression: a repository literally named "default" must be editable. The
+    # set-default route used to sit at PUT /repositories/default and shadowed
+    # PUT /repositories/{name}, so editing the default repo was silently routed
+    # to set-default and its max_concurrent change was lost.
+    c = TestClient(
+        _app(
+            tmp_path,
+            repos=[
+                {"name": "default", "dir": str(tmp_path / "d"), "max_concurrent": 4}
+            ],
+            default="default",
+        )
     )
-    assert c.put("/api/v1/repositories/default", json={}).status_code == 422
+    r = c.put(
+        "/api/v1/repositories/default",
+        json={"name": "default", "dir": str(tmp_path / "d"), "max_concurrent": 9},
+    )
+    assert r.status_code == 200 and r.json()["max_concurrent"] == 9
+    assert c.get("/api/v1/repositories/default").json()["max_concurrent"] == 9
 
 
 def test_delete_removes(tmp_path):

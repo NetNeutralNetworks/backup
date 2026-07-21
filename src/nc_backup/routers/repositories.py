@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .. import storage
 from ..config import BackupRepository
@@ -113,16 +113,19 @@ def add_repository(
     return dump(repository)
 
 
-@router.put("/repositories/default", dependencies=_INVENTORY)
+@router.put("/repositories/{name}/default", dependencies=_INVENTORY)
 def set_default_repository(
     request: Request,
-    body: dict[str, Any] = Body(...),
+    name: str,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> Any:
-    """Set the default repository by name."""
-    name = body.get("name")
-    if not name:
-        raise HTTPException(422, 'body must be {"name": <repository>}')
+    """Make repository `name` the default (where VMs with no explicit repository
+    write new backups). 404 if unknown.
+
+    The target is in the URL, not a body: a body-based `PUT /repositories/default`
+    would collide with editing the repository literally named `default` (the
+    shipped default), silently swallowing its edits.
+    """
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
