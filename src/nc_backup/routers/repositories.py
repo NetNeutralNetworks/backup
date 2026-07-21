@@ -17,8 +17,9 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from .. import storage
 from ..config import BackupRepository
 from ..rbac import Permission
-from ..security import require_perm
+from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
+    audit,
     dump,
     index_by,
     require_body_matches,
@@ -92,7 +93,11 @@ async def get_repository(
 
 
 @router.post("/repositories", status_code=201, dependencies=_INVENTORY)
-def add_repository(request: Request, repository: BackupRepository) -> Any:
+def add_repository(
+    request: Request,
+    repository: BackupRepository,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
     """Add a repository. 409 if the name already exists."""
     state = request.app.state
     with state.config_lock:
@@ -104,11 +109,16 @@ def add_repository(request: Request, repository: BackupRepository) -> Any:
             [*current.repositories, repository],
             current.default_repository,
         )
+    audit(state, ident, "inventory.repository.add", target=repository.name)
     return dump(repository)
 
 
 @router.put("/repositories/default", dependencies=_INVENTORY)
-def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -> Any:
+def set_default_repository(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
     """Set the default repository by name."""
     name = body.get("name")
     if not name:
@@ -119,11 +129,17 @@ def set_default_repository(request: Request, body: dict[str, Any] = Body(...)) -
         if index_by(current.repositories, "name", name) < 0:
             raise HTTPException(404, f"unknown repository '{name}'")
         save_repositories(state, list(current.repositories), name)
+    audit(state, ident, "inventory.repository.set-default", target=name)
     return {"default_repository": name}
 
 
 @router.put("/repositories/{name}", dependencies=_INVENTORY)
-def put_repository(request: Request, name: str, body: BackupRepository) -> Any:
+def put_repository(
+    request: Request,
+    name: str,
+    body: BackupRepository,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
     """Replace a repository's settings. The name is the URL key and must match
     the body; edit `dir`/`max_concurrent`. 404 if absent."""
     require_body_matches(body.name, name, "repository name")
@@ -136,11 +152,16 @@ def put_repository(request: Request, name: str, body: BackupRepository) -> Any:
         repos = list(current.repositories)
         repos[idx] = body
         save_repositories(state, repos, current.default_repository)
+    audit(state, ident, "inventory.repository.update", target=name)
     return dump(body)
 
 
 @router.delete("/repositories/{name}", status_code=204, dependencies=_INVENTORY)
-def delete_repository(request: Request, name: str) -> None:
+def delete_repository(
+    request: Request,
+    name: str,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> None:
     """Remove a repository.
 
     Refused (409) while a VM still names it (reassign those VMs first) or while
@@ -173,3 +194,4 @@ def delete_repository(request: Request, name: str) -> None:
                 )
             default = None  # removing the last repository clears the default
         save_repositories(state, remaining, default)
+    audit(state, ident, "inventory.repository.delete", target=name)

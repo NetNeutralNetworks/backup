@@ -138,6 +138,39 @@ def test_config_write_records_an_audit_row(tmp_path):
     assert client.get("/api/v1/audit?category=catalog").json() == []
 
 
+def test_inventory_mutations_are_audited(tmp_path):
+    # Cluster/hypervisor/VM and repository writes all leave an `inventory.*`
+    # audit row, filterable under the single `inventory` category.
+    cfg = AppConfig(config={"system": {"state_dir": str(tmp_path / "state")}})
+    app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    client = TestClient(app)
+    assert client.post("/api/v1/clusters", json={"name": "c1"}).status_code == 201
+    assert (
+        client.post(
+            "/api/v1/clusters/c1/hypervisors",
+            json={"name": "hv1", "fqdn": "hv1.example"},
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/v1/repositories",
+            json={"name": "r1", "dir": str(tmp_path / "r1")},
+        ).status_code
+        == 201
+    )
+    actions = [r["action"] for r in client.get("/api/v1/audit").json()]
+    assert "inventory.cluster.add" in actions
+    assert "inventory.hypervisor.add" in actions
+    assert "inventory.repository.add" in actions
+    cats = {r["action"] for r in client.get("/api/v1/audit?category=inventory").json()}
+    assert cats == {
+        "inventory.cluster.add",
+        "inventory.hypervisor.add",
+        "inventory.repository.add",
+    }
+
+
 def test_put_config_rejects_invalid(tmp_path):
     app = create_api_app(config=AppConfig(), config_path=tmp_path / "config.yaml")
     resp = TestClient(app).put("/api/v1/config", json={"unknown_field": 1})

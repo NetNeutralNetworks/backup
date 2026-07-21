@@ -114,7 +114,7 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
   that reveals the chosen provider's fields. Saving PUTs the whole section;
   422s are shown per-field.
 - **Audit** — the backend audit log (who did which mutating action), tabbed by
-  action category (All / Config / Catalog / Host keys / Jobs) with actor,
+  action category (All / Config / Inventory / Catalog / Host keys / Jobs) with actor,
   action, since and limit filters (all server-side); clicking a row opens the
   full entry in a modal. The nav item appears only for callers holding
   `audit.read` (the backend enforces regardless).

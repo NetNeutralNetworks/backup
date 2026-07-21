@@ -2410,6 +2410,8 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
     <label class="field"><span>NBD IP (empty = use fqdn)</span>
       <input type="text" id="h-nbd-ip" class="mono" value="${esc(hv.nbd_ip || "")}"></label>
     <label class="check"><input type="checkbox" class="toggle" id="h-nbd-tls" ${hv.nbd_tls ? "checked" : ""}> NBD over TLS</label>
+    <label class="field"><span>Max concurrent backups (empty = use system default)</span>
+      <input type="number" id="h-maxconc" class="mono" step="1" min="1" value="${esc(hv.max_concurrent_backups ?? "")}"></label>
     <div class="form-error" id="h-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -2423,13 +2425,16 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
     const uri = $("#h-uri", backdrop).value.trim();
     const uriError = hypervisorUriError(uri, fqdn);
     if (uriError) { $("#h-error", backdrop).textContent = uriError; return; }
-    const body = {
-      name,
-      fqdn,
-      uri,
-      nbd_ip: $("#h-nbd-ip", backdrop).value.trim() || null,
-      nbd_tls: $("#h-nbd-tls", backdrop).checked,
-    };
+    const maxconc = $("#h-maxconc", backdrop).value.trim();
+    // Spread the current hypervisor first so fields without a form input (and any
+    // future field) are preserved through the full-replace PUT, then override.
+    const body = { ...hv };
+    body.name = name;
+    body.fqdn = fqdn;
+    body.uri = uri;
+    body.nbd_ip = $("#h-nbd-ip", backdrop).value.trim() || null;
+    body.nbd_tls = $("#h-nbd-tls", backdrop).checked;
+    body.max_concurrent_backups = maxconc ? Number(maxconc) : null;
     try {
       let saved;
       if (isNew) {
@@ -2451,6 +2456,7 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
 
 const NEW_HYPERVISOR = {
   name: "", fqdn: "", uri: "qemu+ssh://root@{fqdn}/system", nbd_ip: null, nbd_tls: false,
+  max_concurrent_backups: null,
 };
 
 function hypervisorRemoveDialog(clusterName, hvName) {
@@ -3780,6 +3786,7 @@ async function renderJobs() {
 const AUDIT_TABS = [
   { key: "", label: "All" },
   { key: "config", label: "Config" },
+  { key: "inventory", label: "Inventory" },
   { key: "catalog", label: "Catalog" },
   { key: "hostkey", label: "Host keys" },
   { key: "job", label: "Jobs" },

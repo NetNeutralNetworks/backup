@@ -466,7 +466,8 @@ UI caches these per server and gates controls, so a caller rarely hits a surpris
 ### Audit log
 
 Mutating actions are recorded to the `audit` table in `history.db`
-(`ts, actor, mechanism, action, target, detail`) — config edits, chain
+(`ts, actor, mechanism, action, target, detail`) — config edits, inventory
+writes (`inventory.cluster|hypervisor|vm|repository.*`), chain
 delete/purge/cleanup, host-key confirm/reject, job cancel. A config edit's
 `detail` lists the changed field paths (names only, never values, so secrets
 can't leak); a job cancel's names the job's kind and VM. Backup/restore/verify
