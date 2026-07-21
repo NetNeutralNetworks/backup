@@ -57,6 +57,7 @@ clusters:
         type: auto | copy                # default backup level
         compress: false
         raw: false                       # also back up raw (non-qcow2) disks
+        verify: true                     # post-backup verify phase (default on)
         disks: []                        # target dev names; empty = all
         schedule: "<5-field cron>"       # omit → not auto-scheduled (manual only)
         rotation: "0 0 1 * *"            # rotation-period cron (auto only; default
@@ -651,8 +652,10 @@ the status never reads success while verify is still in progress. A failed
 verify marks the job **`failed`**
 and alerts, but **keeps the chain and skips hypervisor recovery** (the backup
 tool exited cleanly — nothing to undo). A `skipped` (threshold) backup writes
-nothing new and is **not** verified. Verify is also available on demand for any
-chain (§9).
+nothing new and is **not** verified. A VM with **`verify: false`** skips the
+phase entirely: the job succeeds once the backup itself finishes and `vm_state`
+last-verify is not updated (no verify ran). Verify is also available on demand
+for any chain (§9).
 
 ### Cancellation (clean hypervisor teardown)
 

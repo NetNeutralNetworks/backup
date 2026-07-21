@@ -2223,6 +2223,7 @@ async function vmEditDialog(vm) {
     <div class="form-warning" id="e-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data.</div>
     ${compressLevelFieldHtml("e", vm.compress_level)}
     <label class="check"><input type="checkbox" class="toggle" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
+    <label class="check"><input type="checkbox" class="toggle" id="e-verify" ${vm.verify === false ? "" : "checked"}> verify each backup after it completes</label>
     <div class="form-error" id="e-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -2251,6 +2252,7 @@ async function vmEditDialog(vm) {
     body.compress = $("#e-compress", backdrop).checked;
     body.compress_level = body.compress ? Number($("#e-clevel", backdrop).value) : null;
     body.raw = $("#e-raw", backdrop).checked;
+    body.verify = $("#e-verify", backdrop).checked;
     const threshold = parseSize($("#e-threshold", backdrop).value);
     if (Number.isNaN(threshold)) {
       $("#e-error", backdrop).textContent = "invalid incremental threshold (try e.g. 1MB, 2.3GB)";
@@ -2317,6 +2319,7 @@ async function vmAddDialog(clusterName) {
     <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
     ${compressLevelFieldHtml("a", null)}
     <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
+    <label class="check"><input type="checkbox" class="toggle" id="a-verify" checked> verify each backup after it completes</label>
     <div class="form-error" id="a-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -2346,6 +2349,7 @@ async function vmAddDialog(clusterName) {
       compress: $("#a-compress", backdrop).checked,
       compress_level: $("#a-compress", backdrop).checked ? Number($("#a-clevel", backdrop).value) : null,
       raw: $("#a-raw", backdrop).checked,
+      verify: $("#a-verify", backdrop).checked,
       disks: [],
       threshold,
       retention: collectRetention(backdrop, "a"),

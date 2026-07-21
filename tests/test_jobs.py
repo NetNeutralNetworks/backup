@@ -527,6 +527,43 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
     assert catalog.read_chain_meta(job.output_dir)["compress_level"] == 5
 
 
+def test_vm_verify_disabled_skips_post_backup_verify(tmp_path, monkeypatch):
+    """`verify: false` on a VM skips the post-backup verify phase: the job
+    succeeds on the backup alone even when a verify run would have failed."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    ok = tmp_path / "ok"
+    ok.write_text("#!/bin/bash\necho done\nexit 0\n")
+    ok.chmod(0o755)
+    fail = tmp_path / "fail"  # would fail the job if verify ran
+    fail.write_text("#!/bin/bash\nexit 1\n")
+    fail.chmod(0o755)
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"runner": {"backup_command": str(ok), "restore_command": str(fail)}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [{"uuid": "u-1", "type": "copy", "verify": False}],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded", job.error
+    assert job.verify_failed is False
+    assert all(c["phase"] != "verify" for c in job.commands)
+
+
 def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
     """A successful backup refreshes {uuid}/meta.json with the VM's last-known
     identity (deleted_at=None), so it survives config removal and DB loss, and a

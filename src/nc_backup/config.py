@@ -145,6 +145,10 @@ class Vm(_Model):
     # linger silently.
     compress_level: int | None = Field(default=None, ge=1, le=16)
     raw: bool = False  # also back up raw (non-qcow2) disks (virtnbdbackup --raw)
+    # Run the post-backup verify phase after each backup. False skips it (the
+    # job succeeds once the backup itself finishes); on-demand verify stays
+    # available.
+    verify: bool = True
     disks: list[str] = Field(
         default_factory=list
     )  # target dev names to back up; empty = all

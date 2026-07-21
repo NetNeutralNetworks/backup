@@ -296,6 +296,9 @@ class Job:
     # Whether this backup also covers raw (non-qcow2) disks; recorded into the
     # per-VM meta.json on success so an orphan's last-known identity is complete.
     raw: bool = False
+    # Whether this backup runs the post-backup verify phase (per-VM setting,
+    # copied at submit time).
+    verify: bool = True
     lines: list[str] = field(default_factory=list)
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
@@ -760,6 +763,7 @@ class JobManager:
             compress=vm.compress,
             compress_level=vm.compress_level,
             raw=vm.raw,
+            verify=vm.verify,
         )
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
@@ -1484,10 +1488,11 @@ class JobManager:
     def _record_last_verify(metrics: MetricsStore, job: Job) -> None:
         """vm_state last-verify from a standalone verify job or a backup's
         inline verify phase (`succeeded` is only set after that phase passes;
-        `verify_failed` marks a clean backup whose verify failed)."""
+        `verify_failed` marks a clean backup whose verify failed). A backup
+        whose VM disabled verify records nothing — no verify ran."""
         if job.kind == "verify":
             status = job.status
-        elif job.kind == "backup" and job.status == "succeeded":
+        elif job.kind == "backup" and job.status == "succeeded" and job.verify:
             status = "succeeded"
         elif job.kind == "backup" and job.verify_failed:
             status = "failed"
@@ -2091,7 +2096,8 @@ class JobManager:
                         job.status = "skipped"
                     elif phase == "backup":
                         # A backup is only trustworthy once verified: run verify
-                        # as a second phase in the SAME job (same lock/log/stream).
+                        # as a second phase in the SAME job (same lock/log/stream),
+                        # unless the VM opts out (`verify: false`).
                         # It flips the job to `failed` on failure (finally alerts,
                         # chain kept — see `verify_failed`); otherwise the job
                         # stays `running` and we mark it succeeded below.
@@ -2099,7 +2105,15 @@ class JobManager:
                         # "partial": drop cleanup_output so a cancel or crash
                         # during verify keeps the good chain instead of deleting it.
                         job.cleanup_output = None
-                        await self._verify_after_backup(job, mkdirs, log_file)
+                        if job.verify:
+                            await self._verify_after_backup(job, mkdirs, log_file)
+                        else:
+                            self._publish(
+                                job,
+                                "line",
+                                "[nc-backup] post-backup verify disabled for "
+                                "this VM; skipping",
+                            )
                         if job.status == "running":
                             job.status = "succeeded"
                     else:

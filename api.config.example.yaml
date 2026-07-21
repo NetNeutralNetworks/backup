@@ -112,6 +112,7 @@ backup_server:
           compress: true                         # toggling on/off starts a new chain; compressed chains can't be file-mounted (restore only)
           compress_level: 8                      # optional lz4 level 1-16 (default 8); needs compress: true
           raw: false
+          verify: true                           # verify each backup after it completes; false skips the post-backup verify phase
           disks: []                              # empty = all
           schedule: "* * 2,15 * *"
           rotation: "0 0 1 * *"
