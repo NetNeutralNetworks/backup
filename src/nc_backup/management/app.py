@@ -422,7 +422,11 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
 
     async def auth_me(request: Request) -> Response:
         if not _authed(request):
-            return JSONResponse({"detail": "not authenticated"}, status_code=401)
+            # Include mode so the logged-out SPA knows to show the SSO button
+            # (oauth) vs. the username/password form (local).
+            return JSONResponse(
+                {"detail": "not authenticated", "mode": mode.value}, status_code=401
+            )
         return JSONResponse(
             {
                 "user": request.session.get("user", "dev"),
