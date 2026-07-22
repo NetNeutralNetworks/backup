@@ -17,6 +17,7 @@ import logging
 import pathlib
 import secrets
 import ssl
+import sys
 import time
 from collections.abc import AsyncIterator
 from urllib.parse import urlsplit
@@ -245,6 +246,11 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     # OIDC client (prod). Registered lazily so `local`/`none` need no authlib.
     oauth_client = None
     if mode == AuthMode.OAUTH:
+        # authlib's Starlette/OIDC client does a plain `import httpx`. We ship
+        # httpx2 (aliased as httpx everywhere), so register it under the "httpx"
+        # module name before importing authlib. setdefault: a real classic httpx
+        # still wins if it's ever installed.
+        sys.modules.setdefault("httpx", httpx)
         from authlib.integrations.starlette_client import OAuth
 
         oa = mgmt.auth.oauth
