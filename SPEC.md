@@ -289,7 +289,7 @@ backup_server:
       job_timeout:                              # optional wall-clock ceiling (s) per run
     notifications:
       enabled: false
-      # provider: { type: jira_service_management, api_key: "<secret>", region: us }  # us | eu
+      # provider: { type: jira_service_management, api_key: "<secret>" }  # GenieKey
     api:
       host: localhost                           # loopback only; "::" = all interfaces
       port: 8443
@@ -984,7 +984,9 @@ Commands: `health`, `status`, `config get/set`, `pki init`,
 
 `notifications = {enabled, provider}`. The provider is a discriminated union on
 `type`; the first is **Jira Service Management** (`jira_service_management`, the
-OpsGenie successor) with `api_key` (secret) + `region` (us/eu). The service
+OpsGenie successor) with `api_key` (secret) — posted to the JSM Ops
+integration-events API (`https://api.atlassian.com/jsm/ops/integration/v2/alerts`,
+GenieKey auth). The service
 sends **failure alerts only** — a backup job that fails, or a scheduled backup
 that can't start. `enabled: true` with no provider is rejected; secrets are
 masked in API responses.

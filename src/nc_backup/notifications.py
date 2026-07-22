@@ -1,9 +1,9 @@
 """Provider-based alerts for failed backups, driven by `AppConfig.notifications`.
 
 No-op when notifications are disabled or unconfigured. The first (and currently
-only) provider is **Jira Service Management** — the successor to OpsGenie — which
-reuses the OpsGenie-compatible alerts REST endpoint with `GenieKey` auth. New
-providers drop in by adding a branch keyed on the provider `type`.
+only) provider is **Jira Service Management** — the successor to OpsGenie — via
+its Ops integration-events API with `GenieKey` auth. New providers drop in by
+adding a branch keyed on the provider `type`.
 
 Calls are made with `httpx` and are best-effort: a delivery failure is logged
 and swallowed (a backup must never fail because an alert couldn't be sent).
@@ -19,7 +19,6 @@ import httpx2 as httpx
 from .config import (
     AppConfig,
     JiraServiceManagementConfig,
-    JsmRegion,
     NotificationProvider,
 )
 
@@ -27,12 +26,11 @@ logger = logging.getLogger(__name__)
 
 _TIMEOUT = 10.0
 
-# JSM Operations reuses the OpsGenie alert API surface (same /v2/alerts path and
-# GenieKey auth); the region selects the JSM host.
-_JSM_BASE_URL: dict[JsmRegion, str] = {
-    JsmRegion.US: "https://api.atlassian.com",
-    JsmRegion.EU: "https://api.eu.atlassian.com",
-}
+# JSM Ops integration-events "create alert" endpoint. A single global host
+# (GenieKey auth); the integration key identifies the site/region, so there is
+# no regional host. https://developer.atlassian.com/cloud/jira/service-desk-ops/
+# rest/v1/api-group-integration-events/
+_JSM_ALERTS_URL = "https://api.atlassian.com/jsm/ops/integration/v2/alerts"
 
 
 class Notifier:
@@ -87,7 +85,7 @@ class Notifier:
         description: str | None,
         priority: str,
     ) -> bool:
-        url = f"{_JSM_BASE_URL[provider.region]}/v2/alerts"
+        url = _JSM_ALERTS_URL
         payload: dict[str, str] = {"message": message, "priority": priority}
         if description is not None:
             payload["description"] = description

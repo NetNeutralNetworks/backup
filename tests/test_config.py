@@ -420,14 +420,14 @@ def test_redaction_masks_provider_secret():
                 "provider": {
                     "type": "jira_service_management",
                     "api_key": "supersecret",
-                    "region": "eu",
                 },
             },
         },
     )
     data = redacted_dict(config)
     assert data["config"]["notifications"]["provider"]["api_key"] == "***"
-    assert data["config"]["notifications"]["provider"]["region"] == "eu"  # not a secret
+    # a non-secret field survives redaction
+    assert data["config"]["notifications"]["provider"]["type"] == "jira_service_management"
     assert data["repositories"]["repositories"][0]["dir"] == "/b"
 
 

@@ -112,11 +112,6 @@ class NotificationType(enum.StrEnum):
     # Future: "pagerduty", "slack", "webhook", ...
 
 
-class JsmRegion(enum.StrEnum):
-    US = "us"
-    EU = "eu"
-
-
 class _Model(BaseModel):
     # Reject unknown keys so typos / stale schemas fail loudly.
     model_config = ConfigDict(extra="forbid")
@@ -315,7 +310,6 @@ class JiraServiceManagementConfig(_Model):
         NotificationType.JIRA_SERVICE_MANAGEMENT
     )
     api_key: str  # integration API key (secret)
-    region: JsmRegion = JsmRegion.US  # selects the alerts endpoint
 
     # Field names masked by redacted_dict.
     secret_fields: ClassVar[tuple[str, ...]] = ("api_key",)

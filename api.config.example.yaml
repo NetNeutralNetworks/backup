@@ -67,8 +67,7 @@ backup_server:
       enabled: false
       # provider:
       #   type: jira_service_management
-      #   api_key: "<jsm-integration-api-key>"
-      #   region: us                # us | eu
+      #   api_key: "<jsm-integration-api-key>"   # GenieKey for the JSM Ops integration
 
     # Control-plane API — HTTPS with MANDATORY mTLS (uses the shared `tls` above).
     # Exactly three client certs are accepted, minted by `nbctl pki init`:

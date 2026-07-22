@@ -52,7 +52,6 @@ def _enabled_config():
                 "provider": {
                     "type": "jira_service_management",
                     "api_key": "secret-key",
-                    "region": "eu",
                 },
             }
         }
@@ -68,7 +67,7 @@ def test_disabled_notifier_is_a_noop(monkeypatch):
     assert calls == []  # never touched the network
 
 
-def test_jsm_alert_hits_regional_endpoint_with_geniekey(monkeypatch):
+def test_jsm_alert_posts_to_integration_events_endpoint_with_geniekey(monkeypatch):
     calls = []
     _patch_httpx(monkeypatch, calls)
     notifier = Notifier(_enabled_config)
@@ -78,7 +77,7 @@ def test_jsm_alert_hits_regional_endpoint_with_geniekey(monkeypatch):
     )
     ((method, url, headers, body),) = calls
     assert method == "POST"
-    assert url == "https://api.eu.atlassian.com/v2/alerts"
+    assert url == "https://api.atlassian.com/jsm/ops/integration/v2/alerts"
     assert headers["Authorization"] == "GenieKey secret-key"
     assert body == {
         "message": "backup failed",
