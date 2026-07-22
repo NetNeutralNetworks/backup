@@ -123,20 +123,22 @@ body {
   color: var(--text-dim);
   border: 1px solid var(--border);
   border-radius: 6px;
-  text-align: center;
+  text-align: left;
 }
 .user-chip-email {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  font-weight: 600;
+  color: var(--text);
 }
 .user-chip-role {
   margin-top: 3px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 400;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--text);
+  color: var(--text-dim);
 }
 
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
