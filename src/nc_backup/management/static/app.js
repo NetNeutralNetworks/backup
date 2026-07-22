@@ -4420,7 +4420,20 @@ async function boot() {
     if (authMode === "none" || !me.user) {
       chip.style.display = "none";
     } else {
-      chip.textContent = me.role ? `${me.user} · ${me.role}` : me.user;
+      // Two lines: full email (wraps) + role label. textContent avoids
+      // injecting claim-derived values as markup.
+      chip.textContent = "";
+      const who = document.createElement("div");
+      who.className = "user-chip-email";
+      who.title = me.user;
+      who.textContent = me.user;
+      chip.appendChild(who);
+      if (me.role) {
+        const role = document.createElement("div");
+        role.className = "user-chip-role";
+        role.textContent = me.role;
+        chip.appendChild(role);
+      }
       chip.style.display = "block";
     }
   }
