@@ -4507,7 +4507,7 @@ function renderLogin() {
 
 async function logout() {
   await fetch("/auth/logout", { method: "POST" }).catch(() => { });
-  authMode = "local";
+  authMode = "none";  // force renderLogin to re-derive mode from /auth/me
   CALLER_PERMS = {};  // drop cached per-server permissions
   renderLogin();
 }
