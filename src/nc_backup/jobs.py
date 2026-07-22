@@ -309,6 +309,9 @@ class Job:
     # The SIGKILL-escalation task a cancel starts; `_run` awaits it before
     # releasing the per-VM lock so its recovery can't race a new submit.
     kill_task: asyncio.Task[None] | None = None
+    # The `_run` task. Held so a cancel of a not-yet-started job can interrupt
+    # its blocking wait on the concurrency gates (it has no proc to signal).
+    run_task: asyncio.Task[None] | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
     def summary(self) -> dict[str, Any]:
@@ -772,7 +775,7 @@ class JobManager:
             self._add_command(job, "discovery", argv)
         await self._persist_job(job)
         self._emit_event("job.queued", job)
-        asyncio.create_task(
+        job.run_task = asyncio.create_task(
             self._run(
                 job,
                 build_backup_argv(spec),
@@ -970,7 +973,7 @@ class JobManager:
             self._add_command(job, "discovery", argv)
         await self._persist_job(job)
         self._emit_event("job.queued", job)
-        asyncio.create_task(
+        job.run_task = asyncio.create_task(
             self._run(job, argvs[0], [output_dir], "restore", extra_phases=argvs[1:])
         )
         return job
@@ -1025,7 +1028,7 @@ class JobManager:
         self._active[vm.uuid] = job.id
         await self._persist_job(job)
         self._emit_event("job.queued", job)
-        asyncio.create_task(self._run(job, argv, [], "verify"))
+        job.run_task = asyncio.create_task(self._run(job, argv, [], "verify"))
         return job
 
     async def list_restore_pools(
@@ -2151,6 +2154,14 @@ class JobManager:
                     # the "unknown state" → failed the finally would otherwise
                     # apply (which alerts and runs hypervisor recovery).
                     job.status = "cancelled"
+        except asyncio.CancelledError:
+            # cancel() cancels this task to break a not-yet-started job out of
+            # its blocking wait on the concurrency gates. Resolve to `cancelled`
+            # (the finally would otherwise mark the non-terminal job `failed`).
+            # Re-raise anything not from our own cancel path (e.g. loop shutdown).
+            if job.status != "cancelling":
+                raise
+            job.status = "cancelled"
         except Exception as exc:
             # Any unexpected error → a `failed` job carrying the reason, never a
             # task that dies silently and leaves the job stuck at `queued`.
@@ -2277,6 +2288,21 @@ class JobManager:
         if proc is not None and proc.returncode is None:
             self._signal(proc, signal.SIGTERM)
             job.kill_task = asyncio.create_task(self._kill_after_grace(job))
+        elif (
+            proc is None
+            and job.status == "cancelling"
+            and job.run_task is not None
+            and not job.run_task.done()
+        ):
+            # Still parked on a concurrency gate with no process to signal:
+            # interrupt the wait so it resolves to `cancelled` now instead of
+            # hanging until a slot frees; _run's CancelledError handler
+            # finalizes it. The `status == "cancelling"` guard is load-bearing:
+            # if the parked task woke during the persist above and already
+            # resolved to `cancelled` (it's now running its `finally`), we must
+            # NOT cancel it — doing so would interrupt that teardown before it
+            # sets `done`, wedging any waiter.
+            job.run_task.cancel()
         return True
 
     async def _kill_after_grace(self, job: Job) -> None:

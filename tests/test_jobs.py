@@ -252,6 +252,44 @@ def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):
     assert job.commands == []  # and not even recorded as a run command
 
 
+def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
+    """A job cancelled while still queued (parked on the worker semaphore, no
+    process to signal) must resolve to `cancelled` promptly instead of hanging
+    until a slot frees."""
+    from nc_backup.jobs import Job
+
+    cfg = AppConfig(
+        config={"system": {"state_dir": str(tmp_path / "state"), "max_workers": 1}},
+        repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
+    )
+    jm = JobManager(lambda: cfg)
+    job = Job(id="j1", uuid="u1", cluster="c1", kind="backup", level="copy")
+    jm._jobs[job.id] = job
+
+    async def scenario():
+        await jm._sem.acquire()  # exhaust the single worker slot
+        job.run_task = asyncio.create_task(jm._run(job, ["/bin/true"], [], "backup"))
+        for _ in range(50):  # let it reach and park on the semaphore
+            await asyncio.sleep(0)
+        assert job.status == "queued" and job.proc is None  # genuinely parked
+        result = await jm.cancel(job.id)
+        # The task must finish on its own — the single slot is never released,
+        # so anything relying on a freed slot would still be parked here. No
+        # wait_for (its timeout would cancel the task itself); assert INSIDE the
+        # coroutine, before asyncio.run's shutdown cancels leftovers — either
+        # would mask the bug.
+        for _ in range(200):
+            if job.run_task.done():
+                break
+            await asyncio.sleep(0.005)
+        assert result is True
+        assert job.run_task.done(), "cancel left the job parked on the worker slot"
+        assert job.status == "cancelled"
+        assert job.proc is None  # never launched
+
+    asyncio.run(scenario())
+
+
 def test_global_events_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", fake_locate)
     stub = tmp_path / "vnb"
