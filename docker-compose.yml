@@ -108,6 +108,7 @@ services:
     #     - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock
 
   nc-backup-ui:
+    build: .
     image: nc-backup:latest      # same image as the API (no separate build)
     container_name: nc-backup-ui
     command: ui
