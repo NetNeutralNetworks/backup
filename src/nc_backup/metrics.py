@@ -45,7 +45,10 @@ _SCHEMA = """
       cluster TEXT, name TEXT, hypervisor TEXT, state TEXT, discovered_at TEXT,
       last_backup_at TEXT, last_backup_status TEXT, last_backup_level TEXT,
       last_backup_job_id TEXT,
-      last_verify_at TEXT, last_verify_status TEXT, last_verify_job_id TEXT
+      last_verify_at TEXT, last_verify_status TEXT, last_verify_job_id TEXT,
+      last_restore_at TEXT, last_restore_status TEXT, last_restore_level TEXT,
+      last_restore_job_id TEXT,
+      last_mount_at TEXT, last_mount_status TEXT, last_mount_job_id TEXT
     );
 
     CREATE TABLE IF NOT EXISTS repository_samples (
@@ -155,7 +158,7 @@ _SCHEMA = """
     CREATE INDEX IF NOT EXISTS idx_hostfs_ts ON host_fs_samples(ts);
     CREATE INDEX IF NOT EXISTS idx_hostfs_mount_ts ON host_fs_samples(mount, ts);
 """
-_VERSION = 4  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 5  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see store.open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION (see store.py for the
@@ -302,6 +305,16 @@ _MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE backup_summary ADD COLUMN verify_seconds REAL;
     """,
+    # 5 — per-VM last-restore and last-mount read-model columns.
+    """
+    ALTER TABLE vm_state ADD COLUMN last_restore_at TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_restore_status TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_restore_level TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_restore_job_id TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_mount_at TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_mount_status TEXT;
+    ALTER TABLE vm_state ADD COLUMN last_mount_job_id TEXT;
+    """,
 )
 
 # Discovery columns owned by the discovery writer; last-backup/last-verify
@@ -314,6 +327,13 @@ _LAST_BACKUP_COLS = (
     "last_backup_job_id",
 )
 _LAST_VERIFY_COLS = ("last_verify_at", "last_verify_status", "last_verify_job_id")
+_LAST_RESTORE_COLS = (
+    "last_restore_at",
+    "last_restore_status",
+    "last_restore_level",
+    "last_restore_job_id",
+)
+_LAST_MOUNT_COLS = ("last_mount_at", "last_mount_status", "last_mount_job_id")
 
 _REPO_SAMPLE_COLS = (
     "ts",
@@ -553,6 +573,40 @@ class MetricsStore:
             f"VALUES ({', '.join('?' * len(cols))}) "
             "ON CONFLICT(uuid) DO UPDATE SET "
             + ", ".join(f"{c}=excluded.{c}" for c in _LAST_VERIFY_COLS)
+        )
+        with self._lock:
+            self._conn.execute(sql, [row.get(c) for c in cols])
+            self._conn.commit()
+
+    def upsert_last_restore(self, row: dict[str, Any]) -> None:
+        """Upsert last-restore columns for one VM (keyed by uuid).
+
+        Same disjoint-ownership discipline as `upsert_last_backup`: identity
+        columns are set on insert only.
+        """
+        cols = ("uuid", "cluster", "name", *_LAST_RESTORE_COLS)
+        sql = (
+            f"INSERT INTO vm_state ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))}) "
+            "ON CONFLICT(uuid) DO UPDATE SET "
+            + ", ".join(f"{c}=excluded.{c}" for c in _LAST_RESTORE_COLS)
+        )
+        with self._lock:
+            self._conn.execute(sql, [row.get(c) for c in cols])
+            self._conn.commit()
+
+    def upsert_last_mount(self, row: dict[str, Any]) -> None:
+        """Upsert last-mount columns for one VM (keyed by uuid).
+
+        Same disjoint-ownership discipline as `upsert_last_backup`: identity
+        columns are set on insert only.
+        """
+        cols = ("uuid", "cluster", "name", *_LAST_MOUNT_COLS)
+        sql = (
+            f"INSERT INTO vm_state ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))}) "
+            "ON CONFLICT(uuid) DO UPDATE SET "
+            + ", ".join(f"{c}=excluded.{c}" for c in _LAST_MOUNT_COLS)
         )
         with self._lock:
             self._conn.execute(sql, [row.get(c) for c in cols])

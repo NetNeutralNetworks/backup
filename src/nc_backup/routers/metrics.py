@@ -32,7 +32,7 @@ router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.METRICS_READ))]
 )
 
-_SUMMARY_KINDS = frozenset({"backup", "verify", "restore"})
+_SUMMARY_KINDS = frozenset({"backup", "verify", "restore", "mount"})
 
 
 def _store(request: Request) -> Any:
@@ -110,6 +110,7 @@ def _render_prometheus(
     jobs: Any,
     scheduler_up: bool,
     repo_devices: list[tuple[str, str | None]] | None = None,
+    active_mounts: int = 0,
 ) -> str:
     exp = _Exposition()
     exp.metric("nc_backup_up", "gauge", "The backup API is serving.", [({}, 1)])
@@ -208,6 +209,50 @@ def _render_prometheus(
             )
             for r in states
             if r.get("last_verify_status") is not None
+        ],
+    )
+    exp.metric(
+        "nc_backup_vm_last_restore_timestamp_seconds",
+        "gauge",
+        "When the VM's last restore ended.",
+        [
+            (
+                {"uuid": r["uuid"], "cluster": r.get("cluster")},
+                _ts_seconds(r.get("last_restore_at")),
+            )
+            for r in states
+        ],
+    )
+    exp.metric(
+        "nc_backup_vm_last_restore_success",
+        "gauge",
+        "1 when the VM's last restore succeeded.",
+        [
+            (
+                {"uuid": r["uuid"]},
+                1 if r.get("last_restore_status") == "succeeded" else 0,
+            )
+            for r in states
+            if r.get("last_restore_status") is not None
+        ],
+    )
+    exp.metric(
+        "nc_backup_vm_last_mount_timestamp_seconds",
+        "gauge",
+        "When the VM's last file-restore mount last changed state (open/close).",
+        [({"uuid": r["uuid"]}, _ts_seconds(r.get("last_mount_at"))) for r in states],
+    )
+    exp.metric(
+        "nc_backup_vm_last_mount_success",
+        "gauge",
+        "1 when the VM's last mount reached ready or closed cleanly.",
+        [
+            (
+                {"uuid": r["uuid"]},
+                1 if r.get("last_mount_status") in ("ready", "closed") else 0,
+            )
+            for r in states
+            if r.get("last_mount_status") is not None
         ],
     )
 
@@ -392,6 +437,69 @@ def _render_prometheus(
                 for r in latest
             ],
         )
+
+    # Latest per-VM restore performance (coarse summaries).
+    latest_restore = store.latest_summary_per_vm(kind="restore")
+    for name, help_text, key, digits in (
+        (
+            "nc_backup_restore_duration_seconds",
+            "Last restore's duration.",
+            "duration_seconds",
+            3,
+        ),
+        (
+            "nc_backup_restore_avg_disk_write_bytes_per_second",
+            "Last restore's average disk write rate.",
+            "avg_disk_write_bps",
+            1,
+        ),
+        (
+            "nc_backup_restore_peak_disk_write_bytes_per_second",
+            "Last restore's peak disk write rate.",
+            "peak_disk_write_bps",
+            1,
+        ),
+        (
+            "nc_backup_restore_avg_net_bytes_per_second",
+            "Last restore's average NBD transfer rate.",
+            "avg_net_bps",
+            1,
+        ),
+    ):
+        exp.metric(
+            name,
+            "gauge",
+            help_text,
+            [
+                (
+                    {"uuid": r["uuid"], "level": r.get("level")},
+                    round(r[key], digits) if r.get(key) is not None else None,
+                )
+                for r in latest_restore
+            ],
+        )
+
+    # File-restore mounts ("mapping" jobs): live count + last open duration.
+    exp.metric(
+        "nc_backup_mounts_active",
+        "gauge",
+        "File-restore mounts currently mapping or ready.",
+        [({}, active_mounts)],
+    )
+    exp.metric(
+        "nc_backup_mount_open_duration_seconds",
+        "gauge",
+        "Last file-restore mount's map+mount duration.",
+        [
+            (
+                {"uuid": r["uuid"]},
+                round(r["duration_seconds"], 3)
+                if r.get("duration_seconds") is not None
+                else None,
+            )
+            for r in store.latest_summary_per_vm(kind="mount")
+        ],
+    )
 
     _render_host(exp, store)
     return exp.render()
@@ -592,11 +700,20 @@ async def prometheus_metrics(request: Request) -> Response:
     jobs = request.app.state.jobs
     scheduler = request.app.state.scheduler
     repos = request.app.state.config.repositories.repositories
+    active_mounts = sum(
+        1
+        for m in request.app.state.mounts.list()
+        if m.get("status") in ("mapping", "ready")
+    )
 
     def render() -> str:
         repo_devices = [(r.name, storage.backing_device(r.dir).device) for r in repos]
         return _render_prometheus(
-            store, jobs, bool(scheduler and scheduler.running), repo_devices
+            store,
+            jobs,
+            bool(scheduler and scheduler.running),
+            repo_devices,
+            active_mounts,
         )
 
     text = await asyncio.to_thread(render)

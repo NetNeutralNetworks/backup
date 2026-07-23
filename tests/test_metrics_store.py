@@ -68,6 +68,46 @@ def test_vm_state_disjoint_writers_do_not_clobber(tmp_path):
     assert row["last_backup_status"] == "succeeded"
 
 
+def test_last_restore_and_mount_writers_are_disjoint(tmp_path):
+    store = MetricsStore(tmp_path / "m.db")
+    store.upsert_last_backup(
+        {
+            "uuid": "u1",
+            "cluster": "c1",
+            "name": "vm1",
+            "last_backup_at": _iso(hours=1),
+            "last_backup_status": "succeeded",
+            "last_backup_level": "full",
+            "last_backup_job_id": "b1",
+        }
+    )
+    store.upsert_last_restore(
+        {
+            "uuid": "u1",
+            "last_restore_at": _iso(hours=2),
+            "last_restore_status": "succeeded",
+            "last_restore_level": "define",
+            "last_restore_job_id": "r1",
+        }
+    )
+    store.upsert_last_mount(
+        {
+            "uuid": "u1",
+            "last_mount_at": _iso(hours=3),
+            "last_mount_status": "ready",
+            "last_mount_job_id": "m1",
+        }
+    )
+    row = store.get_vm("u1")
+    # Each writer owns disjoint columns; none clobbers another.
+    assert row["last_backup_job_id"] == "b1"
+    assert (
+        row["last_restore_status"] == "succeeded" and row["last_restore_job_id"] == "r1"
+    )
+    assert row["last_restore_level"] == "define"
+    assert row["last_mount_status"] == "ready" and row["last_mount_job_id"] == "m1"
+
+
 def test_repository_and_summary_series_roundtrip(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
     store.record_repository(

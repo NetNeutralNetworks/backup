@@ -34,7 +34,7 @@ def _summary_for(tmp_path, monkeypatch, block_io, job_id):
     jm = JobManager(lambda: cfg, metrics=lambda: store)
     job = Job(
         id=job_id,
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c1",
         kind="backup",
         level="full",
@@ -72,7 +72,7 @@ def test_summary_verify_seconds_from_verify_phase(tmp_path, monkeypatch):
     def job(job_id, kind, commands):
         j = Job(
             id=job_id,
-            uuid="u1",
+            uuid="11111111-1111-1111-1111-111111111111",
             cluster="c1",
             kind=kind,
             level="full",
@@ -120,6 +120,31 @@ def test_summary_verify_seconds_from_verify_phase(tmp_path, monkeypatch):
     assert store.get_summary("j-n")["verify_seconds"] is None
 
 
+def test_finalize_records_last_restore_for_restore_job(tmp_path):
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
+    )
+    jm = JobManager(lambda: cfg, metrics=lambda: store)
+    job = Job(
+        id="r9",
+        uuid="99999999-9999-9999-9999-999999999999",
+        cluster="c1",
+        kind="restore",
+        level="files_only",
+        repository="r1",
+        repository_dir=tmp_path,
+    )
+    job.ended_at = "2026-01-01T00:00:00+00:00"
+    job.status = "succeeded"
+    # No sampler → the summary is skipped, but last-restore must still land.
+    asyncio.run(jm._finalize_job_metrics(job, None))
+    row = store.get_vm("99999999-9999-9999-9999-999999999999")
+    assert row["last_restore_status"] == "succeeded"
+    assert row["last_restore_level"] == "files_only"
+    assert row["last_restore_job_id"] == "r9"
+
+
 def test_summary_share_uses_syscall_minus_socket(tmp_path, monkeypatch):
     s = _summary_for(tmp_path, monkeypatch, block_io=False, job_id="j-nfs")
     assert s["block_io"] == 0
@@ -138,7 +163,9 @@ def _backup_cfg(tmp_path):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -161,7 +188,7 @@ def test_succeeded_backup_records_summary_and_last_backup(tmp_path, monkeypatch)
     job = asyncio.run(scenario())
     assert job.status == "succeeded"
     # vm_state carries both discovery (from locate) and last-backup.
-    vm = store.get_vm("u-1")
+    vm = store.get_vm("a1a1a1a1-1111-1111-1111-111111111111")
     assert vm["last_backup_status"] == "succeeded"
     assert vm["last_backup_job_id"] == job.id
     assert vm["hypervisor"] == "h"  # recorded on locate
@@ -174,7 +201,13 @@ def test_succeeded_manual_verify_records_summary_with_verify_seconds(tmp_path):
     carrying verify_seconds, so the VM page's verify-duration chart sees it."""
     store = MetricsStore(tmp_path / "m.db")
     cfg = _backup_cfg(tmp_path)
-    (tmp_path / "b" / "u-1" / "20240101_000000" / "20240101_000000").mkdir(parents=True)
+    (
+        tmp_path
+        / "b"
+        / "a1a1a1a1-1111-1111-1111-111111111111"
+        / "20240101_000000"
+        / "20240101_000000"
+    ).mkdir(parents=True)
 
     async def scenario():
         jm = JobManager(
@@ -204,7 +237,9 @@ def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -220,7 +255,10 @@ def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):
 
     job = asyncio.run(scenario())
     assert job.status == "failed"
-    assert store.get_vm("u-1")["last_backup_status"] == "failed"
+    assert (
+        store.get_vm("a1a1a1a1-1111-1111-1111-111111111111")["last_backup_status"]
+        == "failed"
+    )
     assert store.get_summary(job.id) is None  # no summary for a failed backup
 
 
@@ -239,11 +277,17 @@ class _FakeDump:
 
 
 def _chain_job(tmp_path, job_id="j1"):
-    out = tmp_path / "b" / "u1" / "20260101_000000" / "20260101_000000"
+    out = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20260101_000000"
+        / "20260101_000000"
+    )
     out.mkdir(parents=True, exist_ok=True)
     job = Job(
         id=job_id,
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c1",
         kind="backup",
         level="full",
@@ -277,7 +321,12 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
         "stored_bytes": 100,
         "compression_ratio": 3.0,
     }
-    row = store.get_chain("r1", "u1", "20260101_000000", "20260101_000000")
+    row = store.get_chain(
+        "r1",
+        "11111111-1111-1111-1111-111111111111",
+        "20260101_000000",
+        "20260101_000000",
+    )
     assert row["logical_bytes"] == 300 and row["stored_bytes"] == 100
 
     # An increment lands: chain totals grow; the job's own numbers are the delta.
@@ -293,7 +342,12 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
     job2, _ = _chain_job(tmp_path, job_id="j2")
     second = jm._record_chain_sizes(store, job2)
     assert second == {"logical_bytes": 80, "stored_bytes": 20, "compression_ratio": 4.0}
-    row = store.get_chain("r1", "u1", "20260101_000000", "20260101_000000")
+    row = store.get_chain(
+        "r1",
+        "11111111-1111-1111-1111-111111111111",
+        "20260101_000000",
+        "20260101_000000",
+    )
     assert row["logical_bytes"] == 380 and row["stored_bytes"] == 120
 
 
@@ -325,7 +379,7 @@ def test_summary_carries_kind_and_chain_sizes(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg, metrics=lambda: store)
     job = Job(
         id="j9",
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c1",
         kind="backup",
         level="inc",
@@ -364,7 +418,7 @@ def test_summary_fallback_from_chain_sizes_when_no_samples(tmp_path, monkeypatch
     jm = JobManager(lambda: cfg, metrics=lambda: store)
     job = Job(
         id="short",
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c1",
         kind="backup",
         level="full",
@@ -407,7 +461,7 @@ def test_finalize_publishes_summary_event(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg, metrics=lambda: store, bus=_Bus())
     job = Job(
         id="j1",
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c1",
         kind="backup",
         level="full",
@@ -459,7 +513,13 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
         pid = os.getpid()
         returncode = None
 
-    job = Job(id="short", uuid="u1", cluster="c1", kind="backup", level="full")
+    job = Job(
+        id="short",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="full",
+    )
     job.proc = _Proc()
 
     async def scenario():
@@ -479,28 +539,61 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
 def test_last_verify_recorded_for_verify_and_backup_jobs(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
 
-    verify = Job(id="v1", uuid="u1", cluster="c1", kind="verify", level="verify")
+    verify = Job(
+        id="v1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="verify",
+        level="verify",
+    )
     verify.status, verify.ended_at = "failed", "2026-01-01T00:00:00+00:00"
     JobManager._record_last_verify(store, verify)
-    assert store.get_vm("u1")["last_verify_status"] == "failed"
+    assert (
+        store.get_vm("11111111-1111-1111-1111-111111111111")["last_verify_status"]
+        == "failed"
+    )
 
     # A succeeded backup implies its inline verify passed.
-    backup = Job(id="b1", uuid="u1", cluster="c1", kind="backup", level="full")
+    backup = Job(
+        id="b1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="full",
+    )
     backup.status, backup.ended_at = "succeeded", "2026-01-01T01:00:00+00:00"
     JobManager._record_last_verify(store, backup)
-    vm = store.get_vm("u1")
+    vm = store.get_vm("11111111-1111-1111-1111-111111111111")
     assert vm["last_verify_status"] == "succeeded"
     assert vm["last_verify_job_id"] == "b1"
 
     # A clean backup whose verify failed marks the verify failed.
-    bad = Job(id="b2", uuid="u1", cluster="c1", kind="backup", level="full")
+    bad = Job(
+        id="b2",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="full",
+    )
     bad.status, bad.ended_at = "failed", "2026-01-01T02:00:00+00:00"
     bad.verify_failed = True
     JobManager._record_last_verify(store, bad)
-    assert store.get_vm("u1")["last_verify_status"] == "failed"
+    assert (
+        store.get_vm("11111111-1111-1111-1111-111111111111")["last_verify_status"]
+        == "failed"
+    )
 
     # Any other failed backup says nothing about verification.
-    other = Job(id="b3", uuid="u1", cluster="c1", kind="backup", level="full")
+    other = Job(
+        id="b3",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="full",
+    )
     other.status, other.ended_at = "failed", "2026-01-01T03:00:00+00:00"
     JobManager._record_last_verify(store, other)
-    assert store.get_vm("u1")["last_verify_job_id"] == "b2"  # unchanged
+    assert (
+        store.get_vm("11111111-1111-1111-1111-111111111111")["last_verify_job_id"]
+        == "b2"
+    )  # unchanged

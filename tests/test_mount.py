@@ -273,6 +273,44 @@ def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
     assert summary["id"] not in mgr._sessions  # moved to history
 
 
+def test_mount_records_metrics(tmp_path, monkeypatch):
+    from nc_backup.metrics import MetricsStore
+
+    _chain(tmp_path, "vda")
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = AppConfig(config={"system": {"mount_dir": str(tmp_path / "mnt")}})
+    mgr = MountManager(lambda: cfg, FakeJobs(), metrics=lambda: store)
+
+    async def no_map(session, backup_dir, data_files):
+        session.filesystems.append(
+            _Filesystem(
+                device="/dev/nbd8p1",
+                fstype="ext4",
+                mountpoint=session.mount_root,
+                name="nbd8p1",
+            )
+        )
+
+    async def ok_run(argv):
+        return 0, ""
+
+    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
+    monkeypatch.setattr(mount, "_run", ok_run)
+    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
+
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
+    assert summary["status"] == "ready"
+    # ready → per-VM last-mount + a coarse open-duration summary (kind=mount).
+    row = store.get_vm("u1")
+    assert row["last_mount_status"] == "ready"
+    assert row["last_mount_job_id"] == summary["id"]
+    mounts = store.latest_summary_per_vm(kind="mount")
+    assert len(mounts) == 1 and mounts[0]["duration_seconds"] is not None
+
+    asyncio.run(mgr.close(summary["id"]))
+    assert store.get_vm("u1")["last_mount_status"] == "closed"
+
+
 def _ready_mount(tmp_path, monkeypatch):
     """Open a mount and drive it to `ready`, with subprocesses stubbed out."""
     _chain(tmp_path, "vda")

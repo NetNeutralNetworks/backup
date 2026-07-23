@@ -298,6 +298,56 @@ def test_prometheus_exposition(tmp_path):
     assert helps == types
 
 
+def test_prometheus_restore_and_mount_series(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app)
+    store = app.state.metrics()
+    store.upsert_last_restore(
+        {
+            "uuid": "u1",
+            "cluster": "c1",
+            "name": "vm1",
+            "last_restore_at": _T1,
+            "last_restore_status": "succeeded",
+            "last_restore_level": "define",
+            "last_restore_job_id": "r1",
+        }
+    )
+    store.upsert_last_mount(
+        {
+            "uuid": "u1",
+            "last_mount_at": _T1,
+            "last_mount_status": "ready",
+            "last_mount_job_id": "m1",
+        }
+    )
+    store.record_summary(
+        {
+            "job_id": "r1",
+            "uuid": "u1",
+            "ts": _T1,
+            "kind": "restore",
+            "level": "define",
+            "duration_seconds": 12.0,
+        }
+    )
+    store.record_summary(
+        {
+            "job_id": "m1",
+            "uuid": "u1",
+            "ts": _T1,
+            "kind": "mount",
+            "duration_seconds": 3.5,
+        }
+    )
+    body = client.get("/api/v1/metrics/prometheus").text
+    assert 'nc_backup_vm_last_restore_success{uuid="u1"} 1' in body
+    assert 'nc_backup_restore_duration_seconds{uuid="u1",level="define"} 12.0' in body
+    assert 'nc_backup_vm_last_mount_success{uuid="u1"} 1' in body
+    assert 'nc_backup_mount_open_duration_seconds{uuid="u1"} 3.5' in body
+    assert "nc_backup_mounts_active 0" in body
+
+
 def test_prometheus_disabled_is_503(tmp_path):
     app = _app(tmp_path, metrics_enabled=False)
     assert TestClient(app).get("/api/v1/metrics/prometheus").status_code == 503

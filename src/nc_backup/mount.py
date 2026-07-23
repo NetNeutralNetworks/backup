@@ -235,9 +235,14 @@ class MountManager:
         self,
         config_getter: Callable[[], AppConfig],
         jobs: Any,
+        *,
+        metrics: Callable[[], Any] | None = None,
+        bus: Any = None,
     ) -> None:
         self._config = config_getter
         self._jobs = jobs  # JobManager — consulted so we never map a chain mid-write
+        self._metrics = metrics  # () -> MetricsStore | None (lazy, may be disabled)
+        self._bus = bus  # MetricsBus for live SSE, or None
         self._sessions: dict[str, MountSession] = {}
         # Finished mounts (closed/failed-then-reaped) kept so they stay listed;
         # bounded + in-memory (dropped on restart). Newest first (appendleft).
@@ -307,6 +312,54 @@ class MountManager:
             await self._jobs.persist_log(
                 session.uuid, session.id, "\n".join(session.log)
             )
+
+    async def _record_metrics(self, session: MountSession) -> None:
+        """Best-effort mount metrics on a state transition: per-VM last-mount
+        read-model, plus a coarse open-duration summary (kind='mount') once ready.
+        DB writes run off the loop; the SSE publish stays on it."""
+        if self._metrics is None:
+            return
+        row = await asyncio.to_thread(self._write_mount_metrics, session)
+        if row is not None and self._bus is not None:
+            self._bus.publish("summary", row)
+
+    def _write_mount_metrics(self, session: MountSession) -> dict[str, Any] | None:
+        """Sync DB writes for `_record_metrics` (runs in a thread). Returns the
+        summary row to publish on the `ready` transition, else None."""
+        store = self._metrics() if self._metrics else None
+        if store is None:
+            return None
+        try:
+            now = _now()
+            store.upsert_last_mount(
+                {
+                    "uuid": session.uuid,
+                    "last_mount_at": now,
+                    "last_mount_status": session.status,
+                    "last_mount_job_id": session.id,
+                }
+            )
+            if session.status != "ready":
+                return None
+            try:
+                duration = (
+                    datetime.datetime.fromisoformat(now)
+                    - datetime.datetime.fromisoformat(session.created_at)
+                ).total_seconds()
+            except ValueError:
+                duration = None
+            row = {
+                "job_id": session.id,
+                "uuid": session.uuid,
+                "ts": now,
+                "kind": "mount",
+                "duration_seconds": duration,
+            }
+            store.record_summary(row)
+            return row
+        except Exception:  # metrics must never affect a mount
+            logger.exception("mount %s: metrics record failed", session.id)
+            return None
 
     # ---- live event pub/sub (mirrors JobManager's output stream) ------------
 
@@ -584,6 +637,7 @@ class MountManager:
             )
             self._publish(session, "status", "ready")
             await self._persist(session)  # refresh the job row: mapping → ready
+            await self._record_metrics(session)
         except asyncio.CancelledError:
             raise  # closed mid-map; close() handles teardown
         except Exception as exc:
@@ -593,6 +647,7 @@ class MountManager:
             logger.warning("mount %s: open failed: %s", session.id, exc)
             self._publish(session, "status", "failed")
             await self._persist(session)  # durable history in /jobs
+            await self._record_metrics(session)
 
     async def _map_and_mount(
         self,
@@ -807,6 +862,7 @@ class MountManager:
         session.status = "failed" if session.error else "closed"
         self._publish(session, "status", session.status)  # end any live stream
         await self._persist(session)  # durable history in /jobs
+        await self._record_metrics(session)
         logger.info("mount %s: %s", mount_id, session.status)
 
     @staticmethod

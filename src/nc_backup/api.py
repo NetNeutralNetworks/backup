@@ -165,7 +165,12 @@ def create_api_app(
     app.state.host_sampler = HostSampler(
         lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus
     )
-    app.state.mounts = MountManager(lambda: app.state.config, app.state.jobs)
+    app.state.mounts = MountManager(
+        lambda: app.state.config,
+        app.state.jobs,
+        metrics=get_metrics,
+        bus=app.state.metrics_bus,
+    )
 
     @app.exception_handler(JobConflict)
     async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:

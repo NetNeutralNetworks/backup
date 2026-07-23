@@ -1428,6 +1428,8 @@ class JobManager:
         try:
             if job.kind == "backup":
                 await asyncio.to_thread(self._record_last_backup, metrics, job)
+            if job.kind == "restore":
+                await asyncio.to_thread(self._record_last_restore, metrics, job)
             await asyncio.to_thread(self._record_last_verify, metrics, job)
             chain_sizes: dict[str, Any] | None = None
             if job.kind == "backup" and job.status == "succeeded":
@@ -1484,6 +1486,20 @@ class JobManager:
                 "last_backup_status": job.status,
                 "last_backup_level": job.level,
                 "last_backup_job_id": job.id,
+            }
+        )
+
+    @staticmethod
+    def _record_last_restore(metrics: MetricsStore, job: Job) -> None:
+        metrics.upsert_last_restore(
+            {
+                "uuid": job.uuid,
+                "cluster": job.cluster,
+                "name": job.name,
+                "last_restore_at": job.ended_at,
+                "last_restore_status": job.status,
+                "last_restore_level": job.level,
+                "last_restore_job_id": job.id,
             }
         )
 
