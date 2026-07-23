@@ -535,6 +535,14 @@ function fmtDuration(startIso, endIso) {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
+/* Duration text wrapped so a still-running job (no end) carries a
+   data-elapsed-start marker; the global ticker advances it once a second. */
+function elapsedHtml(startIso, endIso) {
+  if (!startIso) return "—";
+  const attr = endIso ? "" : ` data-elapsed-start="${esc(startIso)}"`;
+  return `<span${attr}>${fmtDuration(startIso, endIso)}</span>`;
+}
+
 function pill(status) {
   const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted", "skipped"];
   // Mount lifecycle statuses reuse the closest job-pill styling (label unchanged):
@@ -1038,6 +1046,16 @@ setInterval(() => {
 liveListeners.add(() => {
   for (const c of liveCharts) { try { c.draw(); } catch { /* ignore */ } }
 });
+
+// Advance running-job elapsed times once a second. SSE already pushes status
+// changes; this only re-renders the duration text of rows/records still running
+// (marked with data-elapsed-start), so a running job's timer ticks live. A no-op
+// when none are on screen; the marker is dropped on the finish re-render.
+setInterval(() => {
+  for (const el of document.querySelectorAll("[data-elapsed-start]")) {
+    el.textContent = fmtDuration(el.dataset.elapsedStart, null);
+  }
+}, 1000);
 
 /* ---------------- routing ---------------- */
 
@@ -2938,7 +2956,7 @@ async function renderMountJob(job) {
       ${live ? `<dt>Chain</dt><dd class="mono">${esc(live.rotation)}/${esc(live.chain)}</dd>` : ""}
       ${live ? `<dt>Device</dt><dd class="mono" id="mount-device">${esc(live.device)}</dd>` : ""}
       <dt>Created</dt><dd>${fmtTime(job.created_at)}</dd>
-      <dt>Started / ended</dt><dd>${fmtTime(job.started_at)} → ${fmtTime(job.ended_at)} (${fmtDuration(job.started_at, job.ended_at)})</dd>`;
+      <dt>Started / ended</dt><dd>${fmtTime(job.started_at)} → ${fmtTime(job.ended_at)} (${elapsedHtml(job.started_at, job.ended_at)})</dd>`;
   }
   const closeBtn = $("#close-mount");
   const refreshCloseBtn = () => {
@@ -3748,7 +3766,7 @@ function jobsTable(jobs) {
         <td>${vmCell(vmNames[job.uuid], job.uuid)}</td>
         <td>${pill(job.status)}</td>
         <td class="small">${fmtTime(job.started_at || job.created_at)}</td>
-        <td class="small">${job.ended_at || job.started_at ? fmtDuration(job.started_at, job.ended_at) : "—"}</td>
+        <td class="small">${elapsedHtml(job.started_at, job.ended_at)}</td>
       </tr>`).join("")}</tbody></table>`;
 }
 
@@ -4027,7 +4045,7 @@ async function renderJobDetail(jobId) {
       <dt>VM</dt><dd>${vmField}</dd>
       <dt>Cluster / hypervisor</dt><dd>${esc(j.cluster || "—")} · ${esc(j.hypervisor || "—")}</dd>
       <dt>Created</dt><dd>${fmtTime(j.created_at)}</dd>
-      <dt>Started / ended</dt><dd>${fmtTime(j.started_at)} → ${fmtTime(j.ended_at)} (${fmtDuration(j.started_at, j.ended_at)})</dd>
+      <dt>Started / ended</dt><dd>${fmtTime(j.started_at)} → ${fmtTime(j.ended_at)} (${elapsedHtml(j.started_at, j.ended_at)})</dd>
       <dt>Exit code</dt><dd>${j.exit_code ?? "—"}</dd>`;
   }
   renderKv(job);
