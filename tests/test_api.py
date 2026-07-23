@@ -159,14 +159,18 @@ def test_inventory_mutations_are_audited(tmp_path):
         ).status_code
         == 201
     )
+    # Deleting a hypervisor must also be audited (previously silent).
+    assert client.delete("/api/v1/clusters/c1/hypervisors/hv1").status_code == 204
     actions = [r["action"] for r in client.get("/api/v1/audit").json()]
     assert "inventory.cluster.add" in actions
     assert "inventory.hypervisor.add" in actions
+    assert "inventory.hypervisor.delete" in actions
     assert "inventory.repository.add" in actions
     cats = {r["action"] for r in client.get("/api/v1/audit?category=inventory").json()}
     assert cats == {
         "inventory.cluster.add",
         "inventory.hypervisor.add",
+        "inventory.hypervisor.delete",
         "inventory.repository.add",
     }
 

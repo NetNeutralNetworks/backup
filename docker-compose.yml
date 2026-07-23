@@ -2,7 +2,7 @@
 #   nc-backup-api : control-plane API + scheduler (does the backups)   :8443
 #   nc-backup-ui  : management web UI (reverse-proxies to the API)      :9443
 #
-#   mkdir -p ../volumes/{tls,api,management,state} /mnt/NFS/Backup/nc-backup
+#   mkdir -p ../volumes/{tls,api,management,state-api,state-ui} /mnt/NFS/Backup/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
 #   cp management.config.example.yaml ../volumes/management/config.yaml
 #   docker compose up -d --build
@@ -16,9 +16,12 @@
 #   management  config.yaml + the UI's mTLS client bundle  (API writes the bundle,
 #               UI reads both)
 # Each service reads its own config.yaml from its own volume; only `tls` is shared.
-# The API also gets a `state` volume at /var/lib/nc-backup for its SQLite
+# The API also gets a `state-api` volume at /var/lib/nc-backup for its SQLite
 # job/audit history + metrics DBs (disposable read-models, but worth persisting
-# so history/charts survive a container recreate). UI-less: the UI has no DB.
+# so history/charts survive a container recreate). The UI gets its own `state-ui`
+# volume at the same path for its SQLite store (OAuth refresh tokens + the gateway
+# sign-in audit log) — separate DB, separate volume, so it also persists across
+# a container recreate (else logins/sign-in history reset).
 #
 # The UI talks to the API over mTLS with the non-admin `ui-user` client cert.
 # The API owns the CA, so on start it copies JUST the ui-user bundle + cacert.pem
@@ -82,7 +85,7 @@ services:
       - tls:/etc/ncubed/nc-backup/tls                # server cert/key + cacert.pem
       - api:/etc/ncubed/nc-backup/api                # config.yaml + private PKI + qemu-ssh/qemu-tls
       - management:/etc/ncubed/nc-backup/management  # API stages the UI's ui-user bundle here
-      - state:/var/lib/nc-backup                  # SQLite job/audit history + metrics DBs
+      - state-api:/var/lib/nc-backup              # SQLite job/audit history + metrics DBs
       - backup:/mnt/backup                        # backup storage (match backup.dir)
     healthcheck:
       # mTLS liveness probe. The API is mandatory-mTLS, so the probe must present
@@ -122,6 +125,7 @@ services:
     volumes:
       - tls:/etc/ncubed/nc-backup/tls                # server cert (https) + cacert.pem
       - management:/etc/ncubed/nc-backup/management  # config.yaml (writes pw hash / session_secret) + mTLS bundle
+      - state-ui:/var/lib/nc-backup                  # SQLite: OAuth refresh tokens + gateway sign-in audit
     stop_grace_period: 30s
 
 # Named volumes bound to local directories. The directories must already exist
@@ -145,12 +149,18 @@ volumes:
       type: none
       o: bind
       device: ../volumes/management
-  state:
+  state-api:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: ../volumes/state
+      device: ../volumes/state-api
+  state-ui:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../volumes/state-ui
   backup:
     driver: local
     driver_opts:

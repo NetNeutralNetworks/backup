@@ -20,8 +20,8 @@ from pydantic import BaseModel
 
 from ..mount import MountNotFound, tar_gz_stream
 from ..rbac import Permission
-from ..security import require_perm
-from .common import find_vm, resolve_chain_repo
+from ..security import CallerIdentity, require_perm
+from .common import audit, find_vm, resolve_chain_repo
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
@@ -52,15 +52,20 @@ def _owned_mount_or_404(request: Request, uuid: str, mount_id: str) -> Any:
     return session
 
 
-@router.post("/vms/{uuid}/mounts", status_code=201, dependencies=_MOUNT_RUN)
-async def open_mount(request: Request, uuid: str, body: MountRequest) -> Any:
+@router.post("/vms/{uuid}/mounts", status_code=201)
+async def open_mount(
+    request: Request,
+    uuid: str,
+    body: MountRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
+) -> Any:
     """Map a chain read-only and mount its filesystems; returns the mount summary."""
     state = request.app.state
     _vm_or_404(request, uuid)
     _, backup_dir = resolve_chain_repo(
         state, uuid, body.rotation, body.chain, body.repository
     )
-    return await state.mounts.open(
+    result = await state.mounts.open(
         backup_dir,
         uuid,
         body.rotation,
@@ -68,6 +73,16 @@ async def open_mount(request: Request, uuid: str, body: MountRequest) -> Any:
         point=body.point,
         disk=body.disk,
     )
+    # Opening a chain grants read access to backup contents (browse + download) —
+    # audit it; per-directory ls within the session is not separately audited.
+    audit(
+        state,
+        ident,
+        "mount.open",
+        target=uuid,
+        detail=f"mount={result.get('id')} chain={body.rotation}/{body.chain}",
+    )
+    return result
 
 
 @router.get("/vms/{uuid}/mounts")
@@ -127,18 +142,27 @@ def _safe_filename(name: str, fallback: str = "restore") -> str:
     return (base or fallback)[:100]
 
 
-@router.get("/vms/{uuid}/mounts/{mount_id}/download", dependencies=_MOUNT_RUN)
+@router.get("/vms/{uuid}/mounts/{mount_id}/download")
 def download_from_mount(
     request: Request,
     uuid: str,
     mount_id: str,
     path: list[str] = Query(default=[]),
+    ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
 ) -> Any:
     """Download from the mount. A single regular file streams as-is; anything
     else — one directory, or several selected files/folders — streams as one
     .tar.gz attachment (each item kept at its path relative to the mount root)."""
     _owned_mount_or_404(request, uuid, mount_id)
     mounts = request.app.state.mounts
+    # Egress of backup contents — always audited (who took what).
+    audit(
+        request.app.state,
+        ident,
+        "mount.download",
+        target=uuid,
+        detail=f"mount={mount_id} paths={', '.join(path) or '(root)'}",
+    )
     if len(path) == 1:
         target = mounts.path_for_download(mount_id, path[0])
         if target.is_file():
@@ -155,10 +179,20 @@ def download_from_mount(
     )
 
 
-@router.delete(
-    "/vms/{uuid}/mounts/{mount_id}", status_code=204, dependencies=_MOUNT_RUN
-)
-async def close_mount(request: Request, uuid: str, mount_id: str) -> None:
+@router.delete("/vms/{uuid}/mounts/{mount_id}", status_code=204)
+async def close_mount(
+    request: Request,
+    uuid: str,
+    mount_id: str,
+    ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
+) -> None:
     """Unmount, tear down the mapper, and free the device."""
     _owned_mount_or_404(request, uuid, mount_id)
     await request.app.state.mounts.close(mount_id)
+    audit(
+        request.app.state,
+        ident,
+        "mount.close",
+        target=uuid,
+        detail=f"mount={mount_id}",
+    )

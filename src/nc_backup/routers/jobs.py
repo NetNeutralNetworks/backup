@@ -73,6 +73,13 @@ async def trigger_backup(
         raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    audit(
+        state,
+        ident,
+        "job.backup.start",
+        target=uuid,
+        detail=f"job={job.id}" + (f" level={level}" if level else ""),
+    )
     return job.summary()
 
 
@@ -245,6 +252,16 @@ async def trigger_restore(
         raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    audit(
+        state,
+        ident,
+        "job.restore.start",
+        target=uuid,
+        detail=(
+            f"job={job.id} mode={body.mode.value} pool={body.pool} "
+            f"target={cluster.name}/{body.target_hypervisor or '-'}"
+        ),
+    )
     return job.summary()
 
 
@@ -289,6 +306,7 @@ async def trigger_verify(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    audit(state, ident, "job.verify.start", target=uuid, detail=f"job={job.id}")
     return job.summary()
 
 

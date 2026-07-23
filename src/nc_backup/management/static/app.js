@@ -16,6 +16,7 @@ let clusterView = localStorage.getItem("nc-cluster-view") || "simple";  // simpl
 let vmView = localStorage.getItem("nc-vm-view") || "simple";  // simple | advanced
 let availableServers = [];
 let authMode = "none";
+let authRole = null;  // the gateway session's role (gates the Sign-in audit tab)
 
 /* Data-plane origin for the selected server (api() paths are relative to this). */
 function serverBase() {
@@ -3855,11 +3856,21 @@ function auditDetailModal(r) {
 
 async function renderAudit() {
   let category = "";
+  // The gateway sign-in log is a gateway-local, admin-only tab (fetched from
+  // /auth/audit, not the per-backend /audit). Only offer it to admins.
+  const tabs =
+    authRole === "admin"
+      ? [...AUDIT_TABS, { key: "signin", label: "Sign-in" }]
+      : AUDIT_TABS;
   main.innerHTML = `<h1>Audit</h1>
     <p class="muted small">Who performed which mutating action, newest first.</p>
-    <div class="tabs" id="audit-tabs">${AUDIT_TABS.map((t) =>
-    `<button class="tab ${t.key === category ? "active" : ""}" data-tab="${esc(t.key)}">${esc(t.label)}</button>`).join("")}</div>
-    <div class="toolbar">
+    <div class="tabs" id="audit-tabs">${tabs
+      .map(
+        (t) =>
+          `<button class="tab ${t.key === category ? "active" : ""}" data-tab="${esc(t.key)}">${esc(t.label)}</button>`
+      )
+      .join("")}</div>
+    <div class="toolbar" id="audit-toolbar">
       <input type="text" id="f-actor" placeholder="actor" style="max-width:160px">
       <input type="text" id="f-action" placeholder="action (exact, e.g. config.write)" style="max-width:230px">
       <input type="datetime-local" id="f-since" title="only entries at or after this time">
@@ -3871,7 +3882,54 @@ async function renderAudit() {
     </div>
     <div class="panel" id="audit-panel"><div class="empty">loading…</div></div>`;
 
+  // The actor/action/since/limit filters only apply to the backend audit log;
+  // hide them on the Sign-in tab (which has its own fixed query).
+  function applyTabUi() {
+    const backendFilters = category !== "signin";
+    ["f-actor", "f-action", "f-since", "f-limit"].forEach((id) => {
+      const el = $("#" + id);
+      if (el) el.style.display = backendFilters ? "" : "none";
+    });
+  }
+
+  async function refreshSignin() {
+    const panel = $("#audit-panel");
+    if (!panel) return;
+    let rows;
+    try {
+      const resp = await fetch("/auth/audit");
+      if (!resp.ok) {
+        panel.innerHTML = `<div class="empty">${resp.status === 403 ? "admin role required" : "not available"}</div>`;
+        return;
+      }
+      rows = await resp.json();
+    } catch (err) {
+      panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+      return;
+    }
+    if (category !== "signin") return; // tab changed while fetching
+    $("#audit-count").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"}`;
+    panel.innerHTML = rows.length
+      ? `<table>
+          <thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Role</th><th>Mechanism</th><th>Detail</th></tr></thead>
+          <tbody>${rows
+            .map(
+              (r) => `
+            <tr>
+              <td class="small">${fmtTime(r.ts)}</td>
+              <td class="mono small">${esc(r.event)}</td>
+              <td>${esc(r.actor || "—")}</td>
+              <td class="small">${esc(r.role || "—")}</td>
+              <td class="muted small">${esc(r.mechanism)}</td>
+              <td class="small">${esc(r.detail || "")}</td>
+            </tr>`
+            )
+            .join("")}</tbody></table>`
+      : `<div class="empty">no sign-in activity</div>`;
+  }
+
   async function refresh() {
+    if (category === "signin") return refreshSignin();
     const params = new URLSearchParams({ limit: $("#f-limit").value });
     if (category) params.set("category", category);
     const actor = $("#f-actor").value.trim();
@@ -3914,6 +3972,7 @@ async function renderAudit() {
       category = tab.dataset.tab;
       main.querySelectorAll("#audit-tabs .tab").forEach((t) =>
         t.classList.toggle("active", t === tab));
+      applyTabUi();
       refresh();
     };
   });
@@ -3923,6 +3982,7 @@ async function renderAudit() {
   $("#f-action").oninput = debounced;
   $("#f-since").onchange = refresh;
   $("#f-limit").onchange = refresh;
+  applyTabUi();
   await refresh();
 }
 
@@ -4415,6 +4475,7 @@ async function boot() {
     return;
   }
   authMode = me.mode;
+  authRole = me.role || null;
   const chip = $("#user-chip");
   if (chip) {
     if (authMode === "none" || !me.user) {

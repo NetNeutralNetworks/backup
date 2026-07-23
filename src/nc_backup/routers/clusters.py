@@ -233,7 +233,12 @@ def put_hypervisor(
 @router.delete(
     "/clusters/{cluster}/hypervisors/{name}", status_code=204, dependencies=_INVENTORY
 )
-def delete_hypervisor(request: Request, cluster: str, name: str) -> None:
+def delete_hypervisor(
+    request: Request,
+    cluster: str,
+    name: str,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> None:
     """Delete a hypervisor from a cluster; 404 if unknown."""
     state = request.app.state
     with state.config_lock:
@@ -241,6 +246,7 @@ def delete_hypervisor(request: Request, cluster: str, name: str) -> None:
         j, _ = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
         hvs = [h for k, h in enumerate(c.hypervisors) if k != j]
         replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
+    audit(state, ident, "inventory.hypervisor.delete", target=f"{cluster}/{name}")
 
 
 @router.get("/clusters/{cluster}/vms")

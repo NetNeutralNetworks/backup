@@ -18,13 +18,17 @@ tls:
 management:
   host: localhost                 # loopback only (safe default); "::" = all interfaces (remote access)
   port: 9443                      # always HTTPS over the shared `tls` cert (no plain HTTP)
+  # Server-side SQLite store (management.db): OAuth refresh tokens (never sent to
+  # the browser) + the gateway sign-in audit log. Protect it like the PKI.
+  state_dir: /var/lib/nc-backup
   # Signs the session cookie. Leave unset and one is generated + written back on
   # first start (so sessions survive restarts).
   session_secret:
   # Idle-session timeout (minutes): a login with no activity for this long must
   # re-authenticate; sliding, so each request resets it. 0 = never. Applies to
-  # `local` and `oauth` (`none` has no session); `oauth` is also capped by the
-  # IdP access token's expiry, whichever comes first.
+  # `local` and `oauth` (`none` has no session). For `oauth` the gateway silently
+  # refreshes the IdP access token before it expires, so an active session isn't
+  # cut off at the token's lifetime (needs the offline_access scope, set below).
   session_idle_timeout_minutes: 30
 
   auth:

@@ -479,6 +479,46 @@ def test_local_users_each_get_their_role(monkeypatch):
         assert c.get("/auth/me").json()["role"] == "operator"
 
 
+def test_gateway_auth_events_are_audited(app):
+    with TestClient(app, base_url="https://testserver") as c:
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )
+        assert _login(c).status_code == 200
+        events = [(r["event"], r["actor"]) for r in c.get("/auth/audit").json()]
+        assert ("login.success", "admin") in events
+        assert ("login.failure", "admin") in events
+        assert c.post("/auth/logout").status_code == 200
+        # Logout is recorded too (read via the store: the session is now cleared,
+        # so the admin-only endpoint would 401).
+        assert "logout" in [r["event"] for r in app.state.store.list_auth_audit()]
+
+
+def test_auth_audit_is_admin_only(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    cfg = ManagementConfig.model_validate(
+        {
+            "session_secret": "s",
+            "auth": {
+                "mode": "local",
+                "local": {
+                    "users": [{"username": "op", "password": "pw", "role": "operator"}]
+                },
+            },
+            "servers": [],
+        }
+    )
+    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
+        assert (
+            c.post("/auth/login", json={"username": "op", "password": "pw"}).status_code
+            == 200
+        )
+        assert c.get("/auth/audit").status_code == 403  # non-admin denied
+
+
 def _oauth_cfg(default_role=None):
     return ManagementConfig.model_validate(
         {

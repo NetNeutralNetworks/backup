@@ -235,7 +235,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
 # ---- management file: /etc/ncubed/nc-backup/management/config.yaml -------------
 tls: { server_names, cert, key, cacert }   # shared server TLS (same cert as the API)
 management:             # the web UI (runs when `serve-ui` starts)
-  { host, port, session_secret, session_idle_timeout_minutes,
+  { host, port, state_dir, session_secret, session_idle_timeout_minutes,
     auth: { mode, dev_role, local, oauth }, servers: [{id, label, url, cert, key, cacert, default}] }
 ```
 
@@ -327,6 +327,7 @@ tls:                                            # same shared server cert as the
 management:
   host: localhost                               # loopback only; "::" = all interfaces
   port: 9443                                    # always HTTPS over the shared tls cert (no plain HTTP)
+  state_dir: /var/lib/nc-backup                 # SQLite: OAuth refresh tokens + gateway sign-in audit
   session_secret:                               # unset → generated + written back on first start
   session_idle_timeout_minutes: 30              # idle logout (local+oauth); 0 = never
   auth:
@@ -468,12 +469,16 @@ UI caches these per server and gates controls, so a caller rarely hits a surpris
 
 Mutating actions are recorded to the `audit` table in `history.db`
 (`ts, actor, mechanism, action, target, detail`) — config edits, inventory
-writes (`inventory.cluster|hypervisor|vm|repository.*`), chain
-delete/purge/cleanup, host-key confirm/reject, job cancel. A config edit's
-`detail` lists the changed field paths (names only, never values, so secrets
-can't leak); a job cancel's names the job's kind and VM. Backup/restore/verify
-jobs carry the acting identity in their `requested_by` job field; scheduled runs
-record `"scheduler"`. `GET /api/v1/audit` (needs `audit.read`) reads it back with
+writes (`inventory.cluster|hypervisor|vm|repository.*`, including deletes), chain
+delete/purge/cleanup, host-key confirm/reject, job cancel, job starts
+(`job.backup|restore|verify.start`), and file-restore mount access
+(`mount.open|download|close` — the paths that expose backup contents; per-directory
+`ls` inside an open mount is not separately recorded, as the `open` already marks
+that the caller accessed the chain). A config edit's `detail` lists the changed
+field paths (names only, never values, so secrets can't leak); a job cancel's
+names the job's kind and VM. Jobs also carry the acting identity in their
+`requested_by` field; scheduled runs record `"scheduler"`. `GET /api/v1/audit`
+(needs `audit.read`) reads it back with
 `actor`/`action`/`category`/`since`/`limit` filters (`category` matches the
 action's dotted prefix: `config` → `config.*`). Surfaced in the web UI's Audit
 page (per-category tabs + an All tab, same filters; nav shown only to
@@ -563,16 +568,24 @@ open, so a long stream can outlive `exp` (same lifetime as its mTLS connection).
 (`same_site=lax`, `https_only=false`), keyed by `management.session_secret`. If
 unset, a random secret is generated on startup (logins don't survive a restart)
 and persisted back to the config so they do.
-Authentication state is a `user` + `role` value stored in the session.
+Authentication state is a `user` + `role` value stored in the session. OAuth
+refresh tokens are **not** kept in the cookie (Starlette signs it but does not
+encrypt it, so the client can read it): they live in a gateway-side SQLite store
+(`{management.state_dir}/management.db`) keyed by an opaque `sid` the cookie
+carries, and are evicted on logout and on a failed refresh.
 
 **Idle timeout.** `management.session_idle_timeout_minutes` (default 30, 0
 disables) expires a session after that many minutes without a request. It is
 *sliding* — each authenticated request stamps `last_seen` and resets the clock —
-and applies to both `local` and `oauth` sessions (`none` has no session). An
-`oauth` session is *additionally* bounded by the IdP access token's own expiry
-(`token_expires_at`, captured at the callback), so it ends at whichever comes
-first. On expiry the session is cleared and the next request gets **401** — the
-SPA maps that to the login screen.
+and applies to both `local` and `oauth` sessions (`none` has no session). For
+`oauth`, the gateway **silently refreshes** the IdP access token shortly before
+it expires (using the server-side refresh token), so an active session is no
+longer cut off at the access token's lifetime; a rejected refresh (revoked/
+expired) clears the session. The SPA also pings `/auth/me` on real user activity
+so genuine presence — not just backend traffic — resets the idle clock. On expiry
+the session is cleared and the next request gets **401** — the SPA maps that to
+the login screen. (Getting a refresh token requires the `offline_access` scope,
+included in `auth.oauth.scopes` by default.)
 
 **Local passwords.** Each `local.users[]` password is stored as
 `pbkdf2_sha256$iterations$salt$hash` (PBKDF2-HMAC-SHA256, 200 000 iterations,
@@ -589,6 +602,7 @@ timing) and accepts either a hash or plaintext.
 | `POST /auth/login` | `local`: `{username, password}` → sets the session with the user's role (401 on bad creds). `oauth`: redirects to the provider. |
 | `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` (`email`/`sub`) + the group-mapped `role` (401 if no group maps and no `default_role`). |
 | `GET /audit` (proxied) | the backend audit log; needs `audit.read` |
+| `GET /auth/audit` | gateway sign-in log (login success/failure, logout, role assignment); **admin** session only |
 | `POST /auth/logout` | clears the session |
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
 | `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped) |

@@ -498,15 +498,28 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             # is unknown, so a bad username and a bad password cost the same time.
             stored = user.password if user is not None else _DUMMY_PW_HASH
             ok = verify_password(str(body.get("password", "")), stored)
+            client_host = request.client.host if request.client else "?"
             if user is None or not ok:
-                client_host = request.client.host if request.client else "?"
                 logger.warning(
                     "failed login for user '%s' from %s", username, client_host
+                )
+                store.record_auth(
+                    "login.failure",
+                    actor=username,
+                    mechanism="local",
+                    detail=f"from {client_host}",
                 )
                 return JSONResponse({"detail": "invalid credentials"}, status_code=401)
             request.session["user"] = user.username
             request.session["role"] = user.role
             request.session["last_seen"] = int(time.time())  # start the idle clock
+            store.record_auth(
+                "login.success",
+                actor=user.username,
+                role=user.role,
+                mechanism="local",
+                detail=f"from {client_host}",
+            )
             return JSONResponse({"user": user.username, "role": user.role})
         if mode == AuthMode.OAUTH:
             redirect_uri = mgmt.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
@@ -520,14 +533,28 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         claims = token.get("userinfo") or {}
         role = _oidc_role(claims)
         if role is None:
+            denied = str(claims.get("email") or claims.get("sub") or "?")
             logger.warning(
-                "denied OIDC login for '%s': no group mapped to a role",
-                claims.get("email") or claims.get("sub") or "?",
+                "denied OIDC login for '%s': no group mapped to a role", denied
+            )
+            store.record_auth(
+                "login.failure",
+                actor=denied,
+                mechanism="oidc",
+                detail="no group mapped to a role",
             )
             return JSONResponse({"detail": "no role for your groups"}, status_code=401)
-        user = claims.get("email") or claims.get("sub") or "user"
+        user = str(claims.get("email") or claims.get("sub") or "user")
         request.session["user"] = user
         request.session["role"] = role
+        client_host = request.client.host if request.client else "?"
+        store.record_auth(
+            "login.success",
+            actor=user,
+            role=role,
+            mechanism="oidc",
+            detail=f"from {client_host}",
+        )
         # Bound the session by the access token's lifetime (absolute epoch, if the
         # IdP provided one); _authed expires the session when it passes, unless a
         # refresh token lets the gateway renew it first.
@@ -556,8 +583,26 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         sid = request.session.get("sid")
         if sid:
             store.delete_session(sid)  # invalidate the refresh token server-side
+        user = request.session.get("user")
+        if user:
+            store.record_auth(
+                "logout",
+                actor=user,
+                role=request.session.get("role"),
+                mechanism=mode.value,
+            )
         request.session.clear()
         return JSONResponse({"ok": True})
+
+    async def auth_audit(request: Request) -> Response:
+        """Gateway sign-in activity (login/logout), admin-only. Distinct from the
+        per-backend audit log, since auth happens at the gateway."""
+        if not await _authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if request.session.get("role") != "admin":
+            return JSONResponse({"detail": "admin role required"}, status_code=403)
+        limit = 200
+        return JSONResponse(store.list_auth_audit(limit=limit))
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
@@ -572,6 +617,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         Route("/auth/login", auth_login, methods=["GET", "POST"]),
         Route("/auth/callback", auth_callback, methods=["GET"]),
         Route("/auth/logout", auth_logout, methods=["POST"]),
+        Route("/auth/audit", auth_audit, methods=["GET"]),
         Route("/ui/schema", schema, methods=["GET"]),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),
