@@ -16,6 +16,7 @@ plus top-level system / backup / runner / notifications / api / scheduler settin
 from __future__ import annotations
 
 import enum
+import ipaddress
 import logging
 import os
 import pathlib
@@ -82,18 +83,41 @@ DEFAULT_UI_PORT = 9443
 REDACTED = "***"
 
 
-def _validate_cron(expr: str, field: str) -> None:
+def _validate_cron(expr: str) -> str:
+    """Validate a cron expression (croniter syntax + our ambiguity rule)."""
     if not croniter.is_valid(expr):
-        raise ValueError(f"{field}: invalid cron expression '{expr}'")
+        raise ValueError(f"invalid cron expression '{expr}'")
     # day-of-month is field 2, day-of-week field 4 (0-based) in both the 5-field
     # form and the 6-field form (croniter's optional seconds field is appended
     # last), so index from the start — not the end, which would read seconds.
     fields = expr.split()
     if len(fields) >= 5 and fields[2] != "*" and fields[4] != "*":
         raise ValueError(
-            f"{field}: '{expr}' sets both day-of-month and day-of-week — ambiguous "
+            f"'{expr}' sets both day-of-month and day-of-week — ambiguous "
             "across the scheduler (ANDs fields) and rotation (ORs them); restrict only one"
         )
+    return expr
+
+
+def _validate_ip(value: str) -> str:
+    """Validate an IPv4/IPv6 literal, keeping it a str (used as an argv token)."""
+    ipaddress.ip_address(value)  # raises ValueError on anything that isn't an IP
+    return value
+
+
+def _validate_http_url(value: str) -> str:
+    """Validate an http(s) URL, kept as a str (callers rstrip/urlsplit it)."""
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"invalid http(s) URL '{value}'")
+    return value
+
+
+# Reusable validated string types (validate at the field, keep the str runtime
+# type so downstream path/argv/urlsplit use is unchanged).
+CronExpr = Annotated[str, AfterValidator(_validate_cron)]
+IpAddress = Annotated[str, AfterValidator(_validate_ip)]
+HttpUrl = Annotated[str, AfterValidator(_validate_http_url)]
 
 
 class BackupType(enum.StrEnum):
@@ -165,12 +189,12 @@ class Vm(_Model):
     disks: list[str] = Field(
         default_factory=list
     )  # target dev names to back up; empty = all
-    schedule: str | None = None  # cron; no schedule → not auto-backed-up
+    schedule: CronExpr | None = None  # cron; no schedule → not auto-backed-up
     # Rotation-period cron for chained (`auto`) VMs — when a new period folder
     # (fresh chain) starts. `copy` VMs are standalone fulls (each backup is its
     # own folder), so they have no rotation: it must be unset for a copy, and
     # defaults to monthly for an auto VM.
-    rotation: str | None = None
+    rotation: CronExpr | None = None
     retention: RetentionPolicy | None = (
         None  # overrides top-level retention for this VM
     )
@@ -188,10 +212,11 @@ class Vm(_Model):
 
     @model_validator(mode="after")
     def _validate_crons(self) -> Vm:
+        # schedule/rotation strings are validated by the CronExpr field type; the
+        # cross-field rules (compress_level, copy-vs-rotation, auto default) live
+        # here because they depend on more than one field.
         if self.compress_level is not None and not self.compress:
             raise ValueError("compress_level: only valid when compress is true")
-        if self.schedule is not None:
-            _validate_cron(self.schedule, "schedule")
         if self.type == BackupType.COPY:
             # A copy is a standalone full — each backup lands in its own folder,
             # so a rotation period is meaningless and must not be set.
@@ -200,10 +225,8 @@ class Vm(_Model):
                     "rotation: 'copy' VMs do not use a rotation (each copy is a "
                     "standalone full in its own folder); leave it unset"
                 )
-        else:
-            if self.rotation is None:
-                self.rotation = "0 0 1 * *"  # monthly default for chained VMs
-            _validate_cron(self.rotation, "rotation")
+        elif self.rotation is None:
+            self.rotation = "0 0 1 * *"  # monthly default for chained VMs
         return self
 
 
@@ -224,7 +247,7 @@ class Hypervisor(_Model):
     # needs none, so it may be omitted or empty.
     fqdn: str | None = None
     uri: str = "qemu+ssh://root@{fqdn}/system"  # {fqdn} substituted at run time
-    nbd_ip: str | None = None
+    nbd_ip: IpAddress | None = None
     nbd_tls: bool = False
     # Per-hypervisor override for the max simultaneous backups on this host;
     # None uses system.max_concurrent_backups_per_hypervisor.
@@ -316,7 +339,7 @@ class ApiConfig(_Model):
     # Server TLS is shared at the service level (tls section), not here.
     # The API runs whenever `serve-api` is started.
     host: str = DEFAULT_API_HOST  # HTTPS bind address
-    port: int = DEFAULT_API_PORT
+    port: int = Field(default=DEFAULT_API_PORT, ge=1, le=65535)
     expose_commands: bool = True  # include executed commands in job detail/stream
     rbac: RbacConfig = Field(default_factory=RbacConfig)
 
@@ -614,10 +637,10 @@ class LocalAuthConfig(_Model):
 
 
 class OAuthConfig(_Model):
-    issuer: str  # OIDC discovery base ({issuer}/.well-known/openid-configuration)
+    issuer: HttpUrl  # OIDC discovery base ({issuer}/.well-known/openid-configuration)
     client_id: str
     client_secret: str
-    redirect_base: str  # + /auth/callback (must be registered at the provider)
+    redirect_base: HttpUrl  # + /auth/callback (must be registered at the provider)
     # `offline_access` requests a refresh token so the gateway can silently renew
     # the access token; without it the session ends at the access token's expiry.
     scopes: list[str] = Field(
@@ -655,7 +678,7 @@ class ManagedServer(_Model):
 
     id: str  # used in /s/{id}/... proxy URLs
     label: str  # shown in the UI picker
-    url: str  # backend base URL, e.g. https://host:8443
+    url: HttpUrl  # backend base URL, e.g. https://host:8443
     # Client bundle the UI presents over mTLS; defaults to the ui-user bundle
     # under DEFAULT_MGMT_MTLS_DIR (the entrypoint stages it there from the PKI).
     cert: pathlib.Path = Field(
@@ -674,7 +697,7 @@ class ManagementConfig(_Model):
     """The web UI / management gateway (runs whenever `serve-ui` is started)."""
 
     host: str = DEFAULT_UI_HOST
-    port: int = DEFAULT_UI_PORT
+    port: int = Field(default=DEFAULT_UI_PORT, ge=1, le=65535)
     # Server-side state (SQLite): OAuth refresh tokens (never sent to the browser)
     # and the gateway auth-audit log. Disposable — losing it only forces active
     # OAuth users to re-authenticate. Protect it like the PKI material.
