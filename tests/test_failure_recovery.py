@@ -79,7 +79,9 @@ def _config(tmp_path, command):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
-                "vms": [{"uuid": "u-1", "type": "auto"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "auto"}
+                ],
             }
         ],
     )
@@ -112,10 +114,13 @@ def test_failure_triggers_recovery_and_alert(tmp_path, monkeypatch):
     # The only active job → the shared scratch dir is safe to clear.
     assert recover.calls[0]["scratch_dir"] is not None
     # A chained (full) backup → its per-VM checkpoint store is cleared too.
-    assert recover.calls[0]["checkpoint_dir"] == tmp_path / "b" / "u-1" / "checkpoints"
+    assert (
+        recover.calls[0]["checkpoint_dir"]
+        == tmp_path / "b" / "a1a1a1a1-1111-1111-1111-111111111111" / "checkpoints"
+    )
     # A failure alert was sent, and the recovery virsh command is attributed.
     assert len(notifier.alerts) == 1
-    assert "u-1" in notifier.alerts[0][0]
+    assert "a1a1a1a1-1111-1111-1111-111111111111" in notifier.alerts[0][0]
     assert any(c["phase"] == "recovery" for c in job.commands)
 
 
@@ -161,7 +166,9 @@ def _verify_cfg_from_backup(tmp_path, backup_stub):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
-                "vms": [{"uuid": "u-1", "type": "auto"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "auto"}
+                ],
             }
         ],
     )
@@ -369,7 +376,7 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     stub = tmp_path / "vnb-mixed"
     stub.write_text(
-        '#!/bin/bash\ncase "$*" in *u-1*) echo failing; exit 3;;'
+        '#!/bin/bash\ncase "$*" in *a1a1a1a1-1111-1111-1111-111111111111*) echo failing; exit 3;;'
         " *) echo running; sleep 10;; esac\n"
     )
     stub.chmod(0o755)
@@ -383,8 +390,8 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
                 "vms": [
-                    {"uuid": "u-1", "type": "auto"},
-                    {"uuid": "u-2", "type": "auto"},
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "auto"},
+                    {"uuid": "a2a2a2a2-2222-2222-2222-222222222222", "type": "auto"},
                 ],
             }
         ],
@@ -394,10 +401,14 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
     async def scenario():
         jm = JobManager(lambda: cfg, notifier=FakeNotifier(), recover=recover)
         cluster = cfg.clusters[0]
-        slow = await jm.submit_backup(cluster, cluster.vms[1], "full")  # u-2 runs
+        slow = await jm.submit_backup(
+            cluster, cluster.vms[1], "full"
+        )  # a2a2a2a2-2222-2222-2222-222222222222 runs
         while slow.status != "running":
             await asyncio.sleep(0.02)
-        fast = await jm.submit_backup(cluster, cluster.vms[0], "full")  # u-1 fails
+        fast = await jm.submit_backup(
+            cluster, cluster.vms[0], "full"
+        )  # a1a1a1a1-1111-1111-1111-111111111111 fails
         await asyncio.wait_for(fast.done.wait(), timeout=15)
         await jm.cancel(slow.id)
         await asyncio.wait_for(slow.done.wait(), timeout=15)
@@ -406,7 +417,9 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
     job = asyncio.run(scenario())
     assert job.status == "failed"
     assert len(recover.calls) == 1
-    assert recover.calls[0]["scratch_dir"] is None  # u-2 was still running
+    assert (
+        recover.calls[0]["scratch_dir"] is None
+    )  # a2a2a2a2-2222-2222-2222-222222222222 was still running
 
 
 def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
@@ -431,7 +444,7 @@ def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
         await asyncio.wait_for(job.done.wait(), timeout=15)
         # The escalation's recovery is awaited before the job is torn down, so
         # by `done` it has already run and the per-VM lock is free again.
-        assert not jm.is_active("u-1")
+        assert not jm.is_active("a1a1a1a1-1111-1111-1111-111111111111")
         return job
 
     job = asyncio.run(scenario())
@@ -459,7 +472,9 @@ def test_timeout_escalation_recovers_only_once(tmp_path, monkeypatch):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
-                "vms": [{"uuid": "u-1", "type": "auto"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "auto"}
+                ],
             }
         ],
     )
@@ -497,7 +512,9 @@ def _verify_cfg(tmp_path, backup_body, verify_body):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -556,7 +573,9 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
                 "hypervisors": [
                     {"name": "h", "fqdn": "h", "uri": "qemu+tls://root@{fqdn}/system"}
                 ],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -573,9 +592,9 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     assert backup_cmds, job.commands
     argv = backup_cmds[0]["argv"]
     uri = argv[argv.index("--uri") + 1]
-    assert uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/nc-backup/api/qemu-tls", (
-        uri
-    )
+    assert (
+        uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/nc-backup/api/qemu-tls"
+    ), uri
 
 
 def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):
@@ -739,7 +758,13 @@ def test_submit_verify_runs_standalone_job(tmp_path, monkeypatch):
     """On-demand verify of the newest chain → its own kind='verify' job."""
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     cfg = _verify_cfg(tmp_path, "exit 0\n", "exit 0\n")
-    (tmp_path / "b" / "u-1" / "20240101_000000" / "20240101_000000").mkdir(parents=True)
+    (
+        tmp_path
+        / "b"
+        / "a1a1a1a1-1111-1111-1111-111111111111"
+        / "20240101_000000"
+        / "20240101_000000"
+    ).mkdir(parents=True)
 
     async def scenario():
         jm = JobManager(lambda: cfg, notifier=FakeNotifier(), recover=FakeRecover())

@@ -27,7 +27,9 @@ def _cfg(tmp_path):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "hv1", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -52,7 +54,7 @@ class _FakeJobs:
 
 def test_chain_size_cache_reuses_unchanged_and_rewalks_changed():
     cache = catalog.ChainSizeCache()
-    key = ("u", "r", "c")
+    key = ("00000000-0000-0000-0000-000000000000", "r", "c")
     entry = {"size_bytes": 5}
 
     cache.begin()
@@ -68,7 +70,7 @@ def test_chain_size_cache_reuses_unchanged_and_rewalks_changed():
 
 def test_list_chains_skips_rewalk_when_dir_unchanged(tmp_path, monkeypatch):
     backup_dir = tmp_path / "b"
-    _seed_chain(backup_dir, "u-1", "r", "c")
+    _seed_chain(backup_dir, "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cache = catalog.ChainSizeCache()
 
     walks = []
@@ -78,18 +80,24 @@ def test_list_chains_skips_rewalk_when_dir_unchanged(tmp_path, monkeypatch):
     )
 
     cache.begin()
-    first = catalog.list_chains(backup_dir, "u-1", size_cache=cache)
+    first = catalog.list_chains(
+        backup_dir, "a1a1a1a1-1111-1111-1111-111111111111", size_cache=cache
+    )
     assert len(walks) == 1 and first[0]["size_bytes"] == 20
 
     cache.begin()
-    catalog.list_chains(backup_dir, "u-1", size_cache=cache)
+    catalog.list_chains(
+        backup_dir, "a1a1a1a1-1111-1111-1111-111111111111", size_cache=cache
+    )
     assert len(walks) == 1  # dir unchanged -> served from cache, no re-stat
 
-    chain_dir = backup_dir / "u-1" / "r" / "c"
+    chain_dir = backup_dir / "a1a1a1a1-1111-1111-1111-111111111111" / "r" / "c"
     st = chain_dir.stat()
     os.utime(chain_dir, (st.st_atime, st.st_mtime + 10))
     cache.begin()
-    catalog.list_chains(backup_dir, "u-1", size_cache=cache)
+    catalog.list_chains(
+        backup_dir, "a1a1a1a1-1111-1111-1111-111111111111", size_cache=cache
+    )
     assert len(walks) == 2
 
 
@@ -97,7 +105,7 @@ def test_list_chains_skips_rewalk_when_dir_unchanged(tmp_path, monkeypatch):
 
 
 def test_get_computes_cold_then_serves_cached(tmp_path):
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cfg = _cfg(tmp_path)
     sc = RepositoryCache(lambda: cfg, _FakeJobs())
 
@@ -106,7 +114,7 @@ def test_get_computes_cold_then_serves_cached(tmp_path):
         snap = await sc.get()
         bucket = snap["repositories"][0]
         assert bucket["name"] == "default"
-        assert bucket["vms"][0]["uuid"] == "u-1"
+        assert bucket["vms"][0]["uuid"] == "a1a1a1a1-1111-1111-1111-111111111111"
         assert bucket["vms"][0]["used_bytes"] > 0 and snap["as_of"]
         again = await sc.get()
         assert again["as_of"] == snap["as_of"]
@@ -116,7 +124,7 @@ def test_get_computes_cold_then_serves_cached(tmp_path):
 
 
 def test_refresh_true_recomputes(tmp_path):
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cfg = _cfg(tmp_path)
     sc = RepositoryCache(lambda: cfg, _FakeJobs())
 
@@ -130,7 +138,7 @@ def test_refresh_true_recomputes(tmp_path):
 
 
 def test_finished_event_triggers_single_debounced_refresh(tmp_path):
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cfg = _cfg(tmp_path)
     jobs = _FakeJobs()
     sc = RepositoryCache(lambda: cfg, jobs, debounce_seconds=0.02)
@@ -152,7 +160,7 @@ def test_finished_event_triggers_single_debounced_refresh(tmp_path):
 
 
 def test_concurrent_refresh_coalesces_to_one_walk(tmp_path):
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cfg = _cfg(tmp_path)
     sc = RepositoryCache(lambda: cfg, _FakeJobs())
 
@@ -177,24 +185,26 @@ def test_concurrent_refresh_coalesces_to_one_walk(tmp_path):
 
 
 def test_refresh_records_deduped_samples(tmp_path):
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cfg = _cfg(tmp_path)
     store = MetricsStore(tmp_path / "m.db")
     sc = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
 
     async def scenario():
         await sc.get()  # first walk -> one per-VM row
-        vm_rows = store.vm_repository_series("u-1")
+        vm_rows = store.vm_repository_series("a1a1a1a1-1111-1111-1111-111111111111")
         assert len(vm_rows) == 1 and vm_rows[0]["used_bytes"] == 20
         assert store.latest_repository()[0]["repository"] == "default"
         await sc.get(refresh=True)  # unchanged usage -> deduped, no new row
-        assert len(store.vm_repository_series("u-1")) == 1
+        assert (
+            len(store.vm_repository_series("a1a1a1a1-1111-1111-1111-111111111111")) == 1
+        )
 
     asyncio.run(scenario())
 
 
 def test_rehydrates_from_store_without_walking(tmp_path):
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cfg = _cfg(tmp_path)
     store = MetricsStore(tmp_path / "m.db")
 
@@ -206,7 +216,10 @@ def test_rehydrates_from_store_without_walking(tmp_path):
         computes = _count_computes(cold)
         snap = await cold.get()  # should rehydrate from the store, no walk
         assert computes() == 0
-        assert snap["repositories"][0]["vms"][0]["uuid"] == "u-1"
+        assert (
+            snap["repositories"][0]["vms"][0]["uuid"]
+            == "a1a1a1a1-1111-1111-1111-111111111111"
+        )
         assert snap["repositories"][0]["vms"][0]["used_bytes"] == 20
 
     asyncio.run(scenario())
@@ -232,25 +245,40 @@ def _count_computes(sc):
 def test_walk_writes_chain_stats_and_reconciles(tmp_path):
     cfg = _cfg(tmp_path)
     store = MetricsStore(tmp_path / "m.db")
-    chain_dir = _seed_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
+    chain_dir = _seed_chain(
+        tmp_path / "b",
+        "a1a1a1a1-1111-1111-1111-111111111111",
+        "20260101_000000",
+        "20260101_000000",
+    )
     cache = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
 
     asyncio.run(cache.refresh())
-    rows = store.chain_stats(uuid="u-1")
+    rows = store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111")
     assert len(rows) == 1
     assert rows[0]["size_bytes"] == 20 and rows[0]["repository"] == "default"
     assert rows[0]["mtime"] == chain_dir.stat().st_mtime
 
     # Deleting the chain on disk drops its row on the next walk (reconcile).
-    catalog.delete_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
+    catalog.delete_chain(
+        tmp_path / "b",
+        "a1a1a1a1-1111-1111-1111-111111111111",
+        "20260101_000000",
+        "20260101_000000",
+    )
     asyncio.run(cache.refresh())
-    assert store.chain_stats(uuid="u-1") == []
+    assert store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111") == []
 
 
 def test_restart_seeds_chain_cache_from_store(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     store = MetricsStore(tmp_path / "m.db")
-    chain_dir = _seed_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
+    chain_dir = _seed_chain(
+        tmp_path / "b",
+        "a1a1a1a1-1111-1111-1111-111111111111",
+        "20260101_000000",
+        "20260101_000000",
+    )
     first = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
     asyncio.run(first.refresh())
 
@@ -269,14 +297,27 @@ def test_restart_seeds_chain_cache_from_store(tmp_path, monkeypatch):
     os.utime(chain_dir, (chain_dir.stat().st_atime, chain_dir.stat().st_mtime + 5))
     asyncio.run(second.refresh())
     assert calls  # walked the changed chain
-    assert store.chain_stats(uuid="u-1")[0]["size_bytes"] == 25
+    assert (
+        store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111")[0]["size_bytes"]
+        == 25
+    )
 
 
 def test_walk_records_oldest_per_vm(tmp_path):
     cfg = _cfg(tmp_path)
     store = MetricsStore(tmp_path / "m.db")
-    _seed_chain(tmp_path / "b", "u-1", "20260101_000000", "20260101_000000")
-    _seed_chain(tmp_path / "b", "u-1", "20260301_000000", "20260301_000000")
+    _seed_chain(
+        tmp_path / "b",
+        "a1a1a1a1-1111-1111-1111-111111111111",
+        "20260101_000000",
+        "20260101_000000",
+    )
+    _seed_chain(
+        tmp_path / "b",
+        "a1a1a1a1-1111-1111-1111-111111111111",
+        "20260301_000000",
+        "20260301_000000",
+    )
     cache = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
     asyncio.run(cache.refresh())
     snap = asyncio.run(cache.get())
@@ -289,7 +330,7 @@ def test_walk_records_oldest_per_vm(tmp_path):
 
 
 def test_refresh_publishes_repository_event_on_change(tmp_path, monkeypatch):
-    _seed_chain(tmp_path / "b", "u-1", "r", "c")
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
     cfg = _cfg(tmp_path)
     store = MetricsStore(tmp_path / "m.db")
     # Pin volume usage so the repo-total row doesn't drift between walks (the
@@ -319,4 +360,6 @@ def test_refresh_publishes_repository_event_on_change(tmp_path, monkeypatch):
     assert len(published) == 1
     kind, data = published[0]
     assert kind == "repository" and data["rows"]
-    assert any(r["uuid"] == "u-1" for r in data["rows"])
+    assert any(
+        r["uuid"] == "a1a1a1a1-1111-1111-1111-111111111111" for r in data["rows"]
+    )

@@ -45,19 +45,36 @@ def test_job_store_degrades_when_state_dir_unwritable(tmp_path):
 
 def test_resolve_chain_new_period_starts_full(tmp_path):
     jm = _mgr(tmp_path)
-    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=_UTC)
     output, level = jm._resolve_chain(
         vm, None, now, last_broken=False, backup_dir=tmp_path / "b"
     )
     assert level == "full"
-    assert output == tmp_path / "b" / "u1" / "20240701_000000" / "20240715_120000"
+    assert (
+        output
+        == tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240715_120000"
+    )
 
 
 def test_resolve_chain_continues_healthy_chain(tmp_path):
     jm = _mgr(tmp_path)
-    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
-    chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
     chain.mkdir(parents=True)  # an existing chain in the period
     output, level = jm._resolve_chain(
         vm,
@@ -72,20 +89,43 @@ def test_resolve_chain_continues_healthy_chain(tmp_path):
 
 def test_resolve_chain_new_full_when_last_broken(tmp_path, monkeypatch):
     jm = _mgr(tmp_path)
-    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
-    (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
+    (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    ).mkdir(parents=True)
     now = datetime.datetime(2024, 7, 16, 8, 0, tzinfo=_UTC)
     output, level = jm._resolve_chain(
         vm, None, now, last_broken=True, backup_dir=tmp_path / "b"
     )
     assert level == "full"
-    assert output == tmp_path / "b" / "u1" / "20240701_000000" / "20240716_080000"
+    assert (
+        output
+        == tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240716_080000"
+    )
 
 
 def test_resolve_chain_manual_full_starts_new_chain(tmp_path):
     jm = _mgr(tmp_path)
-    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *")
-    (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
+    (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    ).mkdir(parents=True)
     output, level = jm._resolve_chain(
         vm,
         "full",
@@ -99,8 +139,16 @@ def test_resolve_chain_manual_full_starts_new_chain(tmp_path):
 
 def test_resolve_chain_copy_always_new_chain(tmp_path):
     jm = _mgr(tmp_path)
-    vm = Vm(uuid="u1", type="copy")  # copy has no rotation
-    (tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000").mkdir(parents=True)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="copy"
+    )  # copy has no rotation
+    (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    ).mkdir(parents=True)
     output, level = jm._resolve_chain(
         vm,
         None,
@@ -116,12 +164,23 @@ def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
     from nc_backup import catalog
 
     jm = _mgr(tmp_path)
-    chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
     chain.mkdir(parents=True)
     catalog.write_chain_meta(
         chain, compress=False, compress_level=None
     )  # existing: off
-    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True)  # now: on
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111",
+        type="auto",
+        rotation="0 0 1 * *",
+        compress=True,
+    )  # now: on
     output, level = jm._resolve_chain(
         vm,
         None,
@@ -137,11 +196,21 @@ def test_resolve_chain_continues_when_compression_unchanged(tmp_path):
     from nc_backup import catalog
 
     jm = _mgr(tmp_path)
-    chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
     chain.mkdir(parents=True)
     catalog.write_chain_meta(chain, compress=True, compress_level=8)
     vm = Vm(
-        uuid="u1", type="auto", rotation="0 0 1 * *", compress=True, compress_level=12
+        uuid="11111111-1111-1111-1111-111111111111",
+        type="auto",
+        rotation="0 0 1 * *",
+        compress=True,
+        compress_level=12,
     )
     output, level = jm._resolve_chain(
         vm,
@@ -158,9 +227,20 @@ def test_resolve_chain_continues_unmarked_chain_on_toggle(tmp_path):
     # A pre-feature chain has no marker → compression state is unknown → we must
     # not force a full (avoids a churn of fulls after upgrade).
     jm = _mgr(tmp_path)
-    chain = tmp_path / "b" / "u1" / "20240701_000000" / "20240701_000000"
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
     chain.mkdir(parents=True)
-    vm = Vm(uuid="u1", type="auto", rotation="0 0 1 * *", compress=True)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111",
+        type="auto",
+        rotation="0 0 1 * *",
+        compress=True,
+    )
     output, level = jm._resolve_chain(
         vm,
         None,
@@ -181,17 +261,35 @@ def test_copy_uses_isolated_checkpoint_dir(tmp_path):
 
     jm = _mgr(tmp_path)
     hv = Hypervisor(name="h", fqdn="h")
-    out = tmp_path / "b" / "u1" / "20240716_100000" / "20240716_100000"
-    shared = tmp_path / "b" / "u1" / "checkpoints"
+    out = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240716_100000"
+        / "20240716_100000"
+    )
+    shared = tmp_path / "b" / "11111111-1111-1111-1111-111111111111" / "checkpoints"
 
     bdir = tmp_path / "b"
     copy_spec = jm._build_spec(
-        hv, Vm(uuid="u1", type="copy"), "dom", out, "copy", 20000, bdir
+        hv,
+        Vm(uuid="11111111-1111-1111-1111-111111111111", type="copy"),
+        "dom",
+        out,
+        "copy",
+        20000,
+        bdir,
     )
     assert copy_spec.checkpoint_dir == out / "checkpoints"  # isolated, per-backup
 
     full_spec = jm._build_spec(
-        hv, Vm(uuid="u1", type="auto"), "dom", out, "full", 20001, bdir
+        hv,
+        Vm(uuid="11111111-1111-1111-1111-111111111111", type="auto"),
+        "dom",
+        out,
+        "full",
+        20001,
+        bdir,
     )
     assert full_spec.checkpoint_dir == shared  # chained VMs share the store
 
@@ -205,7 +303,9 @@ def _cluster_cfg(tmp_path):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "hv1", "fqdn": "hv1.example"}],
-                "vms": [{"uuid": "u1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -240,7 +340,13 @@ def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):
     from nc_backup.jobs import Job
 
     jm = _mgr(tmp_path)
-    job = Job(id="j1", uuid="u1", cluster="c1", kind="backup", level="copy")
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="copy",
+    )
     job.status = "cancelling"
 
     async def scenario():
@@ -263,7 +369,13 @@ def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
         repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
     )
     jm = JobManager(lambda: cfg)
-    job = Job(id="j1", uuid="u1", cluster="c1", kind="backup", level="copy")
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="copy",
+    )
     jm._jobs[job.id] = job
 
     async def scenario():
@@ -309,7 +421,9 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -348,7 +462,7 @@ def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monke
     )
     job = Job(
         id="j1",
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c",
         kind="backup",
         level="full",
@@ -373,7 +487,7 @@ def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
     )
     job = Job(
         id="j1",
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c",
         kind="backup",
         level="full",
@@ -397,7 +511,7 @@ def test_check_free_space_allows_within_floor(tmp_path, monkeypatch):
     )
     job = Job(
         id="j1",
-        uuid="u1",
+        uuid="11111111-1111-1111-1111-111111111111",
         cluster="c",
         kind="backup",
         level="full",
@@ -428,7 +542,7 @@ def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
     jm._check_free_space(
         Job(
             id="j",
-            uuid="u",
+            uuid="00000000-0000-0000-0000-000000000000",
             cluster="c",
             kind="backup",
             level="full",
@@ -451,7 +565,7 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
     backup_dir.mkdir()
     # The VM's own subtree can't be created (r-x, no write), so writing the
     # backup output dir under it raises PermissionError.
-    vm_dir = backup_dir / "u-1"
+    vm_dir = backup_dir / "a1a1a1a1-1111-1111-1111-111111111111"
     vm_dir.mkdir()
     vm_dir.chmod(0o500)
 
@@ -462,7 +576,9 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -478,8 +594,10 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
         job, jm = asyncio.run(scenario())
         assert job.status == "failed"
         assert job.error and "Permission denied" in job.error  # says why
-        assert "u-1" in job.error  # and where
-        assert not jm.is_active("u-1")  # per-VM lock was released
+        assert "a1a1a1a1-1111-1111-1111-111111111111" in job.error  # and where
+        assert not jm.is_active(
+            "a1a1a1a1-1111-1111-1111-111111111111"
+        )  # per-VM lock was released
     finally:
         vm_dir.chmod(0o700)  # let pytest clean up the tmp tree
 
@@ -504,7 +622,9 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
             }
         ],
     )
@@ -519,7 +639,7 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     job, jm = asyncio.run(scenario())
     assert job.status == "failed"
     assert "timed out" in (job.error or "")
-    assert not jm.is_active("u-1")
+    assert not jm.is_active("a1a1a1a1-1111-1111-1111-111111111111")
 
 
 def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
@@ -540,7 +660,7 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
                 "vms": [
                     {
-                        "uuid": "u-1",
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
                         "type": "copy",
                         "compress": True,
                         "compress_level": 5,
@@ -584,7 +704,13 @@ def test_vm_verify_disabled_skips_post_backup_verify(tmp_path, monkeypatch):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "type": "copy", "verify": False}],
+                "vms": [
+                    {
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                        "type": "copy",
+                        "verify": False,
+                    }
+                ],
             }
         ],
     )
@@ -619,7 +745,14 @@ def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
             {
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [{"uuid": "u-1", "name": "web-01", "type": "copy", "raw": True}],
+                "vms": [
+                    {
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                        "name": "web-01",
+                        "type": "copy",
+                        "raw": True,
+                    }
+                ],
             }
         ],
     )
@@ -635,14 +768,19 @@ def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
 
     job = asyncio.run(run_one())
     assert job.status == "succeeded", job.error
-    meta = catalog.read_meta(job.repository_dir, "u-1")
+    meta = catalog.read_meta(job.repository_dir, "a1a1a1a1-1111-1111-1111-111111111111")
     assert meta["name"] == "web-01" and meta["cluster"] == "c1"
     assert meta["raw"] is True and meta["deleted_at"] is None
 
     cfg.clusters[0].vms[0].name = "web-01-renamed"
     job2 = asyncio.run(run_one())
     assert job2.status == "succeeded", job2.error
-    assert catalog.read_meta(job2.repository_dir, "u-1")["name"] == "web-01-renamed"
+    assert (
+        catalog.read_meta(job2.repository_dir, "a1a1a1a1-1111-1111-1111-111111111111")[
+            "name"
+        ]
+        == "web-01-renamed"
+    )
 
 
 def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):

@@ -22,12 +22,13 @@ import pathlib
 import re
 import secrets
 import tempfile
-from typing import Any, ClassVar, Literal
+import uuid as uuidlib
+from typing import Annotated, Any, ClassVar, Literal
 from urllib.parse import urlsplit
 
 import yaml
 from croniter import croniter
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from .passwords import hash_password, is_hashed
 from .rbac import Permission
@@ -129,8 +130,25 @@ class RetentionPolicy(_Model):
     unit: RetentionUnit
 
 
+def _canonical_uuid(value: str) -> str:
+    """Validate a libvirt domain UUID and return its canonical string form.
+
+    Uses the stdlib UUID parser (accepts any standard form, rejects junk) but
+    keeps the value a plain ``str`` — the rest of the system uses the uuid as a
+    path component, argv token, SQL key and URL id. Canonicalizing here means a
+    crafted uuid can never carry path separators or shlex tokens downstream.
+    """
+    return str(uuidlib.UUID(str(value)))
+
+
+# A libvirt domain UUID stored as its canonical string form. VM identity keys
+# backup paths ({backup_dir}/{uuid}/...) and can feed a {uuid} runner-template
+# placeholder, so it is validated at the door.
+DomainUUID = Annotated[str, AfterValidator(_canonical_uuid)]
+
+
 class Vm(_Model):
-    uuid: str  # libvirt domain UUID — the stable identity
+    uuid: DomainUUID  # libvirt domain UUID — the stable identity
     name: str | None = None  # last-known display name (informational)
     type: BackupType = BackupType.AUTO
     compress: bool = False

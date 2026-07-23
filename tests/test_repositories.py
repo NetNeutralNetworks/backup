@@ -167,12 +167,23 @@ def test_delete_refused_when_vm_references_it(tmp_path):
             ],
             default="primary",
             clusters=[
-                {"name": "c1", "vms": [{"uuid": "u-1", "repository": "archive"}]}
+                {
+                    "name": "c1",
+                    "vms": [
+                        {
+                            "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                            "repository": "archive",
+                        }
+                    ],
+                }
             ],
         )
     )
     resp = c.delete("/api/v1/repositories/archive")
-    assert resp.status_code == 409 and "u-1" in resp.json()["detail"]
+    assert (
+        resp.status_code == 409
+        and "a1a1a1a1-1111-1111-1111-111111111111" in resp.json()["detail"]
+    )
 
 
 def test_delete_default_with_others_refused(tmp_path):

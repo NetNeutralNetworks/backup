@@ -76,12 +76,27 @@ def test_third_backup_on_same_hypervisor_queues(tmp_path, monkeypatch):
     """With a cap of 2, a third backup on the same hypervisor stays `queued`
     until a slot frees, then runs."""
     monkeypatch.setattr(
-        discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h", "u-3": "h"})
+        discovery,
+        "locate",
+        _locate_by_map(
+            {
+                "a1a1a1a1-1111-1111-1111-111111111111": "h",
+                "a2a2a2a2-2222-2222-2222-222222222222": "h",
+                "a3a3a3a3-3333-3333-3333-333333333333": "h",
+            }
+        ),
     )
     cfg = _cfg(
         tmp_path,
         hvs=[{"name": "h", "fqdn": "h.example.com"}],
-        vms=[{"uuid": u, "type": "copy"} for u in ("u-1", "u-2", "u-3")],
+        vms=[
+            {"uuid": u, "type": "copy"}
+            for u in (
+                "a1a1a1a1-1111-1111-1111-111111111111",
+                "a2a2a2a2-2222-2222-2222-222222222222",
+                "a3a3a3a3-3333-3333-3333-333333333333",
+            )
+        ],
         per_hv=2,
     )
 
@@ -108,14 +123,26 @@ def test_third_backup_on_same_hypervisor_queues(tmp_path, monkeypatch):
 def test_backups_on_different_hypervisors_run_concurrently(tmp_path, monkeypatch):
     """A cap of 1 per hypervisor still lets two hypervisors run a backup each at
     the same time (the cap is per-hypervisor, not global)."""
-    monkeypatch.setattr(discovery, "locate", _locate_by_map({"u-1": "h1", "u-2": "h2"}))
+    monkeypatch.setattr(
+        discovery,
+        "locate",
+        _locate_by_map(
+            {
+                "a1a1a1a1-1111-1111-1111-111111111111": "h1",
+                "a2a2a2a2-2222-2222-2222-222222222222": "h2",
+            }
+        ),
+    )
     cfg = _cfg(
         tmp_path,
         hvs=[
             {"name": "h1", "fqdn": "h1.example.com"},
             {"name": "h2", "fqdn": "h2.example.com"},
         ],
-        vms=[{"uuid": "u-1", "type": "copy"}, {"uuid": "u-2", "type": "copy"}],
+        vms=[
+            {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"},
+            {"uuid": "a2a2a2a2-2222-2222-2222-222222222222", "type": "copy"},
+        ],
         per_hv=1,
     )
 
@@ -133,11 +160,23 @@ def test_backups_on_different_hypervisors_run_concurrently(tmp_path, monkeypatch
 
 def test_per_hypervisor_override_is_honored(tmp_path, monkeypatch):
     """A hypervisor's own max_concurrent_backups overrides the system default."""
-    monkeypatch.setattr(discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h"}))
+    monkeypatch.setattr(
+        discovery,
+        "locate",
+        _locate_by_map(
+            {
+                "a1a1a1a1-1111-1111-1111-111111111111": "h",
+                "a2a2a2a2-2222-2222-2222-222222222222": "h",
+            }
+        ),
+    )
     cfg = _cfg(
         tmp_path,
         hvs=[{"name": "h", "fqdn": "h.example.com", "max_concurrent_backups": 1}],
-        vms=[{"uuid": "u-1", "type": "copy"}, {"uuid": "u-2", "type": "copy"}],
+        vms=[
+            {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"},
+            {"uuid": "a2a2a2a2-2222-2222-2222-222222222222", "type": "copy"},
+        ],
         per_hv=2,  # system default 2, but the hv caps itself at 1
     )
 
@@ -178,9 +217,21 @@ def _cfg_repos(tmp_path):
                 "name": "c1",
                 "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
                 "vms": [
-                    {"uuid": "u-1", "type": "copy", "repository": "A"},
-                    {"uuid": "u-2", "type": "copy", "repository": "A"},
-                    {"uuid": "u-3", "type": "copy", "repository": "B"},
+                    {
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                        "type": "copy",
+                        "repository": "A",
+                    },
+                    {
+                        "uuid": "a2a2a2a2-2222-2222-2222-222222222222",
+                        "type": "copy",
+                        "repository": "A",
+                    },
+                    {
+                        "uuid": "a3a3a3a3-3333-3333-3333-333333333333",
+                        "type": "copy",
+                        "repository": "B",
+                    },
                 ],
             }
         ],
@@ -191,7 +242,15 @@ def test_repository_cap_queues_within_repo_not_across(tmp_path, monkeypatch):
     """A repository's max_concurrent caps backups writing to it; a backup queued
     on a full repository does NOT block a backup to a different repository."""
     monkeypatch.setattr(
-        discovery, "locate", _locate_by_map({"u-1": "h", "u-2": "h", "u-3": "h"})
+        discovery,
+        "locate",
+        _locate_by_map(
+            {
+                "a1a1a1a1-1111-1111-1111-111111111111": "h",
+                "a2a2a2a2-2222-2222-2222-222222222222": "h",
+                "a3a3a3a3-3333-3333-3333-333333333333": "h",
+            }
+        ),
     )
     cfg = _cfg_repos(tmp_path)
 
@@ -200,13 +259,27 @@ def test_repository_cap_queues_within_repo_not_across(tmp_path, monkeypatch):
         cluster = cfg.clusters[0]
         jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
         by = {j.uuid: j for j in jobs}
-        # repo A (cap 1): exactly one of u-1/u-2 runs, the other queues.
-        # repo B (cap 1): u-3 runs concurrently — a different repo isn't blocked.
+        # repo A (cap 1): exactly one of a1a1a1a1-1111-1111-1111-111111111111/a2a2a2a2-2222-2222-2222-222222222222 runs, the other queues.
+        # repo B (cap 1): a3a3a3a3-3333-3333-3333-333333333333 runs concurrently — a different repo isn't blocked.
         assert await _wait_until(
             lambda: (
-                sum(by[u].status == "running" for u in ("u-1", "u-2")) == 1
-                and sum(by[u].status == "queued" for u in ("u-1", "u-2")) == 1
-                and by["u-3"].status == "running"
+                sum(
+                    by[u].status == "running"
+                    for u in (
+                        "a1a1a1a1-1111-1111-1111-111111111111",
+                        "a2a2a2a2-2222-2222-2222-222222222222",
+                    )
+                )
+                == 1
+                and sum(
+                    by[u].status == "queued"
+                    for u in (
+                        "a1a1a1a1-1111-1111-1111-111111111111",
+                        "a2a2a2a2-2222-2222-2222-222222222222",
+                    )
+                )
+                == 1
+                and by["a3a3a3a3-3333-3333-3333-333333333333"].status == "running"
             )
         ), [(j.uuid, j.status) for j in jobs]
         await _cancel_all(jm, jobs)

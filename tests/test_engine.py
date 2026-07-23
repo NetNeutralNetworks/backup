@@ -64,15 +64,15 @@ def _spec(**over):
         nbd_ip="10.0.0.1",
         nbd_port=20001,
         nbd_tls=False,
-        output_dir=Path("/b/u-1/2024"),
-        checkpoint_dir=Path("/b/u-1/checkpoints"),
+        output_dir=Path("/b/a1a1a1a1-1111-1111-1111-111111111111/2024"),
+        checkpoint_dir=Path("/b/a1a1a1a1-1111-1111-1111-111111111111/checkpoints"),
         compress=False,
         start_domain=False,
         scratch_dir=Path("/var/tmp"),
         backup_dir=Path("/b"),
         ssh_dir=Path("/ssh"),
         hostname="host",
-        uuid="u-1",
+        uuid="a1a1a1a1-1111-1111-1111-111111111111",
     )
     base.update(over)
     return BackupSpec(**base)
@@ -84,8 +84,14 @@ def test_argv_standard_args():
     assert argv[argv.index("--uri") + 1] == "qemu+ssh://root@hv/system"
     assert argv[argv.index("--level") + 1] == "full"
     assert argv[argv.index("--domain") + 1] == "FW02"
-    assert argv[argv.index("--output") + 1] == "/b/u-1/2024"
-    assert argv[argv.index("--checkpointdir") + 1] == "/b/u-1/checkpoints"
+    assert (
+        argv[argv.index("--output") + 1]
+        == "/b/a1a1a1a1-1111-1111-1111-111111111111/2024"
+    )
+    assert (
+        argv[argv.index("--checkpointdir") + 1]
+        == "/b/a1a1a1a1-1111-1111-1111-111111111111/checkpoints"
+    )
     assert argv[argv.index("--nbd-ip") + 1] == "10.0.0.1"
     assert argv[argv.index("--nbd-port") + 1] == "20001"
     assert not {"--compress=8", "--tls", "--start-domain"} & set(argv)
@@ -151,12 +157,16 @@ def test_argv_no_threshold_by_default():
 def test_verify_argv():
     from nc_backup.engine import build_verify_argv
 
-    argv = build_verify_argv("virtnbdrestore", Path("/b/u-1/rot/chain"), uuid="u-1")
+    argv = build_verify_argv(
+        "virtnbdrestore",
+        Path("/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain"),
+        uuid="a1a1a1a1-1111-1111-1111-111111111111",
+    )
     assert argv == [
         "virtnbdrestore",
         "--nocolor",
         "-i",
-        "/b/u-1/rot/chain",
+        "/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain",
         "-o",
         "verify",
     ]
@@ -167,10 +177,18 @@ def test_verify_argv_template_placeholders():
 
     tmpl = "docker run -v {backup_dir}:{backup_dir} img virtnbdrestore"
     argv = build_verify_argv(
-        tmpl, Path("/b/u-1/rot/chain"), backup_dir=Path("/b"), uuid="u-1"
+        tmpl,
+        Path("/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain"),
+        backup_dir=Path("/b"),
+        uuid="a1a1a1a1-1111-1111-1111-111111111111",
     )
     assert "/b:/b" in argv
-    assert argv[-4:] == ["-i", "/b/u-1/rot/chain", "-o", "verify"]
+    assert argv[-4:] == [
+        "-i",
+        "/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain",
+        "-o",
+        "verify",
+    ]
 
 
 def test_argv_ssh_private_key():
@@ -253,14 +271,23 @@ def test_rotation_dir_name_auto_is_cron_period():
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
     # Monthly rotation → the period start for a chained (auto) VM.
     assert (
-        rotation_dir_name(Vm(uuid="u", type="auto", rotation="0 0 1 * *"), now)
+        rotation_dir_name(
+            Vm(
+                uuid="00000000-0000-0000-0000-000000000000",
+                type="auto",
+                rotation="0 0 1 * *",
+            ),
+            now,
+        )
         == "20240701_000000"
     )
 
 
 def test_rotation_dir_name_copy_is_per_backup():
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
-    vm = Vm(uuid="u", type="copy")  # a copy has no rotation
+    vm = Vm(
+        uuid="00000000-0000-0000-0000-000000000000", type="copy"
+    )  # a copy has no rotation
     assert vm.rotation is None
     # Each copy gets its own folder → the period is this backup's timestamp.
     assert rotation_dir_name(vm, now) == "20240715_120000"

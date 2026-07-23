@@ -125,20 +125,40 @@ def test_repository_for_resolves_named_else_default():
         clusters=[
             {
                 "name": "c1",
-                "vms": [{"uuid": "u1"}, {"uuid": "u2", "repository": "archive"}],
+                "vms": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111"},
+                    {
+                        "uuid": "22222222-2222-2222-2222-222222222222",
+                        "repository": "archive",
+                    },
+                ],
             }
         ],
     )
     vms = {v.uuid: v for v in c.clusters[0].vms}
-    assert c.repository_for(vms["u1"]).name == "primary"  # default
-    assert str(c.repository_dir(vms["u2"])) == "/mnt/b"
+    assert (
+        c.repository_for(vms["11111111-1111-1111-1111-111111111111"]).name == "primary"
+    )  # default
+    assert (
+        str(c.repository_dir(vms["22222222-2222-2222-2222-222222222222"])) == "/mnt/b"
+    )
 
 
 def test_unknown_vm_repository_rejected():
     with pytest.raises(ValidationError):
         AppConfig(
             repositories={"repositories": [{"name": "p", "dir": "/a"}]},
-            clusters=[{"name": "c1", "vms": [{"uuid": "u1", "repository": "nope"}]}],
+            clusters=[
+                {
+                    "name": "c1",
+                    "vms": [
+                        {
+                            "uuid": "11111111-1111-1111-1111-111111111111",
+                            "repository": "nope",
+                        }
+                    ],
+                }
+            ],
         )
     # a repository model can be built for the security test's use
     assert BackupRepository(name="p", dir="/a").max_concurrent == 4
@@ -176,14 +196,14 @@ def test_parses_clusters_and_vms(tmp_path):
         "      - name: hv1\n"
         "        fqdn: hv1.example.com\n"
         "    vms:\n"
-        "      - uuid: u-1\n"
+        "      - uuid: a1a1a1a1-1111-1111-1111-111111111111\n"
         "        type: copy\n"
         "        schedule: '0 0 * * *'\n"
     )
     config = _load(path)
     assert str(config.repositories.default_repo().dir) == "/data"
     vm = config.clusters[0].vms[0]
-    assert vm.uuid == "u-1"
+    assert vm.uuid == "a1a1a1a1-1111-1111-1111-111111111111"
     assert vm.type == "copy"
     assert vm.rotation is None  # a copy has no rotation
     assert config.clusters[0].hypervisors[0].uri == "qemu+ssh://root@{fqdn}/system"
@@ -193,20 +213,43 @@ def test_copy_vm_rejects_a_rotation():
     # A copy is a standalone full (its own folder per backup) — rotation is
     # meaningless and rejected, while an auto VM gets the monthly default.
     with pytest.raises(ValidationError):
-        Vm(uuid="u", type="copy", rotation="0 0 1 * *")
-    assert Vm(uuid="u", type="copy").rotation is None
-    assert Vm(uuid="u", type="auto").rotation == "0 0 1 * *"
+        Vm(
+            uuid="00000000-0000-0000-0000-000000000000",
+            type="copy",
+            rotation="0 0 1 * *",
+        )
+    assert Vm(uuid="00000000-0000-0000-0000-000000000000", type="copy").rotation is None
+    assert (
+        Vm(uuid="00000000-0000-0000-0000-000000000000", type="auto").rotation
+        == "0 0 1 * *"
+    )
 
 
 def test_compress_level_requires_compress():
     # A level is only meaningful with compression on; range is 1-16.
-    assert Vm(uuid="u", compress=True, compress_level=3).compress_level == 3
-    assert Vm(uuid="u", compress=True).compress_level is None
+    assert (
+        Vm(
+            uuid="00000000-0000-0000-0000-000000000000", compress=True, compress_level=3
+        ).compress_level
+        == 3
+    )
+    assert (
+        Vm(uuid="00000000-0000-0000-0000-000000000000", compress=True).compress_level
+        is None
+    )
     with pytest.raises(ValidationError):
-        Vm(uuid="u", compress=False, compress_level=3)
+        Vm(
+            uuid="00000000-0000-0000-0000-000000000000",
+            compress=False,
+            compress_level=3,
+        )
     for bad in (0, 17):
         with pytest.raises(ValidationError):
-            Vm(uuid="u", compress=True, compress_level=bad)
+            Vm(
+                uuid="00000000-0000-0000-0000-000000000000",
+                compress=True,
+                compress_level=bad,
+            )
 
 
 def test_invalid_unknown_key_raises(tmp_path):
@@ -233,23 +276,27 @@ def test_per_vm_retention_override():
                 "name": "c1",
                 "vms": [
                     {
-                        "uuid": "keeps-longer",
+                        "uuid": "c0000000-0000-0000-0000-000000000001",
                         "retention": {"count": 12, "unit": "rotations"},
                     },
-                    {"uuid": "uses-global"},
+                    {"uuid": "c0000000-0000-0000-0000-000000000002"},
                 ],
             }
         ],
     )
     vms = {vm.uuid: vm for vm in config.clusters[0].vms}
-    override = config.retention_for(vms["keeps-longer"])
+    override = config.retention_for(vms["c0000000-0000-0000-0000-000000000001"])
     assert (override.count, override.unit) == (12, "rotations")  # per-VM override
-    glob = config.retention_for(vms["uses-global"])
+    glob = config.retention_for(vms["c0000000-0000-0000-0000-000000000002"])
     assert (glob.count, glob.unit) == (6, "months")  # falls back to global
 
 
 def test_retention_defaults_to_two_months():
-    config = AppConfig(clusters=[{"name": "c1", "vms": [{"uuid": "u"}]}])
+    config = AppConfig(
+        clusters=[
+            {"name": "c1", "vms": [{"uuid": "00000000-0000-0000-0000-000000000000"}]}
+        ]
+    )
     default = config.retention_for(config.clusters[0].vms[0])
     assert (default.count, default.unit) == (2, "months")
 
@@ -257,7 +304,9 @@ def test_retention_defaults_to_two_months():
 def test_retention_explicit_none_means_forever():
     config = AppConfig(
         config={"backup": {"retention": None}},
-        clusters=[{"name": "c1", "vms": [{"uuid": "u"}]}],
+        clusters=[
+            {"name": "c1", "vms": [{"uuid": "00000000-0000-0000-0000-000000000000"}]}
+        ],
     )
     assert config.retention_for(config.clusters[0].vms[0]) is None
 
@@ -276,7 +325,13 @@ def test_vm_disk_selection_fields():
         clusters=[
             {
                 "name": "c1",
-                "vms": [{"uuid": "u", "raw": True, "disks": ["vda", "vdb"]}],
+                "vms": [
+                    {
+                        "uuid": "00000000-0000-0000-0000-000000000000",
+                        "raw": True,
+                        "disks": ["vda", "vdb"],
+                    }
+                ],
             }
         ]
     )
@@ -286,13 +341,34 @@ def test_vm_disk_selection_fields():
 
 
 def test_vm_disk_defaults():
-    vm = AppConfig(clusters=[{"name": "c1", "vms": [{"uuid": "u"}]}]).clusters[0].vms[0]
+    vm = (
+        AppConfig(
+            clusters=[
+                {
+                    "name": "c1",
+                    "vms": [{"uuid": "00000000-0000-0000-0000-000000000000"}],
+                }
+            ]
+        )
+        .clusters[0]
+        .vms[0]
+    )
     assert vm.raw is False and vm.disks == []
 
 
 def test_schedule_valid_dom_only_ok():
     AppConfig(
-        clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "* * 2,15 * *"}]}]
+        clusters=[
+            {
+                "name": "c1",
+                "vms": [
+                    {
+                        "uuid": "00000000-0000-0000-0000-000000000000",
+                        "schedule": "* * 2,15 * *",
+                    }
+                ],
+            }
+        ]
     )
 
 
@@ -301,14 +377,34 @@ def test_schedule_rejects_both_dom_and_dow():
         ValidationError
     ):  # ambiguous across scheduler (AND) vs rotation (OR)
         AppConfig(
-            clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "0 0 1 * 1"}]}]
+            clusters=[
+                {
+                    "name": "c1",
+                    "vms": [
+                        {
+                            "uuid": "00000000-0000-0000-0000-000000000000",
+                            "schedule": "0 0 1 * 1",
+                        }
+                    ],
+                }
+            ]
         )
 
 
 def test_invalid_cron_rejected():
     with pytest.raises(ValidationError):
         AppConfig(
-            clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "not a cron"}]}]
+            clusters=[
+                {
+                    "name": "c1",
+                    "vms": [
+                        {
+                            "uuid": "00000000-0000-0000-0000-000000000000",
+                            "schedule": "not a cron",
+                        }
+                    ],
+                }
+            ]
         )
 
 
@@ -318,7 +414,15 @@ def test_schedule_rejects_both_dom_and_dow_six_field():
     with pytest.raises(ValidationError):
         AppConfig(
             clusters=[
-                {"name": "c1", "vms": [{"uuid": "u", "schedule": "0 0 1 * MON 30"}]}
+                {
+                    "name": "c1",
+                    "vms": [
+                        {
+                            "uuid": "00000000-0000-0000-0000-000000000000",
+                            "schedule": "0 0 1 * MON 30",
+                        }
+                    ],
+                }
             ]
         )
 
@@ -327,7 +431,17 @@ def test_schedule_six_field_month_and_seconds_ok():
     # dom and dow are both '*' → not ambiguous; must not be rejected by reading
     # the month/seconds fields instead.
     AppConfig(
-        clusters=[{"name": "c1", "vms": [{"uuid": "u", "schedule": "0 0 * 6 * 30"}]}]
+        clusters=[
+            {
+                "name": "c1",
+                "vms": [
+                    {
+                        "uuid": "00000000-0000-0000-0000-000000000000",
+                        "schedule": "0 0 * 6 * 30",
+                    }
+                ],
+            }
+        ]
     )
 
 
@@ -359,8 +473,14 @@ def test_rejects_duplicate_vm_uuid_across_clusters():
     with pytest.raises(ValidationError):
         AppConfig(
             clusters=[
-                {"name": "c1", "vms": [{"uuid": "u"}]},
-                {"name": "c2", "vms": [{"uuid": "u"}]},
+                {
+                    "name": "c1",
+                    "vms": [{"uuid": "00000000-0000-0000-0000-000000000000"}],
+                },
+                {
+                    "name": "c2",
+                    "vms": [{"uuid": "00000000-0000-0000-0000-000000000000"}],
+                },
             ]
         )
 
@@ -379,7 +499,12 @@ def test_save_load_roundtrip(tmp_path):
                     },
                 },
             },
-            "clusters": [{"name": "c1", "vms": [{"uuid": "u-1"}]}],
+            "clusters": [
+                {
+                    "name": "c1",
+                    "vms": [{"uuid": "a1a1a1a1-1111-1111-1111-111111111111"}],
+                }
+            ],
         }
     )
     save_service_config(service, path)
@@ -427,7 +552,9 @@ def test_redaction_masks_provider_secret():
     data = redacted_dict(config)
     assert data["config"]["notifications"]["provider"]["api_key"] == "***"
     # a non-secret field survives redaction
-    assert data["config"]["notifications"]["provider"]["type"] == "jira_service_management"
+    assert (
+        data["config"]["notifications"]["provider"]["type"] == "jira_service_management"
+    )
     assert data["repositories"]["repositories"][0]["dir"] == "/b"
 
 
