@@ -20,6 +20,7 @@ import ssl
 import sys
 import time
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import httpx2 as httpx
@@ -43,6 +44,7 @@ from joserfc.jwk import OKPKey
 from ..config import AuthMode, CoreConfig, ManagementConfig
 from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+from .store import GatewayStore
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,11 @@ _DUMMY_PW_HASH = hash_password(secrets.token_hex(16))
 # The signed assertion lives at most this long; re-mint when under _MINT_SKEW.
 _ASSERTION_TTL = 120
 _MINT_SKEW = 30
+
+# Refresh an OAuth access token this many seconds before it expires.
+_TOKEN_REFRESH_SKEW = 60
+# Drop server-side refresh tokens untouched for this long (dead sessions).
+_TOKEN_RETENTION = timedelta(days=1)
 
 # End-to-end hop-by-hop headers we must not blindly copy through. The user
 # assertion is always stripped from the inbound request and re-minted by the
@@ -178,6 +185,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             "add auth.local.users to the management config"
         )
     servers_meta = [{"id": s.id, "label": s.label, "url": s.url} for s in mgmt.servers]
+
+    # Server-side session state: OAuth refresh tokens live here, keyed by an
+    # opaque sid the cookie carries, so the token is never sent to the browser.
+    store = GatewayStore(mgmt.state_dir / "management.db")
 
     # One mTLS client per configured backend, keyed by id.
     clients: dict[str, httpx.AsyncClient] = {
@@ -310,6 +321,47 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             request.session["last_seen"] = now
         return True
 
+    async def _refresh_oauth_token(request: Request) -> bool:
+        """Silently renew the OAuth access token when it's near expiry.
+
+        Uses the refresh token captured at login (oauth mode only). Returns False
+        (and clears the session) only when a refresh was needed but failed — so
+        the caller re-authenticates; a revoked/expired refresh token can't be
+        recovered. True when nothing was due or the refresh succeeded.
+        """
+        if mode != AuthMode.OAUTH or not request.session.get("user"):
+            return True
+        exp = request.session.get("token_expires_at")
+        sid = request.session.get("sid")
+        # No expiry to track, or still comfortably fresh → nothing to do.
+        if exp is None or int(exp) - int(time.time()) > _TOKEN_REFRESH_SKEW:
+            return True
+        # The refresh token lives server-side, never in the cookie.
+        refresh = store.get_refresh_token(sid) if sid else None
+        if not refresh:
+            return True  # IdP issued none, or the row is gone → idle timeout governs
+        try:
+            token = await oauth_client.fetch_access_token(
+                grant_type="refresh_token", refresh_token=refresh
+            )
+        except Exception as exc:  # network / invalid_grant / revoked
+            logger.info("oauth token refresh failed, clearing session: %s", exc)
+            store.delete_session(sid)
+            request.session.clear()
+            return False
+        request.session["token_expires_at"] = token.get("expires_at")
+        # Rotate the stored refresh token if the IdP returned a new one.
+        new_refresh = token.get("refresh_token")
+        if new_refresh:
+            store.put_refresh_token(sid, new_refresh)
+        return True
+
+    async def _authed_ok(request: Request) -> bool:
+        """Async auth gate: renew the OAuth token if due, then check validity."""
+        if not await _refresh_oauth_token(request):
+            return False
+        return _authed(request)
+
     async def proxy_to(
         client: httpx.AsyncClient, upstream_path: str, request: Request
     ) -> Response:
@@ -397,7 +449,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         )
 
     async def proxy(request: Request) -> Response:
-        if not _authed(request):
+        if not await _authed_ok(request):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
         server = request.path_params["server"]
         client = clients.get(server)
@@ -414,14 +466,14 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     config_schema = CoreConfig.model_json_schema()
 
     async def schema(request: Request) -> Response:
-        if not _authed(request):
+        if not await _authed_ok(request):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
         return JSONResponse(config_schema)
 
     # ---- /auth ----
 
     async def auth_me(request: Request) -> Response:
-        if not _authed(request):
+        if not await _authed_ok(request):
             # Include mode so the logged-out SPA knows to show the SSO button
             # (oauth) vs. the username/password form (local).
             return JSONResponse(
@@ -473,15 +525,37 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 claims.get("email") or claims.get("sub") or "?",
             )
             return JSONResponse({"detail": "no role for your groups"}, status_code=401)
-        request.session["user"] = claims.get("email") or claims.get("sub") or "user"
+        user = claims.get("email") or claims.get("sub") or "user"
+        request.session["user"] = user
         request.session["role"] = role
         # Bound the session by the access token's lifetime (absolute epoch, if the
-        # IdP provided one); _authed expires the session when it passes.
+        # IdP provided one); _authed expires the session when it passes, unless a
+        # refresh token lets the gateway renew it first.
         request.session["token_expires_at"] = token.get("expires_at")
+        # The refresh token is server-side only: mint an opaque sid for the cookie
+        # and stash the token under it, so it is never exposed to the browser.
+        refresh = token.get("refresh_token")
+        if refresh:
+            sid = secrets.token_urlsafe(32)
+            request.session["sid"] = sid
+            store.put_refresh_token(sid, refresh)
+            store.prune_before(
+                (datetime.now(timezone.utc) - _TOKEN_RETENTION).isoformat()
+            )
+        else:
+            logger.warning(
+                "OIDC login for '%s' returned no refresh_token; the session will "
+                "end at access-token expiry. Add 'offline_access' to "
+                "auth.oauth.scopes and allow offline access at the provider.",
+                user,
+            )
         request.session["last_seen"] = int(time.time())  # start the idle clock too
         return RedirectResponse("/", status_code=302)
 
     async def auth_logout(request: Request) -> Response:
+        sid = request.session.get("sid")
+        if sid:
+            store.delete_session(sid)  # invalidate the refresh token server-side
         request.session.clear()
         return JSONResponse({"ok": True})
 
@@ -490,6 +564,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         yield
         for client in clients.values():
             await client.aclose()
+        store.close()
 
     methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
     routes = [
@@ -526,4 +601,5 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     ]
     app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.clients = clients  # exposed for tests / introspection
+    app.state.store = store
     return app

@@ -4449,9 +4449,32 @@ async function boot() {
   showAppChrome(true);
   populateServerPicker();
   updateAuditNav();
+  installActivityKeepalive();
   connectEvents();
   connectMetricsStream();
   route();
+}
+
+/* Keep the server-side idle clock alive on genuine user activity (mouse/keyboard),
+   not just backend-driven fetches. A hit on /auth/me flows through the gateway's
+   auth check, refreshing `last_seen` (and renewing the OAuth token if due).
+   Throttled so a burst of events costs at most one request per KEEPALIVE_GAP. */
+let keepaliveInstalled = false;
+function installActivityKeepalive() {
+  if (keepaliveInstalled || authMode === "none") return;
+  keepaliveInstalled = true;
+  const KEEPALIVE_GAP = 5 * 60 * 1000; // ≤1 ping / 5 min (idle timeout is ≥ that)
+  let lastPing = Date.now();
+  const ping = () => {
+    if (document.hidden) return;
+    const now = Date.now();
+    if (now - lastPing < KEEPALIVE_GAP) return;
+    lastPing = now;
+    fetch("/auth/me").catch(() => {});
+  };
+  for (const ev of ["mousemove", "mousedown", "keydown", "touchstart"]) {
+    window.addEventListener(ev, ping, { passive: true });
+  }
 }
 
 function renderLogin() {

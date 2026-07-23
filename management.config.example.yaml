@@ -47,7 +47,7 @@ management:
     #   client_id: "<client-id>"
     #   client_secret: "<client-secret>"
     #   redirect_base: "https://backups.example.com" # + /auth/callback (register at the provider)
-    #   scopes: [openid, email, profile]
+    #   scopes: [openid, email, profile, offline_access]  # offline_access → refresh token
     #   groups_claim: groups                         # claim holding the user's groups
     #   group_roles: {backup-admins: admin, backup-operators: operator}
     #   default_role: viewer                         # no group match; omit to deny login

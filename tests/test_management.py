@@ -8,6 +8,7 @@ it was handed (proving the `/s/{id}` prefix is stripped).
 from __future__ import annotations
 
 import pathlib
+import time
 
 import httpx2 as httpx
 import pytest
@@ -18,6 +19,12 @@ from starlette.testclient import TestClient
 from nc_backup.config import ManagementConfig
 from nc_backup.management import app as mgmt
 from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+
+
+@pytest.fixture(autouse=True)
+def _tmp_state(tmp_path, monkeypatch):
+    # Gateway now opens a SQLite store under state_dir; keep it in a tmp dir.
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path))
 
 
 def _cfg(mode="local"):
@@ -502,14 +509,26 @@ def _stub_oauth(monkeypatch, token):
     import types
 
     class _Client:
+        def __init__(self):
+            self.refresh_result = None  # dict → success; None → raise
+            self.refresh_calls = []
+
         async def authorize_access_token(self, request):
             return token
 
         async def authorize_redirect(self, request, uri):
             return None
 
+        async def fetch_access_token(self, **kwargs):
+            self.refresh_calls.append(kwargs)
+            if self.refresh_result is None:
+                raise RuntimeError("refresh failed")
+            return self.refresh_result
+
+    client = _Client()
+
     class _OAuth:
-        oidc = _Client()
+        oidc = client
 
         def register(self, **kwargs):
             return None
@@ -517,6 +536,7 @@ def _stub_oauth(monkeypatch, token):
     fake = types.ModuleType("authlib.integrations.starlette_client")
     fake.OAuth = lambda: _OAuth()
     monkeypatch.setitem(sys.modules, "authlib.integrations.starlette_client", fake)
+    return client
 
 
 def test_oidc_group_maps_to_role(monkeypatch):
@@ -547,3 +567,60 @@ def test_oidc_no_group_match_uses_default_role(monkeypatch):
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").json()["role"] == "viewer"
+
+
+def test_oauth_refresh_token_never_in_cookie(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 3600,
+            "refresh_token": "rt-secret-abc",
+        },
+    )
+    app = mgmt.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        # The signed session cookie is readable by the client — the refresh
+        # token must never appear in it.
+        assert "rt-secret-abc" not in c.cookies.get("session", "")
+
+
+def test_oauth_refresh_renews_near_expiry(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 10,  # inside the refresh skew
+            "refresh_token": "rt-1",
+        },
+    )
+    client.refresh_result = {
+        "expires_at": int(time.time()) + 3600,
+        "refresh_token": "rt-2",
+    }
+    app = mgmt.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        # A near-expiry token is silently refreshed on the next request.
+        assert c.get("/auth/me").json()["role"] == "operator"
+        assert client.refresh_calls[0]["refresh_token"] == "rt-1"
+
+
+def test_oauth_refresh_failure_forces_relogin(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 10,
+            "refresh_token": "rt-1",
+        },
+    )
+    client.refresh_result = None  # refresh raises → fail closed
+    app = mgmt.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").status_code == 401

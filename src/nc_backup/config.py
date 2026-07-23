@@ -600,7 +600,11 @@ class OAuthConfig(_Model):
     client_id: str
     client_secret: str
     redirect_base: str  # + /auth/callback (must be registered at the provider)
-    scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
+    # `offline_access` requests a refresh token so the gateway can silently renew
+    # the access token; without it the session ends at the access token's expiry.
+    scopes: list[str] = Field(
+        default_factory=lambda: ["openid", "email", "profile", "offline_access"]
+    )
     # Claim holding the user's groups, mapped to a role via group_roles (first
     # match in declaration order). No match → default_role, or login is denied
     # when default_role is None (fail closed).
@@ -653,6 +657,14 @@ class ManagementConfig(_Model):
 
     host: str = DEFAULT_UI_HOST
     port: int = DEFAULT_UI_PORT
+    # Server-side state (SQLite): OAuth refresh tokens (never sent to the browser)
+    # and the gateway auth-audit log. Disposable — losing it only forces active
+    # OAuth users to re-authenticate. Protect it like the PKI material.
+    state_dir: pathlib.Path = Field(
+        default_factory=lambda: pathlib.Path(
+            os.environ.get("NC_BACKUP_STATE_DIR") or DEFAULT_STATE_DIR
+        )
+    )
     # Always served over the shared TLS cert — there is no plain-HTTP transport
     # (matching the API). The session cookie is therefore always Secure.
     session_secret: str | None = None  # signs the session cookie; random if unset
