@@ -137,6 +137,10 @@ class NotificationType(enum.StrEnum):
     # Future: "pagerduty", "slack", "webhook", ...
 
 
+# JSM/OpsGenie alert priority (P1 highest .. P5 lowest).
+JsmPriority = Literal["P1", "P2", "P3", "P4", "P5"]
+
+
 class _Model(BaseModel):
     # Reject unknown keys so typos / stale schemas fail loudly.
     model_config = ConfigDict(extra="forbid")
@@ -365,11 +369,28 @@ class NotificationsConfig(_Model):
     enabled: bool = False
     provider: NotificationProvider | None = None
 
+    # Successive per-VM backup-failure alerting. A VM's consecutive-failure
+    # counter increments on each failed backup and resets on success; an alert
+    # fires on every failure once the counter reaches `warning_threshold`, and
+    # escalates to `critical_priority` once it reaches `critical_threshold`.
+    # Defaults preserve alert-on-first-failure at P3.
+    warning_threshold: int = Field(default=1, ge=1)
+    critical_threshold: int | None = Field(default=None, ge=1)
+    warning_priority: JsmPriority = "P3"
+    critical_priority: JsmPriority = "P2"
+
     @model_validator(mode="after")
-    def _require_provider_when_enabled(self) -> NotificationsConfig:
+    def _validate(self) -> NotificationsConfig:
         if self.enabled and self.provider is None:
             raise ValueError(
                 "notifications.enabled is true but no provider is configured"
+            )
+        if (
+            self.critical_threshold is not None
+            and self.critical_threshold < self.warning_threshold
+        ):
+            raise ValueError(
+                "notifications.critical_threshold must be >= warning_threshold"
             )
         return self
 

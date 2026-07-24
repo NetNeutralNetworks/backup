@@ -524,6 +524,26 @@ def test_notifications_require_provider_when_enabled():
         AppConfig(config={"notifications": {"enabled": True}})
 
 
+def test_notifications_default_thresholds():
+    config = AppConfig()
+    n = config.config.notifications
+    assert n.warning_threshold == 1  # alert on the first failure (unchanged default)
+    assert n.critical_threshold is None  # no escalation unless configured
+    assert (n.warning_priority, n.critical_priority) == ("P3", "P2")
+
+
+def test_notifications_reject_critical_below_warning():
+    with pytest.raises(ValidationError):
+        AppConfig(
+            config={"notifications": {"warning_threshold": 3, "critical_threshold": 2}}
+        )
+
+
+def test_notifications_reject_invalid_priority():
+    with pytest.raises(ValidationError):
+        AppConfig(config={"notifications": {"warning_priority": "P9"}})
+
+
 def test_notifications_reject_unknown_provider():
     with pytest.raises(ValidationError):
         AppConfig(

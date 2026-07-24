@@ -66,8 +66,13 @@ _SCHEMA = """
       action TEXT NOT NULL, target TEXT, detail TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
+    CREATE TABLE IF NOT EXISTS vm_alert_state (
+      uuid TEXT PRIMARY KEY,
+      consecutive_backup_failures INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT
+    );
 """
-_VERSION = 4  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 5  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. The DB's
@@ -102,6 +107,14 @@ _MIGRATIONS: tuple[str, ...] = (
       action TEXT NOT NULL, target TEXT, detail TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
+    """,
+    # 5 — per-VM consecutive backup-failure counter (drives alert thresholds)
+    """
+    CREATE TABLE IF NOT EXISTS vm_alert_state (
+      uuid TEXT PRIMARY KEY,
+      consecutive_backup_failures INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT
+    );
     """,
 )
 
@@ -331,6 +344,40 @@ class JobStore:
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def bump_backup_failure_streak(self, uuid: str) -> int:
+        """Increment a VM's consecutive backup-failure counter; return the new value."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO vm_alert_state (uuid, consecutive_backup_failures, updated_at)
+                VALUES (?, 1, datetime('now'))
+                ON CONFLICT(uuid) DO UPDATE SET
+                  consecutive_backup_failures = consecutive_backup_failures + 1,
+                  updated_at = datetime('now')
+                """,
+                (uuid,),
+            )
+            row = self._conn.execute(
+                "SELECT consecutive_backup_failures FROM vm_alert_state WHERE uuid = ?",
+                (uuid,),
+            ).fetchone()
+            self._conn.commit()
+        return int(row[0])
+
+    def reset_backup_failure_streak(self, uuid: str) -> None:
+        """Zero a VM's consecutive backup-failure counter (after a success)."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO vm_alert_state (uuid, consecutive_backup_failures, updated_at)
+                VALUES (?, 0, datetime('now'))
+                ON CONFLICT(uuid) DO UPDATE SET
+                  consecutive_backup_failures = 0, updated_at = datetime('now')
+                """,
+                (uuid,),
+            )
+            self._conn.commit()
 
     def counts_by_status(self) -> list[dict[str, Any]]:
         """Job counts grouped by (kind, status) — cheap aggregate for metrics."""

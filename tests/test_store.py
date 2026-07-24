@@ -236,6 +236,25 @@ def test_vm_success_rates_window_and_skipped(tmp_path):
     assert narrow[0]["total"] == 1 and narrow[0]["succeeded"] == 1
 
 
+def test_backup_failure_streak_bump_and_reset(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    assert store.bump_backup_failure_streak("u1") == 1
+    assert store.bump_backup_failure_streak("u1") == 2
+    assert store.bump_backup_failure_streak("u1") == 3
+    # A second VM's streak is independent.
+    assert store.bump_backup_failure_streak("u2") == 1
+    store.reset_backup_failure_streak("u1")
+    assert store.bump_backup_failure_streak("u1") == 1  # counts up from zero again
+    assert store.bump_backup_failure_streak("u2") == 2  # u2 untouched by u1's reset
+
+
+def test_backup_failure_streak_reset_before_any_failure(tmp_path):
+    # Resetting a VM with no prior row is a no-op that leaves it at zero.
+    store = JobStore(tmp_path / "db.sqlite")
+    store.reset_backup_failure_streak("u1")
+    assert store.bump_backup_failure_streak("u1") == 1
+
+
 def test_queue_wait_seconds(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     row = _row("j1", "u1", created_at="2024-01-01T00:00:00")

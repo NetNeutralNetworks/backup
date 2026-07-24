@@ -1359,14 +1359,56 @@ class JobManager:
                 logger.info("job %s recovery: %s", job.id, step)
         return result
 
+    async def _bump_failure_streak(self, uuid: str) -> int | None:
+        """Increment a VM's consecutive backup-failure count; None if history off."""
+
+        def work() -> int | None:
+            store = self._job_store()
+            return store.bump_backup_failure_streak(uuid) if store else None
+
+        return await asyncio.get_running_loop().run_in_executor(
+            self._store_writer, work
+        )
+
+    async def _reset_failure_streak(self, uuid: str) -> None:
+        """Zero a VM's consecutive backup-failure count after a success."""
+
+        def work() -> None:
+            store = self._job_store()
+            if store is not None:
+                store.reset_backup_failure_streak(uuid)
+
+        await asyncio.get_running_loop().run_in_executor(self._store_writer, work)
+
     async def _notify_failure(self, job: Job) -> None:
+        # Track successive failures per VM and gate the alert on the configured
+        # thresholds. When history is unavailable (streak is None) we can't
+        # count, so fail open: alert every failure at warning priority — a
+        # missed alert is worse than an extra one.
+        streak = await self._bump_failure_streak(job.uuid)
+        cfg = self._config().config.notifications
+        if streak is not None and streak < cfg.warning_threshold:
+            return  # not enough successive failures yet
+        critical = (
+            cfg.critical_threshold is not None
+            and streak is not None
+            and streak >= cfg.critical_threshold
+        )
+        priority = cfg.critical_priority if critical else cfg.warning_priority
+        count = f" ({streak}x)" if streak is not None else ""
         vm_label = f"{job.name} ({job.uuid})" if job.name else job.uuid
-        message = f"nc-backup: backup failed for VM {vm_label}"
+        message = f"nc-backup: backup failed for VM {vm_label}{count}"
         description = (
             f"cluster={job.cluster} hypervisor={job.hypervisor} level={job.level} "
-            f"job={job.id} error={job.error or 'unknown'}"
+            f"job={job.id} consecutive_failures={streak if streak is not None else '?'} "
+            f"error={job.error or 'unknown'}"
         )
-        await self.notifier.alert(message, description)
+        await self.notifier.alert(
+            message,
+            description,
+            priority=priority,
+            alias=f"nc-backup-backup-failure/{job.uuid}",
+        )
 
     def _remove_partial(self, job: Job) -> None:
         """Delete a partial output dir this run created (safe: never a live chain)."""
@@ -2228,6 +2270,8 @@ class JobManager:
                 elif job.status == "failed":
                     self._remove_partial(job)
                 elif job.status == "succeeded" and job.kind == "backup":
+                    # A clean backup clears the VM's successive-failure streak.
+                    await self._reset_failure_streak(job.uuid)
                     # A new chain's base (full/copy) records the compression it
                     # was written with, so mounts of a compressed chain can be
                     # denied and a later compression toggle forces a fresh chain.

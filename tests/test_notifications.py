@@ -86,6 +86,15 @@ def test_jsm_alert_posts_to_integration_events_endpoint_with_geniekey(monkeypatc
     }
 
 
+def test_alert_includes_alias_for_provider_dedup(monkeypatch):
+    calls = []
+    _patch_httpx(monkeypatch, calls)
+    notifier = Notifier(_enabled_config)
+    asyncio.run(notifier.alert("backup failed", priority="P2", alias="nc/u1"))
+    ((_, _, _, body),) = calls
+    assert body == {"message": "backup failed", "priority": "P2", "alias": "nc/u1"}
+
+
 def test_alert_swallows_http_errors(monkeypatch):
     calls = []
     _patch_httpx(monkeypatch, calls, status=500)

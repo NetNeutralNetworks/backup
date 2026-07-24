@@ -92,7 +92,7 @@ def test_fire_discovery_failure_records_failed_job_and_alerts(tmp_path, monkeypa
         def enabled(self):
             return True
 
-        async def alert(self, message, description=None, priority="P3"):
+        async def alert(self, message, description=None, priority="P3", alias=None):
             self.alerts.append((message, description))
             return True
 

@@ -15,8 +15,8 @@ class FakeNotifier:
     def enabled(self):
         return True
 
-    async def alert(self, message, description=None, priority="P3"):
-        self.alerts.append((message, description))
+    async def alert(self, message, description=None, priority="P3", alias=None):
+        self.alerts.append((message, description, priority, alias))
         return True
 
 
@@ -145,6 +145,108 @@ def test_preflight_recovery_when_last_failed_is_bounded(tmp_path, monkeypatch):
     # unbounded retry loop (each run recovers at most pre-flight + on-failure).
     assert len(recover.calls) == 3
     assert len(notifier.alerts) == 2
+
+
+def _threshold_cfg(tmp_path, backup_stub, *, warning, critical):
+    """Config with a passing verify stub and per-VM failure alert thresholds."""
+    verify = tmp_path / "vnbrestore-ok"
+    verify.write_text("#!/bin/bash\nexit 0\n")
+    verify.chmod(0o755)
+    return AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={
+            "runner": {
+                "backup_command": str(backup_stub),
+                "restore_command": str(verify),
+            },
+            "notifications": {
+                "warning_threshold": warning,
+                "critical_threshold": critical,
+            },
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h.example.com"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "auto"}
+                ],
+            }
+        ],
+    )
+
+
+def test_successive_failures_escalate_and_reset(tmp_path, monkeypatch):
+    """With warning=2/critical=3: the first failure is suppressed, the second
+    alerts warning (P3), the third+ escalate to critical (P2), and a success
+    resets the streak so the next single failure is suppressed again."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    # A stub that fails unless a `succeed` marker exists next to it; on success
+    # it writes a minimal chain so the backup (and its verify) pass.
+    stub = tmp_path / "vnb-toggle"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'ctrl="$(dirname "$0")"\n'
+        'if [ -e "$ctrl/succeed" ]; then\n'
+        '  while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+        '  mkdir -p "$out"; echo data > "$out/vda.full.data"; exit 0\n'
+        "fi\n"
+        "echo failing; exit 3\n"
+    )
+    stub.chmod(0o755)
+    cfg = _threshold_cfg(tmp_path, stub, warning=2, critical=3)
+    notifier = FakeNotifier()
+
+    async def run_backup(jm, cluster):
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=FakeRecover())
+        cluster = cfg.clusters[0]
+        for _ in range(4):  # four successive failures
+            await run_backup(jm, cluster)
+        (tmp_path / "succeed").touch()  # next run succeeds → resets streak
+        succ = await run_backup(jm, cluster)
+        (tmp_path / "succeed").unlink()  # fail again from a clean streak
+        await run_backup(jm, cluster)
+        return succ
+
+    succ = asyncio.run(scenario())
+    assert succ.status == "succeeded"
+    # Failures 1..4: #1 suppressed (<2), #2 warning P3, #3 & #4 critical P2.
+    # The post-reset single failure (#5) is suppressed again.
+    priorities = [a[2] for a in notifier.alerts]
+    assert priorities == ["P3", "P2", "P2"]
+    # Every alert de-duplicates on the VM's alias.
+    assert {a[3] for a in notifier.alerts} == {
+        "nc-backup-backup-failure/a1a1a1a1-1111-1111-1111-111111111111"
+    }
+
+
+def test_failure_alert_fails_open_when_history_unavailable(tmp_path, monkeypatch):
+    """If the history DB is unavailable the streak can't be counted; rather than
+    go silent, alert every failure at warning priority (a missed alert is worse
+    than an extra one) — even when the warning threshold is above 1."""
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _threshold_cfg(tmp_path, _failing_stub(tmp_path), warning=5, critical=10)
+    notifier = FakeNotifier()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=FakeRecover())
+        monkeypatch.setattr(jm, "_job_store", lambda: None)  # history disabled
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "failed"
+    # One failure, threshold is 5 — but with no counter we fail open at warning.
+    assert [a[2] for a in notifier.alerts] == ["P3"]
 
 
 def _verify_cfg_from_backup(tmp_path, backup_stub):

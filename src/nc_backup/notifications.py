@@ -50,15 +50,25 @@ class Notifier:
         return self._provider() is not None
 
     async def alert(
-        self, message: str, description: str | None = None, priority: str = "P3"
+        self,
+        message: str,
+        description: str | None = None,
+        priority: str = "P3",
+        alias: str | None = None,
     ) -> bool:
-        """Send a failure alert. Returns True on delivery, False otherwise."""
+        """Send a failure alert. Returns True on delivery, False otherwise.
+
+        `alias` (when set) de-duplicates alerts at the provider: repeated alerts
+        with the same alias update the one open alert instead of creating new.
+        """
         provider = self._provider()
         if provider is None:
             logger.debug("notifications: disabled; alert '%s' dropped", message)
             return False
         try:
-            return await self._deliver_alert(provider, message, description, priority)
+            return await self._deliver_alert(
+                provider, message, description, priority, alias
+            )
         except Exception:  # never let a notification failure escape
             logger.exception("notifications: failed to send alert '%s'", message)
             return False
@@ -71,9 +81,12 @@ class Notifier:
         message: str,
         description: str | None,
         priority: str,
+        alias: str | None,
     ) -> bool:
         if isinstance(provider, JiraServiceManagementConfig):
-            return await self._jsm_alert(provider, message, description, priority)
+            return await self._jsm_alert(
+                provider, message, description, priority, alias
+            )
         raise NotImplementedError(f"unsupported notification provider: {provider!r}")
 
     # ---- Jira Service Management (OpsGenie-compatible) ---------------------
@@ -84,11 +97,14 @@ class Notifier:
         message: str,
         description: str | None,
         priority: str,
+        alias: str | None,
     ) -> bool:
         url = _JSM_ALERTS_URL
         payload: dict[str, str] = {"message": message, "priority": priority}
         if description is not None:
             payload["description"] = description
+        if alias is not None:
+            payload["alias"] = alias
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(
                 url,
