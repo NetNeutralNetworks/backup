@@ -44,6 +44,8 @@
 # secret. The UI `depends_on` the API's healthcheck, so it won't start until the
 # API is up, serving mTLS, and the PKI exists.
 
+name: nc-backup
+
 services:
   nc-backup-api:
     build: .
