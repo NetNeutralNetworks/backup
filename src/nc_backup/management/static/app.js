@@ -1595,27 +1595,45 @@ function loadJobCharts(job) {
   if (isLive) liveCharts.push({ draw: refreshTiles, live: true, kind: "summary" });
 
   const opts = { noRange: true, domain, live: isLive, kind: "resource" };
+  // A backup job's inline verify runs as a separate subprocess whose /proc
+  // counters restart at 0, so it must be its own series — one shared line would
+  // compute a negative rate across the phase boundary. Split by `kind`: backup
+  // phase = blue/terracotta, verify phase = green/gold. A standalone verify job
+  // has only verify samples → show them as the primary (blue) line.
+  const split = (s) => {
+    const vf = s.filter((x) => x.kind === "verify");
+    const bk = s.filter((x) => x.kind !== "verify");
+    return bk.length ? { primary: bk, verify: vf } : { primary: vf, verify: [] };
+  };
   ncChart(chartsEl, async () => {
     const data = await fetchJobMetrics(jobId);
-    const s = data?.samples || [];
-    return data && data.block_io
-      ? [{ label: "write", points: ratePoints(s, "write_bytes") },
-      { label: "read", color: "#e2725b", points: ratePoints(s, "read_bytes") }]
-      : [{ label: "write", points: ratePoints(s.map((x) => ({ ts: x.ts, w: x.wchar - x.sock_tx })), "w") },
-      { label: "read", color: "#e2725b", points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r") }];
+    const { primary, verify } = split(data?.samples || []);
+    const disk = (s, sfx, cw, cr) => data && data.block_io
+      ? [{ label: "write" + sfx, color: cw, points: ratePoints(s, "write_bytes") },
+      { label: "read" + sfx, color: cr, points: ratePoints(s, "read_bytes") }]
+      : [{ label: "write" + sfx, color: cw, points: ratePoints(s.map((x) => ({ ts: x.ts, w: x.wchar - x.sock_tx })), "w") },
+      { label: "read" + sfx, color: cr, points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r") }];
+    return [...disk(primary, "", "#4a90d9", "#e2725b"),
+    ...(verify.length ? disk(verify, " (verify)", "#5cb85c", "#c9a227") : [])];
   }, { ...opts, title: "Disk throughput", fmtY: fmtRate, zeroFill: true });
   ncChart(chartsEl, async () => {
-    const s = (await fetchJobMetrics(jobId))?.samples || [];
-    return [{ label: "in", points: ratePoints(s, "sock_rx") },
-    { label: "out", color: "#e2725b", points: ratePoints(s, "sock_tx") }];
+    const { primary, verify } = split((await fetchJobMetrics(jobId))?.samples || []);
+    const net = (s, sfx, ci, co) => [
+      { label: "in" + sfx, color: ci, points: ratePoints(s, "sock_rx") },
+      { label: "out" + sfx, color: co, points: ratePoints(s, "sock_tx") }];
+    return [...net(primary, "", "#4a90d9", "#e2725b"),
+    ...(verify.length ? net(verify, " (verify)", "#5cb85c", "#c9a227") : [])];
   }, { ...opts, title: "Network throughput", fmtY: fmtRate, zeroFill: true });
   ncChart(chartsEl, async () => {
-    const s = (await fetchJobMetrics(jobId))?.samples || [];
-    return [{ label: "cpu", points: ratePoints(s, "cpu_seconds") }];
+    const { primary, verify } = split((await fetchJobMetrics(jobId))?.samples || []);
+    return [{ label: "cpu", color: "#4a90d9", points: ratePoints(primary, "cpu_seconds") },
+    ...(verify.length ? [{ label: "cpu (verify)", color: "#5cb85c", points: ratePoints(verify, "cpu_seconds") }] : [])];
   }, { ...opts, title: "CPU", fmtY: fmtCores, zeroFill: true });
   ncChart(chartsEl, async () => {
-    const s = (await fetchJobMetrics(jobId))?.samples || [];
-    return [{ label: "rss", points: s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes })) }];
+    const { primary, verify } = split((await fetchJobMetrics(jobId))?.samples || []);
+    const rss = (s) => s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes }));
+    return [{ label: "rss", color: "#4a90d9", points: rss(primary) },
+    ...(verify.length ? [{ label: "rss (verify)", color: "#5cb85c", points: rss(verify) }] : [])];
   }, { ...opts, title: "Memory (RSS)", fmtY: fmtBytes });
 }
 

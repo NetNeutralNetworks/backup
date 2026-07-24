@@ -2057,7 +2057,15 @@ class JobManager:
         )
         # The "verify" command event marks the phase boundary in the stream/UI;
         # no banner line (it would land in job.lines → the stored log).
-        rc, timed_out = await self._exec_phase(job, argv, "verify", log_file)
+        # Sample the verify subprocess into its own series (kind="verify"): its
+        # /proc counters restart at 0, so its samples must stay separate from the
+        # backup phase's (both for per-process rates and the backup summary math).
+        sampler = self._start_sampler(job, "verify")
+        try:
+            rc, timed_out = await self._exec_phase(job, argv, "verify", log_file)
+        finally:
+            if sampler is not None:
+                await sampler.stop()
         if job.status == "cancelling":
             return  # a cancel during verify → the outer handler maps to cancelled
         if rc != 0 or timed_out:
@@ -2132,9 +2140,11 @@ class JobManager:
                     # Checked here (slot acquired), against all live reservations.
                     self._check_free_space(job)
                 # Sample the data-moving process's disk/network counters for the
-                # duration of this phase only (a backup's later inline verify
-                # phase is excluded). Standalone verify jobs are sampled too —
-                # without a sampler no summary (and no verify_seconds) records.
+                # duration of this phase only. A backup's inline verify phase gets
+                # its own sampler (see _verify_after_backup), tagged kind="verify",
+                # so it draws as a separate series and stays out of this phase's
+                # summary math. Standalone verify jobs are sampled too — without a
+                # sampler no summary (and no verify_seconds) records.
                 if phase in ("backup", "restore", "verify"):
                     sampler = self._start_sampler(job, phase)
                 rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
