@@ -915,7 +915,14 @@ class JobManager:
             name = None
             if define:
                 base = vm.name or vm.uuid
-                name = base if redefine else f"{base}-restored"  # isolated by default
+                if redefine:
+                    name = base  # overwrite the original domain
+                else:
+                    # Isolated (default): unique per restore so repeats don't clash.
+                    stamp = datetime.datetime.now(datetime.UTC).strftime(
+                        "%Y%m%d_%H%M%S"
+                    )
+                    name = f"{base}-restored-{stamp}"
             uri = discovery.resolve_uri(
                 hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls
             )

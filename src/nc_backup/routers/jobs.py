@@ -223,7 +223,8 @@ async def trigger_restore(
     other than the VM's own (default: its own). Also restores *orphans* (backups
     on disk whose VM was deleted from config), which require an explicit
     `target_cluster` or `target_hypervisor`. The restored domain is isolated by
-    default.
+    default: it is defined under a unique `<name>-restored-<timestamp>` name so
+    repeated restores don't clash. `redefine` overwrites the original name.
     """
     state = request.app.state
     cluster, vm = _restore_target_vm(

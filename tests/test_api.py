@@ -1133,6 +1133,74 @@ def test_restore_runs(tmp_path, monkeypatch):
         )
 
 
+def test_restore_isolated_name_is_unique_but_redefine_is_verbatim(
+    tmp_path, monkeypatch
+):
+    # Isolated (default) restore defines under <name>-restored-<timestamp>;
+    # redefine=True overwrites the original name verbatim.
+    import re
+
+    import nc_backup.discovery as discovery
+
+    monkeypatch.setattr(
+        discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
+    )
+    stub = _stub(tmp_path, "echo restoring\nexit 0\n")
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"runner": {"restore_command": stub}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [
+                    {
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                        "name": "myvm",
+                        "type": "copy",
+                    }
+                ],
+            }
+        ],
+    )
+    _seed_chain(tmp_path / "b", "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")
+
+    def _restore_name(client, job_id):
+        (cmd,) = [
+            x
+            for x in client.get(f"/api/v1/jobs/{job_id}").json()["commands"]
+            if x["phase"] == "restore"
+        ]
+        argv = cmd["argv"]
+        return argv[argv.index("-N") + 1]
+
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        body = {
+            "pool": "default",
+            "rotation": "r",
+            "chain": "c",
+            "target_hypervisor": "hv1",
+        }
+        resp = c.post(
+            "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/restore", json=body
+        )
+        job_id = resp.json()["id"]
+        assert _wait(c, job_id) == "succeeded"
+        assert re.fullmatch(r"myvm-restored-\d{8}_\d{6}", _restore_name(c, job_id))
+
+        resp = c.post(
+            "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/restore",
+            json={**body, "redefine": True},
+        )
+        job_id = resp.json()["id"]
+        assert _wait(c, job_id) == "succeeded"
+        assert _restore_name(c, job_id) == "myvm"
+
+
 def test_restore_onto_different_cluster(tmp_path, monkeypatch):
     # A configured VM (home cluster c1) can be restored onto another cluster c2.
     import nc_backup.discovery as discovery
