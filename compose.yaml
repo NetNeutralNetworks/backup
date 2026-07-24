@@ -47,19 +47,20 @@
 services:
   nc-backup-api:
     build: .
-    image: nc-backup:latest      # built here; the UI reuses this tag
+    image: nc-backup:latest # built here; the UI reuses this tag
+    profiles: ["api"]
     container_name: nc-backup-api
-    network_mode: "host"
     command: api
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       # The server no longer self-bootstraps its PKI. This tells the entrypoint
       # to run `nbctl pki init` (idempotent — never overwrites) before serving,
       # so the container generates its CA + server + admin/ui/metrics certs and
       # stages the UI bundle on first boot. Unset it to supply your own PKI.
       NC_BACKUP_INIT_CERTS: "1"
-    #ports:
-    #  - "8443:8443"              # control-plane API (mTLS HTTPS)
+    ports:
+      - "8443:8443" # control-plane API (mTLS HTTPS)
     # Read-only file-restore mounts (Browse files): virtnbdmap maps a chain to an
     # NBD block device and the API mounts it read-only. That needs CAP_SYS_ADMIN
     # and an unconfined AppArmor profile (mount() is otherwise blocked).
@@ -79,31 +80,40 @@ services:
     security_opt:
       - apparmor:unconfined
     device_cgroup_rules:
-      - "b 43:* rmw"                              # nbd major — base devices + partitions
+      - "b 43:* rmw" # nbd major — base devices + partitions
     volumes:
-      - /dev:/dev                                 # nbd device + partition nodes (see note above)
-      - tls:/etc/ncubed/nc-backup/tls                # server cert/key + cacert.pem
-      - api:/etc/ncubed/nc-backup/api                # config.yaml + private PKI + qemu-ssh/qemu-tls
-      - management:/etc/ncubed/nc-backup/management  # API stages the UI's ui-user bundle here
-      - state-api:/var/lib/nc-backup              # SQLite job/audit history + metrics DBs
-      - backup:/mnt/backup                        # backup storage (match backup.dir)
+      - /dev:/dev # nbd device + partition nodes (see note above)
+      - tls:/etc/ncubed/nc-backup/tls # server cert/key + cacert.pem
+      - api:/etc/ncubed/nc-backup/api # config.yaml + private PKI + qemu-ssh/qemu-tls
+      - management:/etc/ncubed/nc-backup/management # API stages the UI's ui-user bundle here
+      - state-api:/var/lib/nc-backup # SQLite job/audit history + metrics DBs
+      - backup:/mnt/backup # backup storage (match backup.dir)
     healthcheck:
       # mTLS liveness probe. The API is mandatory-mTLS, so the probe must present
       # a CA-signed client cert — the client CLI does that itself with the
       # bootstrapped admin bundle (no curl/openssl needed). A pass means the API
       # is up AND serving mTLS; the UI's `depends_on` waits for it. Explicit
       # --url/--cert/--cacert keep it independent of config's management.servers.
-      test: ["CMD", "nbctl",
-              "--url", "https://localhost:8443",
-              "--cert", "/etc/ncubed/nc-backup/api/pki/admin.pem",
-              "--key", "/etc/ncubed/nc-backup/api/pki/admin.key",
-              "--cacert", "/etc/ncubed/nc-backup/tls/cacert.pem",
-              "status"]
+      test:
+        [
+          "CMD",
+          "nbctl",
+          "--url",
+          "https://localhost:8443",
+          "--cert",
+          "/etc/ncubed/nc-backup/api/pki/admin.pem",
+          "--key",
+          "/etc/ncubed/nc-backup/api/pki/admin.key",
+          "--cacert",
+          "/etc/ncubed/nc-backup/tls/cacert.pem",
+          "status",
+        ]
       interval: 15s
       timeout: 10s
       retries: 5
-      start_period: 30s          # first boot generates the PKI before serving
-    stop_grace_period: 30s
+      start_period: 30s # first boot generates the PKI before serving
+    networks:
+      - backup
     # If a hypervisor is the Docker host itself (local qemu:///system lab), the
     # API needs the host's libvirt socket + host networking:
     #   network_mode: host
@@ -112,21 +122,20 @@ services:
 
   nc-backup-ui:
     build: .
-    image: nc-backup:latest      # same image as the API (no separate build)
+    image: nc-backup:latest # same image as the API (no separate build)
+    profiles: ["ui"]
     container_name: nc-backup-ui
     command: ui
-    network_mode: "host"
     restart: unless-stopped
-    depends_on:
-      nc-backup-api:
-        condition: service_healthy   # wait until the API's healthcheck passes
-    #ports:
-    #  - "9443:9443"              # management web UI (HTTPS)
-    volumes:
-      - tls:/etc/ncubed/nc-backup/tls                # server cert (https) + cacert.pem
-      - management:/etc/ncubed/nc-backup/management  # config.yaml (writes pw hash / session_secret) + mTLS bundle
-      - state-ui:/var/lib/nc-backup                  # SQLite: OAuth refresh tokens + gateway sign-in audit
     stop_grace_period: 30s
+    ports:
+      - "9443:9443" # management web UI (HTTPS)
+    volumes:
+      - tls:/etc/ncubed/nc-backup/tls # server cert (https) + cacert.pem
+      - management:/etc/ncubed/nc-backup/management # config.yaml (writes pw hash / session_secret) + mTLS bundle
+      - state-ui:/var/lib/nc-backup # SQLite: OAuth refresh tokens + gateway sign-in audit
+    networks:
+      - backup
 
 # Named volumes bound to local directories. The directories must already exist
 # (a bind mount does not create them) — see `mkdir` above.
@@ -167,3 +176,7 @@ volumes:
       type: none
       o: bind
       device: /mnt/NFS/Backup/nc-backup
+
+networks:
+  backup:
+    name: backup

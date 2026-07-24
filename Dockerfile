@@ -25,26 +25,38 @@ RUN apt-get update \
 RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
+# Pinned virtnbdbackup release (must be >= 2.47 for --ssh-private-key). Override
+# at build time: --build-arg VIRTNBDBACKUP_VERSION=2.48
+ARG VIRTNBDBACKUP_VERSION=2.47
+ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /build/virtnbdbackup.deb
+
+
 # The service, API client CLI and web UI (pure-wheel install, no toolchain).
 COPY pyproject.toml README.md /build/
 COPY src /build/src
 RUN pip install --no-cache-dir /build
 
 ########################################################################
-# Runtime
+# Downloader: download virtnbdbackup below.
 ########################################################################
-FROM ubuntu:26.04
+FROM ubuntu:26.04 AS downloader
 
 # Pinned virtnbdbackup release (must be >= 2.47 for --ssh-private-key). Override
 # at build time: --build-arg VIRTNBDBACKUP_VERSION=2.48
 ARG VIRTNBDBACKUP_VERSION=2.47
-ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /tmp/virtnbdbackup.deb
+ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb
 
-RUN apt-get update \
+
+########################################################################
+# Runtime
+########################################################################
+FROM ubuntu:26.04
+
+RUN --mount=type=bind,from=downloader,source=/downloads,target=/downloads apt-get update \
     && apt-get install -y --no-install-recommends \
         # backup/restore runner — the pinned .deb; apt resolves its compiled
         # deps (python3-libnbd, python3-libvirt, ...) from the archive.
-        /tmp/virtnbdbackup.deb \
+        /downloads/virtnbdbackup.deb \
         # virsh — discovery + recovery (config: runner.virsh_command)
         libvirt-clients \
         # qemu-img/qemu-nbd for restores; qemu-nbd also disconnects mount devices
