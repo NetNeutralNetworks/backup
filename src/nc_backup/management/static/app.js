@@ -525,6 +525,23 @@ function fmtTime(iso) {
   });
 }
 
+// Options for a restore-point <select>, shared by the mount and restore dialogs
+// so both read identically: a "whole chain" default, then each point as
+// `point <i> · <date> · <token>` (date dropped when unknown; the last point is
+// flagged as equivalent to the whole chain). `times` maps a token -> ISO.
+function restorePointOptions(points, times) {
+  times = times || {};
+  return (
+    `<option value="" selected>Latest (whole chain)</option>` +
+    points
+      .map(
+        (p, i) =>
+          `<option value="${esc(p)}">point ${i}${times[p] ? ` · ${fmtTime(times[p])}` : ""} · ${esc(p)}${i === points.length - 1 ? " (= whole chain)" : ""}</option>`,
+      )
+      .join("")
+  );
+}
+
 function fmtDuration(startIso, endIso) {
   if (!startIso) return "—";
   const start = new Date(startIso).getTime();
@@ -2904,15 +2921,13 @@ async function mountDialog(uuid, rotation, chain) {
   }
   const disks = detail.disks || [];
   const points = detail.restore_points || [];
+  const pointTimes = detail.restore_point_times || {};
   const backdrop = openModal("Browse backup files", `
     <p>Mount <b class="mono">${esc(rotation)}/${esc(chain)}</b> read-only to browse and download files.</p>
     ${disks.length > 1 ? `<label class="field"><span>Disk</span>
       <select id="mount-disk">${disks.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("")}</select></label>` : ""}
     <label class="field"><span>Restore point</span>
-      <select id="mount-point">
-        <option value="" selected>Latest (whole chain)</option>
-        ${points.map((p, i) => `<option value="${esc(p)}">point ${i} · ${esc(p)}</option>`).join("")}
-      </select></label>
+      <select id="mount-point">${restorePointOptions(points, pointTimes)}</select></label>
     <div class="form-error" id="mount-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -3435,10 +3450,12 @@ function restoreDialog(uuid, chains, opts = {}) {
     return v ? chainByKey.get(v) : chains[0];
   };
   const populateUntil = () => {
-    const points = selectedChain()?.restore_points || [];
-    $("#r-until", backdrop).innerHTML =
-      `<option value="">entire chain (newest point)</option>` +
-      points.map((p, i) => `<option value="${esc(p)}">${esc(p)}${i === points.length - 1 ? " (= entire chain)" : ""}</option>`).join("");
+    const chain = selectedChain();
+    const points = chain?.restore_points || [];
+    $("#r-until", backdrop).innerHTML = restorePointOptions(
+      points,
+      chain?.restore_point_times,
+    );
     $("#r-until-field", backdrop).style.display = points.length ? "" : "none";
   };
   populateUntil();

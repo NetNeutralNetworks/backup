@@ -125,6 +125,54 @@ def test_restore_points_in_chain_detail_and_list(tmp_path):
     assert detail["disks"] == ["vda"]
 
 
+def test_restore_point_times_map_to_checkpoint_mtimes(tmp_path):
+    d = _seed(
+        tmp_path,
+        "u1",
+        "20240701_000000",
+        "20240701_000000",
+        files=(
+            "vda.full.data",
+            "vdb.full.data",
+            "vda.inc.virtnbdbackup.1.data",
+            "vdb.inc.virtnbdbackup.1.data",
+            "vda.inc.virtnbdbackup.2.data",
+            "vdb.inc.virtnbdbackup.2.data",
+        ),
+    )
+    # Distinct mtimes per checkpoint; across a point's two disks the NEWEST wins.
+    stamps = {
+        "vda.full.data": 1_700_000_000,
+        "vdb.full.data": 1_700_000_005,  # base point → max(=005)
+        "vda.inc.virtnbdbackup.1.data": 1_700_000_100,
+        "vdb.inc.virtnbdbackup.1.data": 1_700_000_090,  # point 1 → max(=100)
+        "vda.inc.virtnbdbackup.2.data": 1_700_000_200,
+        "vdb.inc.virtnbdbackup.2.data": 1_700_000_200,
+    }
+    for name, mtime in stamps.items():
+        os.utime(d / name, (mtime, mtime))
+
+    expected = {
+        "virtnbdbackup.0": catalog._iso(1_700_000_005),
+        "virtnbdbackup.1": catalog._iso(1_700_000_100),
+        "virtnbdbackup.2": catalog._iso(1_700_000_200),
+    }
+    chains = catalog.list_chains(tmp_path, "u1")
+    assert chains[0]["restore_point_times"] == expected
+    detail = catalog.chain_detail(
+        tmp_path, "u1", "20240701_000000", "20240701_000000", restore_command="true"
+    )
+    assert detail["restore_point_times"] == expected
+
+
+def test_restore_point_times_empty_for_single_backup(tmp_path):
+    # No increments → no intermediate point to date (mirrors restore_points == []).
+    _seed(tmp_path, "u1", "r", "c", files=("vda.full.data",))
+    chains = catalog.list_chains(tmp_path, "u1")
+    assert chains[0]["restore_points"] == []
+    assert chains[0]["restore_point_times"] == {}
+
+
 def test_list_chains_newest_first_skips_reserved(tmp_path):
     _seed(tmp_path, "u1", "20240701_000000", "20240701_000000")
     _seed(

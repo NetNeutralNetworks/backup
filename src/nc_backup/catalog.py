@@ -96,18 +96,19 @@ def _subdirs(path: str | os.PathLike[str]) -> list[os.DirEntry[str]]:
         return []
 
 
-def _scandir_files(path: str | os.PathLike[str]) -> list[tuple[str, int]]:
-    """(name, size) for regular files directly in `path`, one stat each.
+def _scandir_files(path: str | os.PathLike[str]) -> list[tuple[str, int, float]]:
+    """(name, size, mtime) for regular files directly in `path`, one stat each.
 
     Non-recursive (chain files are flat) and single-stat per entry — the cheap
     path for a chain's size + file list on NFS (see storage.iter_files)."""
-    files: list[tuple[str, int]] = []
+    files: list[tuple[str, int, float]] = []
     try:
         with os.scandir(os.fspath(path)) as it:
             for entry in it:
                 try:
                     if entry.is_file(follow_symlinks=False):
-                        files.append((entry.name, entry.stat().st_size))
+                        st = entry.stat()
+                        files.append((entry.name, st.st_size, st.st_mtime))
                 except OSError:
                     continue
     except OSError:
@@ -267,6 +268,35 @@ def _points_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
     return [f"{base_name}.0"] + [incs[n] for n in sorted(incs)]
 
 
+def _point_times(files: Iterable[tuple[str, float]]) -> dict[str, float]:
+    """Map each restore-point token to when it was written (epoch seconds).
+
+    A point's data spans one `.data` file per disk, written together; use the
+    newest mtime among them. Tokens match `_points_from_matches` (base →
+    "<name>.0", increments → their checkpoint token) so the two align; returns
+    {} for a chain with no increments (no intermediate point to date).
+    """
+    has_base = False
+    base_name: str | None = None
+    base_mtime = 0.0
+    inc_mtime: dict[str, float] = {}
+    for name, mtime in files:
+        m = _DATA_FILE_RE.match(name)
+        if not m:
+            continue
+        if m.group("level") in ("full", "copy"):
+            has_base = True
+            base_mtime = max(base_mtime, mtime)
+        elif cpt := m.group("cpt"):
+            inc_mtime[cpt] = max(inc_mtime.get(cpt, 0.0), mtime)
+            base_name = base_name or cpt.rsplit(".", 1)[0]
+    times: dict[str, float] = {}
+    if has_base and base_name is not None:
+        times[f"{base_name}.0"] = base_mtime
+    times.update(inc_mtime)
+    return times
+
+
 def _point_count_from_matches(matches: Iterable[re.Match[str]]) -> int:
     """Number of restore points in a chain, independent of disk count.
 
@@ -386,15 +416,21 @@ def list_chains(
             ):
                 chains.append(hit)
                 continue
-            files = _scandir_files(chain.path)  # [(name, size)] — one stat each
-            names = [name for name, _ in files]
+            files = _scandir_files(chain.path)  # [(name, size, mtime)] — 1 stat each
+            names = [name for name, _, _ in files]
             matches = _parse_data_files(names)  # match .data names once, reuse below
             entry = {
                 "rotation": period.name,
                 "chain": chain.name,
-                "size_bytes": sum(size for _, size in files),
+                "size_bytes": sum(size for _, size, _ in files),
                 "points": _point_count_from_matches(matches),
                 "restore_points": _points_from_matches(matches),
+                "restore_point_times": {
+                    tok: _iso(mt)
+                    for tok, mt in _point_times(
+                        (name, ftime) for name, _, ftime in files
+                    ).items()
+                },
                 "disks": _disks_from_matches(matches),
                 "modified": _iso(mtime),
                 "mtime": mtime,  # cache/read-model key (see ChainSizeCache)
@@ -439,13 +475,15 @@ def chain_detail(
     cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return None
+    stats = [
+        (f.name, st.st_size, st.st_mtime)
+        for f in cdir.iterdir()
+        if f.is_file()
+        and f.name != _CHAIN_META  # internal marker, not a chain file
+        and (st := f.stat())
+    ]
     files = sorted(
-        (
-            {"name": f.name, "size_bytes": f.stat().st_size}
-            for f in cdir.iterdir()
-            if f.is_file()
-            and f.name != _CHAIN_META  # internal marker, not a chain file
-        ),
+        ({"name": name, "size_bytes": size} for name, size, _ in stats),
         key=lambda f: str(f["name"]),
     )
     dump: str | None = None
@@ -460,6 +498,12 @@ def chain_detail(
         "chain": chain,
         "files": files,
         "restore_points": _points_from_matches(matches),
+        "restore_point_times": {
+            tok: _iso(mt)
+            for tok, mt in _point_times(
+                (name, mtime) for name, _, mtime in stats
+            ).items()
+        },
         "disks": _disks_from_matches(matches),
         "dump": dump,
     }
