@@ -1153,7 +1153,7 @@ class MetricsStore:
     # ---- forecast ------------------------------------------------------------
 
     def repository_forecast(
-        self, repository: str, *, window_days: int = 30
+        self, repository: str, *, window_days: int = 90
     ) -> dict[str, Any] | None:
         """Linear growth fit over the repo-total series → bytes/day + days-to-full.
 
