@@ -543,6 +543,15 @@ function elapsedHtml(startIso, endIso) {
   return `<span${attr}>${fmtDuration(startIso, endIso)}</span>`;
 }
 
+// Hypervisor reachability badge (reuses the job-pill palette): up=green,
+// down=red, unverified=amber, checking/unknown=neutral.
+function hvStatusPill(status) {
+  const cls = { up: "pill-succeeded", down: "pill-failed", unverified: "pill-cancelling" }[status]
+    || "pill-neutral";
+  const label = status === "checking" ? "checking…" : (status || "unknown");
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
 function pill(status) {
   const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted", "skipped"];
   // Mount lifecycle statuses reuse the closest job-pill styling (label unchanged):
@@ -1985,6 +1994,29 @@ function wireHostkeyButtons() {
   wire("[data-hk-all-reject]", "reject", () => ({ all: true }), "all host keys rejected");
 }
 
+/* Fill hypervisor reachability badges after the clusters page paints. Probing is
+   solicited (this view) and TTL-cached server-side, so repeat views are free. */
+async function loadHvStatus(clusters) {
+  const byCluster = {};
+  await Promise.all(
+    clusters
+      .filter((c) => c.hypervisors?.length)
+      .map(async (c) => {
+        try {
+          const data = await api(`/clusters/${encodeURIComponent(c.name)}/hypervisors/status`);
+          byCluster[c.name] = data.hypervisors || {};
+        } catch {
+          byCluster[c.name] = {};
+        }
+      })
+  );
+  main.querySelectorAll(".hv-status").forEach((el) => {
+    const st = byCluster[el.dataset.hvCluster]?.[el.dataset.hvName];
+    el.innerHTML = hvStatusPill(st ? st.status : "unknown");
+    if (st?.error) el.title = st.error;
+  });
+}
+
 async function renderClusters() {
   const clusters = await api("/clusters");
   const pendingKeys = await api("/hostkeys/pending").catch(() => []);
@@ -1993,7 +2025,7 @@ async function renderClusters() {
     ? `<table class="fixed-cols"><colgroup><col><col style="width:140px"></colgroup>
         <thead><tr><th>Name</th><th></th></tr></thead>
         <tbody>${cluster.hypervisors.map((hv) => `<tr>
-          <td>${esc(hv.name)}</td>
+          <td>${esc(hv.name)} <span class="hv-status" data-hv-cluster="${esc(cluster.name)}" data-hv-name="${esc(hv.name)}">${hvStatusPill("checking")}</span></td>
           <td class="row-actions"><div class="actions">
             <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
             <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
@@ -2003,7 +2035,7 @@ async function renderClusters() {
         <colgroup><col style="width:150px"><col style="width:190px"><col><col style="width:180px"><col style="width:140px"></colgroup>
         <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
         <tbody>${cluster.hypervisors.map((hv) => `<tr>
-          <td>${esc(hv.name)}</td><td class="mono">${esc(hv.fqdn || "")}</td>
+          <td>${esc(hv.name)} <span class="hv-status" data-hv-cluster="${esc(cluster.name)}" data-hv-name="${esc(hv.name)}">${hvStatusPill("checking")}</span></td><td class="mono">${esc(hv.fqdn || "")}</td>
           <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
           <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
           <td class="row-actions">
@@ -2043,6 +2075,7 @@ async function renderClusters() {
 
   wireHostkeyButtons();
   wireBackupButtons();
+  loadHvStatus(clusters);  // async: fill reachability badges after first paint
   const allVms = clusters.flatMap((c) => (c.vms || []).map((vm) => ({ cluster: c.name, ...vm })));
   wireVmEditButtons(allVms);
   main.querySelectorAll("[data-edit-hv]").forEach((btn) => {

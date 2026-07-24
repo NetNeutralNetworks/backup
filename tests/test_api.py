@@ -362,6 +362,56 @@ def _crud_client(tmp_path):
     return TestClient(create_api_app(config=AppConfig(), config_path=cfg)), cfg
 
 
+def test_hypervisor_status_endpoint_probes_once_within_ttl(tmp_path, monkeypatch):
+    from nc_backup import discovery
+
+    calls = []
+
+    def fake_probe(hvs, virsh_command="virsh", **kw):
+        calls.append([h.name for h in hvs])
+        return {h.name: {"status": "up", "error": None} for h in hvs}
+
+    monkeypatch.setattr(discovery, "probe_reachability", fake_probe)
+    client, _ = _crud_client(tmp_path)
+    client.post("/api/v1/clusters", json={"name": "c1"})
+    client.post(
+        "/api/v1/clusters/c1/hypervisors", json={"name": "hv1", "fqdn": "hv1.example"}
+    )
+    r = client.get("/api/v1/clusters/c1/hypervisors/status")
+    assert r.status_code == 200
+    assert r.json()["hypervisors"]["hv1"]["status"] == "up"
+    # A second view within the TTL is served from cache — probed only once.
+    client.get("/api/v1/clusters/c1/hypervisors/status")
+    assert len(calls) == 1
+    # Unknown cluster → 404 (not an empty probe).
+    assert client.get("/api/v1/clusters/nope/hypervisors/status").status_code == 404
+
+
+def test_hypervisor_status_ttl_zero_disables_cache(tmp_path, monkeypatch):
+    from nc_backup import discovery
+
+    calls = []
+    monkeypatch.setattr(
+        discovery,
+        "probe_reachability",
+        lambda hvs, virsh_command="virsh", **kw: (
+            calls.append(1) or {h.name: {"status": "up", "error": None} for h in hvs}
+        ),
+    )
+    app = create_api_app(
+        config=AppConfig(config={"system": {"hypervisor_status_ttl_seconds": 0}}),
+        config_path=tmp_path / "config.yaml",
+    )
+    client = TestClient(app)
+    client.post("/api/v1/clusters", json={"name": "c1"})
+    client.post(
+        "/api/v1/clusters/c1/hypervisors", json={"name": "hv1", "fqdn": "hv1.example"}
+    )
+    client.get("/api/v1/clusters/c1/hypervisors/status")
+    client.get("/api/v1/clusters/c1/hypervisors/status")
+    assert len(calls) == 2  # ttl=0 → probed on every view
+
+
 def test_cluster_crud_and_persistence(tmp_path):
     client, cfg = _crud_client(tmp_path)
 

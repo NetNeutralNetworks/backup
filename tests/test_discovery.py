@@ -47,6 +47,48 @@ def test_uri_substitution():
     assert resolve_uri(hv) == "qemu+ssh://root@a.example.com/system"
 
 
+def test_probe_reachability_up_down_and_hostkey():
+    hvs = _hvs()
+    up_uri = resolve_uri(hvs[0])
+
+    def run(argv):
+        uri = argv[argv.index("-c") + 1]
+        assert argv[argv.index("-c") + 2] == "hostname"
+        if uri == up_uri:
+            return _cp(0, "host\n")
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="boom")
+
+    r = discovery.probe_reachability(hvs, runner=run)
+    assert r["a"]["status"] == "up" and r["a"]["error"] is None
+    assert r["b"]["status"] == "down" and r["b"]["error"] == "boom"
+
+    hostkey = [Hypervisor(name="x", fqdn="x.example.com")]
+
+    def hk(argv):
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="Host key verification failed"
+        )
+
+    assert (
+        discovery.probe_reachability(hostkey, runner=hk)["x"]["status"] == "unverified"
+    )
+
+
+def test_probe_reachability_skips_untrusted_ssh_host(tmp_path):
+    """With an ssh_dir set, an untrusted host is reported 'unverified' and never
+    contacted (no unsolicited connection)."""
+    hvs = [Hypervisor(name="a", fqdn="a.example.com")]
+    called = []
+
+    def run(argv):
+        called.append(argv)
+        return _cp(0, "host\n")
+
+    r = discovery.probe_reachability(hvs, runner=run, ssh_dir=tmp_path)
+    assert r["a"]["status"] == "unverified"
+    assert called == []  # untrusted host was never probed
+
+
 def test_found_on_one_host():
     hvs = _hvs()
     loc = locate(hvs, "u-1", runner=_runner({resolve_uri(hvs[1]): "domB"}))

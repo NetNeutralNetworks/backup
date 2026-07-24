@@ -256,6 +256,54 @@ def locate(
     return matches[0]
 
 
+def probe_reachability(
+    hypervisors: Sequence[Hypervisor],
+    virsh_command: str = "virsh",
+    *,
+    runner: Runner | None = None,
+    timeout: float | None = None,
+    ssh_dir: pathlib.Path | None = None,
+    tls_dir: pathlib.Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Per-hypervisor libvirt reachability, keyed by hypervisor name.
+
+    Each value is ``{"status", "error"}`` where status is:
+    - ``up`` — `virsh -c <uri> hostname` succeeded,
+    - ``unverified`` — an ssh host key not yet trusted; **not probed** (no
+      unsolicited connection to an untrusted host),
+    - ``down`` — reachable attempt failed (timeout, auth, libvirt error).
+
+    Probes run concurrently, so one unreachable host costs one timeout.
+    """
+    run = _resolve_runner(runner, timeout)
+
+    def probe(hv: Hypervisor) -> tuple[str, dict[str, Any]]:
+        if ssh_dir is not None and not hostkeys.is_trusted(hv, ssh_dir):
+            return hv.name, {
+                "status": "unverified",
+                "error": "SSH host key not trusted",
+            }
+        uri = resolve_uri(hv, ssh_dir, tls_dir)
+        argv = shlex.split(virsh_command) + ["-c", uri, "hostname"]
+        try:
+            result = run(argv)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return hv.name, {"status": "down", "error": str(exc)}
+        if result.returncode == 0:
+            return hv.name, {"status": "up", "error": None}
+        if _is_hostkey_error(result.stderr):
+            return hv.name, {
+                "status": "unverified",
+                "error": "SSH host key not trusted",
+            }
+        return hv.name, {
+            "status": "down",
+            "error": (result.stderr or "").strip()[:200] or "unreachable",
+        }
+
+    return dict(_probe_map(hypervisors, probe))
+
+
 @dataclass
 class DomainInfo:
     hypervisor: str  # hypervisor name it was found on

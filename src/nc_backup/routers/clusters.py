@@ -197,6 +197,19 @@ def add_hypervisor(
     return {**dump(hypervisor), "hostkeys": _scan_hostkeys(state, hypervisor)}
 
 
+@router.get("/clusters/{cluster}/hypervisors/status")
+async def hypervisors_status(request: Request, cluster: str) -> Any:
+    """Per-hypervisor libvirt reachability for the cluster (up/down/unverified).
+
+    Computed on demand (when the UI shows the cluster) and cached with a TTL, so
+    a page view probes each host at most once per window — the service still makes
+    no *background* hypervisor connections. Untrusted SSH hosts are reported
+    `unverified` without being contacted.
+    """
+    cluster_or_404(request.app.state, cluster)  # 404 for an unknown cluster
+    return await request.app.state.discovery_cache.cluster_reachability(cluster)
+
+
 @router.get("/clusters/{cluster}/hypervisors/{name}")
 def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
     """Get one hypervisor in a cluster; 404 if unknown."""

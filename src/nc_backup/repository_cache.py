@@ -378,6 +378,47 @@ class DiscoveryCache:
         self._config = config_getter
         self._metrics = metrics
         self._lock = asyncio.Lock()
+        # On-demand hypervisor reachability, cached per cluster with a TTL so a
+        # page view probes at most once per window (no background probing). The
+        # TTL is read from config per call (system.hypervisor_status_ttl_seconds).
+        self._reach: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._reach_lock = asyncio.Lock()
+
+    async def cluster_reachability(self, cluster_name: str) -> dict[str, Any]:
+        """Per-hypervisor libvirt reachability for a cluster, TTL-cached.
+
+        Solicited (called when the UI shows the cluster), never from a background
+        loop. Returns ``{"as_of", "hypervisors": {name: {status, error}}}``.
+        """
+        ttl = self._config().config.system.hypervisor_status_ttl_seconds
+
+        def fresh(entry: tuple[float, dict[str, Any]] | None) -> bool:
+            return entry is not None and ttl > 0 and time.monotonic() - entry[0] < ttl
+
+        cached = self._reach.get(cluster_name)
+        if fresh(cached):
+            return cached[1]
+        async with self._reach_lock:
+            cached = self._reach.get(cluster_name)  # another waiter may have filled it
+            if fresh(cached):
+                return cached[1]
+            result = await asyncio.to_thread(self._probe_reachability, cluster_name)
+            self._reach[cluster_name] = (time.monotonic(), result)
+            return result
+
+    def _probe_reachability(self, cluster_name: str) -> dict[str, Any]:
+        cfg = self._config()
+        cluster = next((c for c in cfg.clusters if c.name == cluster_name), None)
+        if cluster is None:
+            return {"as_of": _now(), "hypervisors": {}}
+        statuses = discovery.probe_reachability(
+            cluster.hypervisors,
+            cfg.config.runner.virsh_command,
+            timeout=cfg.config.runner.discovery_timeout,
+            ssh_dir=cfg.config.system.qemu_ssh,
+            tls_dir=cfg.config.system.qemu_tls,
+        )
+        return {"as_of": _now(), "hypervisors": statuses}
 
     async def refresh_cluster(self, cluster_name: str) -> list[str]:
         """Live `virsh` fan-out for one cluster; upsert vm_state. Returns errors."""

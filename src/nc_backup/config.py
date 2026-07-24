@@ -403,6 +403,11 @@ class SystemConfig(_Model):
     # of walking the whole backup volume on every open; a walk is also triggered
     # (debounced) whenever a backup finishes. Default 15 min.
     repository_refresh_seconds: int = Field(default=900, ge=10)
+    # How long (seconds) a cluster's on-demand hypervisor-reachability probe is
+    # cached, so viewing the Clusters page probes each host at most once per
+    # window (no background probing). 0 disables the cache (probe every view).
+    # Default 15 min, matching the repository snapshot cadence.
+    hypervisor_status_ttl_seconds: int = Field(default=900, ge=0)
     # Metrics (trends) — all derived/disposable, never source of truth.
     metrics_enabled: bool = True  # master off-switch for recording
     # How often (seconds) metrics are sampled into the fine time-series — both a

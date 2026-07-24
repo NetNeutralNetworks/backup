@@ -172,6 +172,22 @@ def list_trusted(ssh_dir: Path) -> list[HostKey]:
     return keys
 
 
+def is_trusted(hv: Hypervisor, ssh_dir: Path) -> bool:
+    """Whether the hypervisor's SSH host key is already in known_hosts.
+
+    Non-ssh URIs (local `qemu:///`, `qemu+tls`) have no host-key gate → True.
+    Used to skip unsolicited SSH connections to hosts not yet trusted.
+    """
+    target = ssh_target(hv)
+    if target is None:
+        return True
+    field = known_hosts_host(*target)
+    return any(
+        _host_matches(host_field, field)
+        for host_field, _kt, _key in _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
+    )
+
+
 # ---- pending store ----------------------------------------------------------
 
 

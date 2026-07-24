@@ -218,6 +218,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
   config:                 # tunable settings edited through the /config API
     system:   { pki, qemu_ssh, qemu_tls, max_workers,
                 max_concurrent_backups_per_hypervisor, repository_refresh_seconds,
+                hypervisor_status_ttl_seconds,
                 metrics_enabled, metrics_sample_seconds,
                 metrics_fine_retention_days, metrics_retention_days, job_retention_days,
                 mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
@@ -443,7 +444,8 @@ Non-admin (`config.write`) editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to
 the `config` block):
 
 - `system`: `max_workers`, `max_concurrent_backups_per_hypervisor`,
-  `repository_refresh_seconds`, `metrics_sample_seconds`,
+  `repository_refresh_seconds`, `hypervisor_status_ttl_seconds`,
+  `metrics_sample_seconds`,
   `mount_idle_timeout_seconds`, `mount_ready_timeout_seconds`
 - `backup`: `retention`, `misfire_grace_time`
 - `runner`: `discovery_timeout`, `job_timeout`
@@ -937,6 +939,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{name}` | hypervisor CRUD |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
 | `GET /clusters/{cluster}/domains` | discover all libvirt domains (flagged `configured`) |
+| `GET /clusters/{cluster}/hypervisors/status` | per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
 | `POST /vms/{uuid}/backup` | manual backup (202) |
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
