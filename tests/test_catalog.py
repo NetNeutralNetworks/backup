@@ -139,8 +139,37 @@ def test_list_chains_newest_first_skips_reserved(tmp_path):
 
     chains = catalog.list_chains(tmp_path, "u1")
     assert [c["chain"] for c in chains] == ["20240715_120000", "20240701_000000"]
-    assert chains[0]["points"] == 2  # two .data files
+    assert chains[0]["points"] == 2  # full + one increment → 2 restore points
     assert chains[0]["size_bytes"] > 0
+
+
+def test_list_chains_points_independent_of_disk_count(tmp_path):
+    # Two disks, full + two increments: 3 restore points, not 6 .data files.
+    _seed(
+        tmp_path,
+        "u1",
+        "20240701_000000",
+        "20240701_000000",
+        files=(
+            "vda.full.data",
+            "vdb.full.data",
+            "vda.inc.virtnbdbackup.1.data",
+            "vdb.inc.virtnbdbackup.1.data",
+            "vda.inc.virtnbdbackup.2.data",
+            "vdb.inc.virtnbdbackup.2.data",
+        ),
+    )
+    chains = catalog.list_chains(tmp_path, "u1")
+    assert chains[0]["disks"] == ["vda", "vdb"]
+    assert chains[0]["points"] == 3
+
+
+def test_list_chains_single_full_is_one_point(tmp_path):
+    # A lone full is one restore point, though it has no intermediate checkpoint.
+    _seed(tmp_path, "u1", "r", "c", files=("vda.full.data", "vdb.full.data"))
+    chains = catalog.list_chains(tmp_path, "u1")
+    assert chains[0]["restore_points"] == []  # no --until token to pick
+    assert chains[0]["points"] == 1
 
 
 def test_list_chains_absent_vm(tmp_path):

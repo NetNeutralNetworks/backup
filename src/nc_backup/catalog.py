@@ -267,6 +267,25 @@ def _points_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
     return [f"{base_name}.0"] + [incs[n] for n in sorted(incs)]
 
 
+def _point_count_from_matches(matches: Iterable[re.Match[str]]) -> int:
+    """Number of restore points in a chain, independent of disk count.
+
+    A point-in-time backup writes one `.data` file *per disk*, so counting files
+    inflates by the disk count. A restore point is the base (checkpoint 0) plus
+    one per distinct increment checkpoint token, shared across disks. Unlike
+    `_points_from_matches`, a lone full/copy counts as 1 (it is restorable). A
+    chain with no base is unrestorable → 0.
+    """
+    has_base = False
+    cpts: set[str] = set()
+    for m in matches:
+        if m.group("level") in ("full", "copy"):
+            has_base = True
+        elif m.group("cpt"):
+            cpts.add(m.group("cpt"))
+    return 1 + len(cpts) if has_base else 0
+
+
 def _restore_points(names: Iterable[str]) -> list[str]:
     """`_points_from_matches` for raw `.data` filenames (parses them first)."""
     return _points_from_matches(_parse_data_files(names))
@@ -374,7 +393,7 @@ def list_chains(
                 "rotation": period.name,
                 "chain": chain.name,
                 "size_bytes": sum(size for _, size in files),
-                "points": sum(1 for name in names if name.endswith(".data")),
+                "points": _point_count_from_matches(matches),
                 "restore_points": _points_from_matches(matches),
                 "disks": _disks_from_matches(matches),
                 "modified": _iso(mtime),
