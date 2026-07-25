@@ -97,6 +97,32 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 - **Remote clients** connect with
   `nbctl --url https://host:8443 --cert client.pem --key client.key --cacert cacert.pem`.
 
+### Remote deployment (UI and API on separate hosts)
+
+The web UI verifies the API's certificate **fully** — CA chain *and* hostname —
+with no opt-out. A UI reaching the API over a name or address other than the API
+host's own hostname needs that name provisioned deliberately, or the mTLS
+connection fails. Three requirements:
+
+1. **Add the UI-facing address to the API's cert SANs before generating the
+   PKI.** By default `pki init` only covers the API host's `hostname` plus
+   loopback (`localhost`/`127.0.0.1`/`::1`). List the exact host or IP the UI's
+   `servers[].url` uses under `tls.server_names` in the API config, then run
+   `nbctl pki init`. This SAN is required twice over: the UI's TLS hostname check
+   *and* the per-request assertion binding (the API rejects a `server` claim that
+   isn't one of its own cert names).
+2. **Share one CA and copy the ui bundle to the UI host.** `pki init` mints a
+   single CA that signs both the server cert and the client certs — there is no
+   support for two independent CAs. Copy `ui-user.pem`, `ui-user.key` and
+   `cacert.pem` from the API host's PKI dir (`system.pki`, default
+   `/etc/ncubed/nc-backup/api/pki`) to where the UI's `servers[].cert`/`key`/`cacert`
+   point (default `/etc/ncubed/nc-backup/management/mtls`; keys stay `0600`).
+3. **Point `servers[].url` at that exact SAN.** Use the hostname/IP added in
+   step 1 — a bare IP works only if it is itself a SAN.
+
+The API in turn authenticates the UI by its `ui-user` client cert, which the
+shared CA (step 2) signed — so the same CA anchors both directions.
+
 ## SSH host keys
 
 Hypervisors are reached over `qemu+ssh://`, and every connection (discovery,
