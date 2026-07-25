@@ -160,12 +160,18 @@ def https_config(
 
 
 def _require_tls_present(tls: TlsConfig) -> None:
-    """Fail fast if the server's TLS material is missing.
+    """Fail fast unless the server's TLS material is present AND loadable.
 
     The server only consumes TLS material; it never generates PKI. The CA +
     server + admin/ui/metrics certs are generated (idempotently) by the CLI:
     `nbctl pki init` (or set NC_BACKUP_INIT_CERTS=1 in the container),
     which also stages the UI's client bundle. Refuse to start otherwise.
+
+    Existence alone is not enough: an empty, truncated, or mismatched file
+    passes a bare exists() check and then blows up deep inside uvicorn with an
+    opaque `[SSL] PEM lib` traceback. So we load the material the same way the
+    listeners do — parse the CA, then load the cert chain (which also verifies
+    the key parses and matches the cert) — and fail here with a clear message.
     """
     if not tls.files_present():
         logger.error(
@@ -176,6 +182,31 @@ def _require_tls_present(tls: TlsConfig) -> None:
             tls.cacert,
         )
         raise SystemExit(1)
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        ctx.load_verify_locations(cafile=str(tls.cacert))
+    except (ssl.SSLError, OSError) as exc:
+        logger.error(
+            "CA cert '%s' is not loadable (%s). Regenerate it with `nbctl pki init`.",
+            tls.cacert,
+            exc,
+        )
+        raise SystemExit(1) from exc
+    try:
+        ctx.load_cert_chain(certfile=str(tls.cert), keyfile=str(tls.key))
+    except (ssl.SSLError, OSError) as exc:
+        # Covers empty/truncated/mismatched cert or key and password-protected
+        # keys — the material exists but can't serve TLS.
+        logger.error(
+            "TLS cert/key not loadable (cert=%s, key=%s): %s. The files must be "
+            "unencrypted PEM and the key must match the cert; regenerate with "
+            "`nbctl pki init`.",
+            tls.cert,
+            tls.key,
+            exc,
+        )
+        raise SystemExit(1) from exc
 
 
 def _require_config_dir(config_path: pathlib.Path) -> None:

@@ -119,18 +119,15 @@ def test_serve_ui_without_cert_exits(tmp_path):
         serve_management(p)
 
 
-def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
+def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch, certs):
     import yaml
     from nc_backup.config import ManagementServiceConfig
     from nc_backup.serve import serve_management
 
-    # a service with the shared tls cert set (files must exist) — management is HTTPS-only
-    cert = tmp_path / "server.pem"
-    cert.write_text("x")
-    key = tmp_path / "server.key"
-    key.write_text("x")
-    cacert = tmp_path / "cacert.pem"
-    cacert.write_text("x")
+    # a service with the shared tls cert set — real PEM (serve validates it loads)
+    cert = certs["server.crt"]
+    key = certs["server.key"]
+    cacert = certs["cacert.pem"]
     p = tmp_path / "config.yaml"
     svc = ManagementServiceConfig.model_validate(
         {
@@ -161,18 +158,17 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch):
     assert captured["sockets"] == []  # bound via _listen_sockets, not host
 
 
-def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeypatch):
+def test_serve_ui_hashes_password_and_generates_session_secret(
+    tmp_path, monkeypatch, certs
+):
     import yaml
     from nc_backup import passwords
     from nc_backup.config import ManagementServiceConfig, load_management_config
     from nc_backup.serve import serve_management
 
-    cert = tmp_path / "server.pem"
-    cert.write_text("x")
-    key = tmp_path / "server.key"
-    key.write_text("x")
-    cacert = tmp_path / "cacert.pem"
-    cacert.write_text("x")
+    cert = certs["server.crt"]
+    key = certs["server.key"]
+    cacert = certs["cacert.pem"]
     p = tmp_path / "config.yaml"
     svc = ManagementServiceConfig.model_validate(
         {
@@ -203,19 +199,16 @@ def test_serve_ui_hashes_password_and_generates_session_secret(tmp_path, monkeyp
     assert reloaded2.management.session_secret == secret1
 
 
-def test_serve_ui_hardening_preserves_tls(tmp_path, monkeypatch):
+def test_serve_ui_hardening_preserves_tls(tmp_path, monkeypatch, certs):
     # serve-ui hardens (writes) only the `management` section; the co-resident
     # `tls` section in the management file is preserved.
     import yaml
     from nc_backup.config import ManagementServiceConfig, load_management_config
     from nc_backup.serve import serve_management
 
-    cert = tmp_path / "server.pem"
-    cert.write_text("x")
-    key = tmp_path / "server.key"
-    key.write_text("x")
-    cacert = tmp_path / "cacert.pem"
-    cacert.write_text("x")
+    cert = certs["server.crt"]
+    key = certs["server.key"]
+    cacert = certs["cacert.pem"]
     p = tmp_path / "config.yaml"
     svc = ManagementServiceConfig.model_validate(
         {
