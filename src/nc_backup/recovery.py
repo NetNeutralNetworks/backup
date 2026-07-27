@@ -76,6 +76,9 @@ class RecoveryResult:
     domain: str | None = None  # resolved domain name, or None if not located
     hypervisor: str | None = None
     steps: list[str] = field(default_factory=list)  # human-readable notes
+    # Set by `revert_leaf_checkpoint`: True → the interrupted leaf was reverted
+    # and the chain is still continuable (the next backup may run an inc).
+    chain_intact: bool = False
 
 
 def _virsh(
@@ -183,6 +186,164 @@ def recover(
     if scratch_dir is not None:
         _clear_scratch(scratch_dir, uuid, result)
 
+    return result
+
+
+def _checkpoint_index(name: str) -> int:
+    """Trailing integer of a `virtnbdbackup.N` checkpoint name (-1 if none)."""
+    _, _, tail = name.rpartition(".")
+    try:
+        return int(tail)
+    except ValueError:
+        return -1
+
+
+def revert_leaf_checkpoint(
+    hypervisors: Sequence[Hypervisor],
+    uuid: str,
+    *,
+    virsh_command: str = "virsh",
+    baseline_checkpoints: Sequence[str],
+    checkpoint_dir: Path | None,
+    output_dir: Path | None,
+    runner: Runner | None = None,
+    record: Recorder | None = None,
+    timeout: float | None = None,
+    ssh_dir: Path | None = None,
+    tls_dir: Path | None = None,
+) -> RecoveryResult:
+    """Revert the leaf checkpoint(s) an interrupted inc/diff created, keeping the
+    rest of the chain continuable — the *safe* alternative to abandoning it.
+
+    `baseline_checkpoints` is the chain's `virtnbdbackup.*` checkpoints from
+    *before* the interrupted run. Any checkpoint now present that isn't in the
+    baseline was created by that run; each is deleted with a plain (non-metadata)
+    `checkpoint-delete`, so libvirt merges its dirty-block record into the parent
+    — the next incremental relative to the parent then recaptures the delta the
+    interrupted run failed to save (no silent hole). The run's `.xml` is dropped
+    from the checkpoint store, the `.cpt` list is restored to the baseline, and
+    the interrupted `.partial`/leaf `.data` are removed from the chain folder.
+
+    Sets `result.chain_intact = True` only when every step succeeds. On any
+    failure (can't locate, a delete fails, no baseline) it returns
+    `chain_intact = False`, so the caller falls back to abandoning the chain
+    (a fresh full) — fail closed.
+    """
+    runner = discovery._resolve_runner(runner, timeout)
+    result = RecoveryResult()
+    baseline = set(baseline_checkpoints)
+    if not baseline:
+        # Nothing known-good to fall back to → can't safely continue the chain.
+        result.ok = False
+        result.steps.append("no baseline checkpoints; cannot revert chain")
+        return result
+
+    try:
+        location = discovery.locate(
+            hypervisors,
+            uuid,
+            virsh_command,
+            runner=runner,
+            record=record,
+            ssh_dir=ssh_dir,
+            tls_dir=tls_dir,
+        )
+    except (DomainNotFound, DomainAmbiguous, HostKeyUnverified) as exc:
+        result.ok = False
+        result.steps.append(f"cannot revert (host unreachable): {exc}")
+        return result
+
+    result.domain = location.name
+    result.hypervisor = location.hypervisor.name
+    uri = discovery.resolve_uri(location.hypervisor, ssh_dir, tls_dir)
+    domain = location.name
+    leaves: list[str] = []
+    try:
+        _abort_job(virsh_command, uri, domain, runner, record, result)
+        listing = _virsh(
+            virsh_command, uri, ["checkpoint-list", domain, "--name"], runner, record
+        )
+        if listing.returncode != 0:
+            result.ok = False
+            result.steps.append("checkpoint-list failed; abandoning chain")
+            return result
+        current = [
+            line.strip()
+            for line in listing.stdout.splitlines()
+            if line.strip().startswith(_CHECKPOINT_PREFIX)
+        ]
+        # Delete newest-first so each leaf merges into its (still-present) parent,
+        # cascading the dirty record down to the newest baseline checkpoint.
+        leaves = sorted(
+            (c for c in current if c not in baseline),
+            key=_checkpoint_index,
+            reverse=True,
+        )
+        for name in leaves:
+            proc = _virsh(
+                virsh_command,
+                uri,
+                ["checkpoint-delete", domain, "--checkpointname", name],
+                runner,
+                record,
+            )
+            if proc.returncode != 0:
+                result.ok = False
+                result.steps.append(
+                    f"could not delete leaf checkpoint {name}; abandoning chain"
+                )
+                return result
+            result.steps.append(f"reverted leaf checkpoint {name} (merged into parent)")
+    except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover
+        result.ok = False
+        result.steps.append(f"revert virsh error: {exc}")
+        return result
+
+    # Drop the reverted checkpoints from virtnbdbackup's own store, else the
+    # next run tries to redefine a checkpoint that no longer exists in libvirt.
+    if checkpoint_dir is not None:
+        for name in leaves:
+            xml = checkpoint_dir / f"{name}.xml"
+            try:
+                xml.unlink()
+                result.steps.append(f"pruned checkpoint store entry {xml.name}")
+            except FileNotFoundError:
+                pass
+            except OSError as exc:  # pragma: no cover - defensive
+                result.steps.append(f"could not prune {xml}: {exc}")
+
+    # Restore the .cpt list to the pre-run baseline (drops the leaf names). The
+    # store file is named for the domain virtnbdbackup ran against (located
+    # above), so it matches whatever name the run used.
+    if output_dir is not None:
+        cpt_file = output_dir / f"{domain}.cpt"
+        try:
+            cpt_file.write_text(json.dumps(list(baseline_checkpoints)))
+            result.steps.append("restored checkpoint list to pre-run state")
+        except OSError as exc:  # pragma: no cover - defensive
+            result.steps.append(f"could not rewrite {cpt_file}: {exc}")
+
+    # Remove the interrupted run's partial + leaf data from the chain folder, so
+    # virtnbdbackup's partial-file guard doesn't block the next inc and no
+    # incomplete data lingers. Leaf names are dot-delimited, so a `.N.` match
+    # never catches a longer index (`.1.` vs `.10.`).
+    if output_dir is not None:
+        removed = 0
+        patterns = ["*.partial"]
+        for name in leaves:
+            patterns.append(f"*.{name}.data")
+            patterns.append(f"*.{name}.data.*")
+        for pattern in patterns:
+            for stale in output_dir.glob(pattern):
+                try:
+                    stale.unlink()
+                    removed += 1
+                except OSError as exc:  # pragma: no cover - defensive
+                    result.steps.append(f"could not remove {stale}: {exc}")
+        if removed:
+            result.steps.append(f"removed {removed} partial/leaf data file(s)")
+
+    result.chain_intact = True
     return result
 
 

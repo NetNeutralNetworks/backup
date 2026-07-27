@@ -281,6 +281,15 @@ class Job:
     # Set once hypervisor recovery has run for this job (e.g. by the SIGKILL
     # escalation), so the post-run handler doesn't run it a second time.
     recovered: bool = False
+    # A cancelled inc/diff whose leaf checkpoint was surgically reverted so the
+    # chain stays continuable: True → the next backup may continue an inc;
+    # None → treated as broken (next backup is a full). Only ever set on cancel.
+    chain_intact: bool | None = None
+    # The chain's checkpoints (virtnbdbackup.* names) present *before* this run,
+    # captured at submit for inc/diff. On a cancel, any checkpoint not in this
+    # set was created by this run and is reverted. In-memory only (a crash mid-
+    # cancel leaves the job `interrupted` → broken → full, which is safe).
+    baseline_checkpoints: list[str] = field(default_factory=list)
     # Estimated bytes this backup will write; held as a reservation against the
     # backup volume (see JobManager._reservations) so concurrent backups can't
     # collectively overrun the free-space floor.
@@ -330,6 +339,7 @@ class Job:
             "exit_code",
             "error",
             "requested_by",
+            "chain_intact",
         )
         data = {k: getattr(self, k) for k in keys}
         data["commands"] = list(self.commands)
@@ -725,6 +735,15 @@ class JobManager:
             output_dir, eff_level = await asyncio.to_thread(
                 self._resolve_chain, vm, level, now, preflight, repo.dir
             )
+            # For a continuing inc/diff, snapshot the chain's existing checkpoints
+            # so a cancel can tell which checkpoint *this* run created and revert
+            # only that one (keeping the chain continuable). Full/copy start a
+            # fresh chain, so there's nothing to preserve.
+            baseline_checkpoints: list[str] = []
+            if eff_level in ("inc", "diff"):
+                baseline_checkpoints = self._chain_checkpoints(
+                    output_dir, location.name
+                )
             allocated_port = self._alloc_port()
             spec = self._build_spec(
                 location.hypervisor,
@@ -768,6 +787,7 @@ class JobManager:
             raw=vm.raw,
             verify=vm.verify,
         )
+        job.baseline_checkpoints = baseline_checkpoints
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
         self._reservations[job.id] = (repo.name, reserved)
@@ -1166,16 +1186,22 @@ class JobManager:
         return repo, top["rotation"], top["chain"]
 
     def _last_job_broken(self, uuid: str) -> bool:
-        """True if the VM's most recent job didn't complete cleanly (chain suspect)."""
+        """True if the VM's most recent job didn't complete cleanly (chain suspect).
+
+        A cancel that surgically reverted its leaf checkpoint (`chain_intact`)
+        is *not* broken: its chain is continuable, so the next backup runs an
+        incremental instead of a fresh full.
+        """
         store = self._job_store()
         if store is None:
             return False
         recent = store.query(uuid=uuid, limit=1)
-        return bool(recent) and recent[0]["status"] in (
-            "failed",
-            "cancelled",
-            "interrupted",
-        )
+        if not recent:
+            return False
+        last = recent[0]
+        if last["status"] == "cancelled" and last.get("chain_intact"):
+            return False
+        return last["status"] in ("failed", "cancelled", "interrupted")
 
     def _resolve_chain(
         self,
@@ -1226,6 +1252,22 @@ class JobManager:
             output = latest
             level = requested if requested in ("inc", "diff") else "inc"
         return output, level
+
+    @staticmethod
+    def _chain_checkpoints(output_dir: pathlib.Path, domain: str) -> list[str]:
+        """The virtnbdbackup checkpoint names recorded in a chain's `.cpt` file.
+
+        Empty for a missing/unreadable/unexpected file (a fresh or unmarked
+        chain) — the caller then treats the whole chain as new-this-run.
+        """
+        cpt = output_dir / f"{domain}.cpt"
+        try:
+            data = json.loads(cpt.read_text())
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [c for c in data if isinstance(c, str)]
 
     def _build_spec(
         self,
@@ -1357,6 +1399,44 @@ class JobManager:
         if result is not None:
             for step in result.steps:
                 logger.info("job %s recovery: %s", job.id, step)
+        return result
+
+    async def _revert_leaf(self, job: Job) -> recovery.RecoveryResult | None:
+        """Surgically revert a cancelled inc/diff's leaf checkpoint (off the loop).
+
+        Keeps the rest of the chain continuable so the next backup runs an
+        incremental rather than a full. Returns the result (`chain_intact` tells
+        the caller whether the chain survived); None if the attempt raised.
+        Records each virsh command against the job (phase "recovery").
+        """
+        cfg = self._config()
+        hypervisors = self._cluster_hypervisors(job.cluster)
+        checkpoint_dir = None
+        if job.repository_dir is not None:
+            checkpoint_dir = job.repository_dir / job.uuid / "checkpoints"
+        probes: list[list[str]] = []
+        try:
+            result = await asyncio.to_thread(
+                recovery.revert_leaf_checkpoint,
+                hypervisors,
+                job.uuid,
+                virsh_command=cfg.config.runner.virsh_command,
+                baseline_checkpoints=job.baseline_checkpoints,
+                checkpoint_dir=checkpoint_dir,
+                output_dir=job.output_dir,
+                record=probes.append,
+                timeout=cfg.config.runner.discovery_timeout,
+                ssh_dir=cfg.config.system.qemu_ssh,
+                tls_dir=cfg.config.system.qemu_tls,
+            )
+        except Exception:  # best-effort; a failed revert falls back to a full
+            logger.exception("job %s: leaf-checkpoint revert failed", job.id)
+            result = None
+        for argv in probes:
+            self._add_command(job, "recovery", argv)
+        if result is not None:
+            for step in result.steps:
+                logger.info("job %s revert: %s", job.id, step)
         return result
 
     async def _bump_failure_streak(self, uuid: str) -> int | None:
@@ -2267,7 +2347,22 @@ class JobManager:
                     # starts) while that cleanup is still in flight.
                     await job.kill_task
                 if job.status == "cancelled":
-                    self._remove_partial(job)
+                    if job.recovered:
+                        # A SIGKILL-escalated cancel already ran full hypervisor
+                        # recovery (chain abandoned) — next backup is a full.
+                        pass
+                    elif job.level in ("inc", "diff") and job.output_dir is not None:
+                        # Clean SIGTERM cancel of a chain-continuing inc/diff:
+                        # surgically revert the interrupted leaf checkpoint so the
+                        # chain stays continuable and the next backup runs an inc.
+                        # If the revert fails, chain_intact stays falsey → the next
+                        # backup's pre-flight recovery abandons the chain and it
+                        # falls back to a full (fail closed).
+                        revert = await self._revert_leaf(job)
+                        job.chain_intact = bool(revert and revert.chain_intact)
+                    else:
+                        # Cancel of a fresh full/copy chain: drop the partial dir.
+                        self._remove_partial(job)
                 elif job.verify_failed:
                     # The backup wrote a complete chain; only its verify failed.
                     # Keep the data (for inspection / retention) and skip

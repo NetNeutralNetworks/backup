@@ -35,6 +35,7 @@ _COLUMNS = (
     "error",
     "commands",
     "requested_by",
+    "chain_intact",
 )
 
 # Invariant over _COLUMNS — built once, not per upsert (fires every job transition).
@@ -56,7 +57,8 @@ _SCHEMA = """
       created_at TEXT, started_at TEXT, ended_at TEXT, error TEXT,
       exit_code INTEGER,
       commands TEXT,
-      requested_by TEXT
+      requested_by TEXT,
+      chain_intact INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_uuid ON jobs(uuid);
     CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
@@ -72,7 +74,7 @@ _SCHEMA = """
       updated_at TEXT
     );
 """
-_VERSION = 5  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 6  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. The DB's
@@ -116,6 +118,10 @@ _MIGRATIONS: tuple[str, ...] = (
       updated_at TEXT
     );
     """,
+    # 6 — cancel that surgically reverted its leaf checkpoint (chain still
+    # continuable): 1 = chain intact, else NULL. Lets the next backup continue
+    # an incremental instead of forcing a full.
+    "ALTER TABLE jobs ADD COLUMN chain_intact INTEGER",
 )
 
 # Non-terminal statuses: a row left in one of these by a crashed process is an
