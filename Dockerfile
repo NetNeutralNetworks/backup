@@ -43,7 +43,7 @@ FROM ubuntu:26.04 AS downloader
 
 # Pinned virtnbdbackup release (must be >= 2.47 for --ssh-private-key). Override
 # at build time: --build-arg VIRTNBDBACKUP_VERSION=2.48
-ARG VIRTNBDBACKUP_VERSION=2.47
+ARG VIRTNBDBACKUP_VERSION=2.48
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb
 
 
