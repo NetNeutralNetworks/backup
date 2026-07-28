@@ -306,7 +306,7 @@ backup_server:
       hypervisors:
         - name: hv101
           fqdn: hv101.example.com
-          uri: "qemu+ssh://root@{fqdn}/system"  # {fqdn} substituted; qemu+tls:// also supported
+          uri: "qemu+ssh://root@{fqdn}/system"  # {fqdn} substituted; qemu+tls://root@{fqdn}/system also supported (keep ssh user in userinfo)
           nbd_ip: 10.0.0.101                    # optional; --nbd-ip, else fqdn
           nbd_tls: false                        # optional; append --tls to the NBD data channel
           # max_concurrent_backups: 2           # optional per-hv override
@@ -1035,15 +1035,20 @@ behaviour.
 
 - **qemu+ssh:** two separate auth surfaces. The libvirt/virsh connection reads
   `keyfile=`/`known_hosts=` from the URI (pinned by `augment_uri`), but
-  **virtnbdbackup's own paramiko session ignores the URI** — so `--ssh-private-key`
-  is passed explicitly (needs virtnbdbackup ≥ 2.47). Both must line up or the
-  data copy fails while discovery succeeds.
+  **virtnbdbackup's own paramiko session ignores the URI** — so the ssh login
+  user (`--ssh-user`, from the URI's userinfo) and key (`--ssh-private-key`, from
+  `system.qemu_ssh`) are passed explicitly (needs virtnbdbackup ≥ 2.47). Both
+  must line up or the data copy fails while discovery succeeds.
 - **Host keys are refused until confirmed.** A newly added hypervisor's key sits
   in the pending store; every connection to it fails with an actionable
   `HostKeyUnverified` until an admin confirms — this is intended, not a bug.
-- **qemu+tls:** every `qemu+tls://` URI is auto-given `?pkipath=<system.qemu_tls>`;
-  that dir must contain `clientcert.pem`/`clientkey.pem`/`cacert.pem`. There is no
-  ssh key on this transport — auth is entirely the client cert.
+- **qemu+tls:** the libvirt **control** channel authenticates by client cert —
+  every `qemu+tls://` URI is auto-given `?pkipath=<system.qemu_tls>`, and that dir
+  must contain `clientcert.pem`/`clientkey.pem`/`cacert.pem`. The **data** channel
+  is unchanged: virtnbdbackup's paramiko session still uses ssh (key from
+  `system.qemu_ssh`), and since a `+tls` URI's username is a libvirt identity (not
+  the ssh login), the ssh user must be given in the URI's userinfo —
+  `qemu+tls://root@{fqdn}/system` — to be passed as `--ssh-user`.
 - **Two independent TLS domains** that are easy to conflate: the control-plane
   mTLS PKI (`system.pki` + `tls/`) secures the API, while `system.qemu_tls`
   secures the libvirt connection to hypervisors. Different CAs, different files.

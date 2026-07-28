@@ -946,6 +946,7 @@ class JobManager:
             uri = discovery.resolve_uri(
                 hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls
             )
+            restore_ssh_user, restore_ssh_key = self._ssh_credentials(uri)
             allocated_port = self._alloc_port()
             rspec = RestoreSpec(
                 command_template=cfg.config.runner.restore_command,
@@ -963,7 +964,8 @@ class JobManager:
                 ssh_dir=cfg.config.system.qemu_ssh,
                 hostname=platform.node(),
                 uuid=vm.uuid,
-                ssh_private_key=self._ssh_private_key(uri),
+                ssh_user=restore_ssh_user,
+                ssh_private_key=restore_ssh_key,
             )
             # Per-disk file restore: virtnbdrestore's -d takes a single dev, so
             # a subset of disks becomes one invocation per disk (all writing to
@@ -1287,6 +1289,7 @@ class JobManager:
         uri = discovery.resolve_uri(
             hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls
         )
+        ssh_user, ssh_key = self._ssh_credentials(uri)
         return BackupSpec(
             command_template=cfg.config.runner.backup_command,
             uri=uri,
@@ -1318,21 +1321,27 @@ class JobManager:
             raw=vm.raw,
             exclude_disks=exclude_disks or None,
             threshold=vm.threshold,
-            ssh_private_key=self._ssh_private_key(uri),
+            ssh_user=ssh_user,
+            ssh_private_key=ssh_key,
         )
 
-    def _ssh_private_key(self, uri: str) -> str | None:
-        """The key to pass as --ssh-private-key for this URI, or None.
+    def _ssh_credentials(self, uri: str) -> tuple[str | None, str | None]:
+        """(ssh_user, ssh_private_key) for this URI, or (None, None) if local.
 
-        Auto-resolves the standard key from `system.qemu_ssh` for `*+ssh` URIs
-        only (matching the `keyfile=` that `discovery.resolve_uri` pins on the
-        same URIs). virtnbd's own paramiko session ignores the URI keyfile, so
-        it must be told here.
+        virtnbdbackup/virtnbdrestore open their own paramiko ssh session to the
+        hypervisor, independent of the libvirt control transport, to move NBD
+        data. That session reads neither the URI's userinfo (a `+tls` URI's
+        username is a libvirt/x509 identity, not the ssh login) nor its pinned
+        `keyfile=`, so both must be passed as flags. Remote transports only
+        (`*+ssh` / `*+tls`); a local `qemu:///` URI needs no ssh. The user comes
+        from the URI's userinfo (already validated by `Hypervisor`), omitted
+        when absent; the key is the standard one in `system.qemu_ssh`.
         """
-        if not urlsplit(uri).scheme.endswith("+ssh"):
-            return None
+        parts = urlsplit(uri)
+        if not parts.scheme.endswith(("+ssh", "+tls")):
+            return None, None
         key = hostkeys.private_key(self._config().config.system.qemu_ssh)
-        return str(key) if key is not None else None
+        return parts.username, (str(key) if key is not None else None)
 
     # ---- recovery & notifications -----------------------------------------
 

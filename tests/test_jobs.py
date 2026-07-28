@@ -783,7 +783,7 @@ def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
     )
 
 
-def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
+def test_ssh_credentials_auto_resolve_for_remote_uris(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()
     (ssh / "id_ed25519").write_text("k")
@@ -794,13 +794,17 @@ def test_ssh_private_key_auto_resolves_for_ssh_uri(tmp_path):
         config={"system": {"qemu_ssh": str(ssh)}},
     )
     jm = JobManager(lambda: cfg)
-    # ssh URI → the discovered key; non-ssh URIs get nothing.
-    assert jm._ssh_private_key("qemu+ssh://root@h/system") == str(ssh / "id_ed25519")
-    assert jm._ssh_private_key("qemu:///system") is None
-    assert jm._ssh_private_key("qemu+tcp://h/system") is None
+    key = str(ssh / "id_ed25519")
+    # Remote transports (+ssh / +tls): user from URI userinfo, discovered key.
+    assert jm._ssh_credentials("qemu+ssh://root@h/system") == ("root", key)
+    assert jm._ssh_credentials("qemu+tls://admin@h/system") == ("admin", key)
+    # +tls without userinfo → no ssh user, key still resolved.
+    assert jm._ssh_credentials("qemu+tls://h/system") == (None, key)
+    # Local URI → no ssh at all.
+    assert jm._ssh_credentials("qemu:///system") == (None, None)
 
 
-def test_ssh_private_key_none_when_no_key_in_qemu_ssh(tmp_path):
+def test_ssh_credentials_no_key_when_none_in_qemu_ssh(tmp_path):
     ssh = tmp_path / "ssh"
     ssh.mkdir()  # empty — no id_* key
     cfg = AppConfig(
@@ -810,7 +814,8 @@ def test_ssh_private_key_none_when_no_key_in_qemu_ssh(tmp_path):
         config={"system": {"qemu_ssh": str(ssh)}},
     )
     jm = JobManager(lambda: cfg)
-    assert jm._ssh_private_key("qemu+ssh://root@h/system") is None
+    # User still comes from the URI; only the key is absent.
+    assert jm._ssh_credentials("qemu+ssh://root@h/system") == ("root", None)
 
 
 # ---- output segmentation (progress-bar carriage returns) --------------------

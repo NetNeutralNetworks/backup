@@ -101,7 +101,7 @@ backup_server:
       hypervisors:
         - name: hv101
           fqdn: hv101.example.com
-          uri: "qemu+ssh://root@{fqdn}/system"   # {fqdn} substituted
+          uri: "qemu+ssh://root@{fqdn}/system"   # {fqdn} substituted; qemu+tls://root@{fqdn}/system also supported (keep the ssh login user in the userinfo — it's passed to virtnbdbackup's data-channel ssh session)
           nbd_ip: 10.0.0.101                     # optional; --nbd-ip, falls back to fqdn
           nbd_tls: false
       vms:

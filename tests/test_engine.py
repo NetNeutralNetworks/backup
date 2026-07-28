@@ -202,6 +202,17 @@ def test_argv_no_ssh_private_key_by_default():
     assert "--ssh-private-key" not in build_backup_argv(_spec())
 
 
+def test_argv_ssh_user():
+    # virtnbdbackup's own SSH session doesn't read the URI userinfo (a +tls
+    # URI's username is a libvirt identity), so the ssh login user is passed.
+    argv = build_backup_argv(_spec(ssh_user="root"))
+    assert argv[argv.index("--ssh-user") + 1] == "root"
+
+
+def test_argv_no_ssh_user_by_default():
+    assert "--ssh-user" not in build_backup_argv(_spec())
+
+
 def test_argv_docker_template_placeholders():
     tmpl = (
         "docker run --rm -v {backup_dir}:{backup_dir} "
@@ -236,9 +247,17 @@ def test_restore_argv_files_only():
     assert argv[argv.index("-i") + 1] == "/b/u/r/c"
     assert argv[argv.index("-o") + 1] == "/out"
     assert argv[argv.index("--uri") + 1] == "qemu:///system"
-    assert not {"-c", "-D", "-N", "-r", "-u", "-d", "--tls", "--ssh-private-key"} & set(
-        argv
-    )
+    assert not {
+        "-c",
+        "-D",
+        "-N",
+        "-r",
+        "-u",
+        "-d",
+        "--tls",
+        "--ssh-user",
+        "--ssh-private-key",
+    } & set(argv)
 
 
 def test_restore_argv_single_disk():
@@ -249,6 +268,11 @@ def test_restore_argv_single_disk():
 def test_restore_argv_ssh_private_key():
     argv = build_restore_argv(_rspec(ssh_private_key="/ssh/id_ed25519"))
     assert argv[argv.index("--ssh-private-key") + 1] == "/ssh/id_ed25519"
+
+
+def test_restore_argv_ssh_user():
+    argv = build_restore_argv(_rspec(ssh_user="root"))
+    assert argv[argv.index("--ssh-user") + 1] == "root"
 
 
 def test_restore_argv_define_with_name_until_raw_tls():

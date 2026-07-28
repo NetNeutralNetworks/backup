@@ -87,7 +87,10 @@ class BackupSpec:
     exclude_disks: list[str] | None = None  # --exclude (target dev names)
     threshold: int | None = None  # --threshold: min changed bytes to run an inc/diff
     compress_level: int | None = None  # lz4 level for --compress; None → default (8)
-    # SSH key for virtnbdbackup's own (paramiko) session → --ssh-private-key.
+    # SSH user/key for virtnbdbackup's own (paramiko) session → --ssh-user /
+    # --ssh-private-key. That session is separate from the libvirt transport and
+    # reads neither the URI's userinfo nor its keyfile=, so both are passed here.
+    ssh_user: str | None = None
     ssh_private_key: str | None = None
 
 
@@ -109,7 +112,9 @@ class RestoreSpec:
     ssh_dir: Path = Path("/")
     hostname: str = ""
     uuid: str = ""
-    # SSH key for virtnbdrestore's own (paramiko) session → --ssh-private-key.
+    # SSH user/key for virtnbdrestore's own (paramiko) session → --ssh-user /
+    # --ssh-private-key (see BackupSpec).
+    ssh_user: str | None = None
     ssh_private_key: str | None = None
 
 
@@ -146,6 +151,8 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
         argv.append("-r")
     if spec.nbd_tls:
         argv.append("--tls")
+    if spec.ssh_user:
+        argv += ["--ssh-user", spec.ssh_user]
     if spec.ssh_private_key:
         argv += ["--ssh-private-key", spec.ssh_private_key]
     return argv
@@ -295,6 +302,8 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
     # exists, else full), but never for an explicit full/copy.
     if spec.threshold is not None and spec.level in ("auto", "inc", "diff"):
         argv += ["--threshold", str(spec.threshold)]
+    if spec.ssh_user:
+        argv += ["--ssh-user", spec.ssh_user]
     if spec.ssh_private_key:
         argv += ["--ssh-private-key", spec.ssh_private_key]
     return argv
