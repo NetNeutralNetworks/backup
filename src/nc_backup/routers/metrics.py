@@ -997,7 +997,7 @@ async def metrics_stream(request: Request) -> Any:
 @router.get("/metrics/success")
 async def success_metrics(request: Request, window: int = 20) -> dict[str, Any]:
     """Success-rate aggregates: per-VM recent ratio, kind/status counts, and
-    recent queue wait. Served from jobs.db aggregates (no history pull)."""
+    recent queue wait. Served from history.db aggregates (no history pull)."""
     _store(request)  # metrics off → 503, consistent with the other routes
     jobs = request.app.state.jobs
     window = max(1, min(window, 100))

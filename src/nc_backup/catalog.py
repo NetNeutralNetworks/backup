@@ -1,6 +1,6 @@
 """Browse and delete available backups from the filesystem.
 
-Filesystem-derived (never the SQLite history), so it works even if `jobs.db` is
+Filesystem-derived (never the SQLite history), so it works even if `history.db` is
 gone. Layout under a VM: `{backup_dir}/{uuid}/{rotation}/{chain}/` plus reserved
 `checkpoints/` and `logs/` dirs (skipped). Each chain (a full + its increments)
 is a self-contained, independently deletable unit.

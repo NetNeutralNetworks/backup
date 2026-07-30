@@ -1,0 +1,442 @@
+"""Fleet aggregation cache for the management gateway (SQLite).
+
+A read-through mirror of each backup server's disposable read-models
+(`history.db` jobs + audit, `metrics.db` rollups), keyed by `server_id`, so the
+gateway can serve cross-server "all servers" views from one local query — fast,
+correctly paginated, and still renderable when a backend is unreachable.
+
+Not a source of truth: every row is copied from a server whose own DB is itself
+a read-model (SPEC §14). Losing this DB costs only history/aggregate speed until
+the next reconcile — nothing here is authoritative. Kept in its own file (not
+`management.db`) so it can be wiped and rebuilt without dropping OAuth sessions,
+and so its high-churn ingest never contends with the auth write path.
+
+Raw per-job `resource_samples` are deliberately NOT mirrored (bulky, only viewed
+per-job) — fetch those from the origin on demand.
+"""
+
+from __future__ import annotations
+
+import datetime
+import pathlib
+import sqlite3
+import threading
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+from ..store import open_versioned
+
+# Mirrored columns per table, origin order + a leading `server_id`. Kept as
+# tuples so upsert SQL is built once and rows map positionally.
+_JOB_COLS = (
+    "server_id",
+    "id",
+    "uuid",
+    "cluster",
+    "hypervisor",
+    "kind",
+    "level",
+    "status",
+    "created_at",
+    "started_at",
+    "ended_at",
+    "error",
+    "exit_code",
+    "commands",
+    "requested_by",
+    "chain_intact",
+)
+_SUMMARY_COLS = (
+    "server_id",
+    "job_id",
+    "uuid",
+    "repository",
+    "level",
+    "ts",
+    "duration_seconds",
+    "fstype",
+    "block_io",
+    "net_in_bytes",
+    "net_out_bytes",
+    "disk_read_bytes",
+    "disk_write_bytes",
+    "avg_disk_write_bps",
+    "peak_disk_write_bps",
+    "avg_net_bps",
+    "peak_net_bps",
+    "kind",
+    "logical_bytes",
+    "stored_bytes",
+    "compression_ratio",
+    "verify_seconds",
+)
+_CHAIN_COLS = (
+    "server_id",
+    "repository",
+    "uuid",
+    "rotation",
+    "chain",
+    "mtime",
+    "size_bytes",
+    "points",
+    "restore_points",
+    "disks",
+    "modified",
+    "logical_bytes",
+    "stored_bytes",
+    "compression_ratio",
+    "computed_at",
+)
+_VM_STATE_COLS = (
+    "server_id",
+    "uuid",
+    "cluster",
+    "name",
+    "hypervisor",
+    "state",
+    "discovered_at",
+    "last_backup_at",
+    "last_backup_status",
+    "last_backup_level",
+    "last_backup_job_id",
+    "last_verify_at",
+    "last_verify_status",
+    "last_verify_job_id",
+    "last_restore_at",
+    "last_restore_status",
+    "last_restore_level",
+    "last_restore_job_id",
+    "last_mount_at",
+    "last_mount_status",
+    "last_mount_job_id",
+)
+# Origin audit rows carry an autoincrement `id`; mirror it as `remote_id` so the
+# (server, row) identity is stable and re-ingest is idempotent.
+_AUDIT_COLS = (
+    "server_id",
+    "remote_id",
+    "ts",
+    "actor",
+    "mechanism",
+    "action",
+    "target",
+    "detail",
+)
+
+_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS jobs (
+      server_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      uuid TEXT, cluster TEXT, hypervisor TEXT, kind TEXT, level TEXT,
+      status TEXT, created_at TEXT, started_at TEXT, ended_at TEXT, error TEXT,
+      exit_code INTEGER, commands TEXT, requested_by TEXT, chain_intact INTEGER,
+      PRIMARY KEY (server_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_jobs_uuid ON jobs(server_id, uuid);
+
+    CREATE TABLE IF NOT EXISTS backup_summary (
+      server_id TEXT NOT NULL,
+      job_id TEXT NOT NULL,
+      uuid TEXT, repository TEXT, level TEXT, ts TEXT,
+      duration_seconds REAL, fstype TEXT, block_io INTEGER,
+      net_in_bytes INTEGER, net_out_bytes INTEGER,
+      disk_read_bytes INTEGER, disk_write_bytes INTEGER,
+      avg_disk_write_bps REAL, peak_disk_write_bps REAL,
+      avg_net_bps REAL, peak_net_bps REAL, kind TEXT,
+      logical_bytes INTEGER, stored_bytes INTEGER, compression_ratio REAL,
+      verify_seconds REAL,
+      PRIMARY KEY (server_id, job_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_summary_ts ON backup_summary(ts);
+    CREATE INDEX IF NOT EXISTS idx_summary_uuid ON backup_summary(server_id, uuid);
+
+    CREATE TABLE IF NOT EXISTS chain_stats (
+      server_id TEXT NOT NULL,
+      repository TEXT NOT NULL,
+      uuid TEXT NOT NULL,
+      rotation TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      mtime REAL, size_bytes INTEGER, points INTEGER,
+      restore_points TEXT, disks TEXT, modified TEXT,
+      logical_bytes INTEGER, stored_bytes INTEGER, compression_ratio REAL,
+      computed_at TEXT,
+      PRIMARY KEY (server_id, repository, uuid, rotation, chain)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chain_uuid ON chain_stats(server_id, uuid);
+
+    CREATE TABLE IF NOT EXISTS vm_state (
+      server_id TEXT NOT NULL,
+      uuid TEXT NOT NULL,
+      cluster TEXT, name TEXT, hypervisor TEXT, state TEXT, discovered_at TEXT,
+      last_backup_at TEXT, last_backup_status TEXT, last_backup_level TEXT,
+      last_backup_job_id TEXT,
+      last_verify_at TEXT, last_verify_status TEXT, last_verify_job_id TEXT,
+      last_restore_at TEXT, last_restore_status TEXT, last_restore_level TEXT,
+      last_restore_job_id TEXT,
+      last_mount_at TEXT, last_mount_status TEXT, last_mount_job_id TEXT,
+      PRIMARY KEY (server_id, uuid)
+    );
+
+    CREATE TABLE IF NOT EXISTS audit (
+      server_id TEXT NOT NULL,
+      remote_id INTEGER NOT NULL,
+      ts TEXT NOT NULL, actor TEXT, mechanism TEXT, action TEXT,
+      target TEXT, detail TEXT,
+      PRIMARY KEY (server_id, remote_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
+
+    -- Per-server, per-stream reconcile bookkeeping: the keyset cursor last
+    -- ingested and when the server was last successfully reconciled (drives the
+    -- UI "live / cached · as of …" freshness badge).
+    CREATE TABLE IF NOT EXISTS sync_state (
+      server_id TEXT NOT NULL,
+      stream TEXT NOT NULL,          -- jobs | backup_summary | chain_stats | vm_state | audit
+      cursor TEXT,
+      reconciled_at TEXT,
+      PRIMARY KEY (server_id, stream)
+    );
+"""
+_VERSION = 1
+_BASELINE = 0
+# A fresh DB runs _SCHEMA; the (single) migration adopts any pre-existing file.
+_MIGRATIONS: tuple[str, ...] = (_SCHEMA,)
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+def _upsert_sql(table: str, cols: Sequence[str], pk: Sequence[str]) -> str:
+    """Build an idempotent INSERT … ON CONFLICT upsert over `cols` (pk = key)."""
+    placeholders = ", ".join("?" * len(cols))
+    non_pk = [c for c in cols if c not in pk]
+    base = f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})"
+    if non_pk:  # mutable rows (jobs, summaries, chain/vm state) refresh in place
+        sets = ", ".join(f"{c}=excluded.{c}" for c in non_pk)
+        return f"{base} ON CONFLICT({', '.join(pk)}) DO UPDATE SET {sets}"
+    return f"{base} ON CONFLICT({', '.join(pk)}) DO NOTHING"  # append-only (audit)
+
+
+_JOB_UPSERT = _upsert_sql("jobs", _JOB_COLS, ("server_id", "id"))
+_SUMMARY_UPSERT = _upsert_sql("backup_summary", _SUMMARY_COLS, ("server_id", "job_id"))
+_CHAIN_UPSERT = _upsert_sql(
+    "chain_stats", _CHAIN_COLS, ("server_id", "repository", "uuid", "rotation", "chain")
+)
+_VM_STATE_UPSERT = _upsert_sql("vm_state", _VM_STATE_COLS, ("server_id", "uuid"))
+_AUDIT_UPSERT = _upsert_sql("audit", _AUDIT_COLS, ("server_id", "remote_id"))
+
+
+class FleetCache:
+    """SQLite mirror of every backup server's read-models, keyed by server_id."""
+
+    def __init__(self, path: pathlib.Path | str) -> None:
+        self.path = pathlib.Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        with self._lock:
+            open_versioned(
+                self._conn,
+                schema=_SCHEMA,
+                version=_VERSION,
+                migrations=_MIGRATIONS,
+                floor=_BASELINE,
+                name="fleet-cache.db",
+            )
+
+    # -- ingest -------------------------------------------------------------
+
+    def _upsert(
+        self, sql: str, cols: Sequence[str], server_id: str, rows: Iterable[dict]
+    ) -> int:
+        """Upsert `rows` (origin-shaped dicts) for one server. Returns row count.
+
+        `server_id` is injected, never taken from the row; the origin audit `id`
+        maps to `remote_id`. Missing columns default to NULL.
+        """
+        params = []
+        for r in rows:
+            src = {**r, "server_id": server_id}
+            if "remote_id" in cols and "remote_id" not in src:
+                src["remote_id"] = r.get("id")
+            params.append(tuple(src.get(c) for c in cols))
+        if not params:
+            return 0
+        with self._lock:
+            self._conn.executemany(sql, params)
+            self._conn.commit()
+        return len(params)
+
+    def upsert_jobs(self, server_id: str, rows: Iterable[dict]) -> int:
+        return self._upsert(_JOB_UPSERT, _JOB_COLS, server_id, rows)
+
+    def upsert_backup_summaries(self, server_id: str, rows: Iterable[dict]) -> int:
+        return self._upsert(_SUMMARY_UPSERT, _SUMMARY_COLS, server_id, rows)
+
+    def upsert_chain_stats(self, server_id: str, rows: Iterable[dict]) -> int:
+        return self._upsert(_CHAIN_UPSERT, _CHAIN_COLS, server_id, rows)
+
+    def upsert_vm_states(self, server_id: str, rows: Iterable[dict]) -> int:
+        return self._upsert(_VM_STATE_UPSERT, _VM_STATE_COLS, server_id, rows)
+
+    def upsert_audit(self, server_id: str, rows: Iterable[dict]) -> int:
+        return self._upsert(_AUDIT_UPSERT, _AUDIT_COLS, server_id, rows)
+
+    # -- reconcile bookkeeping ---------------------------------------------
+
+    def get_cursor(self, server_id: str, stream: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT cursor FROM sync_state WHERE server_id=? AND stream=?",
+                (server_id, stream),
+            ).fetchone()
+        return row["cursor"] if row else None
+
+    def mark_reconciled(self, server_id: str, stream: str, cursor: str | None) -> None:
+        """Record the latest keyset cursor + reconcile time for a server/stream."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sync_state (server_id, stream, cursor, reconciled_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(server_id, stream) DO UPDATE SET "
+                "cursor=excluded.cursor, reconciled_at=excluded.reconciled_at",
+                (server_id, stream, cursor, _now()),
+            )
+            self._conn.commit()
+
+    def reconciled_at(self, server_id: str) -> str | None:
+        """Oldest per-stream reconcile time for a server (its overall freshness)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MIN(reconciled_at) AS at FROM sync_state WHERE server_id=?",
+                (server_id,),
+            ).fetchone()
+        return row["at"] if row and row["at"] else None
+
+    # -- reads (aggregate, cross-server) -----------------------------------
+
+    @staticmethod
+    def _server_filter(servers: Sequence[str] | None) -> tuple[str, list[Any]]:
+        if not servers:
+            return "", []
+        marks = ", ".join("?" * len(servers))
+        return f" AND server_id IN ({marks})", list(servers)
+
+    def list_jobs(
+        self,
+        *,
+        servers: Sequence[str] | None = None,
+        kind: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        cursor: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Newest-first jobs across servers, keyset-paginated.
+
+        Cursor is opaque `created_at|server_id|id`; pass the last row's to page.
+        Sort is stable on that triple so pagination never repeats or skips rows.
+        """
+        limit = max(1, min(limit, 1000))
+        where = "WHERE 1=1"
+        params: list[Any] = []
+        sf, sp = self._server_filter(servers)
+        where += sf
+        params += sp
+        if kind:
+            where += " AND kind=?"
+            params.append(kind)
+        if status:
+            where += " AND status=?"
+            params.append(status)
+        if cursor:
+            try:
+                c_created, c_srv, c_id = cursor.split("|", 2)
+            except ValueError:
+                raise ValueError("bad cursor") from None
+            where += " AND (created_at, server_id, id) < (?, ?, ?)"  # row-value keyset
+            params += [c_created, c_srv, c_id]
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM jobs {where} "
+                "ORDER BY created_at DESC, server_id DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_audit(
+        self,
+        *,
+        servers: Sequence[str] | None = None,
+        actions: Sequence[str] | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Audit rows newest-first, optionally filtered by server and action set."""
+        limit = max(1, min(limit, 1000))
+        where = "WHERE 1=1"
+        params: list[Any] = []
+        sf, sp = self._server_filter(servers)
+        where += sf
+        params += sp
+        if actions:
+            marks = ", ".join("?" * len(actions))
+            where += f" AND action IN ({marks})"
+            params += list(actions)
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM audit {where} ORDER BY ts DESC LIMIT ?", params
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def vm_states(
+        self, *, servers: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
+        where = "WHERE 1=1"
+        params: list[Any] = []
+        sf, sp = self._server_filter(servers)
+        where += sf
+        params += sp
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM vm_state {where} ORDER BY server_id, name", params
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # -- maintenance --------------------------------------------------------
+
+    def purge_server(self, server_id: str) -> None:
+        """Drop every cached row for a server (call when it's removed from config)."""
+        with self._lock:
+            for table in (
+                "jobs",
+                "backup_summary",
+                "chain_stats",
+                "vm_state",
+                "audit",
+                "sync_state",
+            ):
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE server_id=?", (server_id,)
+                )
+            self._conn.commit()
+
+    def prune_before(self, cutoff_iso: str) -> None:
+        """Drop time-series/history rows older than `cutoff_iso` (own retention).
+
+        vm_state/chain_stats are current-state, not history, so they are kept.
+        """
+        with self._lock:
+            self._conn.execute("DELETE FROM jobs WHERE created_at < ?", (cutoff_iso,))
+            self._conn.execute("DELETE FROM backup_summary WHERE ts < ?", (cutoff_iso,))
+            self._conn.execute("DELETE FROM audit WHERE ts < ?", (cutoff_iso,))
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

@@ -44,6 +44,7 @@ from joserfc.jwk import OKPKey
 from ..config import AuthMode, CoreConfig, ManagementConfig
 from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+from .cache import FleetCache
 from .store import GatewayStore
 
 logger = logging.getLogger(__name__)
@@ -189,6 +190,12 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     # Server-side session state: OAuth refresh tokens live here, keyed by an
     # opaque sid the cookie carries, so the token is never sent to the browser.
     store = GatewayStore(mgmt.state_dir / "management.db")
+
+    # Cross-server aggregation cache: a separate, disposable SQLite file mirroring
+    # each backend's read-models (jobs/metrics rollups/audit), keyed by server_id.
+    # Own file so wiping it never drops OAuth sessions and its churn doesn't
+    # contend with the auth write path.
+    cache = FleetCache(mgmt.state_dir / "fleet-cache.db")
 
     # One mTLS client per configured backend, keyed by id.
     clients: dict[str, httpx.AsyncClient] = {
@@ -610,6 +617,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         for client in clients.values():
             await client.aclose()
         store.close()
+        cache.close()
 
     methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
     routes = [
@@ -648,4 +656,5 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.clients = clients  # exposed for tests / introspection
     app.state.store = store
+    app.state.cache = cache
     return app
