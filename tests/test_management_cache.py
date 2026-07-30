@@ -19,14 +19,15 @@ from nc_backup.security import ASSERTION_HEADER
 
 
 def _settings(**over):
+    # Mirrors FleetCacheConfig defaults (audit on, read-only `cache` identity).
     base = dict(
-        ingest_role="viewer",
+        ingest_role="cache",
         ingest_user="nc-backup-ui (cache)",
         poll_interval_seconds=60,
         snapshot_interval_seconds=300,
         backfill_limit=5000,
         retention_days=None,
-        audit=False,
+        audit=True,
     )
     base.update(over)
     return types.SimpleNamespace(**base)
@@ -85,8 +86,13 @@ def _backend(jobs, summaries, clusters, vm_states, chains, audit):
     )
 
 
+_DB_SEQ = 0
+
+
 def _ingest(tmp_path, client, **over):
-    cache = FleetCache(tmp_path / "fleet-cache.db")
+    global _DB_SEQ
+    _DB_SEQ += 1
+    cache = FleetCache(tmp_path / f"fleet-cache-{_DB_SEQ}.db")
     ing = FleetIngest(
         cache=cache,
         clients={"s1": client},
@@ -95,6 +101,21 @@ def _ingest(tmp_path, client, **over):
         settings=_settings(**over),
     )
     return cache, ing
+
+
+# ---- config defaults -----------------------------------------------------
+
+
+def test_fleetcache_config_defaults():
+    from nc_backup.config import ManagementConfig
+    from nc_backup.rbac import BUILTIN_ROLES, Permission
+
+    c = ManagementConfig().cache
+    assert c.enabled is True
+    assert c.audit is True  # audit mirrored out of the box
+    assert c.ingest_role == "cache"
+    # the default identity actually carries audit.read (so audit=True works)
+    assert Permission.AUDIT_READ in BUILTIN_ROLES[c.ingest_role]
 
 
 # ---- cache store ---------------------------------------------------------
@@ -221,29 +242,29 @@ def test_reconcile_snapshots_fans_out_per_vm(tmp_path):
     cache.close()
 
 
-def test_audit_gated_off_by_default(tmp_path):
+def test_audit_gating(tmp_path):
     audit = [
         {"id": 1, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}
     ]
     client = _backend([], [], [], {}, {}, audit)
 
-    # audit=False → the reconcile loop must not touch /audit
-    cache, ing = _ingest(tmp_path, client, audit=False)
-
-    async def one_cycle():
+    async def one_cycle(ing):
         await ing._reconcile_jobs("s1", backfill=True)
         await ing._reconcile_backups("s1")
         if ing._audit:
             await ing._reconcile_audit("s1")
 
-    asyncio.run(one_cycle())
-    assert cache.recent_audit() == []
+    # default (audit on) → audit is mirrored
+    cache, ing = _ingest(tmp_path, client)
+    assert ing._audit is True
+    asyncio.run(one_cycle(ing))
+    assert len(cache.recent_audit()) == 1
     cache.close()
 
-    # audit=True → rows are ingested
-    cache2, ing2 = _ingest(tmp_path, client, audit=True)
-    asyncio.run(ing2._reconcile_audit("s1"))
-    assert len(cache2.recent_audit()) == 1
+    # audit=False → the reconcile loop must not touch /audit
+    cache2, ing2 = _ingest(tmp_path, client, audit=False)
+    asyncio.run(one_cycle(ing2))
+    assert cache2.recent_audit() == []
     cache2.close()
 
 

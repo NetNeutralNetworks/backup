@@ -378,6 +378,10 @@ def _cfg_signed(certs, role="operator"):
     return ManagementConfig.model_validate(
         {
             "session_secret": "test-secret",
+            # This key really signs, so leaving the background ingest on would fire
+            # real assertion-bearing calls through the mocked clients and perturb
+            # these proxy/auth assertions. Ingest has its own tests.
+            "cache": {"enabled": False},
             "auth": {
                 "mode": "local",
                 "local": {"users": [{"username": "u", "password": "pw", "role": role}]},

@@ -49,12 +49,18 @@ _OPERATOR: frozenset[Permission] = _VIEWER | {
 # The metrics scrape identity: the /metrics/* router and nothing else.
 _METRICS: frozenset[Permission] = frozenset({Permission.METRICS_READ})
 
+# The management gateway's fleet-cache ingest identity: read-only across the API
+# plus the audit log, and nothing that mutates — so the gateway can mirror
+# jobs/metrics/audit under least privilege instead of running as admin.
+_CACHE: frozenset[Permission] = _VIEWER | {Permission.AUDIT_READ}
+
 # Built-in role presets. `admin` always holds every permission.
 BUILTIN_ROLES: dict[str, frozenset[Permission]] = {
     "viewer": _VIEWER,
     "operator": _OPERATOR,
     "admin": ALL_PERMISSIONS,
     "metrics": _METRICS,
+    "cache": _CACHE,
 }
 
 

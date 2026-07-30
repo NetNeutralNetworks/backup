@@ -21,6 +21,19 @@ def test_builtin_role_presets():
     assert BUILTIN_ROLES["admin"] == ALL_PERMISSIONS
     # metrics reaches only the /metrics/* router.
     assert BUILTIN_ROLES["metrics"] == frozenset({Permission.METRICS_READ})
+    # cache = read-only fleet mirror: viewer + audit.read, nothing mutating.
+    assert BUILTIN_ROLES["cache"] == frozenset(
+        {Permission.ALL_READ, Permission.METRICS_READ, Permission.AUDIT_READ}
+    )
+    for mutating in (
+        Permission.BACKUP_RUN,
+        Permission.RESTORE_RUN,
+        Permission.CATALOG_DELETE,
+        Permission.INVENTORY_WRITE,
+        Permission.CONFIG_WRITE,
+        Permission.CONFIG_ADMIN,
+    ):
+        assert mutating not in BUILTIN_ROLES["cache"]
     # viewer/operator/admin all inherit metrics access.
     for role in ("viewer", "operator", "admin"):
         assert Permission.METRICS_READ in BUILTIN_ROLES[role]
