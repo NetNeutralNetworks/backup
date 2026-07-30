@@ -1,0 +1,285 @@
+"""Tests for the gateway fleet cache: the SQLite store and the ingest service.
+
+The ingest tests drive a fake backend via `httpx.MockTransport` (no live server),
+exercising job keyset pagination, `since`-watermarked summary/audit pulls, the
+per-VM snapshot fan-out, audit gating, and the SSE upsert path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import types
+
+import httpx2 as httpx
+
+from nc_backup.management.cache import FleetCache
+from nc_backup.management.ingest import FleetIngest
+from nc_backup.security import ASSERTION_HEADER
+
+
+def _settings(**over):
+    base = dict(
+        ingest_role="viewer",
+        ingest_user="nc-backup-ui (cache)",
+        poll_interval_seconds=60,
+        snapshot_interval_seconds=300,
+        backfill_limit=5000,
+        retention_days=None,
+        audit=False,
+    )
+    base.update(over)
+    return types.SimpleNamespace(**base)
+
+
+# ---- fake backend --------------------------------------------------------
+
+
+def _backend(jobs, summaries, clusters, vm_states, chains, audit):
+    """A MockTransport handler emulating the backend read endpoints."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        q = request.url.params
+        # assertion is always attached
+        assert request.headers.get(ASSERTION_HEADER) == "tok"
+
+        if path == "/api/v1/jobs":
+            rows = jobs
+            cursor = q.get("cursor")
+            if cursor:  # keyset: rows strictly older than the cursor
+                c_created, c_id = cursor.split("|", 1)
+                rows = [
+                    r for r in rows if (r["created_at"], r["id"]) < (c_created, c_id)
+                ]
+            limit = int(q.get("limit", "500"))
+            return httpx.Response(200, json=rows[:limit])
+        if path == "/api/v1/metrics/backups":
+            rows = summaries
+            since = q.get("since")
+            if since:
+                rows = [r for r in rows if r["ts"] > since]
+            return httpx.Response(200, json={"samples": rows})
+        if path == "/api/v1/clusters":
+            return httpx.Response(200, json=clusters)
+        if path.startswith("/api/v1/metrics/vms/"):
+            uuid = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200, json={"uuid": uuid, "state": vm_states.get(uuid)}
+            )
+        if path.startswith("/api/v1/metrics/chains/"):
+            uuid = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200, json={"uuid": uuid, "chains": chains.get(uuid, [])}
+            )
+        if path == "/api/v1/audit":
+            rows = audit
+            since = q.get("since")
+            if since:
+                rows = [r for r in rows if r["ts"] > since]
+            return httpx.Response(200, json=rows)
+        return httpx.Response(404, json={"detail": "not found"})
+
+    return httpx.AsyncClient(
+        base_url="https://backend", transport=httpx.MockTransport(handler)
+    )
+
+
+def _ingest(tmp_path, client, **over):
+    cache = FleetCache(tmp_path / "fleet-cache.db")
+    ing = FleetIngest(
+        cache=cache,
+        clients={"s1": client},
+        mint_assertion=lambda sid, user, role: "tok",
+        servers=["s1"],
+        settings=_settings(**over),
+    )
+    return cache, ing
+
+
+# ---- cache store ---------------------------------------------------------
+
+
+def test_cache_upsert_and_scope(tmp_path):
+    c = FleetCache(tmp_path / "c.db")
+    c.upsert_jobs(
+        "a", [{"id": "j1", "created_at": "2026-07-01T00:00:00", "status": "running"}]
+    )
+    c.upsert_jobs(
+        "b", [{"id": "j1", "created_at": "2026-07-02T00:00:00", "status": "succeeded"}]
+    )
+    # same job id on different servers coexist (composite PK)
+    assert len(c.list_jobs()) == 2
+    assert [j["server_id"] for j in c.list_jobs(servers=["b"])] == ["b"]
+    # in-place status update, not a duplicate
+    c.upsert_jobs(
+        "a", [{"id": "j1", "created_at": "2026-07-01T00:00:00", "status": "failed"}]
+    )
+    a = c.list_jobs(servers=["a"])
+    assert len(a) == 1 and a[0]["status"] == "failed"
+    c.close()
+
+
+def test_cache_audit_append_only(tmp_path):
+    c = FleetCache(tmp_path / "c.db")
+    row = {"id": 7, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}
+    c.upsert_audit("a", [row])
+    c.upsert_audit("a", [row])  # idempotent re-ingest
+    assert len(c.recent_audit()) == 1
+    c.close()
+
+
+# ---- ingest: reconcile ---------------------------------------------------
+
+
+def test_reconcile_jobs_paginates_and_watermarks(tmp_path):
+    # 1200 jobs, newest first; PAGE=500 so this needs 3 pages via keyset cursor.
+    jobs = [
+        {
+            "id": f"j{n:04d}",
+            "uuid": "u",
+            "kind": "backup",
+            "level": "inc",
+            "status": "succeeded",
+            "created_at": f"2026-07-01T{n:04d}",
+        }
+        for n in range(1200, 0, -1)
+    ]
+    client = _backend(jobs, [], [], {}, {}, [])
+    cache, ing = _ingest(tmp_path, client)
+
+    def job_count():
+        with cache._lock:
+            return cache._conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+
+    asyncio.run(ing._reconcile_jobs("s1", backfill=True))
+    assert job_count() == 1200  # 3 keyset pages (500+500+200)
+    # watermark == newest created_at ingested
+    assert cache.get_cursor("s1", "jobs") == "2026-07-01T1200"
+
+    # incremental cycle after a new, newer job appears: stops at the watermark
+    jobs.insert(
+        0,
+        {
+            "id": "j9999",
+            "uuid": "u",
+            "kind": "backup",
+            "level": "inc",
+            "status": "running",
+            "created_at": "2026-07-02T0001",
+        },
+    )
+    asyncio.run(ing._reconcile_jobs("s1", backfill=False))
+    assert job_count() == 1201
+    assert cache.list_jobs(limit=1)[0]["id"] == "j9999"  # newest-first ordering
+    cache.close()
+
+
+def test_reconcile_backups_uses_since(tmp_path):
+    summaries = [
+        {"job_id": "j1", "uuid": "u", "ts": "2026-07-01T00:00:00", "stored_bytes": 10},
+        {"job_id": "j2", "uuid": "u", "ts": "2026-07-02T00:00:00", "stored_bytes": 20},
+    ]
+    client = _backend([], summaries, [], {}, {}, [])
+    cache, ing = _ingest(tmp_path, client)
+    asyncio.run(ing._reconcile_backups("s1"))
+    assert cache.get_cursor("s1", "backup_summary") == "2026-07-02T00:00:00"
+    # no error, and rows landed
+    with cache._lock:
+        n = cache._conn.execute("SELECT COUNT(*) FROM backup_summary").fetchone()[0]
+    assert n == 2
+    cache.close()
+
+
+def test_reconcile_snapshots_fans_out_per_vm(tmp_path):
+    clusters = [{"name": "c1", "vms": [{"uuid": "u1"}, {"uuid": "u2"}]}]
+    vm_states = {
+        "u1": {"uuid": "u1", "name": "web", "state": "running"},
+        "u2": {"uuid": "u2", "name": "db", "state": "running"},
+    }
+    chains = {
+        "u1": [
+            {
+                "repository": "primary",
+                "uuid": "u1",
+                "rotation": "2026-07",
+                "chain": "t0",
+                "size_bytes": 100,
+                "points": 3,
+            }
+        ],
+        "u2": [],
+    }
+    client = _backend([], [], clusters, vm_states, chains, [])
+    cache, ing = _ingest(tmp_path, client)
+    asyncio.run(ing._reconcile_snapshots("s1"))
+    assert {v["uuid"] for v in cache.vm_states()} == {"u1", "u2"}
+    with cache._lock:
+        n = cache._conn.execute("SELECT COUNT(*) FROM chain_stats").fetchone()[0]
+    assert n == 1  # only u1 had a chain
+    assert cache.get_cursor("s1", "vm_state") is not None
+    cache.close()
+
+
+def test_audit_gated_off_by_default(tmp_path):
+    audit = [
+        {"id": 1, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}
+    ]
+    client = _backend([], [], [], {}, {}, audit)
+
+    # audit=False → the reconcile loop must not touch /audit
+    cache, ing = _ingest(tmp_path, client, audit=False)
+
+    async def one_cycle():
+        await ing._reconcile_jobs("s1", backfill=True)
+        await ing._reconcile_backups("s1")
+        if ing._audit:
+            await ing._reconcile_audit("s1")
+
+    asyncio.run(one_cycle())
+    assert cache.recent_audit() == []
+    cache.close()
+
+    # audit=True → rows are ingested
+    cache2, ing2 = _ingest(tmp_path, client, audit=True)
+    asyncio.run(ing2._reconcile_audit("s1"))
+    assert len(cache2.recent_audit()) == 1
+    cache2.close()
+
+
+# ---- ingest: SSE ---------------------------------------------------------
+
+
+def test_sse_event_upserts_job(tmp_path):
+    client = _backend([], [], [], {}, {}, [])
+    cache, ing = _ingest(tmp_path, client)
+    summary = {
+        "id": "j1",
+        "uuid": "u",
+        "name": "web",
+        "kind": "backup",
+        "level": "inc",
+        "status": "running",
+        "created_at": "2026-07-01T00:00:00",
+        "commands": [{"phase": "backup", "argv": ["virtnbdbackup"]}],
+    }
+
+    async def feed():
+        await ing._consume_event(
+            "s1", f"data: {json.dumps({'type': 'started', 'job': summary})}"
+        )
+        await ing._consume_event("s1", ": comment line")  # ignored
+        await ing._consume_event("s1", "event: ping")  # non-data, ignored
+        # status transition arrives; upsert updates in place
+        summary["status"] = "succeeded"
+        await ing._consume_event(
+            "s1", f"data: {json.dumps({'type': 'finished', 'job': summary})}"
+        )
+
+    asyncio.run(feed())
+    rows = cache.list_jobs()
+    assert len(rows) == 1
+    assert rows[0]["status"] == "succeeded"
+    # commands list was JSON-serialized into the TEXT column
+    assert json.loads(rows[0]["commands"])[0]["phase"] == "backup"
+    cache.close()

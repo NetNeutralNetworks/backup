@@ -719,6 +719,32 @@ class ManagedServer(_Model):
     default: bool = False  # preselected in the UI picker
 
 
+class FleetCacheConfig(_Model):
+    """Background ingest into the gateway's fleet aggregation cache.
+
+    The gateway mirrors each backend's read-models (jobs/metrics rollups, and —
+    opt-in — audit) into a local SQLite cache so cross-server views are fast and
+    survive an unreachable backend. Least privilege: the ingester authenticates
+    with the same signed assertion the proxy uses, as `ingest_role`/`ingest_user`.
+    `viewer` (the default) covers jobs + metrics; audit needs a role holding
+    `audit.read`, so `audit` stays off unless a deployment opts in with one.
+    """
+
+    enabled: bool = True
+    poll_interval_seconds: int = Field(default=60, ge=5)
+    # vm_state + chain_stats are pulled per-VM, so on a slower cadence than the
+    # cheap incremental job/summary pulls.
+    snapshot_interval_seconds: int = Field(default=300, ge=30)
+    # Cap on history rows pulled per server on the first (backfill) sync.
+    backfill_limit: int = Field(default=5000, ge=0)
+    # Prune cached history older than this; None keeps it as long as the origin.
+    retention_days: int | None = Field(default=None, ge=1)
+    ingest_role: str = "viewer"
+    ingest_user: str = "nc-backup-ui (cache)"
+    # Opt-in: only enable with an `ingest_role` that has `audit.read`.
+    audit: bool = False
+
+
 class ManagementConfig(_Model):
     """The web UI / management gateway (runs whenever `serve-ui` is started)."""
 
@@ -743,6 +769,7 @@ class ManagementConfig(_Model):
     session_idle_timeout_minutes: int = Field(default=30, ge=0)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     servers: list[ManagedServer] = Field(default_factory=list)
+    cache: FleetCacheConfig = Field(default_factory=FleetCacheConfig)
 
     secret_fields: ClassVar[tuple[str, ...]] = ("session_secret",)
 

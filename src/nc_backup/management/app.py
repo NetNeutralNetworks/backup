@@ -45,6 +45,7 @@ from ..config import AuthMode, CoreConfig, ManagementConfig
 from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from .cache import FleetCache
+from .ingest import FleetIngest
 from .store import GatewayStore
 
 logger = logging.getLogger(__name__)
@@ -258,6 +259,19 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         )
         _mint_cache[cache_key] = (token, now + _ASSERTION_TTL)
         return token
+
+    # Background fleet-cache ingest: per-server reconcile + SSE tasks that fill
+    # the cache via the same signed-assertion path the proxy uses, as a
+    # least-privilege identity. Started/stopped in the lifespan below.
+    ingest: FleetIngest | None = None
+    if mgmt.cache.enabled and mgmt.servers:
+        ingest = FleetIngest(
+            cache=cache,
+            clients=clients,
+            mint_assertion=_mint_assertion,
+            servers=[s.id for s in mgmt.servers],
+            settings=mgmt.cache,
+        )
 
     dev_role = mgmt.auth.dev_role
 
@@ -613,7 +627,11 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        if ingest is not None:
+            await ingest.start()
         yield
+        if ingest is not None:
+            await ingest.aclose()
         for client in clients.values():
             await client.aclose()
         store.close()
@@ -657,4 +675,5 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     app.state.clients = clients  # exposed for tests / introspection
     app.state.store = store
     app.state.cache = cache
+    app.state.ingest = ingest
     return app
