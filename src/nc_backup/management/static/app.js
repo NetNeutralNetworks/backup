@@ -1878,8 +1878,9 @@ async function renderMetrics() {
   ]);
 
   main.innerHTML = `
-    <h1>Metrics</h1>
-    <p class="muted small">Each graph has its own time range and updates live.</p>
+    <div class="pagehead"><h1>Metrics</h1>
+      <div class="sub">Each graph has its own time range and updates live.</div></div>
+    ${serverCtxHtml()}
 
     <h2>Backup server</h2>
     <div class="panel chart-grid" id="m-host"></div>
@@ -2157,12 +2158,6 @@ async function renderServerDetail(id) {
 /* ---------------- clusters ---------------- */
 
 /* A one-line "which backend am I looking at" banner for cluster/VM views. */
-function serverContextLine() {
-  const info = currentServerInfo();
-  if (!info) return "";
-  return `<p class="muted small">Backup server: <b>${esc(info.label)}</b>
-    · <span class="mono">${esc(info.url)}</span></p>`;
-}
 
 /* Pending SSH host keys: keys a scan collected that no one has confirmed yet.
  * Backups to those hosts fail until an admin confirms (or rejects) each
@@ -2296,7 +2291,7 @@ async function renderClusters() {
       ${clusters.length ? `<button class="slim" id="expand-all">Expand all</button>
       <button class="slim" id="collapse-all">Collapse all</button>` : ""}
       <button class="primary" id="add-cluster">Add cluster…</button></div>
-    ${serverContextLine()}
+    ${serverCtxHtml()}
     ${pendingKeysBanner(pendingKeys)}
     ${clusters.length ? `<div class="note-line" style="margin-bottom:14px">VM lists are collapsed by default — expand a cluster's <b>VMs</b> section to work with its virtual machines.</div>` : ""}`
     + (clusters.length ? clusters.map((cluster) => `
@@ -2900,6 +2895,7 @@ async function renderVms() {
         <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
       </div>
     </div>
+    ${serverCtxHtml()}
     <div class="panel">
       ${vms.length ? vmsTable : `<div class="empty">no VMs configured</div>`}
     </div>
@@ -3861,6 +3857,7 @@ async function renderRepositories(opts = {}) {
       <button id="repo-refresh-btn">Refresh</button>
       <button id="cleanup-btn">Retention cleanup…</button>
       <button class="primary" id="repo-add-btn">Add repository</button></div>
+    ${serverCtxHtml()}
     ${repos.length ? `<div class="cards">${repos.map(repoCard).join("")}</div>`
       : `<div class="empty">no backup repository configured</div>`}`;
 
