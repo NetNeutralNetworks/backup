@@ -304,3 +304,33 @@ def test_sse_event_upserts_job(tmp_path):
     # commands list was JSON-serialized into the TEXT column
     assert json.loads(rows[0]["commands"])[0]["phase"] == "backup"
     cache.close()
+
+
+def test_sse_audit_event_upserts_row(tmp_path):
+    client = _backend([], [], [], {}, {}, [])
+    cache, ing = _ingest(tmp_path, client)
+    row = {
+        "id": 5,
+        "ts": "2026-07-01T00:00:00",
+        "actor": "tony",
+        "mechanism": "SSO",
+        "action": "config.write",
+        "target": "backup",
+        "detail": "x",
+    }
+
+    async def feed():
+        await ing._consume_audit_event(
+            "s1", f"data: {json.dumps({'type': 'audit', 'row': row})}"
+        )
+        await ing._consume_audit_event("s1", ": comment")  # ignored
+        # duplicate delivery must not double-insert (append-only on (server, id))
+        await ing._consume_audit_event(
+            "s1", f"data: {json.dumps({'type': 'audit', 'row': row})}"
+        )
+
+    asyncio.run(feed())
+    rows = cache.recent_audit()
+    assert len(rows) == 1
+    assert rows[0]["action"] == "config.write"
+    cache.close()

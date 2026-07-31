@@ -244,15 +244,30 @@ class JobStore:
         action: str,
         target: str | None = None,
         detail: str | None = None,
-    ) -> None:
-        """Append one audit row (who did which mutating action, to what)."""
+    ) -> dict[str, Any]:
+        """Append one audit row (who did which mutating action, to what).
+
+        Returns the stored row (incl. its autoincrement `id` and `ts`) so callers
+        can broadcast it on the audit event stream.
+        """
+        ts = _now()
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "INSERT INTO audit (ts, actor, mechanism, action, target, detail) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (_now(), actor, mechanism, action, target, detail),
+                (ts, actor, mechanism, action, target, detail),
             )
             self._conn.commit()
+            rowid = cur.lastrowid
+        return {
+            "id": rowid,
+            "ts": ts,
+            "actor": actor,
+            "mechanism": mechanism,
+            "action": action,
+            "target": target,
+            "detail": detail,
+        }
 
     def list_audit(
         self,

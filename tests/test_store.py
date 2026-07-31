@@ -44,6 +44,20 @@ def test_audit_round_trip_and_filters(tmp_path):
     assert store.list_audit(category="hostkey") == []
 
 
+def test_record_audit_returns_row(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    row = store.record_audit("alice", "ui-assertion", "config.write", target="api")
+    assert row["id"] is not None
+    assert row["ts"]
+    assert (row["actor"], row["action"], row["target"]) == (
+        "alice",
+        "config.write",
+        "api",
+    )
+    # id matches what the read side returns (idempotent mirroring downstream)
+    assert store.list_audit()[0]["id"] == row["id"]
+
+
 def test_requested_by_persists(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     row = _row("j1", "u1")

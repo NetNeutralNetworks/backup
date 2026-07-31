@@ -448,6 +448,13 @@ class JobManager:
         self._events: set[asyncio.Queue[dict[str, Any]]] = (
             set()
         )  # global lifecycle stream
+        # Audit stream. Rows are recorded from sync request handlers (threadpool),
+        # so fan-out hops to the loop via call_soon_threadsafe (see _emit_audit).
+        self._audit_events: set[asyncio.Queue[dict[str, Any]]] = set()
+        try:
+            self._loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
         # Failure alerts and conservative hypervisor cleanup. Both are
         # injectable so tests can substitute mocks.
         self.notifier = notifier if notifier is not None else Notifier(config_getter)
@@ -516,11 +523,14 @@ class JobManager:
     ) -> None:
         """Append an audit row (no-op if the history DB is unavailable)."""
         store = self._job_store()
-        if store is not None:
-            try:
-                store.record_audit(actor, mechanism, action, target, detail)
-            except Exception:  # pragma: no cover - audit must never break an action
-                logger.exception("could not record audit row for %s", action)
+        if store is None:
+            return
+        try:
+            row = store.record_audit(actor, mechanism, action, target, detail)
+        except Exception:  # pragma: no cover - audit must never break an action
+            logger.exception("could not record audit row for %s", action)
+            return
+        self._emit_audit(row)  # best-effort live fan-out to /audit/stream
 
     def list_audit(self, **kwargs: Any) -> list[dict[str, Any]]:
         store = self._job_store()
@@ -673,6 +683,22 @@ class JobManager:
     def _emit_event(self, event_type: str, job: Job) -> None:
         payload = {"type": event_type, "job": job.summary()}
         for queue in list(self._events):
+            self._offer(queue, payload)
+
+    def _emit_audit(self, row: dict[str, Any]) -> None:
+        """Fan an audit row out to /audit/stream subscribers (thread-safe).
+
+        record_audit runs in a sync handler (threadpool), so schedule the actual
+        enqueue on the event loop — asyncio.Queue is not thread-safe.
+        """
+        loop = self._loop
+        if loop is None:  # no loop yet ⇒ no subscribers possible
+            return
+        payload = {"type": "audit", "row": row}
+        loop.call_soon_threadsafe(self._fanout_audit, payload)
+
+    def _fanout_audit(self, payload: dict[str, Any]) -> None:
+        for queue in list(self._audit_events):
             self._offer(queue, payload)
 
     # ---- submission --------------------------------------------------------
@@ -2649,6 +2675,17 @@ class JobManager:
                 yield await queue.get()
         finally:
             self._events.discard(queue)
+
+    async def audit_events(self) -> AsyncIterator[dict[str, Any]]:
+        """Subscribe to the audit-log stream (one event per new audit row)."""
+        self._loop = asyncio.get_running_loop()  # ensure fan-out can reach us
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_EVENT_BUFFER)
+        self._audit_events.add(queue)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            self._audit_events.discard(queue)
 
     def _alloc_port(self) -> int:
         port = _NBD_PORT_BASE

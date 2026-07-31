@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.sse import EventSourceResponse
 
 from ..rbac import Permission
 from ..security import require_perm
@@ -34,3 +35,14 @@ def list_audit(
     return request.app.state.jobs.list_audit(
         actor=actor, action=action, category=category, since=since, limit=limit
     )
+
+
+@router.get(
+    "/audit/stream",
+    response_class=EventSourceResponse,
+    dependencies=[Depends(require_perm(Permission.AUDIT_READ))],
+)
+async def stream_audit(request: Request) -> Any:
+    """SSE of audit rows as they are appended (one `data:` event per new row)."""
+    async for event in request.app.state.jobs.audit_events():
+        yield event

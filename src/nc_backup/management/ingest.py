@@ -1,18 +1,21 @@
 """Background ingest that populates the gateway fleet cache.
 
-Per backup server, two cooperating async tasks fill `FleetCache`:
+Per backup server, up to three cooperating async tasks fill `FleetCache`:
 
 - a **reconcile loop** — periodic pull of the incremental streams (jobs via the
-  keyset `/jobs` cursor, `backup_summary` via `/metrics/backups?since=`, and —
-  opt-in — `audit`), plus a slower per-VM snapshot of `vm_state`/`chain_stats`;
-- an **event loop** — subscribes to the backend's `/events` SSE and upserts each
-  job the moment it changes, so live status lands without waiting for a poll.
+  keyset `/jobs` cursor, `backup_summary` via `/metrics/backups?since=`, and
+  `audit` via `/audit?since=`), plus a slower per-VM snapshot of
+  `vm_state`/`chain_stats`;
+- a **job event loop** — subscribes to `/events` and upserts each job the moment
+  it changes, so live status lands without waiting for a poll;
+- an **audit event loop** (when `audit` is enabled) — subscribes to
+  `/audit/stream` for the same immediacy on the audit log.
 
 Requests carry the same signed user assertion the proxy mints, as a
-least-privilege identity (`viewer` by default — enough for jobs + metrics; audit
-needs a role with `audit.read`). A server we hold no signing key for, or that is
-unreachable, is skipped for this cycle and retried next — its cached data simply
-ages (the UI shows the freshness), nothing crashes.
+least-privilege identity (the read-only `cache` role by default — `all.read` +
+`metrics.read` + `audit.read`, nothing that mutates). A server we hold no signing
+key for, or that is unreachable, is skipped for this cycle and retried next — its
+cached data simply ages (the UI shows the freshness), nothing crashes.
 
 Cache writes run in a worker thread (`asyncio.to_thread`) so a large backfill
 never blocks the event loop; `FleetCache`'s own lock keeps that safe.
@@ -51,6 +54,16 @@ def _norm_job(row: dict) -> dict:
     return row
 
 
+def _sse_data(line: str) -> dict | None:
+    """Decode an SSE `data:` line's JSON payload; None for any other line."""
+    if not line.startswith("data:"):
+        return None
+    try:
+        return json.loads(line[5:].strip())
+    except json.JSONDecodeError:
+        return None
+
+
 class FleetIngest:
     """Owns the per-server ingest tasks; start on lifespan up, aclose on down."""
 
@@ -82,6 +95,8 @@ class FleetIngest:
         for sid in self._servers:
             self._tasks.append(asyncio.create_task(self._reconcile_loop(sid)))
             self._tasks.append(asyncio.create_task(self._events_loop(sid)))
+            if self._audit:
+                self._tasks.append(asyncio.create_task(self._audit_events_loop(sid)))
 
     async def aclose(self) -> None:
         for t in self._tasks:
@@ -223,7 +238,15 @@ class FleetIngest:
             await asyncio.sleep(self._interval)
 
     async def _events_loop(self, server_id: str) -> None:
-        """Follow the backend SSE stream, upserting each job as it changes."""
+        """Follow the job lifecycle SSE, upserting each job as it changes."""
+        await self._stream_sse(server_id, "/events", self._consume_event)
+
+    async def _audit_events_loop(self, server_id: str) -> None:
+        """Follow the audit SSE, upserting each new audit row as it lands."""
+        await self._stream_sse(server_id, "/audit/stream", self._consume_audit_event)
+
+    async def _stream_sse(self, server_id: str, path: str, consume) -> None:
+        """Connect a backend SSE endpoint and hand each line to `consume`; reconnect on drop."""
         client = self._clients[server_id]
         while True:
             try:
@@ -233,29 +256,33 @@ class FleetIngest:
                     continue
                 async with client.stream(
                     "GET",
-                    _API + "/events",
+                    _API + path,
                     headers={ASSERTION_HEADER: token, "accept": "text/event-stream"},
                     timeout=httpx.Timeout(30.0, read=None),
                 ) as resp:
                     resp.raise_for_status()
                     async for line in resp.aiter_lines():
-                        await self._consume_event(server_id, line)
+                        await consume(server_id, line)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — reconnect on any drop
-                logger.debug("ingest: event stream for %s dropped: %s", server_id, exc)
+                logger.debug(
+                    "ingest: %s stream for %s dropped: %s", path, server_id, exc
+                )
             await asyncio.sleep(_EVENT_BACKOFF)
 
     async def _consume_event(self, server_id: str, line: str) -> None:
-        """Parse one SSE `data:` line and upsert its job (ignore anything else)."""
-        if not line.startswith("data:"):
-            return
-        try:
-            payload = json.loads(line[5:].strip())
-        except json.JSONDecodeError:
-            return
-        job = payload.get("job")
+        """Parse one job-SSE `data:` line and upsert its job (ignore anything else)."""
+        payload = _sse_data(line)
+        job = payload.get("job") if payload else None
         if job and job.get("id"):
             await asyncio.to_thread(
                 self._cache.upsert_jobs, server_id, [_norm_job(job)]
             )
+
+    async def _consume_audit_event(self, server_id: str, line: str) -> None:
+        """Parse one audit-SSE `data:` line and upsert its row (idempotent)."""
+        payload = _sse_data(line)
+        row = payload.get("row") if payload else None
+        if row and row.get("id") is not None:
+            await asyncio.to_thread(self._cache.upsert_audit, server_id, [row])
