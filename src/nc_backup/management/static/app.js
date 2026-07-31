@@ -475,6 +475,22 @@ function cachedApi(path, ttl = 1500) {
   return promise;
 }
 
+/* Same short-TTL memo as cachedApi, but for gateway /fleet/* GETs — so a redraw
+ * burst across several all-scope charts sharing the same `since` collapses into
+ * one upstream fan-out. Separate cache: fleet paths aren't server-scoped. */
+const _fleetCache = new Map();
+function fleetCached(path, ttl = 2500) {
+  const now = Date.now();
+  const hit = _fleetCache.get(path);
+  if (hit && now - hit.at < ttl) return hit.promise;
+  const promise = fleet(path);
+  _fleetCache.set(path, { at: now, promise });
+  if (_fleetCache.size > 128) {
+    for (const [k, v] of _fleetCache) if (now - v.at >= ttl) _fleetCache.delete(k);
+  }
+  return promise;
+}
+
 /* Mount an ECharts chart with its own range selector into `parent`.
  *   loader(sinceISO|null) -> Promise<series[]>            (time charts)
  *                          | Promise<{categories, series}> (bar charts)
@@ -1964,19 +1980,65 @@ function loadDashboardTrends(repos) {
 /* Cross-server metrics: only backup-level series are mirrored to the fleet
  * cache, so the all-scope page shows those (one line per server) and points at
  * a single server for host/device/repository metrics. */
+/* Fleet capacity summary card row, from the per-server repo `latest` snapshots. */
+function fleetRepoSummaryHtml(repos) {
+  const tot = (repos || []).reduce((a, r) => {
+    const l = r.latest || {};
+    a.used += l.used_bytes || 0; a.total += l.total_bytes || 0; a.free += l.free_bytes || 0;
+    return a;
+  }, { used: 0, total: 0, free: 0 });
+  const pct = tot.total ? Math.round((100 * tot.used) / tot.total) : null;
+  const days = (repos || []).map((r) => r.days_until_full).filter((d) => d != null);
+  const soonest = days.length ? Math.round(Math.min(...days)) : null;
+  const barClass = pct > 90 ? "err" : pct > 75 ? "warn" : "";
+  return `<div class="cards">
+    <div class="card">
+      <div class="card-label">Fleet storage</div>
+      <div class="card-value">${pct != null ? `${pct}% used` : "—"}</div>
+      <div class="bar" style="width:180px"><div class="bar-fill ${barClass}" style="width:${pct || 0}%"></div></div>
+      <div class="card-sub">${tot.total ? `${fmtBytes(tot.free)} free of ${fmtBytes(tot.total)}` : "no repositories reporting"}</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Days until full</div>
+      <div class="card-value">${soonest != null ? soonest : "—"}</div>
+      <div class="card-sub">soonest across all repositories</div>
+    </div>
+  </div>`;
+}
+
+/* Live SSE relay for the all-scope Metrics page: the gateway multiplexes each
+ * backend's /metrics/stream. Each event {server_id, type, data} just triggers a
+ * (throttled, per-type) redraw of the matching live charts, which re-read via
+ * fleetCached — so a 3s host tick doesn't fan out on every sample. */
+function connectFleetMetricsStream() {
+  const src = new EventSource("/fleet/metrics/stream");
+  const last = {};
+  src.onmessage = (msg) => {
+    let ev;
+    try { ev = JSON.parse(msg.data); } catch { return; }
+    const now = Date.now();
+    if (now - (last[ev.type] || 0) < 8000) return;  // throttle re-fetch triggers
+    last[ev.type] = now;
+    scheduleLiveRedraw(ev.type);
+  };
+  return () => { try { src.close(); } catch { /* ignore */ } };
+}
+
 async function renderMetricsAll() {
-  const asOf = {};
-  try {
-    const s = await fleet("/servers");
-    for (const x of s.servers || []) asOf[x.id] = x.reconciled_at;
-  } catch { /* freshness is best-effort */ }
   main.innerHTML = `
-    <div class="pagehead"><h1>Metrics</h1><div class="sub">Backup activity across all servers.</div></div>
-    ${scopeContextHtml(asOf)}
-    <div class="callout">Host, service, device and repository-usage metrics aren't mirrored to the fleet cache —
-      <strong>select a single server</strong> to view them.</div>
+    <div class="pagehead"><h1>Metrics</h1><div class="sub">Across all backup servers.</div></div>
+    ${fanoutCtxHtml()}
+    <div id="m-repo-summary"></div>
     <h2>Backup activity</h2>
-    <div class="panel chart-grid" id="m-fleet"></div>`;
+    <div class="panel chart-grid" id="m-fleet"></div>
+    <h2>Backup servers <span class="muted small">— host &amp; service, live per server</span></h2>
+    <div class="panel chart-grid" id="m-host-all"></div>
+    <h2>Repository usage over time</h2>
+    <div class="panel chart-grid" id="m-repos-all"></div>
+    <div class="callout">Per-device disk, network and filesystem metrics are per-server —
+      <strong>open a server</strong> for those.</div>`;
+
+  // --- Backup activity (cache-backed) ---
   const el = $("#m-fleet");
   ncChart(el, async (since) => {
     const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
@@ -1984,12 +2046,57 @@ async function renderMetricsAll() {
     const d = await fleet(`/metrics/success?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`);
     return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
   }, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
-  const backupsLoader = (field, fmt) => async (since) => {
+  const backupsLoader = (field) => async (since) => {
     const d = await fleet(`/metrics/backups?kind=backup&limit=1000${since ? `&since=${encodeURIComponent(since)}` : ""}`);
     return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] }));
   };
   ncChart(el, backupsLoader("duration_seconds"), { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
   ncChart(el, backupsLoader("stored_bytes"), { title: "Stored data per backup", defaultRange: 2592000, fmtY: fmtBytes });
+
+  // --- Host + service (live fan-out, per-server overlays) ---
+  const hostEl = $("#m-host-all");
+  const hostField = (field) => (since) =>
+    fleetCached(`/metrics/host${sinceQ(since)}`).then((d) =>
+      bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] })));
+  const hostOpts = { defaultRange: 300, live: true, kind: "host" };
+  ncChart(hostEl, hostField("cpu_percent"), { ...hostOpts, title: "Server CPU", fmtY: fmtPct });
+  ncChart(hostEl, hostField("mem_used_bytes"), { ...hostOpts, title: "Memory used", fmtY: fmtBytes });
+  ncChart(hostEl, hostField("load1"), { ...hostOpts, title: "Load (1m)", fmtY: (v) => v.toFixed(2) });
+  ncChart(hostEl, hostField("swap_used_bytes"), { ...hostOpts, title: "Swap used", fmtY: fmtBytes });
+  ncChart(hostEl, hostField("service_cpu_percent"), { ...hostOpts, title: "Service CPU", fmtY: fmtPct });
+  ncChart(hostEl, hostField("service_rss_bytes"), { ...hostOpts, title: "Service memory (RSS)", fmtY: fmtBytes });
+
+  // --- Repositories (live fan-out; one batched call per server) ---
+  const repoEl = $("#m-repos-all");
+  const loadRepos = (since) => fleetCached(`/metrics/repositories${sinceQ(since)}`, 4000).then((d) => d.repos || []);
+  async function drawRepoSummary() {
+    const box = $("#m-repo-summary");
+    if (!box) return;
+    try { box.innerHTML = fleetRepoSummaryHtml(await loadRepos(null)); } catch { /* best-effort */ }
+  }
+  const seed = await loadRepos(new Date(Date.now() - 604800 * 1000).toISOString()).catch(() => []);
+  const names = [...new Set(seed.map((r) => r.repository))].sort();
+  for (const name of names) {
+    ncChart(repoEl, async (since) => {
+      const repos = await loadRepos(since);
+      return repos.filter((r) => r.repository === name).map((r) => ({
+        key: r.server_id,
+        label: serverLabel(r.server_id),
+        points: (r.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })).sort((a, b) => a.x - b.x),
+      }));
+    }, { title: `Repository "${name}" — used`, defaultRange: 604800, live: true, kind: "repository", fmtY: fmtBytes });
+  }
+  if (!names.length) repoEl.innerHTML = `<div class="empty">no repositories reporting</div>`;
+  drawRepoSummary();
+
+  // Live via the relay + a local fallback so charts still refresh if it drops.
+  onCleanup(connectFleetMetricsStream());
+  const poll = setInterval(() => {
+    scheduleLiveRedraw("host");
+    scheduleLiveRedraw("repository");
+    drawRepoSummary();
+  }, 20000);
+  onCleanup(() => clearInterval(poll));
 }
 
 async function renderMetrics() {

@@ -629,8 +629,11 @@ timing) and accepts either a hash or plaintext.
 | `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
 | `GET /fleet/metrics/backups` | backup-performance samples across servers (each carries `server_id`; duration/throughput/sizes); needs `metrics.read` |
 | `GET /fleet/metrics/success` | per-server backup success counts bucketed over time (`bucket`,`since`); needs `metrics.read` |
+| `GET /fleet/metrics/host` | host+service samples across servers, **live fan-out** (not cached); tagged `server_id`; needs `metrics.read` |
+| `GET /fleet/metrics/repositories` | every repository's usage series + latest + forecast across servers, **live fan-out**; needs `metrics.read` |
 | `GET /fleet/jobs/stream` | aggregate SSE of job lifecycle events across servers (`servers` scope); each frame `{server_id, job}`; needs `all.read` |
 | `GET /fleet/audit/stream` | aggregate SSE of audit rows across servers (`servers` scope); each frame `{server_id, row}`; needs `audit.read` |
+| `GET /fleet/metrics/stream` | SSE relay of each backend's `/metrics/stream` (on-demand, refcounted); each frame `{server_id, type, data}`; needs `metrics.read` |
 
 All `/ui/*`, `/s/*`, and `/fleet/*` routes require an authenticated session (or
 `mode: none` from a loopback peer — the gateway 401s `none`-mode requests from
@@ -655,6 +658,15 @@ losing the file costs only aggregate-view speed until the next reconcile.
 Permissions are resolved against the built-in role presets, fail-closed: a
 custom (non-built-in) session role is denied the aggregate views and falls back
 to per-server proxy reads (which the backend still authorizes).
+
+**Host + repository metrics are not cached** — only backup-level series are.
+Those are high-frequency and owned by each backend, so the cross-server Metrics
+page is served by **live fan-out** (`/fleet/metrics/{host,repositories}` — one
+call per server, as the signed-in user, fail-soft per server) seeded once, then
+kept live by an **on-demand SSE relay** (`/fleet/metrics/stream`) that
+multiplexes each backend's own `/metrics/stream` and holds an upstream
+connection only while a browser is watching (reference-counted; zero when idle,
+authenticated as a least-privilege `metrics` identity). Nothing is stored.
 
 ---
 
@@ -951,7 +963,9 @@ return 503 and nothing records).
 - JSON series under `/api/v1/metrics/*` (repository/VM usage, per-job series,
   host + per-device series, per-chain stats, per-VM read-model, success-rate
   aggregates, repository growth **forecast** — least-squares growth/day +
-  days-until-full over the recent window).
+  days-until-full over the recent window). `GET /metrics/repositories/series`
+  batches every repository's usage series + latest snapshot + forecast into one
+  payload, so the gateway's cross-server view is one call per server.
 - `GET /metrics/prometheus` — Prometheus/OpenMetrics text exposition of the
   current state (`nc_backup_*` gauges/counters; bounded labels only). Behind
   the same mTLS as every route, gated by `metrics.read`: the scraper
