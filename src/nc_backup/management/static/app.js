@@ -71,6 +71,13 @@ function scopeContextHtml(asOf) {
   return serverCtxHtml();
 }
 
+/* Context line for cross-server views polled live from each server (clusters,
+ * repositories — not held in the fleet cache). */
+function fanoutCtxHtml() {
+  return `<div class="ctx-line">Showing <span class="srv-tag">all backup servers</span>
+    <span class="cache-badge ok" title="Polled live from each server (not the aggregation cache)">● all servers · live</span></div>`;
+}
+
 /* Per-server context line (the active server + a live indicator). Used where a
  * view is inherently single-server even under all-scope (dashboard, config). */
 function serverCtxHtml() {
@@ -680,6 +687,31 @@ async function fleet(path) {
     throw new Error(detail);
   }
   return response.json();
+}
+
+/* Read `path` from every configured server in parallel (via the proxy). Returns
+ * [{server, data}|{server, error}] — used by cross-server ("all servers") views
+ * for resources not held in the fleet cache (clusters/repositories/metrics).
+ * Unlike the cache-backed /fleet/* reads, a down server yields an error here. */
+async function fanout(path) {
+  return Promise.all(availableServers.map((s) =>
+    apiServer(s.id, path).then(
+      (data) => ({ server: s.id, data }),
+      (err) => ({ server: s.id, error: err.message }))));
+}
+
+/* Make `id` the active server (per-server views/streams/permissions target it)
+ * without changing the view scope — used when drilling into a specific server's
+ * detail from a cross-server list. */
+function focusServer(id) {
+  if (!id || id === currentServer) return;
+  currentServer = id;
+  localStorage.setItem("nc-server", id);
+  CALLER_PERMS = {};  // permissions are per server
+  updateAuditNav();
+  loadFooterVersion();
+  connectEvents();
+  connectMetricsStream();
 }
 
 async function api(path, options = {}) {
@@ -2253,7 +2285,64 @@ async function loadHvStatus(clusters) {
   });
 }
 
+/* One read-only cluster fold for the cross-server view (no mutation actions;
+ * VM rows drill into the owning server). */
+function clusterFoldAll(server, c, simple) {
+  const hvRows = (c.hypervisors || []).map((hv) => `<tr>
+    <td><b>${esc(hv.name)}</b></td>
+    ${simple ? "" : `<td class="mono small">${esc(hv.fqdn || "")}</td><td class="mono small">${esc(resolveUri(hv))}</td><td class="small">${esc(hv.nbd_ip || hv.fqdn || "")}${hv.nbd_tls ? " · tls" : ""}</td>`}
+  </tr>`).join("");
+  const vmRows = (c.vms || []).map((vm) => `<tr class="clickable" onclick="openVm('${esc(server)}','${esc(vm.uuid)}')">
+    <td>${vmCell(vm.name, vm.uuid)}</td>
+    <td>${esc(vm.type || "auto")}</td>
+    <td class="mono small">${esc(vm.schedule || "manual")}</td>
+    ${simple ? "" : `<td class="mono small">${esc(vm.rotation || "—")}</td>`}
+  </tr>`).join("");
+  return `<details class="cluster panel">
+    <summary>
+      <span class="fold-caret">▸</span>
+      <h2 style="margin:0">⬡ ${esc(c.name)}</h2>
+      ${srvChip(server)}
+      <span class="muted small">· ${(c.hypervisors || []).length} hypervisors · ${(c.vms || []).length} VMs</span>
+    </summary>
+    <div class="section-head"><span class="sh-title">Hypervisors</span></div>
+    ${(c.hypervisors || []).length
+      ? `<div class="table-wrap"><table><thead><tr><th>Name</th>${simple ? "" : "<th>FQDN</th><th>Connection URI</th><th>NBD</th>"}</tr></thead><tbody>${hvRows}</tbody></table></div>`
+      : `<div class="empty">no hypervisors</div>`}
+    <details class="subfold"><summary><span class="fold-caret">▸</span> VMs (${(c.vms || []).length})</summary>
+      <div class="subfold-body"><div class="table-wrap"><table><thead><tr><th>VM</th><th>Type</th><th>Schedule</th>${simple ? "" : "<th>Rotation</th>"}</tr></thead><tbody>${vmRows}</tbody></table></div></div>
+    </details>
+  </details>`;
+}
+
+/* Cross-server clusters: polled live from each server, read-only. */
+async function renderClustersAll() {
+  const results = await fanout("/clusters");
+  const simple = clusterView === "simple";
+  const blocks = results.flatMap((r) => r.error
+    ? [`<div class="panel status-err small">${srvChip(r.server)} — ${esc(r.error)}</div>`]
+    : (r.data || []).map((c) => clusterFoldAll(r.server, c, simple)));
+  main.innerHTML = `
+    <div class="toolbar"><h1 style="margin:0">Clusters</h1><span class="spacer"></span>
+      <div class="segmented" id="cluster-view">
+        <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
+        <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
+      </div></div>
+    ${fanoutCtxHtml()}
+    <div class="note-line" style="margin-bottom:12px">Read-only across all servers — open a VM to manage it, or switch to a single server to edit its clusters.</div>
+    ${blocks.length ? blocks.join("") : `<div class="empty">no clusters</div>`}`;
+  main.querySelectorAll("#cluster-view [data-view-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.viewMode === clusterView) return;
+      clusterView = btn.dataset.viewMode;
+      localStorage.setItem("nc-cluster-view", clusterView);
+      renderClusters();
+    });
+  });
+}
+
 async function renderClusters() {
+  if (isAllScope()) return renderClustersAll();
   const clusters = await api("/clusters");
   const pendingKeys = await api("/hostkeys/pending").catch(() => []);
   const simple = clusterView === "simple";
@@ -2848,7 +2937,43 @@ function lastBackupCell(job) {
   return `${pill(job.status)} <span class="${cls} small">${fmtTime(at)}</span>`;
 }
 
+/* Cross-server VMs, from the fleet cache's vm_state (protection status). Read
+ * only — a row drills into its owning server to edit/back up. */
+async function renderVmsAll() {
+  let data;
+  try { data = await fleet("/vms"); }
+  catch (err) { toast(err.message, "error"); data = { vms: [], as_of: {} }; }
+  const vms = (data.vms || []).slice().sort((a, b) =>
+    (a.server_id + a.name).localeCompare(b.server_id + b.name));
+  const lastCell = (vm) => vm.last_backup_at
+    ? `${pill(vm.last_backup_status || "—")} <span class="small muted">${fmtTime(vm.last_backup_at)}</span>`
+    : `<span class="muted">—</span>`;
+  main.innerHTML = `
+    <div class="toolbar"><h1 style="margin:0">VMs</h1><span class="spacer"></span></div>
+    ${scopeContextHtml(data.as_of)}
+    <div class="panel table-wrap">
+      ${vms.length ? `<table>
+        <thead><tr><th>Server</th><th>VM</th><th>Cluster · hypervisor</th><th>State</th><th>Last backup</th></tr></thead>
+        <tbody>${vms.map((vm) => `
+          <tr class="clickable" onclick="openVm('${esc(vm.server_id)}','${esc(vm.uuid)}')">
+            <td class="small">${srvChip(vm.server_id)}</td>
+            <td>${vmCell(vm.name, vm.uuid)}</td>
+            <td class="small">${esc(vm.cluster || "—")}${vm.hypervisor ? ` · ${esc(vm.hypervisor)}` : ""}</td>
+            <td class="small">${esc(vm.state || "—")}</td>
+            <td>${lastCell(vm)}</td>
+          </tr>`).join("")}</tbody></table>`
+        : `<div class="empty">no VMs</div>`}
+    </div>`;
+}
+
+/* Open a VM's detail on its owning server (from the cross-server list). */
+window.openVm = (server, uuid) => {
+  focusServer(server);
+  location.hash = `#/vms/${encodeURIComponent(uuid)}`;
+};
+
 async function renderVms() {
+  if (isAllScope()) return renderVmsAll();
   const [{ clusters, vms }, orphans, status] = await Promise.all([
     fetchAllVms(),
     api("/orphans").catch(() => []),
@@ -3834,7 +3959,35 @@ function repoVmTable(r) {
       </tr>`).join("")}</tbody></table>` : `<div class="empty">no backups in this repository</div>`}</div>`;
 }
 
+/* Cross-server repositories: polled live from each server (repository config +
+ * usage isn't in the fleet cache). Read only — a card drills into its server. */
+async function renderReposAll() {
+  const results = await fanout("/repositories");
+  const cards = results.flatMap((r) => r.error
+    ? [`<div class="card"><div class="card-label">${srvChip(r.server)}</div>
+        <div class="status-err small">${esc(r.error)}</div></div>`]
+    : (r.data || []).map((repo) => `
+      <div class="card clickable" onclick="openRepo('${esc(r.server)}','${esc(repo.name)}')">
+        <div class="card-label">${srvChip(r.server)}</div>
+        <div class="card-value" style="font-size:15px">${repo.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(repo.name)}</div>
+        ${repoUsage(repo)}
+        <div class="card-sub mono small">${esc(repo.dir)}</div>
+      </div>`));
+  main.innerHTML = `
+    <div class="toolbar"><h1 style="margin:0">Repositories</h1><span class="spacer"></span></div>
+    ${fanoutCtxHtml()}
+    <div class="note-line" style="margin-bottom:12px">Read-only across all servers — open a repository to manage it on its server.</div>
+    ${cards.length ? `<div class="cards">${cards.join("")}</div>` : `<div class="empty">no repositories</div>`}`;
+}
+
+/* Open a repository's detail on its owning server (from the cross-server list). */
+window.openRepo = (server, name) => {
+  focusServer(server);
+  location.hash = `#/repositories/${encodeURIComponent(name)}`;
+};
+
 async function renderRepositories(opts = {}) {
+  if (isAllScope()) return renderReposAll();
   const repos = await api(
     `/repositories${opts.refresh ? "?refresh=true" : ""}`
   ).catch(() => []);
