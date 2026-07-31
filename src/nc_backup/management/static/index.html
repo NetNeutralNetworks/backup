@@ -4,15 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nc-backup</title>
-  <link rel="stylesheet" href="style.css?v=12">
+  <link rel="stylesheet" href="style.css?v=13">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#128190;</text></svg>">
   <script>
     // Set the theme before first paint to avoid a flash of the wrong mode.
+    // Default (no stored value) = follow system: leave data-theme unset so the
+    // CSS `prefers-color-scheme` rules apply. Only an explicit choice pins it.
     (function () {
-      var stored = localStorage.getItem("nc-theme");
-      var prefersLight = window.matchMedia
-        && window.matchMedia("(prefers-color-scheme: light)").matches;
-      document.documentElement.dataset.theme = stored || (prefersLight ? "light" : "dark");
+      try {
+        var stored = localStorage.getItem("nc-theme"); // "light" | "dark" | null(=system)
+        if (stored === "light" || stored === "dark") {
+          document.documentElement.dataset.theme = stored;
+        }
+      } catch (e) {}
     })();
   </script>
 </head>
@@ -23,44 +27,21 @@
         <span class="brand-mark">nc</span>
         <span class="brand-name">backup</span>
       </div>
-      <div id="server-picker-wrap" class="server-picker-wrap" style="display:none">
-        <select id="server-picker" class="server-picker"></select>
+      <div id="scope-wrap" class="scope-wrap" style="display:none">
+        <label class="scope-label" for="scope">Backup server scope</label>
+        <select id="scope"></select>
       </div>
-      <a href="#/dashboard" class="nav-item" data-view="dashboard">
-        <span class="nav-icon">◧</span> Dashboard
-      </a>
-      <a href="#/servers" class="nav-item" data-view="servers">
-        <span class="nav-icon">▤</span> Servers
-      </a>
-      <a href="#/clusters" class="nav-item" data-view="clusters">
-        <span class="nav-icon">⬡</span> Clusters
-      </a>
-      <a href="#/vms" class="nav-item" data-view="vms">
-        <span class="nav-icon">▣</span> VMs
-      </a>
-      <a href="#/repositories" class="nav-item" data-view="repositories">
-        <span class="nav-icon">◔</span> Repositories
-      </a>
-      <a href="#/jobs" class="nav-item" data-view="jobs">
-        <span class="nav-icon">≡</span> Jobs
-      </a>
-      <a href="#/metrics" class="nav-item" data-view="metrics">
-        <span class="nav-icon">◠</span> Metrics
-      </a>
-      <a href="#/config" class="nav-item" data-view="config">
-        <span class="nav-icon">⚙</span> Config
-      </a>
-      <a href="#/audit" class="nav-item" data-view="audit" id="nav-audit" style="display:none">
-        <span class="nav-icon">☰</span> Audit
-      </a>
-      <button id="theme-toggle" class="theme-toggle" type="button" title="Toggle light/dark"></button>
-      <div id="user-chip" class="user-chip" style="display:none"></div>
-      <button id="logout-btn" class="theme-toggle" type="button" style="display:none; margin-top:0">
-        <span class="nav-icon">⏻</span> Sign out
-      </button>
+      <div id="nav" class="nav-scroll"></div>
+      <div id="user-area" class="user-area" style="display:none">
+        <div id="user-menu" class="user-menu" hidden></div>
+        <button id="user-chip" class="user-chip" type="button" aria-haspopup="true" aria-expanded="false"></button>
+      </div>
       <div class="sidebar-footer">
         <span id="conn-dot" class="dot dot-unknown"></span>
-        <span id="conn-text">connecting…</span>
+        <div class="footer-lines">
+          <span id="conn-text">connecting…</span>
+          <span id="footer-version" class="footer-version"></span>
+        </div>
       </div>
     </nav>
     <main id="main" class="main"></main>
@@ -69,6 +50,6 @@
   <div id="modal-root"></div>
   <!-- Apache ECharts 5.5.1 (common dist), vendored — no CDN, no build step. -->
   <script src="vendor/echarts.common.min.js?v=1"></script>
-  <script src="app.js?v=49"></script>
+  <script src="app.js?v=50"></script>
 </body>
 </html>

@@ -126,8 +126,16 @@ function fmtCores(v) { return `${v.toFixed(2)} cores`; }
 // tears down those whose card left the DOM (route change / login).
 const activeCharts = new Set();
 
+/* Resolve the *effective* theme for ECharts. In "system" mode (no data-theme
+ * attribute) fall back to the OS preference so charts match the CSS, which is
+ * driven by prefers-color-scheme. */
 function echartsThemeName() {
-  return document.documentElement.dataset.theme === "light" ? "nc-light" : "nc-dark";
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === "light") return "nc-light";
+  if (explicit === "dark") return "nc-dark";
+  const prefersLight = window.matchMedia
+    && window.matchMedia("(prefers-color-scheme: light)").matches;
+  return prefersLight ? "nc-light" : "nc-dark";
 }
 
 /* Build ECharts themes from the live CSS custom properties so charts match the
@@ -1016,7 +1024,7 @@ function disconnectEvents() {
 
 function setConn(ok) {
   $("#conn-dot").className = `dot ${ok ? "dot-ok" : "dot-err"}`;
-  $("#conn-text").textContent = ok ? "connected" : "disconnected";
+  $("#conn-text").textContent = ok ? "event stream live" : "disconnected";
 }
 
 /* Live metrics push (SSE /metrics/stream): live charts redraw when a fresh
@@ -1099,6 +1107,38 @@ const routes = {
   config: renderConfig,
   audit: renderAudit,
 };
+
+/* Sidebar nav, grouped. Each item maps to a route above; `route()` toggles the
+ * active state by `data-view`. The Audit item is hidden per-server when the
+ * caller lacks audit.read (updateAuditNav). */
+const NAV = [
+  { group: "Home", items: [{ id: "dashboard", icon: "◧", label: "Dashboard" }] },
+  { group: "Infrastructure", items: [
+    { id: "servers", icon: "▤", label: "Backup servers" },
+    { id: "repositories", icon: "◔", label: "Repositories" },
+    { id: "metrics", icon: "◠", label: "Metrics" },
+  ] },
+  { group: "Inventory", items: [
+    { id: "clusters", icon: "⬡", label: "Clusters" },
+    { id: "vms", icon: "▣", label: "VMs" },
+  ] },
+  { group: "Jobs", items: [{ id: "jobs", icon: "≡", label: "Jobs" }] },
+  { group: "System", items: [
+    { id: "config", icon: "⚙", label: "Config" },
+    { id: "audit", icon: "☰", label: "Audit" },
+  ] },
+];
+
+function renderNav() {
+  const active = location.hash.replace(/^#\//, "").split("/")[0] || "dashboard";
+  $("#nav").innerHTML = NAV.map((g) => {
+    const items = g.items.map((it) =>
+      `<a href="#/${it.id}" class="nav-item ${it.id === active ? "active" : ""}" data-view="${it.id}">
+        <span class="nav-icon">${it.icon}</span> ${esc(it.label)}</a>`).join("");
+    return `<div class="nav-group"><div class="nav-group-label">${esc(g.group)}</div>${items}</div>`;
+  }).join("");
+  updateAuditNav();
+}
 
 /* Fetch from a specific backup server (not necessarily the selected one) —
  * used by the Servers overview to poll every backend. */
@@ -4255,7 +4295,7 @@ async function hasPerm(perm) {
 /* Show the Audit nav item only when this server's caller holds audit.read
  * (UX only — the endpoint 403s without it). Hidden when /status is unreachable. */
 async function updateAuditNav() {
-  const item = $("#nav-audit");
+  const item = $('#nav [data-view="audit"]');
   if (!item) return;
   let visible = false;
   try { visible = await hasPerm("audit.read"); } catch { /* keep hidden */ }
@@ -4508,30 +4548,107 @@ async function renderConfig() {
   render();
 }
 
-/* ---------------- theme ---------------- */
+/* ---------------- theme + user menu ---------------- */
 
-/* Explicit choice persisted in localStorage; first visit follows the OS. */
-function initTheme() {
-  const stored = localStorage.getItem("nc-theme");
-  const prefersLight = window.matchMedia
-    && window.matchMedia("(prefers-color-scheme: light)").matches;
-  applyTheme(stored || (prefersLight ? "light" : "dark"));
-  const toggle = $("#theme-toggle");
-  if (toggle) toggle.addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
-    localStorage.setItem("nc-theme", next);
-    applyTheme(next);
-  });
+/* Three modes: "light" | "dark" | "system". System (the default) stores nothing
+ * and leaves data-theme unset, so the CSS prefers-color-scheme rules apply and
+ * the UI tracks the OS live. Light/dark pin the attribute. */
+function currentTheme() {
+  try { return localStorage.getItem("nc-theme") || "system"; } catch { return "system"; }
 }
 
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  const toggle = $("#theme-toggle");
-  if (toggle) {
-    const toLight = theme === "dark"; // clicking switches to the *other* mode
-    toggle.innerHTML = `<span class="nav-icon">${toLight ? "☀" : "☾"}</span> ${toLight ? "Light mode" : "Dark mode"}`;
+function applyTheme(mode) {
+  try {
+    if (mode === "system") {
+      localStorage.removeItem("nc-theme");
+      delete document.documentElement.dataset.theme;
+    } else {
+      localStorage.setItem("nc-theme", mode);
+      document.documentElement.dataset.theme = mode;
+    }
+  } catch { /* storage unavailable — theme is best-effort */ }
+  rethemeCharts();  // ECharts has no live setTheme — re-render under the new one
+  renderUserMenu(); // reflect the active segment
+}
+
+/* Track OS changes while in system mode so ECharts re-themes live (CSS updates
+ * on its own via the media query). */
+function initTheme() {
+  const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)");
+  if (mq && mq.addEventListener) {
+    mq.addEventListener("change", () => { if (currentTheme() === "system") rethemeCharts(); });
   }
-  rethemeCharts();  // ECharts has no live setTheme — re-render with the new one
+  const chip = $("#user-chip");
+  if (chip) chip.addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("#user-menu").hidden ? openUserMenu() : closeUserMenu();
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#user-area")) closeUserMenu();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeUserMenu(); });
+}
+
+function renderUserMenu() {
+  const menu = $("#user-menu");
+  if (!menu) return;
+  const t = currentTheme();
+  const seg = (v, icon, lbl) =>
+    `<button type="button" class="${t === v ? "active" : ""}" data-theme-set="${v}"><span class="ti">${icon}</span>${lbl}</button>`;
+  menu.innerHTML = `
+    <div class="menu-section-label">Theme</div>
+    <div class="theme-seg">${seg("light", "☀", "Light")}${seg("dark", "☾", "Dark")}${seg("system", "🖳", "System")}</div>
+    <button type="button" class="menu-item danger" id="menu-signout"><span class="nav-icon">⏻</span> Sign out</button>`;
+  menu.querySelectorAll("[data-theme-set]").forEach((b) =>
+    b.addEventListener("click", (e) => { e.stopPropagation(); applyTheme(b.dataset.themeSet); }));
+  $("#menu-signout").addEventListener("click", (e) => { e.stopPropagation(); closeUserMenu(); logout(); });
+}
+
+function openUserMenu() {
+  const m = $("#user-menu");
+  if (!m) return;
+  renderUserMenu();
+  m.hidden = false;
+  $("#user-chip").classList.add("open");
+  $("#user-chip").setAttribute("aria-expanded", "true");
+}
+
+function closeUserMenu() {
+  const m = $("#user-menu");
+  if (!m || m.hidden) return;
+  m.hidden = true;
+  $("#user-chip").classList.remove("open");
+  $("#user-chip").setAttribute("aria-expanded", "false");
+}
+
+/* Fill the user chip: avatar initials + email + role. textContent throughout so
+ * a claim-derived value can never inject markup. */
+function renderUserChip(user, role) {
+  const chip = $("#user-chip");
+  if (!chip) return;
+  const initials = (user || "?").replace(/@.*/, "").split(/[.\-_ ]+/)
+    .filter(Boolean).slice(0, 2).map((s) => s[0].toUpperCase()).join("") || "?";
+  chip.textContent = "";
+  const av = document.createElement("span");
+  av.className = "user-avatar";
+  av.textContent = initials;
+  const lines = document.createElement("span");
+  lines.className = "user-chip-lines";
+  const email = document.createElement("span");
+  email.className = "user-chip-email";
+  email.title = user;
+  email.textContent = user;
+  lines.appendChild(email);
+  if (role) {
+    const r = document.createElement("span");
+    r.className = "user-chip-role";
+    r.textContent = role;
+    lines.appendChild(r);
+  }
+  const chev = document.createElement("span");
+  chev.className = "chev";
+  chev.textContent = "▴";
+  chip.append(av, lines, chev);
 }
 
 /* ---------------- auth + server selection ---------------- */
@@ -4540,19 +4657,19 @@ function applyTheme(theme) {
 function showAppChrome(show) {
   const sidebar = document.querySelector(".sidebar");
   if (sidebar) sidebar.style.display = show ? "flex" : "none";
-  const logout = $("#logout-btn");
-  if (logout) logout.style.display = show && authMode !== "none" ? "flex" : "none";
+  const area = $("#user-area");
+  if (area) area.style.display = show && authMode !== "none" ? "block" : "none";
 }
 
 function populateServerPicker() {
-  const sel = $("#server-picker");
+  const sel = $("#scope");
   if (!sel) return;
   sel.innerHTML = availableServers
     .map((s) => `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`)
     .join("");
   sel.onchange = () => switchServer(sel.value);
   // Only worth showing when there's a choice to make.
-  $("#server-picker-wrap").style.display = availableServers.length > 1 ? "block" : "none";
+  $("#scope-wrap").style.display = availableServers.length > 1 ? "block" : "none";
 }
 
 function switchServer(id) {
@@ -4560,6 +4677,7 @@ function switchServer(id) {
   currentServer = id;
   localStorage.setItem("nc-server", id);
   updateAuditNav();  // audit.read can differ per backend
+  loadFooterVersion();
   connectEvents();   // close+reopen the streams against the new backend
   connectMetricsStream();
   route();           // re-render the current view with the new server's data
@@ -4578,28 +4696,7 @@ async function boot() {
   }
   authMode = me.mode;
   authRole = me.role || null;
-  const chip = $("#user-chip");
-  if (chip) {
-    if (authMode === "none" || !me.user) {
-      chip.style.display = "none";
-    } else {
-      // Two lines: full email (wraps) + role label. textContent avoids
-      // injecting claim-derived values as markup.
-      chip.textContent = "";
-      const who = document.createElement("div");
-      who.className = "user-chip-email";
-      who.title = me.user;
-      who.textContent = me.user;
-      chip.appendChild(who);
-      if (me.role) {
-        const role = document.createElement("div");
-        role.className = "user-chip-role";
-        role.textContent = me.role;
-        chip.appendChild(role);
-      }
-      chip.style.display = "block";
-    }
-  }
+  if (authMode !== "none" && me.user) renderUserChip(me.user, me.role);
   availableServers = me.servers || [];
   if (!availableServers.some((s) => s.id === currentServer)) {
     currentServer = availableServers[0]?.id || null;
@@ -4611,11 +4708,22 @@ async function boot() {
   }
   showAppChrome(true);
   populateServerPicker();
-  updateAuditNav();
+  renderNav();  // also runs updateAuditNav
+  loadFooterVersion();
   installActivityKeepalive();
   connectEvents();
   connectMetricsStream();
   route();
+}
+
+/* Footer build tag, from the selected server's /status. Best-effort. */
+async function loadFooterVersion() {
+  const el = $("#footer-version");
+  if (!el) return;
+  try {
+    const st = await api("/status");
+    el.textContent = st.version ? `nc-backup · v${st.version}` : "";
+  } catch { el.textContent = ""; }
 }
 
 /* Keep the server-side idle clock alive on genuine user activity (mouse/keyboard),
@@ -4702,5 +4810,4 @@ async function logout() {
 
 registerEchartsThemes();
 initTheme();
-$("#logout-btn")?.addEventListener("click", logout);
 boot();
