@@ -356,16 +356,12 @@ function buildTimeOption(series, opts, domainMin, domainMax) {
       lineStyle: { width: 2, color },
       itemStyle: { color },
       emphasis: { focus: "series" },
+      // One treatment for every chart, line or stacked-area: a 2px line over a
+      // gradient fill fading to transparent (matches the design mockup).
+      areaStyle: { color: _areaGradient(color) },
       data: preparePoints(s.points, opts, domainMin, domainMax),
     };
-    if (opts.type === "stacked") {
-      base.stack = "total";
-      base.areaStyle = { color, opacity: 0.55 };
-      base.lineStyle = { width: 0.75, color };
-    } else {
-      // Gradient fill fading to transparent (matches the mockup's sparklines).
-      base.areaStyle = { color: _areaGradient(color) };
-    }
+    if (opts.type === "stacked") base.stack = "total";
     if (s.key) base.id = s.key;
     return base;
   });
