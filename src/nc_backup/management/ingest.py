@@ -82,11 +82,14 @@ class FleetIngest:
         mint_assertion: Callable[[str, str, str], str | None],
         servers: list[str],
         settings,
+        broker=None,
     ) -> None:
         self._cache = cache
         self._clients = clients
         self._mint = mint_assertion
         self._servers = servers
+        # Live fan-out to browser SSE (/fleet/*/stream); None disables it.
+        self._broker = broker
         self._role = settings.ingest_role
         self._user = settings.ingest_user
         self._interval = settings.poll_interval_seconds
@@ -314,6 +317,8 @@ class FleetIngest:
             await asyncio.to_thread(
                 self._cache.upsert_jobs, server_id, [_norm_job(job)]
             )
+            if self._broker is not None:
+                self._broker.publish("jobs", server_id, job)
 
     async def _consume_audit_event(self, server_id: str, line: str) -> None:
         """Parse one audit-SSE `data:` line and upsert its row (idempotent)."""
@@ -321,3 +326,5 @@ class FleetIngest:
         row = payload.get("row") if payload else None
         if row and row.get("id") is not None:
             await asyncio.to_thread(self._cache.upsert_audit, server_id, [row])
+            if self._broker is not None:
+                self._broker.publish("audit", server_id, row)

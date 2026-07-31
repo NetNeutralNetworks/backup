@@ -339,3 +339,43 @@ def test_sse_audit_event_upserts_row(tmp_path):
     assert len(rows) == 1
     assert rows[0]["action"] == "config.write"
     cache.close()
+
+
+def test_sse_events_publish_to_broker(tmp_path):
+    """Live job/audit SSE events are also fanned out to the broker (aggregate SSE)."""
+    from nc_backup.management.broker import EventBroker
+
+    client = _backend([], [], [], {}, {}, [])
+    cache = FleetCache(tmp_path / "fleet-broker.db")
+    broker = EventBroker()
+    ing = FleetIngest(
+        cache=cache,
+        clients={"s1": client},
+        mint_assertion=lambda sid, user, role: "tok",
+        servers=["s1"],
+        settings=_settings(),
+        broker=broker,
+    )
+    jq, aq = broker.subscribe("jobs"), broker.subscribe("audit")
+    job = {
+        "id": "j1",
+        "uuid": "u",
+        "status": "running",
+        "created_at": "2026-07-01T00:00:00",
+    }
+    row = {
+        "id": 1,
+        "ts": "2026-07-01T00:00:00",
+        "actor": "a",
+        "mechanism": "m",
+        "action": "x",
+    }
+
+    async def feed():
+        await ing._consume_event("s1", f"data: {json.dumps({'job': job})}")
+        await ing._consume_audit_event("s1", f"data: {json.dumps({'row': row})}")
+
+    asyncio.run(feed())
+    assert jq.get_nowait() == ("s1", job)
+    assert aq.get_nowait() == ("s1", row)
+    cache.close()

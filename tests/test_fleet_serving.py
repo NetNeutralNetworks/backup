@@ -277,3 +277,25 @@ def test_fleet_metrics_requires_metrics_read(app):
         _login(client)  # admin
         assert client.get("/fleet/metrics/backups").status_code == 200
         assert client.get("/fleet/metrics/success").status_code == 200
+
+
+# ---- aggregate SSE streams --------------------------------------------------
+
+
+def test_fleet_streams_require_auth(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        for path in ("/fleet/jobs/stream", "/fleet/audit/stream"):
+            assert client.get(path).status_code == 401, path
+
+
+def test_fleet_audit_stream_requires_audit_read(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client, user="view")  # viewer lacks audit.read
+        assert client.get("/fleet/audit/stream").status_code == 403
+
+
+def test_fleet_jobs_stream_rejects_unknown_server(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        r = client.get("/fleet/jobs/stream?servers=nope")
+        assert r.status_code == 400

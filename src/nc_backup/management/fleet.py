@@ -12,17 +12,20 @@ is denied the aggregate views and falls back to the per-server proxy, which the
 backend still authorizes. Audit is strictly `audit.read` so a viewer can't read
 it here.
 
-The `/fleet/` namespace is reserved for a future `/fleet/jobs/stream` (aggregate
-SSE); it nests under a static prefix with no sibling `{param}`, so adding it is
-non-colliding.
+`/fleet/jobs/stream` and `/fleet/audit/stream` are the aggregate SSE endpoints:
+they subscribe to the in-process `EventBroker` (fed by the ingest loops as live
+events land) and fan job/audit events across servers to the browser, honoring the
+same permission gate and `?servers=` scoping as their polled counterparts.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from ..config import ManagementConfig
@@ -30,6 +33,8 @@ from ..rbac import BUILTIN_ROLES, Permission
 
 _MAX_LIMIT = 1000
 _DEFAULT_LIMIT = 100
+_SSE_KEEPALIVE = 15.0  # seconds between heartbeats when no event flows
+_SSE_HEADERS = {"cache-control": "no-cache", "x-accel-buffering": "no"}
 
 
 def make_fleet_routes(
@@ -39,6 +44,7 @@ def make_fleet_routes(
     authed_ok: Callable[[Request], Awaitable[bool]],
     session_role: Callable[[Request], str | None],
     ingest,
+    broker=None,
 ) -> list[Route]:
     server_ids = [s.id for s in mgmt.servers]
     servers_meta = [{"id": s.id, "label": s.label, "url": s.url} for s in mgmt.servers]
@@ -206,10 +212,79 @@ def make_fleet_routes(
             {"bucket": bucket, "samples": samples, "as_of": _as_of(scope)}
         )
 
+    async def _sse(
+        request: Request, channel: str, key: str, scope: list[str] | None
+    ) -> AsyncIterator[bytes]:
+        """Yield SSE frames for one broker channel, filtered to `scope`.
+
+        A `wait_for` timeout doubles as a keepalive and a disconnect check, so a
+        client that goes away is dropped within one keepalive interval even when
+        no events are flowing."""
+        q = broker.subscribe(channel)
+        try:
+            yield b": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    server_id, payload = await asyncio.wait_for(
+                        q.get(), timeout=_SSE_KEEPALIVE
+                    )
+                except asyncio.TimeoutError:
+                    yield b": keepalive\n\n"
+                    continue
+                if scope is not None and server_id not in scope:
+                    continue
+                frame = json.dumps({"server_id": server_id, key: payload})
+                yield f"data: {frame}\n\n".encode()
+        finally:
+            broker.unsubscribe(channel, q)
+
+    def _stream_response(
+        request: Request, channel: str, key: str, scope: list[str] | None
+    ) -> Response:
+        return StreamingResponse(
+            _sse(request, channel, key, scope),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
+    async def fleet_jobs_stream(request: Request) -> Response:
+        """Live SSE of job lifecycle events across servers (aggregate push)."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.ALL_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        if broker is None:
+            return JSONResponse(
+                {"detail": "live fleet stream unavailable"}, status_code=503
+            )
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        return _stream_response(request, "jobs", "job", scope)
+
+    async def fleet_audit_stream(request: Request) -> Response:
+        """Live SSE of audit rows across servers (audit.read only)."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.AUDIT_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        if broker is None:
+            return JSONResponse(
+                {"detail": "live fleet stream unavailable"}, status_code=503
+            )
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        return _stream_response(request, "audit", "row", scope)
+
     return [
         Route("/fleet/servers", fleet_servers, methods=["GET"]),
+        Route("/fleet/jobs/stream", fleet_jobs_stream, methods=["GET"]),
         Route("/fleet/jobs", fleet_jobs, methods=["GET"]),
         Route("/fleet/vms", fleet_vms, methods=["GET"]),
+        Route("/fleet/audit/stream", fleet_audit_stream, methods=["GET"]),
         Route("/fleet/audit", fleet_audit, methods=["GET"]),
         Route("/fleet/metrics/backups", fleet_metrics_backups, methods=["GET"]),
         Route("/fleet/metrics/success", fleet_metrics_success, methods=["GET"]),

@@ -44,6 +44,7 @@ from joserfc.jwk import OKPKey
 from ..config import AuthMode, CoreConfig, ManagementConfig
 from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+from .broker import EventBroker
 from .cache import FleetCache
 from .fleet import make_fleet_routes
 from .ingest import FleetIngest
@@ -264,6 +265,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     # Background fleet-cache ingest: per-server reconcile + SSE tasks that fill
     # the cache via the same signed-assertion path the proxy uses, as a
     # least-privilege identity. Started/stopped in the lifespan below.
+    # Live event fan-out: ingest publishes job/audit events into the broker as
+    # they land, and the /fleet/*/stream endpoints subscribe to push them to the
+    # browser. Same event loop, so no locking.
+    broker = EventBroker()
     ingest: FleetIngest | None = None
     if mgmt.cache.enabled and mgmt.servers:
         ingest = FleetIngest(
@@ -272,6 +277,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             mint_assertion=_mint_assertion,
             servers=[s.id for s in mgmt.servers],
             settings=mgmt.cache,
+            broker=broker,
         )
 
     dev_role = mgmt.auth.dev_role
@@ -660,6 +666,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             authed_ok=_authed_ok,
             session_role=_session_role,
             ingest=ingest,
+            broker=broker,
         ),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),
@@ -692,4 +699,5 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     app.state.store = store
     app.state.cache = cache
     app.state.ingest = ingest
+    app.state.broker = broker
     return app
