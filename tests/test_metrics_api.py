@@ -96,9 +96,6 @@ def test_metrics_endpoints(tmp_path):
     client = TestClient(app)
     _seed(app.state.metrics())
 
-    latest = client.get("/api/v1/metrics/repository").json()
-    assert latest[0]["repository"] == "default" and latest[0]["free_bytes"] == 900
-
     repo = client.get("/api/v1/metrics/repository/default").json()
     assert [s["total_bytes"] for s in repo["samples"]] == [1000]
 
@@ -156,7 +153,7 @@ def test_unknown_job_is_404(tmp_path):
 
 def test_metrics_disabled_returns_503(tmp_path):
     app = _app(tmp_path, metrics_enabled=False)
-    assert TestClient(app).get("/api/v1/metrics/repository").status_code == 503
+    assert TestClient(app).get("/api/v1/metrics/repository/default").status_code == 503
 
 
 # ---- new endpoints: prometheus, host detail, chains, forecast, success, vms --

@@ -877,13 +877,6 @@ async def repositories_series(
     return {"repositories": repositories}
 
 
-@router.get("/metrics/repository")
-async def repository_latest(request: Request) -> list[dict[str, Any]]:
-    """Newest usage point per repository (overview tiles)."""
-    store = _store(request)
-    return await asyncio.to_thread(store.latest_repository)
-
-
 @router.get("/metrics/repository/{name}")
 async def repository_metrics(
     request: Request,

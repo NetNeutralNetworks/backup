@@ -2421,30 +2421,6 @@
         }
       }
     },
-    "/api/v1/metrics/repository": {
-      "get": {
-        "summary": "Repository Latest",
-        "description": "Newest usage point per repository (overview tiles).",
-        "operationId": "repository_latest_api_v1_metrics_repository_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "additionalProperties": true,
-                    "type": "object"
-                  },
-                  "type": "array",
-                  "title": "Response Repository Latest Api V1 Metrics Repository Get"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/metrics/repository/{name}": {
       "get": {
         "summary": "Repository Metrics",
