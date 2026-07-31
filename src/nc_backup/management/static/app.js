@@ -668,7 +668,11 @@ function pill(status) {
   const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted", "skipped"];
   // Mount lifecycle statuses reuse the closest job-pill styling (label unchanged):
   // mapping ≈ in-progress, ready ≈ done-ok, closed ≈ neutral/finished.
-  const alias = { mapping: "running", ready: "succeeded", closed: "neutral" };
+  const alias = {
+    mapping: "running", ready: "succeeded", closed: "neutral",
+    // one-off scheduled-backup statuses, styled by their closest job pill:
+    pending: "queued", firing: "running", fired: "succeeded", missed: "failed",
+  };
   const key = alias[status] || status;
   const cls = known.includes(key) ? `pill-${key}` : "pill-neutral";
   return `<span class="pill ${cls}">${esc(status)}</span>`;
@@ -727,12 +731,19 @@ function focusServer(id) {
 }
 
 async function api(path, options = {}) {
+  return apiOn(currentServer, path, options);
+}
+
+/* Like `api`, but against a specific server (not necessarily the active one) —
+ * used to schedule/cancel a one-off on the backend the user picked in all-scope.
+ * Same JSON-body handling, 401 handling and detailed error decoding as `api`. */
+async function apiOn(serverId, path, options = {}) {
   const opts = { ...options };
   if (opts.body !== undefined && typeof opts.body !== "string") {
     opts.body = JSON.stringify(opts.body);
     opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
   }
-  const response = await fetch(`${serverBase()}/api/v1${path}`, opts);
+  const response = await fetch(`/s/${encodeURIComponent(serverId)}/api/v1${path}`, opts);
   if (response.status === 401) {
     // Session expired / not logged in — drop to the login screen.
     renderLogin();
@@ -1202,6 +1213,21 @@ function disconnectMetricsStream() {
   metricsStreamUp = false;
 }
 
+/* ---------------- aggregate fleet events (SSE) ----------------
+ * In all-scope, the cross-server Jobs/Audit pages update live from every server
+ * via the gateway's broker-fed /fleet/{jobs,audit}/stream. Opened per page (see
+ * renderJobs/renderAudit) and closed on navigation via onCleanup. Each frame is
+ * {server_id, job|row}. */
+function openFleetStream(path, onEvent) {
+  const src = new EventSource(`/fleet${path}`);
+  src.onmessage = (msg) => {
+    let ev;
+    try { ev = JSON.parse(msg.data); } catch { return; }
+    onEvent(ev);
+  };
+  return () => { try { src.close(); } catch { /* ignore */ } };
+}
+
 // Fallback poll, active only while the metrics stream is down; every chart
 // also redraws on any job lifecycle event (a backup finishing changes usage).
 setInterval(() => {
@@ -1234,6 +1260,7 @@ const routes = {
   vms: renderVms,
   repositories: renderRepositories,
   jobs: renderJobs,
+  schedules: renderSchedules,
   metrics: renderMetrics,
   config: renderConfig,
   audit: renderAudit,
@@ -1253,7 +1280,10 @@ const NAV = [
     { id: "clusters", icon: "⬡", label: "Clusters" },
     { id: "vms", icon: "▣", label: "VMs" },
   ] },
-  { group: "Jobs", items: [{ id: "jobs", icon: "≡", label: "Jobs" }] },
+  { group: "Jobs", items: [
+    { id: "jobs", icon: "≡", label: "Jobs" },
+    { id: "schedules", icon: "◷", label: "Scheduled" },
+  ] },
   { group: "Audit", items: [{ id: "audit", icon: "☰", label: "Audit" }] },
 ];
 
@@ -2548,42 +2578,12 @@ function vmTable(vms, clusterName) {
 
 function wireBackupButtons(root = main) {
   root.querySelectorAll("[data-backup]").forEach((btn) => {
-    btn.addEventListener("click", () => backupDialog(btn.dataset.backup));
+    // The VM "Backup" button opens the shared backup modal with the VM fixed.
+    btn.addEventListener("click", () => scheduleDialog({ uuid: btn.dataset.backup }));
   });
   gatePerms(root);  // drop action buttons the caller can't use (UX only)
 }
 
-function backupDialog(uuid) {
-  const backdrop = openModal("Start backup", `
-    <label class="field"><span>VM</span><span class="mono">${esc(uuid)}</span></label>
-    <label class="field"><span>Level</span>
-      <select id="backup-level">
-        <option value="">VM default</option>
-        <option value="auto">auto</option>
-        <option value="full">full</option>
-        <option value="inc">inc</option>
-        <option value="copy">copy</option>
-      </select>
-    </label>
-    <div class="modal-actions">
-      <button data-cancel>Cancel</button>
-      <button class="primary" data-go>Start backup</button>
-    </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
-    const level = $("#backup-level", backdrop).value;
-    try {
-      const job = await api(`/vms/${encodeURIComponent(uuid)}/backup`, {
-        method: "POST", body: level ? { level } : {},
-      });
-      backdrop.remove();
-      toast(`backup queued (${job.id.slice(0, 8)})`, "success");
-      location.hash = `#/jobs/${job.id}`;
-    } catch (err) {
-      toast(err.message, "error");
-    }
-  };
-}
 
 /* ---- per-VM retention (override vs fall back to backup.retention) ---- */
 
@@ -4378,13 +4378,273 @@ async function renderJobs() {
   }
 
   const refresh = () => (isAllScope() ? refreshAll() : refreshOne());
+  let refreshTimer;
+  const refreshSoon = () => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, 400);  // coalesce bursts from many servers
+  };
   $("#f-status").onchange = refresh;
   $("#f-type").onchange = refresh;
-  const listener = () => refresh();
-  liveListeners.add(listener);
-  onCleanup(() => liveListeners.delete(listener));
+  if (isAllScope()) {
+    // Live push across every server via the gateway broker (not just the active
+    // one). Names arrive on the event, so keep the uuid→name hint current too.
+    onCleanup(openFleetStream("/jobs/stream", (ev) => {
+      if (ev.job?.uuid && ev.job.name) vmNames[ev.job.uuid] = ev.job.name;
+      refreshSoon();
+    }));
+  } else {
+    const listener = () => refresh();
+    liveListeners.add(listener);
+    onCleanup(() => liveListeners.delete(listener));
+  }
   await loadVmNames();
   await refresh();
+}
+
+/* ---------------- scheduled jobs ---------------- */
+
+/* Humanize a raw cron string; fall back to the literal on a parse error. */
+function cronText(expr) {
+  if (!expr) return "—";
+  try { return describeCron(parseCron(expr)); } catch { return expr; }
+}
+
+/* Tag one server's /schedules payload with the server id, so the all-scope
+ * (fan-out) view can show a Server column and act on the right backend. */
+function tagSchedules(serverId, data) {
+  return {
+    recurring: (data.recurring || []).map((r) => ({ server_id: serverId, ...r })),
+    oneoff: (data.oneoff || []).map((o) => ({ server_id: serverId, ...o })),
+  };
+}
+
+/* Date → "YYYY-MM-DDTHH:MM" in local time, for a datetime-local input value. */
+function toLocalInput(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function renderSchedules() {
+  main.innerHTML = `<h1>Scheduled</h1>
+    <div id="sched-ctx"></div>
+    <div class="toolbar">
+      <button class="primary" data-perm="backup.run" id="sched-add">Schedule backup</button>
+      <span class="spacer"></span>
+      <span class="muted small" id="sched-count"></span>
+    </div>
+    <div id="sched-body"><p class="muted">Loading…</p></div>`;
+
+  $("#sched-add").onclick = () => scheduleDialog({ onDone: refresh });
+  gatePerms(main);  // hide the button without backup.run (UX only; backend enforces)
+
+  async function load() {
+    if (isAllScope()) {
+      // Schedules aren't in the fleet cache — poll each server live (fan-out).
+      const results = await fanout("/schedules");
+      const recurring = [], oneoff = [], errors = [];
+      for (const r of results) {
+        if (r.error) { errors.push(r); continue; }
+        const t = tagSchedules(r.server, r.data);
+        recurring.push(...t.recurring); oneoff.push(...t.oneoff);
+      }
+      return { recurring, oneoff, errors, showServer: true };
+    }
+    const t = tagSchedules(currentServer, await api("/schedules"));
+    return { ...t, errors: [], showServer: false };
+  }
+
+  async function refresh() {
+    let d;
+    try { d = await load(); }
+    catch (err) { const b = $("#sched-body"); if (b) b.innerHTML = `<div class="empty">${esc(err.message)}</div>`; return; }
+    const ctx = $("#sched-ctx");
+    if (!ctx) return;  // navigated away mid-fetch
+    ctx.innerHTML = isAllScope() ? fanoutCtxHtml() : serverCtxHtml();
+    const recurring = d.recurring.slice().sort((a, b) =>
+      (a.next_run || "9999").localeCompare(b.next_run || "9999"));  // soonest first, nulls last
+    const rank = (s) => (s === "pending" ? 0 : 1);  // pending one-offs first
+    const oneoff = d.oneoff.slice().sort((a, b) =>
+      rank(a.status) - rank(b.status) || (a.run_at || "").localeCompare(b.run_at || ""));
+    $("#sched-body").innerHTML = schedulesBody(recurring, oneoff, d);
+    $("#sched-count").textContent =
+      `${recurring.length} recurring · ${oneoff.filter((o) => o.status === "pending").length} pending`;
+    $("#sched-body").querySelectorAll("[data-cancel-oneoff]").forEach((btn) => {
+      btn.onclick = () => cancelOneoff(btn.dataset.server, btn.dataset.cancelOneoff, refresh);
+    });
+    gatePerms($("#sched-body"));
+  }
+
+  // A one-off firing flips its status and adds a job — refresh on live job
+  // events (coalesced). All-scope uses the fleet stream; else the active server.
+  let t;
+  const soon = () => { clearTimeout(t); t = setTimeout(refresh, 500); };
+  if (isAllScope()) {
+    onCleanup(openFleetStream("/jobs/stream", soon));
+  } else {
+    liveListeners.add(soon); onCleanup(() => liveListeners.delete(soon));
+  }
+  await loadVmNames();
+  await refresh();
+}
+
+function schedulesBody(recurring, oneoff, d) {
+  const srvCol = d.showServer ? "<th>Server</th>" : "";
+  const srvCell = (row) => d.showServer ? `<td class="small">${srvChip(row.server_id)}</td>` : "";
+  const errs = (d.errors || []).length
+    ? `<div class="callout">Some servers didn't respond: ${d.errors.map((e) => `<strong>${esc(serverLabel(e.server))}</strong> (${esc(e.error)})`).join(", ")}</div>`
+    : "";
+  const recRows = recurring.length ? `<table>
+      <thead><tr>${srvCol}<th>VM</th><th>Cluster</th><th>Schedule</th><th>Type</th><th>Next run</th></tr></thead>
+      <tbody>${recurring.map((r) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(r.uuid)}'">
+        ${srvCell(r)}
+        <td>${vmCell(r.name || vmNames[r.uuid], r.uuid)}</td>
+        <td>${esc(r.cluster)}</td>
+        <td class="small" title="${esc(r.schedule)}">${esc(cronText(r.schedule))}</td>
+        <td>${esc(r.type)}</td>
+        <td class="small">${r.next_run ? fmtTime(r.next_run) : "—"}</td>
+      </tr>`).join("")}</tbody></table>`
+    : `<div class="empty">no recurring schedules — set a VM's schedule in its configuration</div>`;
+  const oneRows = oneoff.length ? `<table>
+      <thead><tr>${srvCol}<th>VM</th><th>Run at</th><th>Level</th><th>Status</th><th>Requested by</th><th></th></tr></thead>
+      <tbody>${oneoff.map((o) => `<tr>
+        ${srvCell(o)}
+        <td>${vmCell(o.name || vmNames[o.uuid], o.uuid)}</td>
+        <td class="small">${fmtTime(o.run_at)}</td>
+        <td>${esc(o.level || "VM default")}</td>
+        <td>${o.job_id
+          ? `<span class="clickable" onclick="openJob('${esc(o.server_id)}','${esc(o.job_id)}')">${pill(o.status)}</span>`
+          : pill(o.status)}</td>
+        <td class="small mono">${esc(o.requested_by || "—")}</td>
+        <td>${o.status === "pending"
+          ? `<button class="slim danger" data-perm="backup.run" data-server="${esc(o.server_id)}" data-cancel-oneoff="${esc(o.id)}">Cancel</button>`
+          : ""}</td>
+      </tr>`).join("")}</tbody></table>`
+    : `<div class="empty">no one-off backups</div>`;
+  return `${errs}
+    <div class="panel">
+      <h3 style="margin-top:0">Recurring schedules</h3>
+      <div class="panel-sub">VMs with a cron schedule</div>
+      <div class="table-wrap">${recRows}</div>
+    </div>
+    <div class="panel">
+      <h3 style="margin-top:0">One-off backups</h3>
+      <div class="panel-sub">pending and recent scheduled / immediate runs</div>
+      <div class="table-wrap">${oneRows}</div>
+    </div>`;
+}
+
+async function cancelOneoff(serverId, id, done) {
+  if (!confirm("Cancel this scheduled backup?")) return;
+  try {
+    await apiOn(serverId, `/schedules/oneoff/${encodeURIComponent(id)}`, { method: "DELETE" });
+    toast("scheduled backup cancelled", "success");
+    if (done) done();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* Run-now / schedule-for-later dialog — the single backup modal, used both by
+ * the Scheduled page's "Schedule backup" and by every VM's "Backup" button.
+ * Posts to /schedules/oneoff on the target server: no/past run_at runs
+ * immediately (returns a job), a future run_at persists a pending one-off.
+ *
+ * opts: { uuid?, server?, onDone? }. With `uuid` the VM is fixed (its "Backup"
+ * button) — no VM/server pickers, server defaults to the active one; without it
+ * the full picker is shown (server picker only when >1 server). `onDone` runs
+ * after a successful future schedule (e.g. re-render the Scheduled page). */
+async function scheduleDialog(opts = {}) {
+  const onDone = opts.onDone;
+  const fixedUuid = opts.uuid || null;
+  const fixedServer = opts.server || currentServer;
+  const multi = availableServers.length > 1 && !fixedUuid;  // choose across servers
+  const serverField = multi ? `
+    <label class="field"><span>Server</span>
+      <select id="sd-server">${availableServers.map((s) =>
+        `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`).join("")}</select>
+    </label>` : "";
+  const vmField = fixedUuid
+    ? `<label class="field"><span>VM</span><span class="mono">${esc(vmNames[fixedUuid] || fixedUuid)}</span></label>`
+    : `<label class="field"><span>VM</span><select id="sd-vm"><option value="">loading…</option></select></label>`;
+  const backdrop = openModal("Schedule backup", `
+    ${serverField}
+    ${vmField}
+    <label class="field"><span>When</span>
+      <select id="sd-when">
+        <option value="now">Now</option>
+        <option value="later">At a specific time</option>
+      </select></label>
+    <label class="field" id="sd-at-field" style="display:none"><span>Run at</span>
+      <input type="datetime-local" id="sd-at"></label>
+    <label class="field"><span>Level</span>
+      <select id="sd-level">
+        <option value="">VM default</option>
+        <option value="auto">auto</option>
+        <option value="full">full</option>
+        <option value="inc">inc</option>
+        <option value="copy">copy</option>
+      </select></label>
+    <div class="form-error" id="sd-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Schedule</button>
+    </div>`);
+
+  const serverOf = () => (fixedUuid ? fixedServer : (multi ? $("#sd-server", backdrop).value : currentServer));
+  const vmSel = fixedUuid ? null : $("#sd-vm", backdrop);
+  async function loadVms() {
+    vmSel.innerHTML = `<option value="">loading…</option>`;
+    try {
+      const clusters = await apiServer(serverOf(), "/clusters");
+      const vms = [];
+      for (const c of clusters) for (const v of c.vms || []) vms.push({ cluster: c.name, ...v });
+      vms.sort((a, b) => (a.name || a.uuid).localeCompare(b.name || b.uuid));
+      vmSel.innerHTML = vms.length
+        ? vms.map((v) => `<option value="${esc(v.uuid)}">${esc(v.name || v.uuid)} — ${esc(v.cluster)}</option>`).join("")
+        : `<option value="">no VMs on this server</option>`;
+    } catch (err) { vmSel.innerHTML = `<option value="">${esc(err.message)}</option>`; }
+  }
+  if (multi) $("#sd-server", backdrop).onchange = loadVms;
+
+  const whenSel = $("#sd-when", backdrop);
+  const atField = $("#sd-at-field", backdrop);
+  const atInput = $("#sd-at", backdrop);
+  whenSel.onchange = () => {
+    const later = whenSel.value === "later";
+    atField.style.display = later ? "" : "none";
+    if (later && !atInput.value) {
+      const d = new Date(Date.now() + 3600_000);  // default +1h
+      d.setSeconds(0, 0);
+      atInput.value = toLocalInput(d);
+      atInput.min = toLocalInput(new Date());
+    }
+  };
+
+  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+  $("[data-go]", backdrop).onclick = async () => {
+    const err = $("#sd-error", backdrop);
+    err.textContent = "";
+    const uuid = fixedUuid || vmSel.value;
+    if (!uuid) { err.textContent = "select a VM"; return; }
+    const level = $("#sd-level", backdrop).value;
+    const body = { uuid };
+    if (level) body.level = level;
+    if (whenSel.value === "later") {
+      const when = new Date(atInput.value);
+      if (!atInput.value || isNaN(when.getTime())) { err.textContent = "pick a valid time"; return; }
+      body.run_at = when.toISOString();
+    }
+    try {
+      const res = await apiOn(serverOf(), "/schedules/oneoff", { method: "POST", body });
+      backdrop.remove();
+      if (res.mode === "started") {
+        toast(`backup started (${res.job.id.slice(0, 8)})`, "success");
+        openJob(serverOf(), res.job.id);
+      } else {
+        toast(`backup scheduled for ${fmtTime(res.oneoff.run_at)}`, "success");
+        if (onDone) onDone();
+      }
+    } catch (e) { err.textContent = e.message; }
+  };
+  if (!fixedUuid) await loadVms();
 }
 
 /* ---------------- audit log ---------------- */
@@ -4584,6 +4844,14 @@ async function renderAudit() {
   $("#f-action").oninput = debounced;
   $("#f-since").onchange = refresh;
   $("#f-limit").onchange = refresh;
+  // All-scope: live audit push from every server via the gateway broker.
+  if (isAllScope() && (await hasPerm("audit.read").catch(() => false))) {
+    let t;
+    onCleanup(openFleetStream("/audit/stream", () => {
+      clearTimeout(t);
+      t = setTimeout(() => { if (category !== "signin") refreshAll(); }, 500);
+    }));
+  }
   applyTabUi();
   await refresh();
 }
@@ -5158,7 +5426,7 @@ function setScope(value) {
   }
   updateAuditNav();
   loadFooterVersion();
-  connectEvents();   // stream the active server (fleet has no aggregate SSE yet)
+  connectEvents();   // active server's stream (all-scope adds fleet streams per page)
   connectMetricsStream();
   route();
 }
