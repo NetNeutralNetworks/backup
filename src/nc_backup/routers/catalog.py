@@ -18,6 +18,7 @@ from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
     VmUuid,
+    VmUuidFilter,
     all_vm_uuids,
     audit,
     find_vm,
@@ -103,7 +104,7 @@ def run_cleanup(
 
 
 @router.get("/orphans")
-def list_orphans(request: Request) -> list[Any]:
+def list_orphans(request: Request) -> dict[str, Any]:
     """On-disk backups whose VM is in no cluster (deleted VMs/clusters), across
     all repositories. Each row is tagged with its `repository`; the same uuid
     orphaned in several repositories appears once per repository.
@@ -117,7 +118,7 @@ def list_orphans(request: Request) -> list[Any]:
     for r in repos:
         orphans.extend(catalog.list_orphans(r.dir, configured, repository=r.name))
     orphans.sort(key=lambda o: o["newest"] or "", reverse=True)
-    return orphans
+    return {"orphans": orphans}
 
 
 @router.delete("/vms/{uuid}/backups", status_code=204)
@@ -167,12 +168,31 @@ def prune_vm_backups(
     audit(state, ident, "catalog.purge", target=uuid, detail=", ".join(pruned))
 
 
-@router.get("/vms/{uuid}/backups")
-def list_backups(request: Request, uuid: VmUuid) -> list[Any]:
-    """List a VM's backup chains across all repositories (filesystem-derived;
-    works without the DB). Each entry carries its `repository`."""
+@router.get("/backups")
+def list_backups(
+    request: Request, uuid: VmUuidFilter = None, repository: str | None = None
+) -> dict[str, Any]:
+    """Backup chains on disk (filesystem-derived; works without the DB), each
+    row tagged `uuid` + `repository`. `?uuid=` narrows to one VM,
+    `?repository=` to one repository; unfiltered walks the whole catalog —
+    every VM (configured or orphaned) in every repository."""
     state = request.app.state
-    return catalog.list_chains_all(repositories_for_uuid(state, uuid), uuid)
+    if uuid is not None:
+        pairs = repositories_for_uuid(state, uuid)
+        if repository is not None:
+            pairs = [(n, d) for n, d in pairs if n == repository]
+        rows = catalog.list_chains_all(pairs, uuid)
+        return {"backups": [{"uuid": uuid, **r} for r in rows]}
+    repos = state.config.repositories.repositories
+    if not repos:
+        raise HTTPException(400, "no backup repository is configured")
+    targets = [r for r in repos if repository is None or r.name == repository]
+    backups: list[dict[str, Any]] = []
+    for r in targets:
+        for u in catalog.vm_dirs(r.dir):
+            rows = catalog.list_chains_all([(r.name, r.dir)], u)
+            backups.extend({"uuid": u, **row} for row in rows)
+    return {"backups": backups}
 
 
 @router.delete("/vms/{uuid}/backups/{rotation}/{chain}", status_code=204)

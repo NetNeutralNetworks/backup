@@ -21,13 +21,13 @@ import asyncio
 import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.sse import EventSourceResponse
 
 from .. import storage
 from ..rbac import Permission
 from ..security import require_perm
-from .common import VmUuid
+from .common import VmUuidFilter
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.METRICS_READ))]
@@ -702,11 +702,11 @@ def _check_kind(kind: str | None) -> None:
 @router.get("/metrics/backups")
 async def backup_metrics(
     request: Request,
-    uuid: str | None = None,
+    uuid: VmUuidFilter = None,
     kind: str | None = None,
     since: str | None = None,
     until: str | None = None,
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=500, description="Max rows (newest first)."),
 ) -> dict[str, Any]:
     """Backup-performance summaries. Without `uuid`: the newest `limit` across
     all VMs (backup-performance table; `until` unused). With `?uuid=`: that
@@ -726,7 +726,7 @@ async def backup_metrics(
 
 @router.get("/metrics/chains")
 async def chains_metrics(
-    request: Request, uuid: str | None = None, repository: str | None = None
+    request: Request, uuid: VmUuidFilter = None, repository: str | None = None
 ) -> dict[str, Any]:
     """Compute-once chain stats (sizes, restore points, logical/stored bytes +
     compression) — a DB read, never a walk. All VMs in one payload (serves
@@ -999,7 +999,7 @@ async def throughput_window(
 
 
 @router.get("/metrics/vms")
-async def vms_metrics(request: Request, uuid: str | None = None) -> dict[str, Any]:
+async def vms_metrics(request: Request, uuid: VmUuidFilter = None) -> dict[str, Any]:
     """VM read-model headers: state (last backup/verify) + chain rollup +
     success rate per uuid, no filesystem walk. All VMs in one payload (three
     aggregate queries — serves gateway snapshot ingest); `uuid` narrows to one
@@ -1029,19 +1029,21 @@ async def vms_metrics(request: Request, uuid: str | None = None) -> dict[str, An
     }
 
 
-@router.get("/metrics/vms/{uuid}/repository")
-async def vm_repository_metrics(
+@router.get("/metrics/repositories/vms")
+async def repositories_vm_series(
     request: Request,
-    uuid: VmUuid,
+    uuid: VmUuidFilter = None,
     repository: str | None = None,
     since: str | None = None,
     until: str | None = None,
 ) -> dict[str, Any]:
-    """A VM's repository-usage over time (VM page)."""
+    """Per-VM usage-over-time rows within repositories (tagged uuid +
+    repository). `?uuid=` serves the VM page, `?repository=` the repository
+    page; unfiltered is every VM in every repository."""
     store = _store(request)
     samples = await asyncio.to_thread(
         lambda: store.vm_repository_series(
             uuid, repository=repository, since=since, until=until
         )
     )
-    return {"uuid": uuid, "samples": samples}
+    return {"samples": samples}

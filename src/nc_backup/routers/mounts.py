@@ -1,10 +1,12 @@
 """Read-only file-restore mounts: open a backup chain as a browsable mount,
 list directories, download a file or a selection of files/folders, then close it.
 
-The heavy lifting (mapping the chain, mounting, path-containment) lives in
-`MountManager` (`app.state.mounts`); these endpoints are a thin HTTP surface.
-`MountError` and its subclasses are translated to status codes by an exception
-handler registered in `api.create_api_app`.
+Mount ids are globally unique, so the family lives at `/mounts` — the owning VM
+is a request-body field on open and a `?uuid=` filter on the listing, not a
+path prefix. The heavy lifting (mapping the chain, mounting, path-containment)
+lives in `MountManager` (`app.state.mounts`); these endpoints are a thin HTTP
+surface. `MountError` and its subclasses are translated to status codes by an
+exception handler registered in `api.create_api_app`.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from pydantic import BaseModel
 from ..mount import MountNotFound, tar_gz_stream
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import VmUuid, audit, find_vm, resolve_chain_repo
+from .common import VmUuidField, VmUuidFilter, audit, find_vm, resolve_chain_repo
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
@@ -33,6 +35,7 @@ _MOUNT_RUN = [Depends(require_perm(Permission.MOUNT_RUN))]
 
 
 class MountRequest(BaseModel):
+    uuid: VmUuidField  # canonical UUID of the VM whose chain to mount
     rotation: str  # the chain's rotation-period folder
     chain: str  # the chain folder
     point: str | None = None  # restore-point checkpoint; default = latest state
@@ -45,11 +48,8 @@ def _vm_or_404(request: Request, uuid: str) -> None:
         raise MountNotFound(f"unknown VM '{uuid}'")
 
 
-def _owned_mount_or_404(request: Request, uuid: VmUuid, mount_id: str) -> Any:
-    session = request.app.state.mounts._session_or_404(mount_id)
-    if session.uuid != uuid:
-        raise MountNotFound(f"mount '{mount_id}' is not for VM '{uuid}'")
-    return session
+def _mount_or_404(request: Request, mount_id: str) -> Any:
+    return request.app.state.mounts._session_or_404(mount_id)
 
 
 def _safe_filename(name: str, fallback: str = "restore") -> str:
@@ -60,33 +60,30 @@ def _safe_filename(name: str, fallback: str = "restore") -> str:
 
 
 @router.get("/mounts")
-def list_all_mounts(request: Request) -> list[Any]:
-    """Every open mount (so a forgotten session is discoverable)."""
-    return request.app.state.mounts.list()
+def list_mounts(request: Request, uuid: VmUuidFilter = None) -> dict[str, Any]:
+    """Open mounts (so a forgotten session is discoverable); `?uuid=` narrows
+    to one VM's."""
+    mounts = request.app.state.mounts.list()
+    if uuid is not None:
+        mounts = [m for m in mounts if m["uuid"] == uuid]
+    return {"mounts": mounts}
 
 
-@router.get("/vms/{uuid}/mounts")
-def list_mounts(request: Request, uuid: VmUuid) -> list[Any]:
-    """Open mounts for this VM."""
-    return [m for m in request.app.state.mounts.list() if m["uuid"] == uuid]
-
-
-@router.post("/vms/{uuid}/mounts", status_code=201)
+@router.post("/mounts", status_code=201)
 async def open_mount(
     request: Request,
-    uuid: VmUuid,
     body: MountRequest,
     ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
 ) -> Any:
     """Map a chain read-only and mount its filesystems; returns the mount summary."""
     state = request.app.state
-    _vm_or_404(request, uuid)
+    _vm_or_404(request, body.uuid)
     _, backup_dir = resolve_chain_repo(
-        state, uuid, body.rotation, body.chain, body.repository
+        state, body.uuid, body.rotation, body.chain, body.repository
     )
     result = await state.mounts.open(
         backup_dir,
-        uuid,
+        body.uuid,
         body.rotation,
         body.chain,
         point=body.point,
@@ -98,36 +95,35 @@ async def open_mount(
         state,
         ident,
         "mount.open",
-        target=uuid,
+        target=body.uuid,
         detail=f"mount={result.get('id')} chain={body.rotation}/{body.chain}",
     )
     return result
 
 
-@router.delete("/vms/{uuid}/mounts/{mount_id}", status_code=204)
+@router.delete("/mounts/{mount_id}", status_code=204)
 async def close_mount(
     request: Request,
-    uuid: VmUuid,
     mount_id: str,
     ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
 ) -> None:
     """Unmount, tear down the mapper, and free the device."""
-    _owned_mount_or_404(request, uuid, mount_id)
+    session = _mount_or_404(request, mount_id)
     await request.app.state.mounts.close(mount_id)
     audit(
         request.app.state,
         ident,
         "mount.close",
-        target=uuid,
+        target=session.uuid,
         detail=f"mount={mount_id}",
     )
 
 
-@router.get("/vms/{uuid}/mounts/{mount_id}")
-def mount_detail(request: Request, uuid: VmUuid, mount_id: str) -> Any:
+@router.get("/mounts/{mount_id}")
+def mount_detail(request: Request, mount_id: str) -> Any:
     """Full record for the mount page: status/error + captured output, plus the
     executed commands when `api.expose_commands` is set."""
-    _owned_mount_or_404(request, uuid, mount_id)
+    _mount_or_404(request, mount_id)
     state = request.app.state
     record = state.mounts.detail(mount_id)
     if not state.config.config.api.expose_commands:
@@ -135,10 +131,9 @@ def mount_detail(request: Request, uuid: VmUuid, mount_id: str) -> Any:
     return record
 
 
-@router.get("/vms/{uuid}/mounts/{mount_id}/download")
+@router.get("/mounts/{mount_id}/download")
 def download_from_mount(
     request: Request,
-    uuid: VmUuid,
     mount_id: str,
     path: list[str] = Query(default=[]),
     ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
@@ -146,14 +141,14 @@ def download_from_mount(
     """Download from the mount. A single regular file streams as-is; anything
     else — one directory, or several selected files/folders — streams as one
     .tar.gz attachment (each item kept at its path relative to the mount root)."""
-    _owned_mount_or_404(request, uuid, mount_id)
+    session = _mount_or_404(request, mount_id)
     mounts = request.app.state.mounts
     # Egress of backup contents — always audited (who took what).
     audit(
         request.app.state,
         ident,
         "mount.download",
-        target=uuid,
+        target=session.uuid,
         detail=f"mount={mount_id} paths={', '.join(path) or '(root)'}",
     )
     if len(path) == 1:
@@ -172,19 +167,19 @@ def download_from_mount(
     )
 
 
-@router.get("/vms/{uuid}/mounts/{mount_id}/ls", dependencies=_MOUNT_RUN)
-def ls_mount(request: Request, uuid: VmUuid, mount_id: str, path: str = "") -> Any:
+@router.get("/mounts/{mount_id}/ls", dependencies=_MOUNT_RUN)
+def ls_mount(request: Request, mount_id: str, path: str = "") -> Any:
     """List a directory within the mount (`path` relative to the mount root)."""
-    _owned_mount_or_404(request, uuid, mount_id)
+    _mount_or_404(request, mount_id)
     return request.app.state.mounts.ls(mount_id, path)
 
 
 @router.get(
-    "/vms/{uuid}/mounts/{mount_id}/stream",
+    "/mounts/{mount_id}/stream",
     response_class=EventSourceResponse,
-    dependencies=[Depends(_owned_mount_or_404)],
+    dependencies=[Depends(_mount_or_404)],
 )
-async def stream_mount(request: Request, uuid: VmUuid, mount_id: str) -> Any:
+async def stream_mount(request: Request, mount_id: str) -> Any:
     """SSE stream of a mount's live output — command/line/progress/status events,
     the same shape as a job's stream, so the UI renders mount progress like a backup.
 

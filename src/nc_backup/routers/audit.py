@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.sse import EventSourceResponse
 
 from ..rbac import Permission
@@ -26,15 +26,22 @@ def list_audit(
     action: str | None = None,
     category: str | None = None,
     since: str | None = None,
-    limit: int = 100,
-) -> list[dict[str, Any]]:
-    """Audit rows newest-first, filtered by actor/action/category/since.
+    until: str | None = None,
+    limit: int = Query(100, ge=1, le=500, description="Max rows (newest first)."),
+) -> dict[str, Any]:
+    """Audit rows newest-first, filtered by actor/action/category/since/until.
 
     `category` matches the action's dotted prefix (`config` → `config.*`).
     """
-    return request.app.state.jobs.list_audit(
-        actor=actor, action=action, category=category, since=since, limit=limit
+    rows = request.app.state.jobs.list_audit(
+        actor=actor,
+        action=action,
+        category=category,
+        since=since,
+        until=until,
+        limit=limit,
     )
+    return {"audit": rows}
 
 
 @router.get(

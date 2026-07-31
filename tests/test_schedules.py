@@ -98,7 +98,7 @@ def test_oneoff_future_is_persisted_and_cancellable(tmp_path):
     assert listed[0]["level"] == "full"
 
     # Cancel it; a second cancel is a 409 (no longer pending).
-    assert client.delete(f"/api/v1/schedules/oneoff/{oneoff_id}").status_code == 200
+    assert client.delete(f"/api/v1/schedules/oneoff/{oneoff_id}").status_code == 204
     assert client.get("/api/v1/schedules").json()["oneoff"][0]["status"] == "cancelled"
     again = client.delete(f"/api/v1/schedules/oneoff/{oneoff_id}")
     assert again.status_code == 409
@@ -106,7 +106,13 @@ def test_oneoff_future_is_persisted_and_cancellable(tmp_path):
 
 def test_oneoff_unknown_vm_is_404(tmp_path):
     client = TestClient(_app(tmp_path))
+    # A malformed uuid is rejected by validation before any lookup.
     r = client.post("/api/v1/schedules/oneoff", json={"uuid": "nope"})
+    assert r.status_code == 422
+    r = client.post(
+        "/api/v1/schedules/oneoff",
+        json={"uuid": "99999999-9999-9999-9999-999999999999"},
+    )
     assert r.status_code == 404
 
 

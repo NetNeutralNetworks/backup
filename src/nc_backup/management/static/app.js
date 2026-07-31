@@ -1418,7 +1418,7 @@ window.addEventListener("hashchange", route);
 /* ---------------- shared data ---------------- */
 
 async function fetchAllVms() {
-  const clusters = await api("/clusters");
+  const clusters = (await api("/clusters")).clusters || [];
   const vms = [];
   for (const cluster of clusters) {
     for (const vm of cluster.vms || []) vms.push({ cluster: cluster.name, ...vm });
@@ -1458,7 +1458,7 @@ async function loadVmNames() {
   // mounts, and orphaned backups resolve a name instead of a raw uuid. A null
   // orphan name never overwrites a good config name (indexVmNames skips nulls).
   try {
-    const buckets = await api("/repositories?vms=true");
+    const buckets = (await api("/repositories?vms=true")).repositories || [];
     for (const b of buckets || []) indexVmNames(b.vms || []);
   } catch { /* keep last-known names on error */ }
 }
@@ -1476,8 +1476,8 @@ function vmCell(name, uuid) {
 async function renderDashboard() {
   const [status, repos, jobs] = await Promise.all([
     api("/status"),
-    api("/repositories").catch(() => null),
-    api("/jobs?limit=10").catch(() => []),
+    api("/repositories").then((d) => d.repositories || []).catch(() => null),
+    api("/jobs?limit=10").then((d) => d.jobs || []).catch(() => []),
     loadVmNames(),  // so the recent-jobs table can label VMs by name
   ]);
 
@@ -1571,7 +1571,7 @@ async function renderDashboard() {
   loadDashboardHealth(repos);
 
   async function refreshRecentJobs() {
-    const fresh = await api("/jobs?limit=10").catch(() => null);
+    const fresh = await api("/jobs?limit=10").then((d) => d.jobs || []).catch(() => null);
     const panel = $("#recent-jobs");
     if (fresh && panel) panel.innerHTML = jobsTable(fresh.slice(0, 10));
     loadDashboardHealth(repos);  // a finished job moves the success tile
@@ -1643,7 +1643,7 @@ function loadVmCharts(uuid) {
 
   // Time-series: storage + throughput.
   ncChart(el, async (since) => {
-    const d = await cachedApi(`/metrics/vms/${encodeURIComponent(uuid)}/repository${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/repositories/vms?uuid=${encodeURIComponent(uuid)}${sinceQ(since, "&")}`);
     return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
   }, {
     title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
@@ -1666,7 +1666,7 @@ function loadVmCharts(uuid) {
 
   // Per-backup bars (one bar per backup, newest right).
   ncChart(el, async (since) => {
-    const d = await cachedApi(`/metrics/vms/${encodeURIComponent(uuid)}/repository${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/repositories/vms?uuid=${encodeURIComponent(uuid)}${sinceQ(since, "&")}`);
     // Usage samples are recorded whenever used_bytes changes (several times
     // during one backup); keep a bar only when the charted counts change.
     const rows = [];
@@ -1781,7 +1781,7 @@ function loadRepoChart(name, vms) {
   ncChart(el, async (since) => {
     const s = sinceQ(since, "&");
     const results = await Promise.all(list.map((v) =>
-      cachedApi(`/metrics/vms/${encodeURIComponent(v.uuid)}/repository?repository=${encodeURIComponent(name)}${s}`)
+      cachedApi(`/metrics/repositories/vms?uuid=${encodeURIComponent(v.uuid)}&repository=${encodeURIComponent(name)}${s}`)
         .catch(() => ({ samples: [] }))));
     // Samples are change-deduped: each row's value persists until the next
     // one. Resample every VM onto the union time grid with carry-forward so
@@ -1937,7 +1937,7 @@ async function loadDashboardStats() {
   const since = new Date(Date.now() - 600000).toISOString();
   const [host, repos] = await Promise.all([
     cachedApi(`/metrics/host?since=${encodeURIComponent(since)}`).catch(() => ({ samples: [] })),
-    api("/repositories").catch(() => []),
+    api("/repositories").then((d) => d.repositories || []).catch(() => []),
   ]);
   const last = (host.samples || []).slice(-1)[0];
   const cpuEl = document.getElementById("g-cpu");
@@ -2146,7 +2146,7 @@ async function renderMetricsAll() {
 async function renderMetrics() {
   if (isAllScope()) return renderMetricsAll();
   const [repos] = await Promise.all([
-    api("/repositories").catch(() => []),
+    api("/repositories").then((d) => d.repositories || []).catch(() => []),
     loadVmNames(),  // so the backup table can label VMs by name
   ]);
 
@@ -2586,8 +2586,8 @@ async function renderClustersAll() {
 
 async function renderClusters() {
   if (isAllScope()) return renderClustersAll();
-  const clusters = await api("/clusters");
-  const pendingKeys = await api("/hostkeys/pending").catch(() => []);
+  const clusters = (await api("/clusters")).clusters || [];
+  const pendingKeys = await api("/hostkeys/pending").then((d) => d.pending || []).catch(() => []);
   const simple = clusterView === "simple";
   const hvTable = (cluster) => simple
     ? `<table class="fixed-cols"><colgroup><col><col style="width:140px"></colgroup>
@@ -2827,7 +2827,7 @@ async function vmEditDialog(vm) {
   const [backupCfg, units, repositories] = await Promise.all([
     api("/config/backup").catch(() => null),
     retentionUnits(),
-    api("/repositories").catch(() => []),
+    api("/repositories").then((d) => d.repositories || []).catch(() => []),
   ]);
   const repoOptions =
     `<option value="">(default repository)</option>` +
@@ -3146,7 +3146,7 @@ async function renderVms() {
   if (isAllScope()) return renderVmsAll();
   const [{ clusters, vms }, orphans, status] = await Promise.all([
     fetchAllVms(),
-    api("/orphans").catch(() => []),
+    api("/orphans").then((d) => d.orphans || []).catch(() => []),
     api("/status").catch(() => null),
   ]);
   const nextRuns = status?.scheduler?.next_runs || {};
@@ -3219,7 +3219,7 @@ function wireOrphanButtons(orphans, clusters, root = main) {
   root.querySelectorAll("[data-restore-orphan]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const uuid = btn.dataset.restoreOrphan;
-      const chains = await api(`/vms/${encodeURIComponent(uuid)}/backups`).catch(() => []);
+      const chains = await api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []);
       restoreDialog(uuid, chains, { orphan: true, clusters });
     });
   });
@@ -3239,9 +3239,9 @@ async function renderVmDetail(uuid) {
   const vm = vms.find((v) => v.uuid === uuid);
   const [storage, chains, jobs, orphans, backupCfg] = await Promise.all([
     api(`/vms/${encodeURIComponent(uuid)}/storage`).catch(() => null),
-    api(`/vms/${encodeURIComponent(uuid)}/backups`).catch(() => []),
-    api(`/jobs?uuid=${encodeURIComponent(uuid)}&limit=15`).catch(() => []),
-    vm ? Promise.resolve([]) : api("/orphans").catch(() => []),
+    api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
+    api(`/jobs?uuid=${encodeURIComponent(uuid)}&limit=15`).then((d) => d.jobs || []).catch(() => []),
+    vm ? Promise.resolve([]) : api("/orphans").then((d) => d.orphans || []).catch(() => []),
     vm ? api("/config/backup").catch(() => null) : Promise.resolve(null),
   ]);
   const cluster = clusters.find((c) => c.name === vm?.cluster);
@@ -3439,10 +3439,10 @@ async function mountDialog(uuid, rotation, chain) {
     go.disabled = true;
     go.textContent = "Mapping…";
     try {
-      const m = await api(`/vms/${encodeURIComponent(uuid)}/mounts`, {
+      const m = await api("/mounts", {
         method: "POST",
         body: {
-          rotation, chain,
+          uuid, rotation, chain,
           point: $("#mount-point", backdrop).value || null,
           disk: disks.length > 1 ? $("#mount-disk", backdrop).value : null,
         },
@@ -3472,7 +3472,7 @@ async function renderMountJob(job) {
   // The in-memory mount session, if it's still around, drives live output +
   // browsing + close; once it's gone we fall back to the persisted job record
   // and on-disk log (streamed via the generic /jobs replay), so nothing 404s.
-  const live = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`).catch(() => null);
+  const live = await api(`/mounts/${encodeURIComponent(mountId)}`).catch(() => null);
   const sessionAlive = Boolean(live);
   let status = live?.status || job.status;
   const isLiveStatus = (s) => s === "mapping" || s === "ready";
@@ -3523,7 +3523,7 @@ async function renderMountJob(job) {
 
   const { appendLine, showProgress } = logView($("#mount-log"));
 
-  const dlBase = `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/download`;
+  const dlBase = `${serverBase()}/api/v1/mounts/${encodeURIComponent(mountId)}/download`;
 
   // The file browser is a lazy-loaded checkbox tree. Folders expand in place
   // (children fetched on first open via /ls); files and folders can be checked,
@@ -3547,7 +3547,7 @@ async function renderMountJob(job) {
     const roots = [];  // top-level nodes (the mounted filesystems)
 
     const lsUrl = (path) =>
-      `/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/ls?path=${encodeURIComponent(path)}`;
+      `/mounts/${encodeURIComponent(mountId)}/ls?path=${encodeURIComponent(path)}`;
 
     // A node counts toward the download set when it's fully checked and no
     // ancestor is. Folders download recursively, so an unexpanded checked folder
@@ -3698,7 +3698,7 @@ async function renderMountJob(job) {
     if ($("#mount-error")) return;
     $("#mount-files").innerHTML = `<h2>Error</h2>
       <div class="log"><pre id="mount-error" style="color:var(--err); white-space:pre-wrap; margin:0"></pre></div>`;
-    const fresh = await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`).catch(() => null);
+    const fresh = await api(`/mounts/${encodeURIComponent(mountId)}`).catch(() => null);
     if (fresh?.device && $("#mount-device")) $("#mount-device").textContent = fresh.device;
     $("#mount-error").textContent = fresh?.error || live?.error || job.error || "mount failed";
   }
@@ -3706,7 +3706,7 @@ async function renderMountJob(job) {
   closeBtn.onclick = async () => {
     if (!confirm("Close this mount? Any in-progress downloads will be interrupted.")) return;
     try {
-      await api(`/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}`, { method: "DELETE" });
+      await api(`/mounts/${encodeURIComponent(mountId)}`, { method: "DELETE" });
       toast("mount closed", "success");
       route();  // re-render as a finished job: status "closed" + its persisted log
     } catch (err) {
@@ -3718,7 +3718,7 @@ async function renderMountJob(job) {
   // status); once the session is gone we replay the persisted commands + log via
   // the same /jobs stream every finished job uses. The event shape is identical.
   const streamUrl = sessionAlive
-    ? `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/stream`
+    ? `${serverBase()}/api/v1/mounts/${encodeURIComponent(mountId)}/stream`
     : `${serverBase()}/api/v1/jobs/${encodeURIComponent(mountId)}/stream`;
   const source = new EventSource(streamUrl);
   onCleanup(() => source.close());
@@ -3971,9 +3971,9 @@ function restoreDialog(uuid, chains, opts = {}) {
         poolSel.innerHTML = `<option value="">no hypervisor to query</option>`;
         return;
       }
-      const pools = await api(
+      const pools = (await api(
         `/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(host)}/pools`,
-      );
+      )).pools || [];
       if (!pools.length) {
         poolSel.innerHTML = `<option value="">no eligible pools on this hypervisor</option>`;
         return;
@@ -4397,8 +4397,8 @@ async function renderJobs() {
     // The job history (server-side filtered) already includes finished mounts,
     // persisted as kind "mount"; only currently-active mounts need the live feed.
     const [jobs, mounts] = await Promise.all([
-      api(`/jobs?${params}`).catch((err) => { toast(err.message, "error"); return []; }),
-      api("/mounts").catch(() => []),
+      api(`/jobs?${params}`).then((d) => d.jobs || []).catch((err) => { toast(err.message, "error"); return []; }),
+      api("/mounts").then((d) => d.mounts || []).catch(() => []),
     ]);
 
     // Active (mapping/ready) mounts stay pinned up top in their own panel;
@@ -4817,7 +4817,7 @@ async function renderAudit() {
     if (since) params.set("since", new Date(since).toISOString());
     let rows;
     try {
-      rows = await api(`/audit?${params}`);
+      rows = (await api(`/audit?${params}`)).audit || [];
     } catch (err) {
       const panel = $("#audit-panel");
       if (panel) panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;

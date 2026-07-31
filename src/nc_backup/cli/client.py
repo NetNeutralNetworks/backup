@@ -178,6 +178,11 @@ def _emit(args: argparse.Namespace, response: httpx.Response) -> int:
         return rc
     if getattr(args, "no_commands", False) and isinstance(payload, dict):
         payload.pop("commands", None)
+    # Collection responses are enveloped ({"jobs": [...], ...}); list commands
+    # declare `unwrap` so tables and JSON print the rows themselves.
+    unwrap = getattr(args, "unwrap", None)
+    if unwrap and isinstance(payload, dict) and unwrap in payload:
+        payload = payload[unwrap]
     if getattr(args, "table", False):
         table = _as_table(args, payload)
         if table is not None:
@@ -384,10 +389,11 @@ def _warn_changed_keys(response: httpx.Response) -> None:
         payload = response.json()
     except ValueError:
         return
-    if isinstance(payload, dict):  # scan response: results[].pending[]
+    if isinstance(payload, dict) and "results" in payload:
+        # scan response: results[].pending[]
         entries = [p for r in payload.get("results", []) for p in r.get("pending", [])]
-    else:  # pending list response
-        entries = payload if isinstance(payload, list) else []
+    else:  # pending list response ({"pending": [...]})
+        entries = payload.get("pending", []) if isinstance(payload, dict) else []
     for e in entries:
         if isinstance(e, dict) and e.get("status") == "changed":
             print(
@@ -441,7 +447,8 @@ def _cmd_hostkeys_resolve(args: argparse.Namespace) -> int:
 
 
 def _cmd_backups_list(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "GET", f"/api/v1/vms/{args.uuid}/backups"))
+    params = {"uuid": args.uuid} if args.uuid else {}
+    return _emit(args, _api_request(args, "GET", "/api/v1/backups", params=params))
 
 
 def _cmd_backups_show(args: argparse.Namespace) -> int:
@@ -504,6 +511,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             f"/api/v1/clusters/{quote(cluster, safe='')}"
             f"/hypervisors/{quote(host, safe='')}/pools"
         )
+        args.unwrap = "pools"
         return _emit(args, _api_request(args, "GET", path))
     if not args.pool:
         print("Error: --pool is required (or use --list-pools).", file=sys.stderr)
@@ -550,6 +558,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_storage(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/repositories"
+    if not args.uuid:
+        args.unwrap = "repositories"
     return _emit(args, _api_request(args, "GET", path))
 
 
@@ -798,6 +808,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     repositories.set_defaults(
         func=_cmd_repositories,
         table_columns=["name", "dir", "default", "max_concurrent"],
+        unwrap="repositories",
     )
 
     backup = subparsers.add_parser(
@@ -848,11 +859,14 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     hk_scan.set_defaults(func=_cmd_hostkeys_scan)
     hk_list = hk_sub.add_parser("list", help="keys currently trusted (known_hosts)")
     hk_list.set_defaults(
-        func=_cmd_hostkeys_list, table_columns=["host", "key_type", "fingerprint"]
+        func=_cmd_hostkeys_list,
+        table_columns=["host", "key_type", "fingerprint"],
+        unwrap="hostkeys",
     )
     hk_pending = hk_sub.add_parser("pending", help="scanned keys awaiting confirmation")
     hk_pending.set_defaults(
         func=_cmd_hostkeys_pending,
+        unwrap="pending",
         table_columns=[
             "host",
             "key_type",
@@ -886,6 +900,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     jobs_list.add_argument("--limit", type=int)
     jobs_list.set_defaults(
         func=_cmd_jobs_list,
+        unwrap="jobs",
         table_columns=[
             "id",
             "kind",
@@ -923,15 +938,18 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     audit.set_defaults(
         func=_cmd_audit,
         table_columns=["ts", "actor", "mechanism", "action", "target", "detail"],
+        unwrap="audit",
     )
 
     backups = subparsers.add_parser("backups", help="browse/delete a VM's backups")
     b_sub = backups.add_subparsers(dest="op", required=True)
-    p = b_sub.add_parser("list", help="list a VM's backup chains")
-    p.add_argument("uuid")
+    p = b_sub.add_parser("list", help="list backup chains (all VMs, or one uuid)")
+    p.add_argument("uuid", nargs="?", help="limit to one VM (default: every VM)")
     p.set_defaults(
         func=_cmd_backups_list,
+        unwrap="backups",
         table_columns=[
+            "uuid",
             "repository",
             "rotation",
             "chain",
@@ -969,7 +987,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     o_sub = orphans.add_subparsers(dest="op", required=True)
     p = o_sub.add_parser("list", help="list orphaned VM backups")
-    p.set_defaults(func=_cmd_orphans_list)
+    p.set_defaults(func=_cmd_orphans_list, unwrap="orphans")
     p = o_sub.add_parser(
         "prune", help="delete ALL of an orphan's backups (requires --force)"
     )
@@ -1073,7 +1091,11 @@ def _add_crud_group(
     p = ops.add_parser("list", help=f"list {name}")
     _positionals(p, include_key=False)
     p.set_defaults(
-        func=_crud, method="GET", path_template=base, table_columns=list_columns
+        func=_crud,
+        method="GET",
+        path_template=base,
+        table_columns=list_columns,
+        unwrap=name,
     )
 
     p = ops.add_parser("get", help=f"get one from {name}")

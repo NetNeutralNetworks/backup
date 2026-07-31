@@ -500,8 +500,10 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
 
     def backend_a(request):
         if request.url.path.endswith("/clusters"):
-            return httpx.Response(200, json=[{"name": "c1", "vms": []}])
-        return httpx.Response(200, json=[{"name": "primary", "dir": "/b"}])
+            return httpx.Response(200, json={"clusters": [{"name": "c1", "vms": []}]})
+        return httpx.Response(
+            200, json={"repositories": [{"name": "primary", "dir": "/b"}]}
+        )
 
     def down(request):
         raise httpx.ConnectError("unreachable")

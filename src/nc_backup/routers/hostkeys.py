@@ -11,9 +11,9 @@ import asyncio
 import datetime
 import enum
 from dataclasses import asdict
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import hostkeys
@@ -66,17 +66,19 @@ def _selection(body: SelectRequest) -> dict[str, Any]:
 def list_trusted(request: Request) -> Any:
     """Host keys currently trusted (known_hosts), without the key blobs."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
-    return [
-        {"host": k.host, "key_type": k.key_type, "fingerprint": k.fingerprint}
-        for k in hostkeys.list_trusted(ssh_dir)
-    ]
+    return {
+        "hostkeys": [
+            {"host": k.host, "key_type": k.key_type, "fingerprint": k.fingerprint}
+            for k in hostkeys.list_trusted(ssh_dir)
+        ]
+    }
 
 
 @router.get("/hostkeys/pending")
 def list_pending(request: Request) -> Any:
     """Scanned keys awaiting review; `status: changed` = possible MITM."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
-    return [asdict(e) for e in hostkeys.list_pending(ssh_dir)]
+    return {"pending": [asdict(e) for e in hostkeys.list_pending(ssh_dir)]}
 
 
 @router.post(
@@ -124,18 +126,11 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     }
 
 
-@router.post("/hostkeys/{action}")
-def resolve_pending(
+def _resolve_pending(
     request: Request,
-    action: Annotated[
-        HostkeyAction,
-        Path(
-            description="`confirm` trusts the selected pending keys (writes "
-            "known_hosts); `reject` drops them without trusting."
-        ),
-    ],
+    action: HostkeyAction,
     body: SelectRequest,
-    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+    ident: CallerIdentity,
 ) -> Any:
     """Confirm (trust) or reject selected pending host keys.
 
@@ -165,3 +160,27 @@ def resolve_pending(
         result_key: [asdict(e) for e in entries],
         "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
     }
+
+
+@router.post("/hostkeys/confirm")
+def confirm_pending(
+    request: Request,
+    body: SelectRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+) -> Any:
+    """Trust selected pending host keys (writes known_hosts).
+
+    Select via the body: exactly one of `fingerprints`, `host` or `all`."""
+    return _resolve_pending(request, HostkeyAction.confirm, body, ident)
+
+
+@router.post("/hostkeys/reject")
+def reject_pending(
+    request: Request,
+    body: SelectRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+) -> Any:
+    """Drop selected pending host keys without trusting them.
+
+    Same body selection as confirm; both actions need `hostkey.trust`."""
+    return _resolve_pending(request, HostkeyAction.reject, body, ident)

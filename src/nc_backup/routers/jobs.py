@@ -16,7 +16,14 @@ from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..config import Cluster, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import VmUuid, audit, find_vm, index_by, repositories_for_uuid
+from .common import (
+    VmUuid,
+    VmUuidFilter,
+    audit,
+    find_vm,
+    index_by,
+    repositories_for_uuid,
+)
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
@@ -129,9 +136,7 @@ def list_jobs(
     kind: str | None = Query(
         None, description="Filter by job kind (backup/restore/verify/mount)."
     ),
-    uuid: str | None = Query(
-        None, description="Filter to a single VM by its canonical UUID."
-    ),
+    uuid: VmUuidFilter = None,
     since: str | None = Query(
         None, description="Only jobs created at/after this ISO 8601 time."
     ),
@@ -142,11 +147,12 @@ def list_jobs(
     cursor: str | None = Query(
         None, description="Keyset pagination cursor from a prior page."
     ),
-) -> list[Any]:
+) -> dict[str, Any]:
     """Global job history, newest first; filter + keyset-paginate via query params.
 
-    Filter by VM with `?uuid=<vm-uuid>`."""
-    return request.app.state.jobs.history(
+    Filter by VM with `?uuid=<vm-uuid>`. A full page carries `next_cursor` —
+    pass it back to fetch the next (older) page."""
+    rows = request.app.state.jobs.history(
         status=status,
         kind=kind,
         uuid=uuid,
@@ -155,6 +161,11 @@ def list_jobs(
         limit=limit,
         cursor=cursor,
     )
+    next_cursor = None
+    if len(rows) == limit:  # a full page — there may be more
+        last = rows[-1]
+        next_cursor = f"{last['created_at']}|{last['id']}"
+    return {"jobs": rows, "next_cursor": next_cursor}
 
 
 @router.get("/jobs/stream", response_class=EventSourceResponse)

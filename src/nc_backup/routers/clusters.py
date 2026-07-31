@@ -73,9 +73,9 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
 
 
 @router.get("/clusters")
-def list_clusters(request: Request) -> list[Any]:
+def list_clusters(request: Request) -> dict[str, Any]:
     """List all clusters."""
-    return [dump(c) for c in request.app.state.config.clusters]
+    return {"clusters": [dump(c) for c in request.app.state.config.clusters]}
 
 
 @router.post("/clusters", status_code=201, dependencies=_INVENTORY)
@@ -197,9 +197,10 @@ async def list_cluster_discovered_vms(
 
 
 @router.get("/clusters/{cluster}/hypervisors")
-def list_hypervisors(request: Request, cluster: str) -> list[Any]:
+def list_hypervisors(request: Request, cluster: str) -> dict[str, Any]:
     """List a cluster's hypervisors."""
-    return [dump(h) for h in cluster_or_404(request.app.state, cluster)[1].hypervisors]
+    hvs = cluster_or_404(request.app.state, cluster)[1].hypervisors
+    return {"hypervisors": [dump(h) for h in hvs]}
 
 
 @router.post(
@@ -292,7 +293,9 @@ def put_hypervisor(
     "/clusters/{cluster}/hypervisors/{name}/pools",
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
 )
-async def list_hypervisor_pools(request: Request, cluster: str, name: str) -> list[Any]:
+async def list_hypervisor_pools(
+    request: Request, cluster: str, name: str
+) -> dict[str, Any]:
     """Writable storage pools on a hypervisor (dir/fs/netfs).
 
     These are the valid `pool` choices for a restore that targets this host.
@@ -304,7 +307,7 @@ async def list_hypervisor_pools(request: Request, cluster: str, name: str) -> li
         pools = await state.jobs.list_pools(hv)
     except discovery.PoolQueryError as exc:
         raise HTTPException(502, str(exc))
-    return [asdict(p) for p in pools]
+    return {"pools": [asdict(p) for p in pools]}
 
 
 @router.get("/clusters/{cluster}/status")
@@ -321,9 +324,9 @@ async def cluster_status(request: Request, cluster: str) -> Any:
 
 
 @router.get("/clusters/{cluster}/vms")
-def list_vms(request: Request, cluster: str) -> list[Any]:
+def list_vms(request: Request, cluster: str) -> dict[str, Any]:
     """List a cluster's VMs."""
-    return [dump(v) for v in cluster_or_404(request.app.state, cluster)[1].vms]
+    return {"vms": [dump(v) for v in cluster_or_404(request.app.state, cluster)[1].vms]}
 
 
 @router.post("/clusters/{cluster}/vms", status_code=201, dependencies=_INVENTORY)
@@ -361,7 +364,7 @@ def add_vm(
         target=cluster,
         detail=", ".join(v.uuid for v in batch),
     )
-    return [dump(v) for v in batch]
+    return {"vms": [dump(v) for v in batch]}
 
 
 @router.delete(

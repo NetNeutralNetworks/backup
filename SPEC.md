@@ -888,7 +888,7 @@ distinct `command` events on the stream; suppressed by
   then each increment's checkpoint name; empty for single-backup chains) and its
   `disks` (target devs). Raw disks are always full-copied (dirty bitmaps are
   qcow2-only).
-- **File restore (read-only mount):** `POST /vms/{uuid}/mounts {rotation, chain,
+- **File restore (read-only mount):** `POST /mounts {uuid, rotation, chain,
   point?, disk?}` maps one disk of a chain to a `/dev/nbdN` with `virtnbdmap`
   (nbdkit COW overlay — the backup files are never modified) and mounts its
   filesystems read-only, returning a `mount_id` + the mounted roots. `disk`
@@ -1015,22 +1015,23 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
 | `GET /vms/{uuid}/location` | which hypervisor currently defines the VM |
-| `GET /vms/{uuid}/backups`, `…/{rotation}/{chain}` | list chains / chain detail |
+| `GET /backups?uuid=&repository=` | list chains (unfiltered = whole catalog) |
+| `GET /vms/{uuid}/backups/{rotation}/{chain}` | chain detail |
 | `DELETE /vms/{uuid}/backups/{rotation}/{chain}` | delete a chain (`?force=true`) |
-| `POST /vms/{uuid}/mounts`, `GET /vms/{uuid}/mounts`, `GET /mounts` | open a read-only file-restore mount / list |
-| `GET /vms/{uuid}/mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
-| `DELETE /vms/{uuid}/mounts/{id}` | close a mount (unmap + unmount) |
+| `POST /mounts`, `GET /mounts?uuid=` | open a read-only file-restore mount / list |
+| `GET /mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
+| `DELETE /mounts/{id}` | close a mount (unmap + unmount) |
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
 | `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{name}`, `PUT /repositories/{name}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{name}` the default; writes are admin-only |
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
 | `GET /jobs` (filter with `?uuid=`), `GET /jobs/{id}` | history + detail |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /jobs/stream` | log / SSE |
-| `GET /metrics/{repository,throughput,host,backups,…}` | JSON trend series (see §Metrics) |
+| `GET /metrics/{repositories,throughput,host,backups,…}` | JSON trend series (see §Metrics) |
 | `GET /metrics/prometheus` | Prometheus/OpenMetrics text exposition |
 | `GET /metrics/stream` | SSE push of fresh host/resource samples |
 | `POST /jobs/{id}/cancel` | request cancellation (202) |
 | `POST /cleanup?force=` | apply retention (dry-run default) |
-| `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/scan`, `POST /hostkeys/{action}` (`action` ∈ `confirm`\|`reject`) | SSH host-key trust |
+| `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/scan`, `POST /hostkeys/confirm|reject` | SSH host-key trust |
 
 Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
 `DELETE` → 204 (404 if absent); missing parent → 404; post-splice validation

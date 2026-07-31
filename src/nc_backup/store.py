@@ -295,9 +295,10 @@ class JobStore:
         action: str | None = None,
         category: str | None = None,
         since: str | None = None,
+        until: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Audit rows newest-first, filtered by actor/action/category/since.
+        """Audit rows newest-first, filtered by actor/action/category/since/until.
 
         `category` matches the action's dotted prefix (`config` → `config.*`).
         """
@@ -316,6 +317,9 @@ class JobStore:
         if since is not None:
             clauses.append("ts >= ?")
             params.append(since)
+        if until is not None:
+            clauses.append("ts <= ?")
+            params.append(until)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 1000)))
         with self._lock:

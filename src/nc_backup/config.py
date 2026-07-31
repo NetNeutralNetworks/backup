@@ -158,7 +158,7 @@ class RetentionPolicy(_Model):
     unit: RetentionUnit
 
 
-def _canonical_uuid(value: str) -> str:
+def canonical_uuid(value: str) -> str:
     """Validate a libvirt domain UUID and return its canonical string form.
 
     Uses the stdlib UUID parser (accepts any standard form, rejects junk) but
@@ -172,7 +172,7 @@ def _canonical_uuid(value: str) -> str:
 # A libvirt domain UUID stored as its canonical string form. VM identity keys
 # backup paths ({backup_dir}/{uuid}/...) and can feed a {uuid} runner-template
 # placeholder, so it is validated at the door.
-DomainUUID = Annotated[str, AfterValidator(_canonical_uuid)]
+DomainUUID = Annotated[str, AfterValidator(canonical_uuid)]
 
 
 class Vm(_Model):

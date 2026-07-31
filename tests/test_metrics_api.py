@@ -7,6 +7,7 @@ from nc_backup.config import AppConfig
 
 _T0 = "2026-01-01T00:00:00+00:00"
 _T1 = "2026-01-01T01:00:00+00:00"
+_U1 = "11111111-1111-1111-1111-111111111111"  # a valid uuid (params are validated)
 
 
 def _app(tmp_path, **system):
@@ -26,7 +27,7 @@ def _seed(store):
             {
                 "ts": _T0,
                 "repository": "default",
-                "uuid": "u1",
+                "uuid": _U1,
                 "used_bytes": 100,
                 "chains": 1,
                 "points": 1,
@@ -44,7 +45,7 @@ def _seed(store):
             {
                 "ts": _T1,
                 "repository": "default",
-                "uuid": "u1",
+                "uuid": _U1,
                 "used_bytes": 150,
                 "chains": 1,
                 "points": 2,
@@ -58,7 +59,7 @@ def _seed(store):
             {
                 "ts": _T0,
                 "job_id": "j1",
-                "uuid": "u1",
+                "uuid": _U1,
                 "kind": "backup",
                 "rchar": 10,
                 "wchar": 8,
@@ -72,7 +73,7 @@ def _seed(store):
     store.record_summary(
         {
             "job_id": "j1",
-            "uuid": "u1",
+            "uuid": _U1,
             "repository": "default",
             "level": "full",
             "ts": _T0,
@@ -116,18 +117,18 @@ def test_metrics_endpoints(tmp_path):
     assert [s["used_bytes"] for s in r["samples"]] == [100]  # repo-total rows only
     assert "days_until_full" in r
 
-    vm = client.get("/api/v1/metrics/vms/u1/repository").json()
+    vm = client.get("/api/v1/metrics/repositories/vms", params={"uuid": _U1}).json()
     assert [s["used_bytes"] for s in vm["samples"]] == [100, 150]
 
     # since keeps in-window points and prepends the newest pre-window sample
     # (the anchor: the value in force entering the window).
     vm_since = client.get(
-        "/api/v1/metrics/vms/u1/repository", params={"since": _T1}
+        "/api/v1/metrics/repositories/vms", params={"uuid": _U1, "since": _T1}
     ).json()
     assert [s["used_bytes"] for s in vm_since["samples"]] == [100, 150]
     assert vm_since["samples"][0]["ts"] == _T0
 
-    backups = client.get("/api/v1/metrics/backups", params={"uuid": "u1"}).json()
+    backups = client.get("/api/v1/metrics/backups", params={"uuid": _U1}).json()
     assert backups["samples"][0]["disk_write_bytes"] == 7
 
     recent = client.get("/api/v1/metrics/backups?limit=20").json()
@@ -184,7 +185,7 @@ def _seed_extended(store):
     )
     store.upsert_last_backup(
         {
-            "uuid": "u1",
+            "uuid": _U1,
             "cluster": "c1",
             "name": "vm1",
             "last_backup_at": _T1,
@@ -195,7 +196,7 @@ def _seed_extended(store):
     )
     store.upsert_last_verify(
         {
-            "uuid": "u1",
+            "uuid": _U1,
             "cluster": "c1",
             "name": "vm1",
             "last_verify_at": _T1,
@@ -207,7 +208,7 @@ def _seed_extended(store):
         [
             {
                 "repository": "default",
-                "uuid": "u1",
+                "uuid": _U1,
                 "rotation": "20260101_000000",
                 "chain": "20260101_000000",
                 "mtime": 1.0,
@@ -222,7 +223,7 @@ def _seed_extended(store):
     store.upsert_chain_sizes(
         {
             "repository": "default",
-            "uuid": "u1",
+            "uuid": _U1,
             "rotation": "20260101_000000",
             "chain": "20260101_000000",
             "logical_bytes": 300,
@@ -298,10 +299,13 @@ def test_prometheus_exposition(tmp_path):
     body = resp.text
     assert "# TYPE nc_backup_up gauge\nnc_backup_up 1" in body
     assert 'nc_backup_repository_used_bytes{repository="default"} 200' in body
-    assert 'nc_backup_vm_last_backup_success{uuid="u1"} 1' in body
-    assert 'nc_backup_vm_last_verify_success{uuid="u1"} 1' in body
-    assert 'nc_backup_vm_compression_ratio{uuid="u1",repository="default"} 3.0' in body
-    assert 'nc_backup_vm_restore_points{uuid="u1",repository="default"} 2' in body
+    assert f'nc_backup_vm_last_backup_success{{uuid="{_U1}"}} 1' in body
+    assert f'nc_backup_vm_last_verify_success{{uuid="{_U1}"}} 1' in body
+    assert (
+        f'nc_backup_vm_compression_ratio{{uuid="{_U1}",repository="default"}} 3.0'
+        in body
+    )
+    assert f'nc_backup_vm_restore_points{{uuid="{_U1}",repository="default"}} 2' in body
     assert "nc_backup_host_cpu_percent 15.0" in body
     assert 'nc_backup_host_core_percent{core="1"} 20.0' in body
     assert 'nc_backup_host_disk_written_bytes_total{device="sda"} 2' in body
@@ -319,7 +323,7 @@ def test_prometheus_restore_and_mount_series(tmp_path):
     store = app.state.metrics()
     store.upsert_last_restore(
         {
-            "uuid": "u1",
+            "uuid": _U1,
             "cluster": "c1",
             "name": "vm1",
             "last_restore_at": _T1,
@@ -330,7 +334,7 @@ def test_prometheus_restore_and_mount_series(tmp_path):
     )
     store.upsert_last_mount(
         {
-            "uuid": "u1",
+            "uuid": _U1,
             "last_mount_at": _T1,
             "last_mount_status": "ready",
             "last_mount_job_id": "m1",
@@ -339,7 +343,7 @@ def test_prometheus_restore_and_mount_series(tmp_path):
     store.record_summary(
         {
             "job_id": "r1",
-            "uuid": "u1",
+            "uuid": _U1,
             "ts": _T1,
             "kind": "restore",
             "level": "define",
@@ -349,17 +353,20 @@ def test_prometheus_restore_and_mount_series(tmp_path):
     store.record_summary(
         {
             "job_id": "m1",
-            "uuid": "u1",
+            "uuid": _U1,
             "ts": _T1,
             "kind": "mount",
             "duration_seconds": 3.5,
         }
     )
     body = client.get("/api/v1/metrics/prometheus").text
-    assert 'nc_backup_vm_last_restore_success{uuid="u1"} 1' in body
-    assert 'nc_backup_restore_duration_seconds{uuid="u1",level="define"} 12.0' in body
-    assert 'nc_backup_vm_last_mount_success{uuid="u1"} 1' in body
-    assert 'nc_backup_mount_open_duration_seconds{uuid="u1"} 3.5' in body
+    assert f'nc_backup_vm_last_restore_success{{uuid="{_U1}"}} 1' in body
+    assert (
+        f'nc_backup_restore_duration_seconds{{uuid="{_U1}",level="define"}} 12.0'
+        in body
+    )
+    assert f'nc_backup_vm_last_mount_success{{uuid="{_U1}"}} 1' in body
+    assert f'nc_backup_mount_open_duration_seconds{{uuid="{_U1}"}} 3.5' in body
     assert "nc_backup_mounts_active 0" in body
 
 
@@ -387,27 +394,32 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
     fs = client.get("/api/v1/metrics/host/fs").json()
     assert fs["samples"][0]["mount"] == "/"
 
-    chains = client.get("/api/v1/metrics/chains", params={"uuid": "u1"}).json()
+    chains = client.get("/api/v1/metrics/chains", params={"uuid": _U1}).json()
     assert chains["chains"][0]["restore_points"] == ["virtnbdbackup.0"]
     assert chains["chains"][0]["compression_ratio"] == 3.0
-    # Unknown uuid filters to empty, no 404 — same shape either way.
-    assert client.get("/api/v1/metrics/chains", params={"uuid": "nope"}).json() == {
-        "chains": []
-    }
+    # Unknown uuid filters to empty, no 404 — same shape either way; a
+    # malformed uuid is rejected by validation.
+    assert client.get(
+        "/api/v1/metrics/chains",
+        params={"uuid": "99999999-9999-9999-9999-999999999999"},
+    ).json() == {"chains": []}
+    assert (
+        client.get("/api/v1/metrics/chains", params={"uuid": "nope"}).status_code == 422
+    )
 
     success = client.get("/api/v1/metrics/success").json()
     assert success["window"] == 20
     assert "rates" in success and "counts" in success
 
-    vm = client.get("/api/v1/metrics/vms", params={"uuid": "u1"}).json()["vms"][0]
+    vm = client.get("/api/v1/metrics/vms", params={"uuid": _U1}).json()["vms"][0]
     assert vm["state"]["last_backup_status"] == "succeeded"
     assert vm["chains"][0]["compression_ratio"] == 3.0
 
     # Unfiltered = every VM in one payload (gateway snapshot ingest).
     bulk_chains = client.get("/api/v1/metrics/chains").json()["chains"]
-    assert [c["uuid"] for c in bulk_chains] == ["u1"]
+    assert [c["uuid"] for c in bulk_chains] == [_U1]
     vms = client.get("/api/v1/metrics/vms").json()["vms"]
-    assert [v["uuid"] for v in vms] == ["u1"]
+    assert [v["uuid"] for v in vms] == [_U1]
     assert vms[0] == vm
 
 
@@ -455,7 +467,7 @@ def test_backups_kind_filter(tmp_path):
     store.record_summary(
         {
             "job_id": "v1",
-            "uuid": "u1",
+            "uuid": _U1,
             "repository": "default",
             "level": "full",
             "kind": "verify",
@@ -465,20 +477,20 @@ def test_backups_kind_filter(tmp_path):
             "block_io": 1,
         }
     )
-    all_rows = client.get("/api/v1/metrics/backups?uuid=u1").json()["samples"]
+    all_rows = client.get(f"/api/v1/metrics/backups?uuid={_U1}").json()["samples"]
     assert {r["job_id"] for r in all_rows} == {"j1", "v1"}
     # NULL kind counts as backup; verify is excluded.
     backups = client.get(
-        "/api/v1/metrics/backups", params={"uuid": "u1", "kind": "backup"}
+        "/api/v1/metrics/backups", params={"uuid": _U1, "kind": "backup"}
     ).json()["samples"]
     assert {r["job_id"] for r in backups} == {"j1"}
     verifies = client.get(
-        "/api/v1/metrics/backups", params={"uuid": "u1", "kind": "verify"}
+        "/api/v1/metrics/backups", params={"uuid": _U1, "kind": "verify"}
     ).json()["samples"]
     assert {r["job_id"] for r in verifies} == {"v1"}
     assert (
         client.get(
-            "/api/v1/metrics/backups", params={"uuid": "u1", "kind": "bogus"}
+            "/api/v1/metrics/backups", params={"uuid": _U1, "kind": "bogus"}
         ).status_code
         == 422
     )
@@ -557,7 +569,7 @@ def test_success_series_endpoint(tmp_path):
         store.upsert(
             {
                 "id": f"j{i}",
-                "uuid": "u1",
+                "uuid": _U1,
                 "kind": "backup",
                 "status": status,
                 "created_at": f"{day}T12:00:00+00:00",

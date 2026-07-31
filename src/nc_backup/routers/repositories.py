@@ -70,7 +70,7 @@ async def _usage_buckets(
 @router.get("/repositories")
 async def list_repositories(
     request: Request, vms: bool = False, refresh: bool = False
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     """The configured repositories, each with its volume total/used/free.
 
     With `?vms=true`, each repository carries a per-VM breakdown (used bytes,
@@ -78,7 +78,7 @@ async def list_repositories(
     `RepositoryCache`) plus its `vms_as_of` timestamp; `?refresh=true` forces a
     fresh walk. Read-only; edit with the POST/PUT/DELETE endpoints.
     """
-    return await _usage_buckets(request, None, vms, refresh)
+    return {"repositories": await _usage_buckets(request, None, vms, refresh)}
 
 
 @router.post("/repositories", status_code=201, dependencies=_INVENTORY)

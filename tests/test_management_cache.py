@@ -53,7 +53,11 @@ def _backend(jobs, summaries, vm_states, chains, audit, schedules=None):
                     r for r in rows if (r["created_at"], r["id"]) < (c_created, c_id)
                 ]
             limit = int(q.get("limit", "500"))
-            return httpx.Response(200, json=rows[:limit])
+            page = rows[:limit]
+            nxt = None
+            if len(page) == limit and page:
+                nxt = f"{page[-1]['created_at']}|{page[-1]['id']}"
+            return httpx.Response(200, json={"jobs": page, "next_cursor": nxt})
         if path == "/api/v1/metrics/backups":
             rows = summaries
             since = q.get("since")
@@ -79,7 +83,7 @@ def _backend(jobs, summaries, vm_states, chains, audit, schedules=None):
             since = q.get("since")
             if since:
                 rows = [r for r in rows if r["ts"] > since]
-            return httpx.Response(200, json=rows)
+            return httpx.Response(200, json={"audit": rows})
         if path == "/api/v1/schedules":
             return httpx.Response(
                 200, json=schedules or {"recurring": [], "oneoff": []}

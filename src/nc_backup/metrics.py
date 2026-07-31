@@ -705,43 +705,45 @@ class MetricsStore:
 
     def vm_repository_series(
         self,
-        uuid: str,
+        uuid: str | None = None,
         *,
         repository: str | None = None,
         since: str | None = None,
         until: str | None = None,
     ) -> list[dict[str, Any]]:
-        """A VM's usage over time (optionally within one repository).
+        """Per-VM usage over time, optionally narrowed to one VM/repository.
 
-        Samples are change-deduped (a row is written when the value changes),
-        so with `since` the newest sample before the window is prepended per
-        repository — the value in force entering the window; without it a VM
-        with no changes in the window would have no points at all.
+        Repo-total rows (uuid NULL) are excluded — those are
+        `all_repository_series`'s domain. Samples are change-deduped (a row is
+        written when the value changes), so with `since` the newest sample
+        before the window is prepended per (repository, VM) — the value in
+        force entering the window; without it a VM with no changes in the
+        window would have no points at all.
         """
+        conds, params = ["uuid IS NOT NULL"], []
+        for col, val in (("uuid", uuid), ("repository", repository)):
+            if val is not None:
+                conds.append(f"{col} = ?")
+                params.append(val)
         sql = (
-            "SELECT ts, repository, used_bytes, chains, points FROM repository_samples "
-            "WHERE uuid = ?"
+            "SELECT ts, uuid, repository, used_bytes, chains, points "
+            f"FROM repository_samples WHERE {' AND '.join(conds)}"
         )
-        params: list[Any] = [uuid]
-        if repository is not None:
-            sql += " AND repository = ?"
-            params.append(repository)
-        rows = self._series(sql, params, since, until)
+        # `_series` appends its own range params — hand it a copy so the anchor
+        # query below still binds the bare filter params.
+        rows = self._series(sql, list(params), since, until)
         if since is None:
             return rows
-        repo_cond = " AND repository = ?" if repository is not None else ""
         anchor_sql = (
-            "SELECT r.ts, r.repository, r.used_bytes, r.chains, r.points "
+            "SELECT r.ts, r.uuid, r.repository, r.used_bytes, r.chains, r.points "
             "FROM repository_samples r JOIN ("
-            f"  SELECT MAX(id) AS mid FROM repository_samples"
-            f"  WHERE uuid = ? AND ts < ?{repo_cond} GROUP BY repository"
-            ") m ON r.id = m.mid ORDER BY r.repository"
+            "  SELECT MAX(id) AS mid FROM repository_samples"
+            f"  WHERE {' AND '.join(conds)} AND ts < ?"
+            "  GROUP BY repository, uuid"
+            ") m ON r.id = m.mid ORDER BY r.repository, r.uuid"
         )
-        aparams: list[Any] = [uuid, since]
-        if repository is not None:
-            aparams.append(repository)
         with self._lock:
-            anchors = self._conn.execute(anchor_sql, aparams).fetchall()
+            anchors = self._conn.execute(anchor_sql, [*params, since]).fetchall()
         return [dict(r) for r in anchors] + rows
 
     def all_repository_series(

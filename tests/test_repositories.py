@@ -32,7 +32,7 @@ def _app(tmp_path, repos=None, default=None, clusters=None):
 
 def test_list_includes_usage_and_default_flag(tmp_path):
     c = TestClient(_app(tmp_path))
-    repos = c.get("/api/v1/repositories").json()
+    repos = c.get("/api/v1/repositories").json()["repositories"]
     assert [r["name"] for r in repos] == ["primary"]
     r = repos[0]
     # usage fields folded in from the former /storage endpoint
@@ -63,7 +63,7 @@ def test_add_lists_and_rejects_duplicate(tmp_path):
         json={"name": "archive", "dir": str(tmp_path / "b"), "max_concurrent": 2},
     )
     assert resp.status_code == 201
-    names = [r["name"] for r in c.get("/api/v1/repositories").json()]
+    names = [r["name"] for r in c.get("/api/v1/repositories").json()["repositories"]]
     assert names == ["primary", "archive"]
     # duplicate name
     dup = c.post(
@@ -114,7 +114,7 @@ def test_set_default(tmp_path):
         )
     )
     assert c.put("/api/v1/repositories/archive/default").status_code == 200
-    repos = {r["name"]: r for r in c.get("/api/v1/repositories").json()}
+    repos = {r["name"]: r for r in c.get("/api/v1/repositories").json()["repositories"]}
     assert repos["archive"]["default"] is True and repos["primary"]["default"] is False
     # unknown name
     assert c.put("/api/v1/repositories/ghost/default").status_code == 404
@@ -154,7 +154,9 @@ def test_delete_removes(tmp_path):
         )
     )
     assert c.delete("/api/v1/repositories/archive").status_code == 204
-    assert [r["name"] for r in c.get("/api/v1/repositories").json()] == ["primary"]
+    assert [
+        r["name"] for r in c.get("/api/v1/repositories").json()["repositories"]
+    ] == ["primary"]
 
 
 def test_delete_refused_when_vm_references_it(tmp_path):
@@ -204,7 +206,7 @@ def test_delete_default_with_others_refused(tmp_path):
 def test_delete_last_repository_clears_default(tmp_path):
     c = TestClient(_app(tmp_path, default="primary"))
     assert c.delete("/api/v1/repositories/primary").status_code == 204
-    assert c.get("/api/v1/repositories").json() == []
+    assert c.get("/api/v1/repositories").json() == {"repositories": []}
 
 
 # ---- authorization ----------------------------------------------------------

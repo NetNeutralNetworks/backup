@@ -9,7 +9,7 @@
     "/api/v1/audit": {
       "get": {
         "summary": "List Audit",
-        "description": "Audit rows newest-first, filtered by actor/action/category/since.\n\n`category` matches the action's dotted prefix (`config` \u2192 `config.*`).",
+        "description": "Audit rows newest-first, filtered by actor/action/category/since/until.\n\n`category` matches the action's dotted prefix (`config` \u2192 `config.*`).",
         "operationId": "list_audit_api_v1_audit_get",
         "parameters": [
           {
@@ -77,14 +77,34 @@
             }
           },
           {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Until"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "description": "Max rows (newest first).",
               "default": 100,
               "title": "Limit"
-            }
+            },
+            "description": "Max rows (newest first)."
           }
         ],
         "responses": {
@@ -93,11 +113,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
+                  "type": "object",
+                  "additionalProperties": true,
                   "title": "Response List Audit Api V1 Audit Get"
                 }
               }
@@ -143,6 +160,73 @@
                       "minimum": 0
                     }
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backups": {
+      "get": {
+        "summary": "List Backups",
+        "description": "Backup chains on disk (filesystem-derived; works without the DB), each\nrow tagged `uuid` + `repository`. `?uuid=` narrows to one VM,\n`?repository=` to one repository; unfiltered walks the whole catalog \u2014\nevery VM (configured or orphaned) in every repository.",
+        "operationId": "list_backups_api_v1_backups_get",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter to a single VM by its canonical UUID.",
+              "title": "Uuid"
+            },
+            "description": "Filter to a single VM by its canonical UUID."
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repository"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Backups Api V1 Backups Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -202,8 +286,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {},
-                  "type": "array",
+                  "additionalProperties": true,
+                  "type": "object",
                   "title": "Response List Clusters Api V1 Clusters Get"
                 }
               }
@@ -440,8 +524,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {},
+                  "type": "object",
+                  "additionalProperties": true,
                   "title": "Response List Hypervisors Api V1 Clusters  Cluster  Hypervisors Get"
                 }
               }
@@ -685,8 +769,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {},
+                  "type": "object",
+                  "additionalProperties": true,
                   "title": "Response List Hypervisor Pools Api V1 Clusters  Cluster  Hypervisors  Name  Pools Get"
                 }
               }
@@ -767,8 +851,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {},
+                  "type": "object",
+                  "additionalProperties": true,
                   "title": "Response List Vms Api V1 Clusters  Cluster  Vms Get"
                 }
               }
@@ -1256,6 +1340,45 @@
         }
       }
     },
+    "/api/v1/hostkeys/confirm": {
+      "post": {
+        "summary": "Confirm Pending",
+        "description": "Trust selected pending host keys (writes known_hosts).\n\nSelect via the body: exactly one of `fingerprints`, `host` or `all`.",
+        "operationId": "confirm_pending_api_v1_hostkeys_confirm_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Confirm Pending Api V1 Hostkeys Confirm Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/hostkeys/pending": {
       "get": {
         "summary": "List Pending",
@@ -1268,6 +1391,45 @@
               "application/json": {
                 "schema": {
                   "title": "Response List Pending Api V1 Hostkeys Pending Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/hostkeys/reject": {
+      "post": {
+        "summary": "Reject Pending",
+        "description": "Drop selected pending host keys without trusting them.\n\nSame body selection as confirm; both actions need `hostkey.trust`.",
+        "operationId": "reject_pending_api_v1_hostkeys_reject_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Reject Pending Api V1 Hostkeys Reject Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -1321,61 +1483,10 @@
         }
       }
     },
-    "/api/v1/hostkeys/{action}": {
-      "post": {
-        "summary": "Resolve Pending",
-        "description": "Confirm (trust) or reject selected pending host keys.\n\nSelect the entries via the body: exactly one of `fingerprints`, `host` or\n`all`. Both actions need `hostkey.trust`.",
-        "operationId": "resolve_pending_api_v1_hostkeys__action__post",
-        "parameters": [
-          {
-            "name": "action",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/HostkeyAction",
-              "description": "`confirm` trusts the selected pending keys (writes known_hosts); `reject` drops them without trusting."
-            },
-            "description": "`confirm` trusts the selected pending keys (writes known_hosts); `reject` drops them without trusting."
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SelectRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Resolve Pending Api V1 Hostkeys  Action  Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/jobs": {
       "get": {
         "summary": "List Jobs",
-        "description": "Global job history, newest first; filter + keyset-paginate via query params.\n\nFilter by VM with `?uuid=<vm-uuid>`.",
+        "description": "Global job history, newest first; filter + keyset-paginate via query params.\n\nFilter by VM with `?uuid=<vm-uuid>`. A full page carries `next_cursor` \u2014\npass it back to fetch the next (older) page.",
         "operationId": "list_jobs_api_v1_jobs_get",
         "parameters": [
           {
@@ -1507,8 +1618,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {},
+                  "type": "object",
+                  "additionalProperties": true,
                   "title": "Response List Jobs Api V1 Jobs Get"
                 }
               }
@@ -1766,8 +1877,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Filter to a single VM by its canonical UUID.",
               "title": "Uuid"
-            }
+            },
+            "description": "Filter to a single VM by its canonical UUID."
           },
           {
             "name": "kind",
@@ -1823,9 +1936,13 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "description": "Max rows (newest first).",
               "default": 20,
               "title": "Limit"
-            }
+            },
+            "description": "Max rows (newest first)."
           }
         ],
         "responses": {
@@ -1873,8 +1990,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Filter to a single VM by its canonical UUID.",
               "title": "Uuid"
-            }
+            },
+            "description": "Filter to a single VM by its canonical UUID."
           },
           {
             "name": "repository",
@@ -2500,6 +2619,105 @@
         }
       }
     },
+    "/api/v1/metrics/repositories/vms": {
+      "get": {
+        "summary": "Repositories Vm Series",
+        "description": "Per-VM usage-over-time rows within repositories (tagged uuid +\nrepository). `?uuid=` serves the VM page, `?repository=` the repository\npage; unfiltered is every VM in every repository.",
+        "operationId": "repositories_vm_series_api_v1_metrics_repositories_vms_get",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter to a single VM by its canonical UUID.",
+              "title": "Uuid"
+            },
+            "description": "Filter to a single VM by its canonical UUID."
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repository"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Until"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Repositories Vm Series Api V1 Metrics Repositories Vms Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/metrics/stream": {
       "get": {
         "summary": "Metrics Stream",
@@ -2720,8 +2938,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Filter to a single VM by its canonical UUID.",
               "title": "Uuid"
-            }
+            },
+            "description": "Filter to a single VM by its canonical UUID."
           }
         ],
         "responses": {
@@ -2750,70 +2970,29 @@
         }
       }
     },
-    "/api/v1/metrics/vms/{uuid}/repository": {
+    "/api/v1/mounts": {
       "get": {
-        "summary": "Vm Repository Metrics",
-        "description": "A VM's repository-usage over time (VM page).",
-        "operationId": "vm_repository_metrics_api_v1_metrics_vms__uuid__repository_get",
+        "summary": "List Mounts",
+        "description": "Open mounts (so a forgotten session is discoverable); `?uuid=` narrows\nto one VM's.",
+        "operationId": "list_mounts_api_v1_mounts_get",
         "parameters": [
           {
             "name": "uuid",
-            "in": "path",
-            "required": true,
+            "in": "query",
+            "required": false,
             "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter to a single VM by its canonical UUID.",
               "title": "Uuid"
             },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          },
-          {
-            "name": "repository",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Repository"
-            }
-          },
-          {
-            "name": "since",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Since"
-            }
-          },
-          {
-            "name": "until",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Until"
-            }
+            "description": "Filter to a single VM by its canonical UUID."
           }
         ],
         "responses": {
@@ -2824,7 +3003,44 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Vm Repository Metrics Api V1 Metrics Vms  Uuid  Repository Get"
+                  "title": "Response List Mounts Api V1 Mounts Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Open Mount",
+        "description": "Map a chain read-only and mount its filesystems; returns the mount summary.",
+        "operationId": "open_mount_api_v1_mounts_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MountRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Open Mount Api V1 Mounts Post"
                 }
               }
             }
@@ -2842,20 +3058,228 @@
         }
       }
     },
-    "/api/v1/mounts": {
+    "/api/v1/mounts/{mount_id}": {
+      "delete": {
+        "summary": "Close Mount",
+        "description": "Unmount, tear down the mapper, and free the device.",
+        "operationId": "close_mount_api_v1_mounts__mount_id__delete",
+        "parameters": [
+          {
+            "name": "mount_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Mount Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "get": {
-        "summary": "List All Mounts",
-        "description": "Every open mount (so a forgotten session is discoverable).",
-        "operationId": "list_all_mounts_api_v1_mounts_get",
+        "summary": "Mount Detail",
+        "description": "Full record for the mount page: status/error + captured output, plus the\nexecuted commands when `api.expose_commands` is set.",
+        "operationId": "mount_detail_api_v1_mounts__mount_id__get",
+        "parameters": [
+          {
+            "name": "mount_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Mount Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {},
-                  "type": "array",
-                  "title": "Response List All Mounts Api V1 Mounts Get"
+                  "title": "Response Mount Detail Api V1 Mounts  Mount Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mounts/{mount_id}/download": {
+      "get": {
+        "summary": "Download From Mount",
+        "description": "Download from the mount. A single regular file streams as-is; anything\nelse \u2014 one directory, or several selected files/folders \u2014 streams as one\n.tar.gz attachment (each item kept at its path relative to the mount root).",
+        "operationId": "download_from_mount_api_v1_mounts__mount_id__download_get",
+        "parameters": [
+          {
+            "name": "mount_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Mount Id"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [],
+              "title": "Path"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Download From Mount Api V1 Mounts  Mount Id  Download Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mounts/{mount_id}/ls": {
+      "get": {
+        "summary": "Ls Mount",
+        "description": "List a directory within the mount (`path` relative to the mount root).",
+        "operationId": "ls_mount_api_v1_mounts__mount_id__ls_get",
+        "parameters": [
+          {
+            "name": "mount_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Mount Id"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Path"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Ls Mount Api V1 Mounts  Mount Id  Ls Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mounts/{mount_id}/stream": {
+      "get": {
+        "summary": "Stream Mount",
+        "description": "SSE stream of a mount's live output \u2014 command/line/progress/status events,\nthe same shape as a job's stream, so the UI renders mount progress like a backup.\n\nEach yielded dict is JSON-encoded by FastAPI into a `data:` line;\nownership/existence is checked by the dependency before streaming.",
+        "operationId": "stream_mount_api_v1_mounts__mount_id__stream_get",
+        "parameters": [
+          {
+            "name": "mount_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Mount Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/event-stream": {
+                "itemSchema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "string"
+                    },
+                    "event": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "retry": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -2874,8 +3298,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {},
-                  "type": "array",
+                  "additionalProperties": true,
+                  "type": "object",
                   "title": "Response List Orphans Api V1 Orphans Get"
                 }
               }
@@ -2917,11 +3341,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
+                  "type": "object",
+                  "additionalProperties": true,
                   "title": "Response List Repositories Api V1 Repositories Get"
                 }
               }
@@ -3235,15 +3656,8 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Cancel Oneoff Api V1 Schedules Oneoff  Oneoff Id  Delete"
-                }
-              }
-            }
+          "204": {
+            "description": "Successful Response"
           },
           "422": {
             "description": "Validation Error",
@@ -3326,48 +3740,6 @@
         "responses": {
           "204": {
             "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "get": {
-        "summary": "List Backups",
-        "description": "List a VM's backup chains across all repositories (filesystem-derived;\nworks without the DB). Each entry carries its `repository`.",
-        "operationId": "list_backups_api_v1_vms__uuid__backups_get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {},
-                  "title": "Response List Backups Api V1 Vms  Uuid  Backups Get"
-                }
-              }
-            }
           },
           "422": {
             "description": "Validation Error",
@@ -3560,384 +3932,6 @@
               "application/json": {
                 "schema": {
                   "title": "Response Vm Location Api V1 Vms  Uuid  Location Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/vms/{uuid}/mounts": {
-      "get": {
-        "summary": "List Mounts",
-        "description": "Open mounts for this VM.",
-        "operationId": "list_mounts_api_v1_vms__uuid__mounts_get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {},
-                  "title": "Response List Mounts Api V1 Vms  Uuid  Mounts Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "summary": "Open Mount",
-        "description": "Map a chain read-only and mount its filesystems; returns the mount summary.",
-        "operationId": "open_mount_api_v1_vms__uuid__mounts_post",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/MountRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Open Mount Api V1 Vms  Uuid  Mounts Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/vms/{uuid}/mounts/{mount_id}": {
-      "delete": {
-        "summary": "Close Mount",
-        "description": "Unmount, tear down the mapper, and free the device.",
-        "operationId": "close_mount_api_v1_vms__uuid__mounts__mount_id__delete",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          },
-          {
-            "name": "mount_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Mount Id"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "get": {
-        "summary": "Mount Detail",
-        "description": "Full record for the mount page: status/error + captured output, plus the\nexecuted commands when `api.expose_commands` is set.",
-        "operationId": "mount_detail_api_v1_vms__uuid__mounts__mount_id__get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          },
-          {
-            "name": "mount_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Mount Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Mount Detail Api V1 Vms  Uuid  Mounts  Mount Id  Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/vms/{uuid}/mounts/{mount_id}/download": {
-      "get": {
-        "summary": "Download From Mount",
-        "description": "Download from the mount. A single regular file streams as-is; anything\nelse \u2014 one directory, or several selected files/folders \u2014 streams as one\n.tar.gz attachment (each item kept at its path relative to the mount root).",
-        "operationId": "download_from_mount_api_v1_vms__uuid__mounts__mount_id__download_get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          },
-          {
-            "name": "mount_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Mount Id"
-            }
-          },
-          {
-            "name": "path",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "default": [],
-              "title": "Path"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Download From Mount Api V1 Vms  Uuid  Mounts  Mount Id  Download Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/vms/{uuid}/mounts/{mount_id}/ls": {
-      "get": {
-        "summary": "Ls Mount",
-        "description": "List a directory within the mount (`path` relative to the mount root).",
-        "operationId": "ls_mount_api_v1_vms__uuid__mounts__mount_id__ls_get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          },
-          {
-            "name": "mount_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Mount Id"
-            }
-          },
-          {
-            "name": "path",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Path"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Ls Mount Api V1 Vms  Uuid  Mounts  Mount Id  Ls Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/vms/{uuid}/mounts/{mount_id}/stream": {
-      "get": {
-        "summary": "Stream Mount",
-        "description": "SSE stream of a mount's live output \u2014 command/line/progress/status events,\nthe same shape as a job's stream, so the UI renders mount progress like a backup.\n\nEach yielded dict is JSON-encoded by FastAPI into a `data:` line;\nownership/existence is checked by the dependency before streaming.",
-        "operationId": "stream_mount_api_v1_vms__uuid__mounts__mount_id__stream_get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
-          },
-          {
-            "name": "mount_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Mount Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "text/event-stream": {
-                "itemSchema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "type": "string"
-                    },
-                    "event": {
-                      "type": "string"
-                    },
-                    "id": {
-                      "type": "string"
-                    },
-                    "retry": {
-                      "type": "integer",
-                      "minimum": 0
-                    }
-                  }
                 }
               }
             }
@@ -4221,14 +4215,6 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
-      "HostkeyAction": {
-        "type": "string",
-        "enum": [
-          "confirm",
-          "reject"
-        ],
-        "title": "HostkeyAction"
-      },
       "Hypervisor": {
         "properties": {
           "name": {
@@ -4289,6 +4275,10 @@
       },
       "MountRequest": {
         "properties": {
+          "uuid": {
+            "type": "string",
+            "title": "Uuid"
+          },
           "rotation": {
             "type": "string",
             "title": "Rotation"
@@ -4333,6 +4323,7 @@
         },
         "type": "object",
         "required": [
+          "uuid",
           "rotation",
           "chain"
         ],

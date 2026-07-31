@@ -296,13 +296,16 @@ def make_fleet_routes(
         errors: dict[str, str],
         key: str,
     ) -> list[dict]:
-        """[{server_id, <key>: [...]} | {server_id, error}] in configured order."""
+        """[{server_id, <key>: [...]} | {server_id, error}] in configured order.
+
+        Backend collections are enveloped (`{"<key>": [...]}`); unwrap here."""
         out: list[dict] = []
         for sid in scope if scope is not None else server_ids:
             if sid in errors:
                 out.append({"server_id": sid, "error": errors[sid]})
             else:
-                rows = results.get(sid)
+                data = results.get(sid)
+                rows = data.get(key) if isinstance(data, dict) else None
                 out.append(
                     {"server_id": sid, key: rows if isinstance(rows, list) else []}
                 )

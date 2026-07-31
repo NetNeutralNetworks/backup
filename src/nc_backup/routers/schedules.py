@@ -24,7 +24,7 @@ from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import audit, find_vm
+from .common import VmUuidField, audit, find_vm
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
@@ -32,7 +32,7 @@ router = APIRouter(
 
 
 class OneoffRequest(BaseModel):
-    uuid: str = Field(description="Canonical UUID of the VM to back up.")
+    uuid: VmUuidField = Field(description="Canonical UUID of the VM to back up.")
     run_at: str | None = Field(
         default=None,
         description="ISO 8601 time to run at; omitted or in the past runs immediately.",
@@ -148,12 +148,12 @@ async def create_oneoff(
     return {"mode": "scheduled", "oneoff": row}
 
 
-@router.delete("/schedules/oneoff/{oneoff_id}", status_code=200)
+@router.delete("/schedules/oneoff/{oneoff_id}", status_code=204)
 async def cancel_oneoff(
     request: Request,
     oneoff_id: str,
     ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
-) -> Any:
+) -> None:
     """Cancel a still-pending one-off; 404 unknown, 409 if already run/cancelled."""
     state = request.app.state
     if not state.jobs.cancel_oneoff(oneoff_id):
@@ -164,4 +164,3 @@ async def cancel_oneoff(
     if state.scheduler is not None:
         state.scheduler.unschedule_oneoff(oneoff_id)
     audit(state, ident, "schedule.oneoff.cancel", target=oneoff_id)
-    return {"ok": True}

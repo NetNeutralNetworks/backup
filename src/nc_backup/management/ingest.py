@@ -161,7 +161,8 @@ class FleetIngest:
             params: dict = {"limit": _PAGE}
             if cursor:
                 params["cursor"] = cursor
-            rows = await self._get(server_id, "/jobs", params)
+            data = await self._get(server_id, "/jobs", params)
+            rows = data.get("jobs", [])
             if not rows:
                 break
             await asyncio.to_thread(
@@ -170,12 +171,11 @@ class FleetIngest:
             if newest is None or rows[0]["created_at"] > newest:
                 newest = rows[0]["created_at"]  # rows are newest-first
             seen += len(rows)
-            last = rows[-1]
-            cursor = f"{last['created_at']}|{last['id']}"
-            if len(rows) < _PAGE:
+            cursor = data.get("next_cursor")
+            if cursor is None:  # short page — no more history
                 break
             # Reached already-known history — stop paging into the past.
-            if watermark and last["created_at"] <= watermark:
+            if watermark and rows[-1]["created_at"] <= watermark:
                 break
         await asyncio.to_thread(self._cache.mark_reconciled, server_id, "jobs", newest)
 
@@ -202,7 +202,7 @@ class FleetIngest:
         params: dict = {"limit": _PAGE}
         if watermark:
             params["since"] = watermark
-        rows = await self._get(server_id, "/audit", params)
+        rows = (await self._get(server_id, "/audit", params)).get("audit", [])
         if rows:
             await asyncio.to_thread(self._cache.upsert_audit, server_id, rows)
         newest = max((r["ts"] for r in rows if r.get("ts")), default=watermark)

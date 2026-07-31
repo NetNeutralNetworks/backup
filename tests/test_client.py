@@ -428,7 +428,7 @@ def test_hostkeys_cli_warns_on_changed_keys(monkeypatch, capsys):
     monkeypatch.setattr(
         client,
         "_api_request",
-        lambda *a, **k: httpx.Response(200, json=[changed]),
+        lambda *a, **k: httpx.Response(200, json={"pending": [changed]}),
     )
     parser = client.build_parser()
     args = parser.parse_args(["hostkeys", "pending"])
