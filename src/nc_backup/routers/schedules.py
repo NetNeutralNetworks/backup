@@ -20,6 +20,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
@@ -92,9 +93,16 @@ async def create_oneoff(
     run_at = _parse_run_at(body.run_at) if body.run_at else None
     if run_at is None or run_at <= _now():
         # Immediate: a normal tracked backup (JobConflict → 409 via app handler).
-        job = await state.jobs.submit_backup(
-            cluster, vm, level, requested_by=ident.subject
-        )
+        try:
+            job = await state.jobs.submit_backup(
+                cluster, vm, level, requested_by=ident.subject
+            )
+        except DomainNotFound as exc:
+            raise HTTPException(404, str(exc))
+        except (DomainAmbiguous, HostKeyUnverified) as exc:
+            raise HTTPException(409, str(exc))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
         audit(
             state,
             ident,

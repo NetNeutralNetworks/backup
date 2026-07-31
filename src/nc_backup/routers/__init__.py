@@ -19,14 +19,14 @@ from . import (
 )
 
 ALL_ROUTERS = (
-    config.router,
+    audit.router,
+    catalog.router,
     clusters.router,
-    repositories.router,
+    config.router,
     hostkeys.router,
     jobs.router,
-    schedules.router,
-    catalog.router,
-    mounts.router,
     metrics.router,
-    audit.router,
+    mounts.router,
+    repositories.router,
+    schedules.router,
 )

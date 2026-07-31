@@ -40,33 +40,39 @@ tags:
   - name: proxy
 
 paths:
-  /auth/me:
+  /:
     get:
-      tags: [auth]
-      summary: Current session identity and available servers
+      tags: [ui]
+      summary: Single-page management UI (static assets)
+      security: []
       responses:
         "200":
-          description: Authenticated
+          description: SPA
+          content:
+            text/html: { schema: { type: string } }
+
+  /auth/audit:
+    get:
+      tags: [auth]
+      summary: Gateway auth-audit log (admin only)
+      responses:
+        "200":
+          description: Up to 200 rows, newest first
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  user: { type: string }
-                  role: { type: string }
-                  mode: { $ref: "#/components/schemas/AuthMode" }
-                  servers:
-                    type: array
-                    items: { $ref: "#/components/schemas/ServerRef" }
-        "401":
-          description: Not authenticated
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  detail: { type: string, example: not authenticated }
-                  mode: { $ref: "#/components/schemas/AuthMode" }
+                type: array
+                items: { type: object }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /auth/callback:
+    get:
+      tags: [auth]
+      summary: OIDC redirect callback
+      security: []
+      responses:
+        "302": { description: Session established; redirect to / }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /auth/login:
     get:
@@ -105,15 +111,6 @@ paths:
                   role: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
-  /auth/callback:
-    get:
-      tags: [auth]
-      summary: OIDC redirect callback
-      security: []
-      responses:
-        "302": { description: Session established; redirect to / }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-
   /auth/logout:
     post:
       tags: [auth]
@@ -127,34 +124,42 @@ paths:
                 type: object
                 properties: { ok: { type: boolean, example: true } }
 
-  /auth/audit:
+  /auth/me:
     get:
       tags: [auth]
-      summary: Gateway auth-audit log (admin only)
+      summary: Current session identity and available servers
       responses:
         "200":
-          description: Up to 200 rows, newest first
+          description: Authenticated
           content:
             application/json:
               schema:
-                type: array
-                items: { type: object }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /ui/schema:
-    get:
-      tags: [ui]
-      summary: JSON Schema of the backend CoreConfig (drives the settings UI)
-      responses:
-        "200":
-          description: CoreConfig.model_json_schema()
+                type: object
+                properties:
+                  user: { type: string }
+                  role: { type: string }
+                  mode: { $ref: "#/components/schemas/AuthMode" }
+                  servers:
+                    type: array
+                    items: { $ref: "#/components/schemas/ServerRef" }
+        "401":
+          description: Not authenticated
           content:
-            application/json: { schema: { type: object } }
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail: { type: string, example: not authenticated }
+                  mode: { $ref: "#/components/schemas/AuthMode" }
 
-  /fleet/servers:
+  /fleet/audit:
     get:
       tags: [fleet]
-      summary: Managed servers with reconciliation/stream health
+      summary: Cross-server audit log (cached)
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: actions, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
       responses:
         "200":
           description: OK
@@ -163,21 +168,21 @@ paths:
               schema:
                 type: object
                 properties:
-                  servers:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        id: { type: string }
-                        label: { type: string }
-                        url: { type: string }
-                        reconciled_at: { type: [string, "null"], format: date-time }
-                        streams: { type: object }
-                        reconcile_ok: { type: boolean }
-                        reconcile_error: { type: [string, "null"] }
-                        jobs_stream: {}
-                        audit_stream: {}
-                        ingest: {}
+                  audit: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+        "400": { $ref: "#/components/responses/BadServers" }
+
+  /fleet/audit/stream:
+    get:
+      tags: [fleet]
+      summary: SSE — audit rows across servers
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: "SSE; frames: data: {\"server_id\":..,\"row\":{..}}"
+          content:
+            text/event-stream: { schema: { type: string } }
+        "503": { $ref: "#/components/responses/BrokerUnavailable" }
 
   /fleet/jobs:
     get:
@@ -214,55 +219,6 @@ paths:
             text/event-stream: { schema: { type: string } }
         "503": { $ref: "#/components/responses/BrokerUnavailable" }
 
-  /fleet/vms:
-    get:
-      tags: [fleet]
-      summary: Cross-server VM inventory (cached)
-      parameters: [ { $ref: "#/components/parameters/Servers" } ]
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  vms: { type: array, items: { type: object } }
-                  as_of: { $ref: "#/components/schemas/AsOf" }
-        "400": { $ref: "#/components/responses/BadServers" }
-
-  /fleet/audit:
-    get:
-      tags: [fleet]
-      summary: Cross-server audit log (cached)
-      parameters:
-        - $ref: "#/components/parameters/Servers"
-        - { name: actions, in: query, schema: { type: string } }
-        - { name: limit, in: query, schema: { type: integer } }
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  audit: { type: array, items: { type: object } }
-                  as_of: { $ref: "#/components/schemas/AsOf" }
-        "400": { $ref: "#/components/responses/BadServers" }
-
-  /fleet/audit/stream:
-    get:
-      tags: [fleet]
-      summary: SSE — audit rows across servers
-      parameters: [ { $ref: "#/components/parameters/Servers" } ]
-      responses:
-        "200":
-          description: "SSE; frames: data: {\"server_id\":..,\"row\":{..}}"
-          content:
-            text/event-stream: { schema: { type: string } }
-        "503": { $ref: "#/components/responses/BrokerUnavailable" }
-
   /fleet/metrics/backups:
     get:
       tags: [fleet]
@@ -280,26 +236,6 @@ paths:
               schema:
                 type: object
                 properties:
-                  samples: { type: array, items: { type: object } }
-                  as_of: { $ref: "#/components/schemas/AsOf" }
-
-  /fleet/metrics/success:
-    get:
-      tags: [fleet]
-      summary: Cross-server success-rate series (cached)
-      parameters:
-        - $ref: "#/components/parameters/Servers"
-        - { name: since, in: query, schema: { type: string } }
-        - { name: bucket, in: query, schema: { type: integer, default: 86400 } }
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  bucket: { type: integer }
                   samples: { type: array, items: { type: object } }
                   as_of: { $ref: "#/components/schemas/AsOf" }
 
@@ -368,15 +304,70 @@ paths:
             text/event-stream: { schema: { type: string } }
         "503": { $ref: "#/components/responses/BrokerUnavailable" }
 
-  /s/{server}/health:
+  /fleet/metrics/success:
     get:
-      tags: [proxy]
-      summary: Proxy to a backend's /health
-      parameters: [ { $ref: "#/components/parameters/Server" } ]
+      tags: [fleet]
+      summary: Cross-server success-rate series (cached)
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: since, in: query, schema: { type: string } }
+        - { name: bucket, in: query, schema: { type: integer, default: 86400 } }
       responses:
-        "200": { description: Backend health passthrough }
-        "404": { description: Unknown server }
-        "502": { description: Backend unreachable }
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bucket: { type: integer }
+                  samples: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+
+  /fleet/servers:
+    get:
+      tags: [fleet]
+      summary: Managed servers with reconciliation/stream health
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        label: { type: string }
+                        url: { type: string }
+                        reconciled_at: { type: [string, "null"], format: date-time }
+                        streams: { type: object }
+                        reconcile_ok: { type: boolean }
+                        reconcile_error: { type: [string, "null"] }
+                        jobs_stream: {}
+                        audit_stream: {}
+                        ingest: {}
+
+  /fleet/vms:
+    get:
+      tags: [fleet]
+      summary: Cross-server VM inventory (cached)
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vms: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+        "400": { $ref: "#/components/responses/BadServers" }
 
   /s/{server}/api/{path}:
     parameters:
@@ -392,16 +383,25 @@ paths:
     delete: { tags: [proxy], summary: Proxy DELETE to backend API, responses: { "200": { $ref: "#/components/responses/Proxied" } } }
     patch:  { tags: [proxy], summary: Proxy PATCH to backend API,  responses: { "200": { $ref: "#/components/responses/Proxied" } } }
 
-  /:
+  /s/{server}/health:
+    get:
+      tags: [proxy]
+      summary: Proxy to a backend's /health
+      parameters: [ { $ref: "#/components/parameters/Server" } ]
+      responses:
+        "200": { description: Backend health passthrough }
+        "404": { description: Unknown server }
+        "502": { description: Backend unreachable }
+
+  /ui/schema:
     get:
       tags: [ui]
-      summary: Single-page management UI (static assets)
-      security: []
+      summary: JSON Schema of the backend CoreConfig (drives the settings UI)
       responses:
         "200":
-          description: SPA
+          description: CoreConfig.model_json_schema()
           content:
-            text/html: { schema: { type: string } }
+            application/json: { schema: { type: object } }
 
 components:
   securitySchemes:

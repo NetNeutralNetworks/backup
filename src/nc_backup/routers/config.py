@@ -40,36 +40,6 @@ def get_config(request: Request) -> dict[str, Any]:
     return redacted_dict(request.app.state.config)["config"]
 
 
-@router.put("/config")
-def put_config(
-    request: Request,
-    body: dict[str, Any] = Body(...),
-    ident: CallerIdentity = _config_writer,
-) -> dict[str, Any]:
-    """Replace the whole config block (validated, atomic write).
-
-    A full replacement: the body must carry real secrets, not the redaction
-    mask from `GET /config` (that is rejected with 422). To edit part of the
-    config without resupplying secrets, use `PATCH /config`.
-    """
-    state = request.app.state
-    with state.config_lock:
-        old = state.config
-        data = old.model_dump(mode="json")
-        data["config"] = body
-        new_config = validated_config(state, data)
-        authorize_config_change(ident, old, new_config)
-        persist_config(state, new_config)
-    audit(
-        state,
-        ident,
-        "config.write",
-        target="config",
-        detail=config_change_detail(old, new_config),
-    )
-    return redacted_dict(new_config)["config"]
-
-
 @router.patch("/config")
 def patch_config(
     request: Request,
@@ -100,12 +70,70 @@ def patch_config(
     return redacted_dict(new_config)["config"]
 
 
+@router.put("/config")
+def put_config(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    ident: CallerIdentity = _config_writer,
+) -> dict[str, Any]:
+    """Replace the whole config block (validated, atomic write).
+
+    A full replacement: the body must carry real secrets, not the redaction
+    mask from `GET /config` (that is rejected with 422). To edit part of the
+    config without resupplying secrets, use `PATCH /config`.
+    """
+    state = request.app.state
+    with state.config_lock:
+        old = state.config
+        data = old.model_dump(mode="json")
+        data["config"] = body
+        new_config = validated_config(state, data)
+        authorize_config_change(ident, old, new_config)
+        persist_config(state, new_config)
+    audit(
+        state,
+        ident,
+        "config.write",
+        target="config",
+        detail=config_change_detail(old, new_config),
+    )
+    return redacted_dict(new_config)["config"]
+
+
 @router.get("/config/{section}")
 def get_config_section(request: Request, section: str) -> Any:
     """Return one config section (redacted); 404 if unknown."""
     if section not in CONFIG_SECTIONS:
         raise HTTPException(404, unknown_section(section))
     return redacted_dict(request.app.state.config)["config"][section]
+
+
+@router.patch("/config/{section}")
+def patch_config_section(
+    request: Request,
+    section: str,
+    body: Any = Body(...),
+    ident: CallerIdentity = _config_writer,
+) -> Any:
+    """Merge-patch (RFC 7386) one config section; omitted fields keep their value."""
+    if section not in CONFIG_SECTIONS:
+        raise HTTPException(404, unknown_section(section))
+    state = request.app.state
+    with state.config_lock:
+        old = state.config
+        data = old.model_dump(mode="json")
+        data["config"][section] = merge_patch(data["config"].get(section), body)
+        new_config = validated_config(state, data)
+        authorize_config_change(ident, old, new_config)
+        persist_config(state, new_config)
+    audit(
+        state,
+        ident,
+        "config.write",
+        target=section,
+        detail=config_change_detail(old, new_config),
+    )
+    return redacted_dict(new_config)["config"][section]
 
 
 @router.put("/config/{section}")
@@ -125,34 +153,6 @@ def put_config_section(
         old = state.config
         data = old.model_dump(mode="json")
         data["config"][section] = value
-        new_config = validated_config(state, data)
-        authorize_config_change(ident, old, new_config)
-        persist_config(state, new_config)
-    audit(
-        state,
-        ident,
-        "config.write",
-        target=section,
-        detail=config_change_detail(old, new_config),
-    )
-    return redacted_dict(new_config)["config"][section]
-
-
-@router.patch("/config/{section}")
-def patch_config_section(
-    request: Request,
-    section: str,
-    body: Any = Body(...),
-    ident: CallerIdentity = _config_writer,
-) -> Any:
-    """Merge-patch (RFC 7386) one config section; omitted fields keep their value."""
-    if section not in CONFIG_SECTIONS:
-        raise HTTPException(404, unknown_section(section))
-    state = request.app.state
-    with state.config_lock:
-        old = state.config
-        data = old.model_dump(mode="json")
-        data["config"][section] = merge_patch(data["config"].get(section), body)
         new_config = validated_config(state, data)
         authorize_config_change(ident, old, new_config)
         persist_config(state, new_config)

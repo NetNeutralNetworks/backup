@@ -42,6 +42,35 @@ router = APIRouter(
 _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
 
 
+def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
+    """Scan a just-added/changed hypervisor's SSH host keys (best-effort).
+
+    Nothing is trusted here — new keys land in the pending store, and the
+    returned summary tells the caller which fingerprints await confirmation
+    (POST /api/v1/hostkeys/confirm). Returns None for non-ssh URIs; a scan
+    failure is reported in the summary, never fails the CRUD operation.
+    """
+    if hostkeys.ssh_target(hv) is None:
+        return None
+    cfg = state.config
+    try:
+        result = hostkeys.scan(
+            [hv],
+            cfg.config.system.qemu_ssh,
+            keyscan_command=cfg.config.runner.keyscan_command,
+            timeout=cfg.config.runner.discovery_timeout,
+            now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        )[0]
+    except Exception as exc:  # never let a trust-scan break config CRUD
+        logger.warning("hostkeys: scan of new hypervisor '%s' failed: %s", hv.name, exc)
+        return {"trusted": [], "pending": [], "error": str(exc)}
+    return {
+        "trusted": [asdict(k) for k in result.trusted],
+        "pending": [asdict(p) for p in result.pending],
+        "error": result.error,
+    }
+
+
 @router.get("/clusters")
 def list_clusters(request: Request) -> list[Any]:
     """List all clusters."""
@@ -62,29 +91,6 @@ def add_cluster(
         save_clusters(state, [*state.config.clusters, cluster])
     audit(state, ident, "inventory.cluster.add", target=cluster.name)
     return dump(cluster)
-
-
-@router.get("/clusters/{cluster}")
-def get_cluster(request: Request, cluster: str) -> Any:
-    """Get one cluster; 404 if unknown."""
-    return dump(cluster_or_404(request.app.state, cluster)[1])
-
-
-@router.put("/clusters/{cluster}", dependencies=_INVENTORY)
-def put_cluster(
-    request: Request,
-    cluster: str,
-    body: Cluster,
-    ident: CallerIdentity = Depends(resolve_identity),
-) -> Any:
-    """Replace a cluster (body name must match the URL)."""
-    require_body_matches(body.name, cluster, "cluster name")
-    state = request.app.state
-    with state.config_lock:
-        idx, _ = cluster_or_404(state, cluster)
-        replace_cluster(state, idx, body)
-    audit(state, ident, "inventory.cluster.update", target=cluster)
-    return dump(body)
 
 
 @router.delete("/clusters/{cluster}", status_code=204, dependencies=_INVENTORY)
@@ -128,39 +134,71 @@ def delete_cluster(
         )
 
 
+@router.get("/clusters/{cluster}")
+def get_cluster(request: Request, cluster: str) -> Any:
+    """Get one cluster; 404 if unknown."""
+    return dump(cluster_or_404(request.app.state, cluster)[1])
+
+
+@router.put("/clusters/{cluster}", dependencies=_INVENTORY)
+def put_cluster(
+    request: Request,
+    cluster: str,
+    body: Cluster,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
+    """Replace a cluster (body name must match the URL)."""
+    require_body_matches(body.name, cluster, "cluster name")
+    state = request.app.state
+    with state.config_lock:
+        idx, _ = cluster_or_404(state, cluster)
+        replace_cluster(state, idx, body)
+    audit(state, ident, "inventory.cluster.update", target=cluster)
+    return dump(body)
+
+
+@router.get("/clusters/{cluster}/discover")
+async def list_cluster_discovered_vms(
+    request: Request, cluster: str, refresh: bool = False
+) -> Any:
+    """The cluster's VMs from the persisted discovery read-model (`vm_state`).
+
+    Served instantly from the last-known snapshot (survives a restart) with its
+    `as_of` timestamp; each domain is flagged `configured` when its uuid is a VM
+    in any cluster. `?refresh=true` forces a live `virsh` fan-out first and
+    updates the snapshot. A cold snapshot is computed inline on first read.
+    """
+    state = request.app.state
+    _, _c = cluster_or_404(state, cluster)
+    errors: list[str] = []
+    if refresh:
+        errors = await state.discovery_cache.refresh_cluster(cluster)
+    snapshot = await state.discovery_cache.get(cluster)
+    configured = all_vm_uuids(state.config.clusters)
+    return {
+        "domains": [
+            {
+                "uuid": r["uuid"],
+                "name": r["name"],
+                "state": r["state"],
+                "hypervisor": r["hypervisor"],
+                "configured": r["uuid"] in configured,
+                "last_backup_at": r.get("last_backup_at"),
+                "last_backup_status": r.get("last_backup_status"),
+                "last_backup_level": r.get("last_backup_level"),
+                "last_backup_job_id": r.get("last_backup_job_id"),
+            }
+            for r in snapshot["domains"]
+        ],
+        "as_of": snapshot["as_of"],
+        "errors": errors,
+    }
+
+
 @router.get("/clusters/{cluster}/hypervisors")
 def list_hypervisors(request: Request, cluster: str) -> list[Any]:
     """List a cluster's hypervisors."""
     return [dump(h) for h in cluster_or_404(request.app.state, cluster)[1].hypervisors]
-
-
-def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
-    """Scan a just-added/changed hypervisor's SSH host keys (best-effort).
-
-    Nothing is trusted here — new keys land in the pending store, and the
-    returned summary tells the caller which fingerprints await confirmation
-    (POST /api/v1/hostkeys/confirm). Returns None for non-ssh URIs; a scan
-    failure is reported in the summary, never fails the CRUD operation.
-    """
-    if hostkeys.ssh_target(hv) is None:
-        return None
-    cfg = state.config
-    try:
-        result = hostkeys.scan(
-            [hv],
-            cfg.config.system.qemu_ssh,
-            keyscan_command=cfg.config.runner.keyscan_command,
-            timeout=cfg.config.runner.discovery_timeout,
-            now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
-        )[0]
-    except Exception as exc:  # never let a trust-scan break config CRUD
-        logger.warning("hostkeys: scan of new hypervisor '%s' failed: %s", hv.name, exc)
-        return {"trusted": [], "pending": [], "error": str(exc)}
-    return {
-        "trusted": [asdict(k) for k in result.trusted],
-        "pending": [asdict(p) for p in result.pending],
-        "error": result.error,
-    }
 
 
 @router.post(
@@ -197,17 +235,23 @@ def add_hypervisor(
     return {**dump(hypervisor), "hostkeys": _scan_hostkeys(state, hypervisor)}
 
 
-@router.get("/clusters/{cluster}/status")
-async def cluster_status(request: Request, cluster: str) -> Any:
-    """Cluster status: per-hypervisor libvirt reachability (up/down/unverified).
-
-    Computed on demand (when the UI shows the cluster) and cached with a TTL, so
-    a page view probes each host at most once per window — the service still makes
-    no *background* hypervisor connections. Untrusted SSH hosts are reported
-    `unverified` without being contacted.
-    """
-    cluster_or_404(request.app.state, cluster)  # 404 for an unknown cluster
-    return await request.app.state.discovery_cache.cluster_reachability(cluster)
+@router.delete(
+    "/clusters/{cluster}/hypervisors/{name}", status_code=204, dependencies=_INVENTORY
+)
+def delete_hypervisor(
+    request: Request,
+    cluster: str,
+    name: str,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> None:
+    """Delete a hypervisor from a cluster; 404 if unknown."""
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        j, _ = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+        hvs = [h for k, h in enumerate(c.hypervisors) if k != j]
+        replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
+    audit(state, ident, "inventory.hypervisor.delete", target=f"{cluster}/{name}")
 
 
 @router.get("/clusters/{cluster}/hypervisors/{name}")
@@ -215,25 +259,6 @@ def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
     """Get one hypervisor in a cluster; 404 if unknown."""
     _, c = cluster_or_404(request.app.state, cluster)
     return dump(child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)[1])
-
-
-@router.get(
-    "/clusters/{cluster}/hypervisors/{name}/pools",
-    dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
-)
-async def list_hypervisor_pools(request: Request, cluster: str, name: str) -> list[Any]:
-    """Writable storage pools on a hypervisor (dir/fs/netfs).
-
-    These are the valid `pool` choices for a restore that targets this host.
-    """
-    state = request.app.state
-    _, c = cluster_or_404(state, cluster)
-    _, hv = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
-    try:
-        pools = await state.jobs.list_pools(hv)
-    except discovery.PoolQueryError as exc:
-        raise HTTPException(502, str(exc))
-    return [asdict(p) for p in pools]
 
 
 @router.put("/clusters/{cluster}/hypervisors/{name}", dependencies=_INVENTORY)
@@ -262,23 +287,36 @@ def put_hypervisor(
     return {**dump(body), "hostkeys": _scan_hostkeys(state, body) if rescan else None}
 
 
-@router.delete(
-    "/clusters/{cluster}/hypervisors/{name}", status_code=204, dependencies=_INVENTORY
+@router.get(
+    "/clusters/{cluster}/hypervisors/{name}/pools",
+    dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
 )
-def delete_hypervisor(
-    request: Request,
-    cluster: str,
-    name: str,
-    ident: CallerIdentity = Depends(resolve_identity),
-) -> None:
-    """Delete a hypervisor from a cluster; 404 if unknown."""
+async def list_hypervisor_pools(request: Request, cluster: str, name: str) -> list[Any]:
+    """Writable storage pools on a hypervisor (dir/fs/netfs).
+
+    These are the valid `pool` choices for a restore that targets this host.
+    """
     state = request.app.state
-    with state.config_lock:
-        idx, c = cluster_or_404(state, cluster)
-        j, _ = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
-        hvs = [h for k, h in enumerate(c.hypervisors) if k != j]
-        replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
-    audit(state, ident, "inventory.hypervisor.delete", target=f"{cluster}/{name}")
+    _, c = cluster_or_404(state, cluster)
+    _, hv = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+    try:
+        pools = await state.jobs.list_pools(hv)
+    except discovery.PoolQueryError as exc:
+        raise HTTPException(502, str(exc))
+    return [asdict(p) for p in pools]
+
+
+@router.get("/clusters/{cluster}/status")
+async def cluster_status(request: Request, cluster: str) -> Any:
+    """Cluster status: per-hypervisor libvirt reachability (up/down/unverified).
+
+    Computed on demand (when the UI shows the cluster) and cached with a TTL, so
+    a page view probes each host at most once per window — the service still makes
+    no *background* hypervisor connections. Untrusted SSH hosts are reported
+    `unverified` without being contacted.
+    """
+    cluster_or_404(request.app.state, cluster)  # 404 for an unknown cluster
+    return await request.app.state.discovery_cache.cluster_reachability(cluster)
 
 
 @router.get("/clusters/{cluster}/vms")
@@ -325,72 +363,6 @@ def add_vm(
     return [dump(v) for v in batch]
 
 
-@router.get("/clusters/{cluster}/discover")
-async def list_cluster_discovered_vms(
-    request: Request, cluster: str, refresh: bool = False
-) -> Any:
-    """The cluster's VMs from the persisted discovery read-model (`vm_state`).
-
-    Served instantly from the last-known snapshot (survives a restart) with its
-    `as_of` timestamp; each domain is flagged `configured` when its uuid is a VM
-    in any cluster. `?refresh=true` forces a live `virsh` fan-out first and
-    updates the snapshot. A cold snapshot is computed inline on first read.
-    """
-    state = request.app.state
-    _, _c = cluster_or_404(state, cluster)
-    errors: list[str] = []
-    if refresh:
-        errors = await state.discovery_cache.refresh_cluster(cluster)
-    snapshot = await state.discovery_cache.get(cluster)
-    configured = all_vm_uuids(state.config.clusters)
-    return {
-        "domains": [
-            {
-                "uuid": r["uuid"],
-                "name": r["name"],
-                "state": r["state"],
-                "hypervisor": r["hypervisor"],
-                "configured": r["uuid"] in configured,
-                "last_backup_at": r.get("last_backup_at"),
-                "last_backup_status": r.get("last_backup_status"),
-                "last_backup_level": r.get("last_backup_level"),
-                "last_backup_job_id": r.get("last_backup_job_id"),
-            }
-            for r in snapshot["domains"]
-        ],
-        "as_of": snapshot["as_of"],
-        "errors": errors,
-    }
-
-
-@router.get("/clusters/{cluster}/vms/{uuid}")
-def get_vm(request: Request, cluster: str, uuid: str) -> Any:
-    """Get one VM in a cluster; 404 if unknown."""
-    _, c = cluster_or_404(request.app.state, cluster)
-    return dump(child_or_404(c.vms, "uuid", uuid, "VM", cluster)[1])
-
-
-@router.put("/clusters/{cluster}/vms/{uuid}", dependencies=_INVENTORY)
-def put_vm(
-    request: Request,
-    cluster: str,
-    uuid: str,
-    body: Vm,
-    ident: CallerIdentity = Depends(resolve_identity),
-) -> Any:
-    """Replace a VM (body uuid must match the URL)."""
-    require_body_matches(body.uuid, uuid, "VM uuid")
-    state = request.app.state
-    with state.config_lock:
-        idx, c = cluster_or_404(state, cluster)
-        j, _ = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
-        vms = list(c.vms)
-        vms[j] = body
-        replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
-    audit(state, ident, "inventory.vm.update", target=f"{cluster}/{uuid}")
-    return dump(body)
-
-
 @router.delete(
     "/clusters/{cluster}/vms/{uuid}", status_code=204, dependencies=_INVENTORY
 )
@@ -419,3 +391,31 @@ def delete_vm(
         raise HTTPException(
             500, f"VM removed from config, but trimming backups failed: {error}"
         )
+
+
+@router.get("/clusters/{cluster}/vms/{uuid}")
+def get_vm(request: Request, cluster: str, uuid: str) -> Any:
+    """Get one VM in a cluster; 404 if unknown."""
+    _, c = cluster_or_404(request.app.state, cluster)
+    return dump(child_or_404(c.vms, "uuid", uuid, "VM", cluster)[1])
+
+
+@router.put("/clusters/{cluster}/vms/{uuid}", dependencies=_INVENTORY)
+def put_vm(
+    request: Request,
+    cluster: str,
+    uuid: str,
+    body: Vm,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
+    """Replace a VM (body uuid must match the URL)."""
+    require_body_matches(body.uuid, uuid, "VM uuid")
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        j, _ = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
+        vms = list(c.vms)
+        vms[j] = body
+        replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
+    audit(state, ident, "inventory.vm.update", target=f"{cluster}/{uuid}")
+    return dump(body)

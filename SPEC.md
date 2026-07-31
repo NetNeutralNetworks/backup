@@ -848,10 +848,11 @@ distinct `command` events on the stream; suppressed by
 
 ## 9. Backup, restore, catalog, storage, scheduling
 
-- **Manual backup:** `POST /vms/{uuid}/backup {level?}` — `level` ∈
-  `auto|full|inc|diff|copy` overrides the VM's `type`. 409 if busy. Subject to
-  the free-space guard, the per-VM `threshold` (may end `skipped`), and a
-  post-backup verify phase (§6).
+- **Manual backup:** `POST /schedules/oneoff {uuid, level?}` with no (or a past)
+  `run_at` — `level` ∈ `auto|full|inc|diff|copy` overrides the VM's `type`. 409 if
+  busy. Subject to the free-space guard, the per-VM `threshold` (may end
+  `skipped`), and a post-backup verify phase (§6). A future `run_at` schedules it
+  instead (§ scheduling).
 - **Verify (on demand):** `POST /vms/{uuid}/verify {rotation?, chain?}` — a
   standalone `kind="verify"` job running `virtnbdrestore -o verify` on the chosen
   (default newest) chain, under the per-VM lock. Works for orphans too. 202.
@@ -995,7 +996,6 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
 | `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
-| `POST /vms/{uuid}/backup` | manual backup (202) |
 | `GET /schedules` | recurring cron schedules (with next-run times) + pending/recent one-off backups |
 | `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |
 | `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |

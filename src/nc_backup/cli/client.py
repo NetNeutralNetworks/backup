@@ -346,12 +346,22 @@ def _crud(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
-    body = {"level": args.level} if args.level else {}
-    response = _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/backup", json=body)
-    if getattr(args, "follow", False) and response.is_success:
-        job_id = response.json()["id"]
-        print(f"== backup {job_id} started; following live output ==")
-        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream", reflect_status=True)
+    body: dict[str, Any] = {"uuid": args.uuid}
+    if args.level:
+        body["level"] = args.level
+    if getattr(args, "at", None):
+        body["run_at"] = args.at
+    response = _api_request(args, "POST", "/api/v1/schedules/oneoff", json=body)
+    # Immediate runs return {"mode":"started","job":{...}}; a future --at returns
+    # {"mode":"scheduled","oneoff":{...}} — only the former is followable.
+    if response.is_success:
+        data = response.json()
+        if data.get("mode") == "started" and getattr(args, "follow", False):
+            job_id = data["job"]["id"]
+            print(f"== backup {job_id} started; following live output ==")
+            return _stream_sse(
+                args, f"/api/v1/jobs/{job_id}/stream", reflect_status=True
+            )
     return _emit(args, response)
 
 
@@ -790,7 +800,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         table_columns=["name", "dir", "default", "max_concurrent"],
     )
 
-    backup = subparsers.add_parser("backup", help="trigger a manual backup of a VM")
+    backup = subparsers.add_parser(
+        "backup", help="back up a VM now, or schedule one with --at"
+    )
     backup.add_argument("uuid", help="VM uuid")
     backup.add_argument(
         "--level",
@@ -798,10 +810,15 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="override the VM's default backup level",
     )
     backup.add_argument(
+        "--at",
+        metavar="ISO8601",
+        help="schedule for a future time (e.g. 2026-08-01T02:00); default runs now",
+    )
+    backup.add_argument(
         "-f",
         "--follow",
         action="store_true",
-        help="stream the job's live output after starting it",
+        help="stream the job's live output (immediate runs only)",
     )
     backup.set_defaults(func=_cmd_backup)
 

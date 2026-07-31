@@ -66,11 +66,63 @@ def list_trusted(request: Request) -> Any:
     ]
 
 
+@router.post("/hostkeys/confirm")
+def confirm(
+    request: Request,
+    body: SelectRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+) -> Any:
+    """Trust selected pending keys: write them to known_hosts."""
+    ssh_dir = request.app.state.config.config.system.qemu_ssh
+    try:
+        confirmed = hostkeys.confirm(ssh_dir, **_selection(body))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"could not write known_hosts: {exc}")
+    audit(
+        request.app.state,
+        ident,
+        "hostkey.confirm",
+        detail=", ".join(e.fingerprint for e in confirmed),
+    )
+    return {
+        "confirmed": [asdict(e) for e in confirmed],
+        "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
+    }
+
+
 @router.get("/hostkeys/pending")
 def list_pending(request: Request) -> Any:
     """Scanned keys awaiting review; `status: changed` = possible MITM."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
     return [asdict(e) for e in hostkeys.list_pending(ssh_dir)]
+
+
+@router.post("/hostkeys/reject")
+def reject(
+    request: Request,
+    body: SelectRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+) -> Any:
+    """Drop selected pending keys without trusting them."""
+    ssh_dir = request.app.state.config.config.system.qemu_ssh
+    try:
+        rejected = hostkeys.reject(ssh_dir, **_selection(body))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"could not update the pending store: {exc}")
+    audit(
+        request.app.state,
+        ident,
+        "hostkey.reject",
+        detail=", ".join(e.fingerprint for e in rejected),
+    )
+    return {
+        "rejected": [asdict(e) for e in rejected],
+        "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
+    }
 
 
 @router.post(
@@ -115,56 +167,4 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
         "results": [asdict(r) for r in results],
         "pending_total": len(pending),
         "changed_total": sum(1 for p in pending if p.status == "changed"),
-    }
-
-
-@router.post("/hostkeys/confirm")
-def confirm(
-    request: Request,
-    body: SelectRequest,
-    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
-) -> Any:
-    """Trust selected pending keys: write them to known_hosts."""
-    ssh_dir = request.app.state.config.config.system.qemu_ssh
-    try:
-        confirmed = hostkeys.confirm(ssh_dir, **_selection(body))
-    except ValueError as exc:
-        raise HTTPException(404, str(exc))
-    except OSError as exc:
-        raise HTTPException(500, f"could not write known_hosts: {exc}")
-    audit(
-        request.app.state,
-        ident,
-        "hostkey.confirm",
-        detail=", ".join(e.fingerprint for e in confirmed),
-    )
-    return {
-        "confirmed": [asdict(e) for e in confirmed],
-        "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
-    }
-
-
-@router.post("/hostkeys/reject")
-def reject(
-    request: Request,
-    body: SelectRequest,
-    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
-) -> Any:
-    """Drop selected pending keys without trusting them."""
-    ssh_dir = request.app.state.config.config.system.qemu_ssh
-    try:
-        rejected = hostkeys.reject(ssh_dir, **_selection(body))
-    except ValueError as exc:
-        raise HTTPException(404, str(exc))
-    except OSError as exc:
-        raise HTTPException(500, f"could not update the pending store: {exc}")
-    audit(
-        request.app.state,
-        ident,
-        "hostkey.reject",
-        detail=", ".join(e.fingerprint for e in rejected),
-    )
-    return {
-        "rejected": [asdict(e) for e in rejected],
-        "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
     }

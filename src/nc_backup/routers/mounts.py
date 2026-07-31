@@ -52,6 +52,25 @@ def _owned_mount_or_404(request: Request, uuid: str, mount_id: str) -> Any:
     return session
 
 
+def _safe_filename(name: str, fallback: str = "restore") -> str:
+    """A conservative attachment filename: strips anything but word chars, dot
+    and dash so it can't inject into the Content-Disposition header."""
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", name).strip("._")
+    return (base or fallback)[:100]
+
+
+@router.get("/mounts")
+def list_all_mounts(request: Request) -> list[Any]:
+    """Every open mount (so a forgotten session is discoverable)."""
+    return request.app.state.mounts.list()
+
+
+@router.get("/vms/{uuid}/mounts")
+def list_mounts(request: Request, uuid: str) -> list[Any]:
+    """Open mounts for this VM."""
+    return [m for m in request.app.state.mounts.list() if m["uuid"] == uuid]
+
+
 @router.post("/vms/{uuid}/mounts", status_code=201)
 async def open_mount(
     request: Request,
@@ -85,16 +104,23 @@ async def open_mount(
     return result
 
 
-@router.get("/vms/{uuid}/mounts")
-def list_mounts(request: Request, uuid: str) -> list[Any]:
-    """Open mounts for this VM."""
-    return [m for m in request.app.state.mounts.list() if m["uuid"] == uuid]
-
-
-@router.get("/mounts")
-def list_all_mounts(request: Request) -> list[Any]:
-    """Every open mount (so a forgotten session is discoverable)."""
-    return request.app.state.mounts.list()
+@router.delete("/vms/{uuid}/mounts/{mount_id}", status_code=204)
+async def close_mount(
+    request: Request,
+    uuid: str,
+    mount_id: str,
+    ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
+) -> None:
+    """Unmount, tear down the mapper, and free the device."""
+    _owned_mount_or_404(request, uuid, mount_id)
+    await request.app.state.mounts.close(mount_id)
+    audit(
+        request.app.state,
+        ident,
+        "mount.close",
+        target=uuid,
+        detail=f"mount={mount_id}",
+    )
 
 
 @router.get("/vms/{uuid}/mounts/{mount_id}")
@@ -107,39 +133,6 @@ def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
     if not state.config.config.api.expose_commands:
         record.pop("commands", None)
     return record
-
-
-@router.get(
-    "/vms/{uuid}/mounts/{mount_id}/stream",
-    response_class=EventSourceResponse,
-    dependencies=[Depends(_owned_mount_or_404)],
-)
-async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
-    """SSE stream of a mount's live output — command/line/progress/status events,
-    the same shape as a job's stream, so the UI renders mount progress like a backup.
-
-    Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
-    ownership/existence is checked by the dependency before streaming."""
-    state = request.app.state
-    expose_commands = state.config.config.api.expose_commands
-    async for kind, data in state.mounts.stream(mount_id):
-        if kind == "command" and not expose_commands:
-            continue
-        yield {"type": kind, "data": data}
-
-
-@router.get("/vms/{uuid}/mounts/{mount_id}/ls", dependencies=_MOUNT_RUN)
-def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
-    """List a directory within the mount (`path` relative to the mount root)."""
-    _owned_mount_or_404(request, uuid, mount_id)
-    return request.app.state.mounts.ls(mount_id, path)
-
-
-def _safe_filename(name: str, fallback: str = "restore") -> str:
-    """A conservative attachment filename: strips anything but word chars, dot
-    and dash so it can't inject into the Content-Disposition header."""
-    base = re.sub(r"[^A-Za-z0-9._-]", "_", name).strip("._")
-    return (base or fallback)[:100]
 
 
 @router.get("/vms/{uuid}/mounts/{mount_id}/download")
@@ -179,20 +172,27 @@ def download_from_mount(
     )
 
 
-@router.delete("/vms/{uuid}/mounts/{mount_id}", status_code=204)
-async def close_mount(
-    request: Request,
-    uuid: str,
-    mount_id: str,
-    ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
-) -> None:
-    """Unmount, tear down the mapper, and free the device."""
+@router.get("/vms/{uuid}/mounts/{mount_id}/ls", dependencies=_MOUNT_RUN)
+def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
+    """List a directory within the mount (`path` relative to the mount root)."""
     _owned_mount_or_404(request, uuid, mount_id)
-    await request.app.state.mounts.close(mount_id)
-    audit(
-        request.app.state,
-        ident,
-        "mount.close",
-        target=uuid,
-        detail=f"mount={mount_id}",
-    )
+    return request.app.state.mounts.ls(mount_id, path)
+
+
+@router.get(
+    "/vms/{uuid}/mounts/{mount_id}/stream",
+    response_class=EventSourceResponse,
+    dependencies=[Depends(_owned_mount_or_404)],
+)
+async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
+    """SSE stream of a mount's live output — command/line/progress/status events,
+    the same shape as a job's stream, so the UI renders mount progress like a backup.
+
+    Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
+    ownership/existence is checked by the dependency before streaming."""
+    state = request.app.state
+    expose_commands = state.config.config.api.expose_commands
+    async for kind, data in state.mounts.stream(mount_id):
+        if kind == "command" and not expose_commands:
+            continue
+        yield {"type": kind, "data": data}

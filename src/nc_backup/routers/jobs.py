@@ -13,7 +13,6 @@ from pydantic import BaseModel
 
 from .. import catalog, discovery
 from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
-from ..engine import BackupLevel
 from ..config import Cluster, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
@@ -22,10 +21,6 @@ from .common import audit, find_vm, index_by, repositories_for_uuid
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
 )
-
-
-class BackupRequest(BaseModel):
-    level: BackupLevel | None = None  # overrides the VM's default type
 
 
 class RestoreMode(str, enum.Enum):
@@ -46,71 +41,6 @@ class RestoreRequest(BaseModel):
     mode: RestoreMode = RestoreMode.DEFINE
     redefine: bool = False  # define over the original domain name (default: isolated)
     disks: list[str] = []  # files-only: restore just these target devs ([] = all)
-
-
-@router.post("/vms/{uuid}/backup", status_code=202)
-async def trigger_backup(
-    request: Request,
-    uuid: str,
-    body: BackupRequest | None = None,
-    ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
-) -> Any:
-    """Start a backup of a VM (optional `level` overrides its type); 409 if busy."""
-    state = request.app.state
-    found = find_vm(state.config, uuid)
-    if found is None:
-        raise HTTPException(404, f"unknown VM '{uuid}'")
-    cluster, vm = found
-    level = body.level.value if body and body.level else None
-    try:
-        job = await state.jobs.submit_backup(
-            cluster, vm, level, requested_by=ident.subject
-        )
-    except DomainNotFound as exc:
-        raise HTTPException(404, str(exc))
-    except (DomainAmbiguous, HostKeyUnverified) as exc:
-        raise HTTPException(409, str(exc))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    audit(
-        state,
-        ident,
-        "job.backup.start",
-        target=uuid,
-        detail=f"job={job.id}" + (f" level={level}" if level else ""),
-    )
-    return job.summary()
-
-
-@router.get("/vms/{uuid}/location")
-async def vm_location(request: Request, uuid: str) -> Any:
-    """Find which hypervisor currently defines the VM (via virsh discovery)."""
-    state = request.app.state
-    found = find_vm(state.config, uuid)
-    if found is None:
-        raise HTTPException(404, f"unknown VM '{uuid}'")
-    cluster, _ = found
-    runner_cfg = state.config.config.runner
-    try:
-        loc = await asyncio.to_thread(
-            discovery.locate,
-            cluster.hypervisors,
-            uuid,
-            runner_cfg.virsh_command,
-            timeout=runner_cfg.discovery_timeout,
-            ssh_dir=state.config.config.system.qemu_ssh,
-            tls_dir=state.config.config.system.qemu_tls,
-        )
-    except DomainNotFound as exc:
-        raise HTTPException(404, str(exc))
-    except (DomainAmbiguous, HostKeyUnverified) as exc:
-        raise HTTPException(409, str(exc))
-    return {
-        "cluster": cluster.name,
-        "hypervisor": loc.hypervisor.name,
-        "name": loc.name,
-        "state": loc.state,
-    }
 
 
 def _orphan_vm(state: Any, uuid: str) -> Vm:
@@ -178,6 +108,167 @@ def _restore_target_vm(
     return matches[0][0], vm
 
 
+class VerifyRequest(BaseModel):
+    rotation: str | None = None  # chain to verify; default = latest
+    chain: str | None = None
+    repository: str | None = None  # disambiguates a chain present in several repos
+
+
+def _require_job(request: Request, job_id: str) -> None:
+    """404 if a job is neither live nor in history. Runs as a dependency (before the
+    SSE stream starts) so the 404 is a real response, not an error mid-stream."""
+    jobs = request.app.state.jobs
+    if jobs.get(job_id) is None and jobs.record(job_id) is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+
+
+@router.get("/jobs")
+def list_jobs(
+    request: Request,
+    status: str | None = None,
+    type: str | None = None,
+    uuid: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    cursor: str | None = None,
+) -> list[Any]:
+    """Global job history, newest first; filter + keyset-paginate via query params."""
+    return request.app.state.jobs.history(
+        status=status,
+        kind=type,
+        uuid=uuid,
+        since=since,
+        until=until,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.get("/jobs/stream", response_class=EventSourceResponse)
+async def stream_jobs(request: Request) -> Any:
+    """SSE of global job lifecycle events (queued/started/finished).
+
+    Registered before `/jobs/{job_id}` so the static path isn't captured as a
+    job id (the collision class this router avoids).
+    """
+    async for event in request.app.state.jobs.events():
+        yield event
+
+
+@router.get("/jobs/{job_id}")
+def get_job(request: Request, job_id: str) -> Any:
+    """Get one job (live or from history), incl. executed commands; 404 if unknown."""
+    state = request.app.state
+    record = state.jobs.record(job_id)
+    if record is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+    if not state.config.config.api.expose_commands:
+        record.pop("commands", None)
+    return record
+
+
+@router.post("/jobs/{job_id}/cancel", status_code=202)
+async def cancel_job(
+    request: Request,
+    job_id: str,
+    ident: CallerIdentity = Depends(require_perm(Permission.JOB_CANCEL)),
+) -> Any:
+    """Request cancellation of a running job; 404 unknown, 409 already finished."""
+    result = await request.app.state.jobs.cancel(job_id)
+    if result is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+    if result is False:
+        raise HTTPException(409, f"job '{job_id}' has already finished")
+    job = request.app.state.jobs.get(job_id)
+    audit(
+        request.app.state,
+        ident,
+        "job.cancel",
+        target=job_id,
+        detail=f"{job.kind} of {job.uuid}" if job is not None else None,
+    )
+    return {"status": "cancelling", "id": job_id}
+
+
+@router.get("/jobs/{job_id}/log", response_class=PlainTextResponse)
+def get_job_log(request: Request, job_id: str, offset: int = Query(0, ge=0)) -> str:
+    """Stored log text for a job; `?offset=` returns from that char (poll fallback)."""
+    text = request.app.state.jobs.read_log(job_id)
+    if text is None:
+        raise HTTPException(404, f"unknown job '{job_id}'")
+    return text[offset:]
+
+
+@router.get(
+    "/jobs/{job_id}/stream",
+    response_class=EventSourceResponse,
+    dependencies=[Depends(_require_job)],
+)
+async def stream_job(request: Request, job_id: str) -> Any:
+    """SSE of a job's output + status: live if running, else replay from disk.
+
+    Each yielded dict is JSON-encoded by FastAPI into a `data:` line, so the wire
+    payload is `data: {"type": ..., "data": ...}`.
+    """
+    state = request.app.state
+    job = state.jobs.get(job_id)
+    expose_commands = state.config.config.api.expose_commands
+    source = (
+        state.jobs.event_stream(job) if job is not None else state.jobs.replay(job_id)
+    )
+    async for kind, data in source:
+        if kind == "command" and not expose_commands:
+            continue
+        yield {"type": kind, "data": data}
+
+
+@router.get("/vms/{uuid}/jobs")
+def list_vm_jobs(
+    request: Request,
+    uuid: str,
+    status: str | None = None,
+    type: str | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    cursor: str | None = None,
+) -> list[Any]:
+    """Job history for one VM (same filters/pagination as /jobs)."""
+    return request.app.state.jobs.history(
+        uuid=uuid, status=status, kind=type, limit=limit, cursor=cursor
+    )
+
+
+@router.get("/vms/{uuid}/location")
+async def vm_location(request: Request, uuid: str) -> Any:
+    """Find which hypervisor currently defines the VM (via virsh discovery)."""
+    state = request.app.state
+    found = find_vm(state.config, uuid)
+    if found is None:
+        raise HTTPException(404, f"unknown VM '{uuid}'")
+    cluster, _ = found
+    runner_cfg = state.config.config.runner
+    try:
+        loc = await asyncio.to_thread(
+            discovery.locate,
+            cluster.hypervisors,
+            uuid,
+            runner_cfg.virsh_command,
+            timeout=runner_cfg.discovery_timeout,
+            ssh_dir=state.config.config.system.qemu_ssh,
+            tls_dir=state.config.config.system.qemu_tls,
+        )
+    except DomainNotFound as exc:
+        raise HTTPException(404, str(exc))
+    except (DomainAmbiguous, HostKeyUnverified) as exc:
+        raise HTTPException(409, str(exc))
+    return {
+        "cluster": cluster.name,
+        "hypervisor": loc.hypervisor.name,
+        "name": loc.name,
+        "state": loc.state,
+    }
+
+
 @router.post("/vms/{uuid}/restore", status_code=202)
 async def trigger_restore(
     request: Request,
@@ -236,12 +327,6 @@ async def trigger_restore(
     return job.summary()
 
 
-class VerifyRequest(BaseModel):
-    rotation: str | None = None  # chain to verify; default = latest
-    chain: str | None = None
-    repository: str | None = None  # disambiguates a chain present in several repos
-
-
 @router.post("/vms/{uuid}/verify", status_code=202)
 async def trigger_verify(
     request: Request,
@@ -279,127 +364,3 @@ async def trigger_verify(
         raise HTTPException(400, str(exc))
     audit(state, ident, "job.verify.start", target=uuid, detail=f"job={job.id}")
     return job.summary()
-
-
-@router.get("/jobs")
-def list_jobs(
-    request: Request,
-    status: str | None = None,
-    type: str | None = None,
-    uuid: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
-    limit: int = Query(50, ge=1, le=500),
-    cursor: str | None = None,
-) -> list[Any]:
-    """Global job history, newest first; filter + keyset-paginate via query params."""
-    return request.app.state.jobs.history(
-        status=status,
-        kind=type,
-        uuid=uuid,
-        since=since,
-        until=until,
-        limit=limit,
-        cursor=cursor,
-    )
-
-
-@router.get("/vms/{uuid}/jobs")
-def list_vm_jobs(
-    request: Request,
-    uuid: str,
-    status: str | None = None,
-    type: str | None = None,
-    limit: int = Query(50, ge=1, le=500),
-    cursor: str | None = None,
-) -> list[Any]:
-    """Job history for one VM (same filters/pagination as /jobs)."""
-    return request.app.state.jobs.history(
-        uuid=uuid, status=status, kind=type, limit=limit, cursor=cursor
-    )
-
-
-@router.get("/jobs/stream", response_class=EventSourceResponse)
-async def stream_jobs(request: Request) -> Any:
-    """SSE of global job lifecycle events (queued/started/finished).
-
-    Registered before `/jobs/{job_id}` so the static path isn't captured as a
-    job id (the collision class this router avoids).
-    """
-    async for event in request.app.state.jobs.events():
-        yield event
-
-
-@router.get("/jobs/{job_id}")
-def get_job(request: Request, job_id: str) -> Any:
-    """Get one job (live or from history), incl. executed commands; 404 if unknown."""
-    state = request.app.state
-    record = state.jobs.record(job_id)
-    if record is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
-    if not state.config.config.api.expose_commands:
-        record.pop("commands", None)
-    return record
-
-
-@router.get("/jobs/{job_id}/log", response_class=PlainTextResponse)
-def get_job_log(request: Request, job_id: str, offset: int = Query(0, ge=0)) -> str:
-    """Stored log text for a job; `?offset=` returns from that char (poll fallback)."""
-    text = request.app.state.jobs.read_log(job_id)
-    if text is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
-    return text[offset:]
-
-
-def _require_job(request: Request, job_id: str) -> None:
-    """404 if a job is neither live nor in history. Runs as a dependency (before the
-    SSE stream starts) so the 404 is a real response, not an error mid-stream."""
-    jobs = request.app.state.jobs
-    if jobs.get(job_id) is None and jobs.record(job_id) is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
-
-
-@router.get(
-    "/jobs/{job_id}/stream",
-    response_class=EventSourceResponse,
-    dependencies=[Depends(_require_job)],
-)
-async def stream_job(request: Request, job_id: str) -> Any:
-    """SSE of a job's output + status: live if running, else replay from disk.
-
-    Each yielded dict is JSON-encoded by FastAPI into a `data:` line, so the wire
-    payload is `data: {"type": ..., "data": ...}`.
-    """
-    state = request.app.state
-    job = state.jobs.get(job_id)
-    expose_commands = state.config.config.api.expose_commands
-    source = (
-        state.jobs.event_stream(job) if job is not None else state.jobs.replay(job_id)
-    )
-    async for kind, data in source:
-        if kind == "command" and not expose_commands:
-            continue
-        yield {"type": kind, "data": data}
-
-
-@router.post("/jobs/{job_id}/cancel", status_code=202)
-async def cancel_job(
-    request: Request,
-    job_id: str,
-    ident: CallerIdentity = Depends(require_perm(Permission.JOB_CANCEL)),
-) -> Any:
-    """Request cancellation of a running job; 404 unknown, 409 already finished."""
-    result = await request.app.state.jobs.cancel(job_id)
-    if result is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
-    if result is False:
-        raise HTTPException(409, f"job '{job_id}' has already finished")
-    job = request.app.state.jobs.get(job_id)
-    audit(
-        request.app.state,
-        ident,
-        "job.cancel",
-        target=job_id,
-        detail=f"{job.kind} of {job.uuid}" if job is not None else None,
-    )
-    return {"status": "cancelling", "id": job_id}

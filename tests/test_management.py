@@ -235,7 +235,7 @@ def test_proxy_does_not_retry_request_with_body(app):
     app.state.clients["a"] = make(app.state.clients["a"].base_url)
     with TestClient(app, base_url="https://testserver") as tc:
         _login(tc)
-        r = tc.post("/s/a/api/v1/vms/x/backup", json={"level": "full"})
+        r = tc.post("/s/a/api/v1/schedules/oneoff", json={"uuid": "x", "level": "full"})
         assert r.status_code == 502
         assert len(calls) == 1  # no retry for a body-carrying request
 

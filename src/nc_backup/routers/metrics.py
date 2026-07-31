@@ -693,114 +693,6 @@ def _render_host(exp: "_Exposition", store: Any) -> None:
         )
 
 
-@router.get("/metrics/prometheus")
-async def prometheus_metrics(request: Request) -> Response:
-    """Current state in Prometheus/OpenMetrics text exposition."""
-    store = _store(request)
-    jobs = request.app.state.jobs
-    scheduler = request.app.state.scheduler
-    repos = request.app.state.config.repositories.repositories
-    active_mounts = sum(
-        1
-        for m in request.app.state.mounts.list()
-        if m.get("status") in ("mapping", "ready")
-    )
-
-    def render() -> str:
-        repo_devices = [(r.name, storage.backing_device(r.dir).device) for r in repos]
-        return _render_prometheus(
-            store,
-            jobs,
-            bool(scheduler and scheduler.running),
-            repo_devices,
-            active_mounts,
-        )
-
-    text = await asyncio.to_thread(render)
-    return Response(text, media_type=_PROM_CONTENT_TYPE)
-
-
-@router.get("/metrics/jobs/{job_id}")
-async def job_metrics(request: Request, job_id: str) -> dict[str, Any]:
-    """A job's fine resource series (within 6 mo) plus its coarse summary.
-
-    `block_io`/`fstype` tell the client which disk streams are meaningful:
-    physical `read_bytes`/`write_bytes` on a local repo, else the syscall
-    approximation. Network is `sock_rx`/`sock_tx`.
-    """
-    store = _store(request)
-    samples, summary = await asyncio.gather(
-        asyncio.to_thread(store.resource_series, job_id),
-        asyncio.to_thread(store.get_summary, job_id),
-    )
-    if not samples and summary is None:
-        raise HTTPException(404, f"no metrics for job '{job_id}'")
-    return {
-        "job_id": job_id,
-        "samples": samples,
-        "summary": summary,
-        "block_io": bool(summary["block_io"]) if summary else None,
-        "fstype": summary["fstype"] if summary else None,
-    }
-
-
-@router.get("/metrics/repository")
-async def repository_latest(request: Request) -> list[dict[str, Any]]:
-    """Newest usage point per repository (overview tiles)."""
-    store = _store(request)
-    return await asyncio.to_thread(store.latest_repository)
-
-
-@router.get("/metrics/repositories/series")
-async def repositories_series(
-    request: Request,
-    since: str | None = None,
-    until: str | None = None,
-) -> dict[str, Any]:
-    """All repositories' usage-over-time + latest + forecast in one payload.
-
-    Batches the per-repo `/metrics/repository[/forecast]` endpoints so the
-    gateway's cross-server view is one call per server (not one per repository)."""
-    store = _store(request)
-    repositories = await asyncio.to_thread(
-        lambda: store.all_repository_series(since=since, until=until)
-    )
-    return {"repositories": repositories}
-
-
-@router.get("/metrics/vms/{uuid}/repository")
-async def vm_repository_metrics(
-    request: Request,
-    uuid: str,
-    repository: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
-) -> dict[str, Any]:
-    """A VM's repository-usage over time (VM page)."""
-    store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.vm_repository_series(
-            uuid, repository=repository, since=since, until=until
-        )
-    )
-    return {"uuid": uuid, "samples": samples}
-
-
-@router.get("/metrics/repository/{name}")
-async def repository_metrics(
-    request: Request,
-    name: str,
-    since: str | None = None,
-    until: str | None = None,
-) -> dict[str, Any]:
-    """A repository's used/total/free over time (repository page)."""
-    store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.repository_series(name, since=since, until=until)
-    )
-    return {"repository": name, "samples": samples}
-
-
 def _check_kind(kind: str | None) -> None:
     if kind is not None and kind not in _SUMMARY_KINDS:
         raise HTTPException(422, f"kind must be one of {sorted(_SUMMARY_KINDS)}")
@@ -839,17 +731,17 @@ async def backup_metrics(
     return {"uuid": uuid, "samples": samples}
 
 
-@router.get("/metrics/throughput")
-async def throughput_window(
-    request: Request, since: str | None = None, until: str | None = None
+@router.get("/metrics/chains/{uuid}")
+async def chain_metrics(
+    request: Request, uuid: str, repository: str | None = None
 ) -> dict[str, Any]:
-    """Resource samples across all jobs in a time window (dashboard + per-job
-    CPU/memory aggregation)."""
+    """Compute-once per-chain stats for a VM (sizes, restore points,
+    logical/stored bytes + compression) — a DB read, never a walk."""
     store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.resource_window(since=since, until=until)
+    chains = await asyncio.to_thread(
+        lambda: store.chain_stats(uuid=uuid, repository=repository)
     )
-    return {"samples": samples}
+    return {"uuid": uuid, "chains": chains}
 
 
 @router.get("/metrics/host")
@@ -885,6 +777,21 @@ async def host_disk_metrics(
     return {"samples": samples}
 
 
+@router.get("/metrics/host/fs")
+async def host_fs_metrics(
+    request: Request,
+    mount: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict[str, Any]:
+    """Per-mount filesystem usage + inodes over time."""
+    store = _store(request)
+    samples = await asyncio.to_thread(
+        lambda: store.host_fs_series(mount, since=since, until=until)
+    )
+    return {"samples": samples}
+
+
 @router.get("/metrics/host/nets")
 async def host_net_metrics(
     request: Request,
@@ -900,19 +807,94 @@ async def host_net_metrics(
     return {"samples": samples}
 
 
-@router.get("/metrics/host/fs")
-async def host_fs_metrics(
+@router.get("/metrics/jobs/{job_id}")
+async def job_metrics(request: Request, job_id: str) -> dict[str, Any]:
+    """A job's fine resource series (within 6 mo) plus its coarse summary.
+
+    `block_io`/`fstype` tell the client which disk streams are meaningful:
+    physical `read_bytes`/`write_bytes` on a local repo, else the syscall
+    approximation. Network is `sock_rx`/`sock_tx`.
+    """
+    store = _store(request)
+    samples, summary = await asyncio.gather(
+        asyncio.to_thread(store.resource_series, job_id),
+        asyncio.to_thread(store.get_summary, job_id),
+    )
+    if not samples and summary is None:
+        raise HTTPException(404, f"no metrics for job '{job_id}'")
+    return {
+        "job_id": job_id,
+        "samples": samples,
+        "summary": summary,
+        "block_io": bool(summary["block_io"]) if summary else None,
+        "fstype": summary["fstype"] if summary else None,
+    }
+
+
+@router.get("/metrics/prometheus")
+async def prometheus_metrics(request: Request) -> Response:
+    """Current state in Prometheus/OpenMetrics text exposition."""
+    store = _store(request)
+    jobs = request.app.state.jobs
+    scheduler = request.app.state.scheduler
+    repos = request.app.state.config.repositories.repositories
+    active_mounts = sum(
+        1
+        for m in request.app.state.mounts.list()
+        if m.get("status") in ("mapping", "ready")
+    )
+
+    def render() -> str:
+        repo_devices = [(r.name, storage.backing_device(r.dir).device) for r in repos]
+        return _render_prometheus(
+            store,
+            jobs,
+            bool(scheduler and scheduler.running),
+            repo_devices,
+            active_mounts,
+        )
+
+    text = await asyncio.to_thread(render)
+    return Response(text, media_type=_PROM_CONTENT_TYPE)
+
+
+@router.get("/metrics/repositories/series")
+async def repositories_series(
     request: Request,
-    mount: str | None = None,
     since: str | None = None,
     until: str | None = None,
 ) -> dict[str, Any]:
-    """Per-mount filesystem usage + inodes over time."""
+    """All repositories' usage-over-time + latest + forecast in one payload.
+
+    Batches the per-repo `/metrics/repository[/forecast]` endpoints so the
+    gateway's cross-server view is one call per server (not one per repository)."""
+    store = _store(request)
+    repositories = await asyncio.to_thread(
+        lambda: store.all_repository_series(since=since, until=until)
+    )
+    return {"repositories": repositories}
+
+
+@router.get("/metrics/repository")
+async def repository_latest(request: Request) -> list[dict[str, Any]]:
+    """Newest usage point per repository (overview tiles)."""
+    store = _store(request)
+    return await asyncio.to_thread(store.latest_repository)
+
+
+@router.get("/metrics/repository/{name}")
+async def repository_metrics(
+    request: Request,
+    name: str,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict[str, Any]:
+    """A repository's used/total/free over time (repository page)."""
     store = _store(request)
     samples = await asyncio.to_thread(
-        lambda: store.host_fs_series(mount, since=since, until=until)
+        lambda: store.repository_series(name, since=since, until=until)
     )
-    return {"samples": samples}
+    return {"repository": name, "samples": samples}
 
 
 @router.get("/metrics/repository/{name}/forecast")
@@ -964,38 +946,6 @@ async def repository_io(
     }
 
 
-@router.get("/metrics/chains/{uuid}")
-async def chain_metrics(
-    request: Request, uuid: str, repository: str | None = None
-) -> dict[str, Any]:
-    """Compute-once per-chain stats for a VM (sizes, restore points,
-    logical/stored bytes + compression) — a DB read, never a walk."""
-    store = _store(request)
-    chains = await asyncio.to_thread(
-        lambda: store.chain_stats(uuid=uuid, repository=repository)
-    )
-    return {"uuid": uuid, "chains": chains}
-
-
-@router.get("/metrics/vms/{uuid}")
-async def vm_metrics(request: Request, uuid: str) -> dict[str, Any]:
-    """One VM's read-model header: last backup/verify, chain rollup, success
-    rate. Feeds the VM page header without any filesystem walk."""
-    store = _store(request)
-    jobs = request.app.state.jobs
-    state, rollup, rates = await asyncio.gather(
-        asyncio.to_thread(lambda: store.get_vm(uuid)),
-        asyncio.to_thread(store.chain_rollup),
-        asyncio.to_thread(lambda: jobs.success_rates()),
-    )
-    return {
-        "uuid": uuid,
-        "state": state,
-        "chains": [r for r in rollup if r["uuid"] == uuid],
-        "success": next((r for r in rates if r["uuid"] == uuid), None),
-    }
-
-
 @router.get("/metrics/stream", response_class=EventSourceResponse)
 async def metrics_stream(request: Request) -> Any:
     """SSE push of freshly recorded samples, as they land in the store.
@@ -1042,3 +992,53 @@ async def success_series(
         lambda: jobs.success_series(since=since, bucket=bucket)
     )
     return {"bucket": bucket, "samples": samples}
+
+
+@router.get("/metrics/throughput")
+async def throughput_window(
+    request: Request, since: str | None = None, until: str | None = None
+) -> dict[str, Any]:
+    """Resource samples across all jobs in a time window (dashboard + per-job
+    CPU/memory aggregation)."""
+    store = _store(request)
+    samples = await asyncio.to_thread(
+        lambda: store.resource_window(since=since, until=until)
+    )
+    return {"samples": samples}
+
+
+@router.get("/metrics/vms/{uuid}")
+async def vm_metrics(request: Request, uuid: str) -> dict[str, Any]:
+    """One VM's read-model header: last backup/verify, chain rollup, success
+    rate. Feeds the VM page header without any filesystem walk."""
+    store = _store(request)
+    jobs = request.app.state.jobs
+    state, rollup, rates = await asyncio.gather(
+        asyncio.to_thread(lambda: store.get_vm(uuid)),
+        asyncio.to_thread(store.chain_rollup),
+        asyncio.to_thread(lambda: jobs.success_rates()),
+    )
+    return {
+        "uuid": uuid,
+        "state": state,
+        "chains": [r for r in rollup if r["uuid"] == uuid],
+        "success": next((r for r in rates if r["uuid"] == uuid), None),
+    }
+
+
+@router.get("/metrics/vms/{uuid}/repository")
+async def vm_repository_metrics(
+    request: Request,
+    uuid: str,
+    repository: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict[str, Any]:
+    """A VM's repository-usage over time (VM page)."""
+    store = _store(request)
+    samples = await asyncio.to_thread(
+        lambda: store.vm_repository_series(
+            uuid, repository=repository, since=since, until=until
+        )
+    )
+    return {"uuid": uuid, "samples": samples}
