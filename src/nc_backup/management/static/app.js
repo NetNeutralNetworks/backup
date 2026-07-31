@@ -1256,6 +1256,31 @@ let vmNames = {};
 function indexVmNames(vms) {
   for (const vm of vms || []) if (vm.name) vmNames[vm.uuid] = vm.name;
 }
+/* Seed vmNames from the fleet cache (uuid→name across all servers) so
+ * cross-server views resolve names instead of raw UUIDs. Best-effort. */
+async function loadFleetVmNames() {
+  try {
+    const data = await fleet("/vms");
+    for (const v of data.vms || []) if (v.uuid && v.name) vmNames[v.uuid] = v.name;
+  } catch { /* names are best-effort */ }
+}
+
+/* Open a job's detail on its owning server (from an all-servers list): repoint
+ * the active server (scope stays "__all__") so the per-server job-detail view
+ * fetches the right backend, then navigate. */
+window.openJob = (server, id) => {
+  if (server && server !== currentServer) {
+    currentServer = server;
+    localStorage.setItem("nc-server", server);
+    CALLER_PERMS = {};  // permissions are per server
+    updateAuditNav();
+    loadFooterVersion();
+    connectEvents();
+    connectMetricsStream();
+  }
+  location.hash = `#/jobs/${encodeURIComponent(id)}`;
+};
+
 async function loadVmNames() {
   try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
   // Also seed from the repository read-model: it unions configured VMs and
@@ -3943,10 +3968,12 @@ async function cleanupDialog() {
 function jobsTable(jobs, opts = {}) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
   const showServer = !!opts.showServer;
-  // Per-server: a row opens the job-detail view. In all-scope, job detail isn't
-  // cross-server yet, so rows are not clickable (the Server column shows origin).
+  // A row opens the job-detail view; in all-scope it drills into the owning
+  // server (openJob repoints the active server, then navigates).
   const rowAttrs = (job) =>
-    showServer ? "" : ` class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'"`;
+    showServer
+      ? ` class="clickable" onclick="openJob('${esc(job.server_id)}','${esc(job.id)}')"`
+      : ` class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'"`;
   return `<table>
     <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
@@ -4012,6 +4039,7 @@ async function renderJobs() {
       toast(err.message, "error");
       data = { jobs: [], as_of: {} };
     }
+    await loadFleetVmNames();  // resolve cross-server VM names
     const sec = $("#mounts-section");
     if (sec) sec.innerHTML = "";
     $("#jobs-ctx").innerHTML = scopeContextHtml(data.as_of);
@@ -4103,6 +4131,7 @@ async function renderAudit() {
       : AUDIT_TABS;
   main.innerHTML = `<h1>Audit</h1>
     <p class="muted small">Who performed which mutating action, newest first.</p>
+    <div id="audit-ctx"></div>
     <div class="tabs" id="audit-tabs">${tabs
       .map(
         (t) =>
@@ -4167,8 +4196,32 @@ async function renderAudit() {
       : `<div class="empty">no sign-in activity</div>`;
   }
 
-  async function refresh() {
-    if (category === "signin") return refreshSignin();
+  // Render backend-audit rows into the panel + wire click-for-detail. A Server
+  // column is shown in all-scope (rows carry `server_id`).
+  function renderRows(rows, showServer) {
+    const panel = $("#audit-panel");
+    if (!panel) return; // view changed while fetching
+    $("#audit-count").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"}`;
+    panel.innerHTML = rows.length
+      ? `<table>
+          <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Time</th><th>Actor</th><th>Mechanism</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
+          <tbody>${rows.map((r, i) => `
+            <tr class="clickable" data-idx="${i}" title="click for detail">
+              ${showServer ? `<td class="small">${srvChip(r.server_id)}</td>` : ""}
+              <td class="small">${fmtTime(r.ts)}</td>
+              <td>${esc(r.actor)}</td>
+              <td class="muted small">${esc(r.mechanism)}</td>
+              <td class="mono small">${esc(r.action)}</td>
+              <td class="mono small">${esc(r.target || "—")}</td>
+              <td class="small">${esc(r.detail || "")}</td>
+            </tr>`).join("")}</tbody></table>`
+      : `<div class="empty">no audit entries</div>`;
+    panel.querySelectorAll("tr.clickable").forEach((tr) => {
+      tr.onclick = () => auditDetailModal(rows[Number(tr.dataset.idx)]);
+    });
+  }
+
+  async function refreshOne() {
     const params = new URLSearchParams({ limit: $("#f-limit").value });
     if (category) params.set("category", category);
     const actor = $("#f-actor").value.trim();
@@ -4185,25 +4238,43 @@ async function renderAudit() {
       if (panel) panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
       return;
     }
-    const panel = $("#audit-panel");
-    if (!panel) return; // view changed while fetching
-    $("#audit-count").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"}`;
-    panel.innerHTML = rows.length
-      ? `<table>
-          <thead><tr><th>Time</th><th>Actor</th><th>Mechanism</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
-          <tbody>${rows.map((r, i) => `
-            <tr class="clickable" data-idx="${i}" title="click for detail">
-              <td class="small">${fmtTime(r.ts)}</td>
-              <td>${esc(r.actor)}</td>
-              <td class="muted small">${esc(r.mechanism)}</td>
-              <td class="mono small">${esc(r.action)}</td>
-              <td class="mono small">${esc(r.target || "—")}</td>
-              <td class="small">${esc(r.detail || "")}</td>
-            </tr>`).join("")}</tbody></table>`
-      : `<div class="empty">no audit entries</div>`;
-    panel.querySelectorAll("tr.clickable").forEach((tr) => {
-      tr.onclick = () => auditDetailModal(rows[Number(tr.dataset.idx)]);
-    });
+    $("#audit-ctx").innerHTML = scopeContextHtml();
+    renderRows(rows, false);
+  }
+
+  // Cross-server: the fleet cache filters by exact `actions` + `limit`; the
+  // category (prefix), actor (substring) and since filters are applied here.
+  async function refreshAll() {
+    const params = new URLSearchParams({ limit: $("#f-limit").value });
+    const action = $("#f-action").value.trim();
+    if (action) params.set("actions", action);
+    let data;
+    try {
+      data = await fleet(`/audit?${params}`);
+    } catch (err) {
+      const panel = $("#audit-panel");
+      if (panel) panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+      return;
+    }
+    let rows = data.audit || [];
+    if (category) rows = rows.filter((r) => (r.action || "").startsWith(category + "."));
+    const actor = $("#f-actor").value.trim().toLowerCase();
+    if (actor) rows = rows.filter((r) => (r.actor || "").toLowerCase().includes(actor));
+    const since = $("#f-since").value;
+    if (since) {
+      const t = new Date(since).toISOString();
+      rows = rows.filter((r) => (r.ts || "") >= t);
+    }
+    $("#audit-ctx").innerHTML = scopeContextHtml(data.as_of);
+    renderRows(rows, true);
+  }
+
+  function refresh() {
+    if (category === "signin") {
+      $("#audit-ctx").innerHTML = "";  // gateway-global; not server-scoped
+      return refreshSignin();
+    }
+    return isAllScope() ? refreshAll() : refreshOne();
   }
 
   main.querySelectorAll("#audit-tabs [data-tab]").forEach((tab) => {
@@ -4264,6 +4335,7 @@ async function renderJobDetail(jobId) {
       <dt>Status</dt><dd>${pill(j.status)}${j.error ? ` <span class="small" style="color:var(--err)">${esc(j.error)}</span>` : ""}</dd>
       <dt>Kind / level</dt><dd>${esc(j.kind)} · ${esc(j.level || "—")}</dd>
       <dt>VM</dt><dd>${vmField}</dd>
+      <dt>Backup server</dt><dd>${esc(serverLabel(currentServer))}</dd>
       <dt>Cluster / hypervisor</dt><dd>${esc(j.cluster || "—")} · ${esc(j.hypervisor || "—")}</dd>
       <dt>Created</dt><dd>${fmtTime(j.created_at)}</dd>
       <dt>Started / ended</dt><dd>${fmtTime(j.started_at)} → ${fmtTime(j.ended_at)} (${elapsedHtml(j.started_at, j.ended_at)})</dd>
