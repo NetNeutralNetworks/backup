@@ -29,7 +29,14 @@ from urllib.parse import urlsplit
 
 import yaml
 from croniter import croniter
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    model_validator,
+)
 
 from .passwords import hash_password, is_hashed
 from .rbac import Permission
@@ -158,21 +165,15 @@ class RetentionPolicy(_Model):
     unit: RetentionUnit
 
 
-def canonical_uuid(value: str) -> str:
-    """Validate a libvirt domain UUID and return its canonical string form.
-
-    Uses the stdlib UUID parser (accepts any standard form, rejects junk) but
-    keeps the value a plain ``str`` — the rest of the system uses the uuid as a
-    path component, argv token, SQL key and URL id. Canonicalizing here means a
-    crafted uuid can never carry path separators or shlex tokens downstream.
-    """
-    return str(uuidlib.UUID(str(value)))
-
-
-# A libvirt domain UUID stored as its canonical string form. VM identity keys
-# backup paths ({backup_dir}/{uuid}/...) and can feed a {uuid} runner-template
-# placeholder, so it is validated at the door.
-DomainUUID = Annotated[str, AfterValidator(canonical_uuid)]
+# A libvirt domain UUID: declared as `uuid.UUID` so pydantic parses it (any
+# standard form; junk rejected), then stored as the canonical lowercase-
+# hyphenated string. VM identity keys backup paths ({backup_dir}/{uuid}/...),
+# argv tokens and SQL keys, so canonicalizing at the door means a crafted uuid
+# can never carry path separators or shlex tokens downstream. The explicit
+# serializer matches the runtime str (the declared type only drives parsing).
+DomainUUID = Annotated[
+    uuidlib.UUID, AfterValidator(str), PlainSerializer(str, return_type=str)
+]
 
 
 class Vm(_Model):

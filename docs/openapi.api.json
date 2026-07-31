@@ -180,7 +180,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -951,6 +952,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -993,6 +995,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -1042,6 +1045,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -1532,7 +1536,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -1871,7 +1876,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -1984,7 +1990,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -2632,7 +2639,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -2932,7 +2940,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -2983,7 +2992,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -3705,6 +3715,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -3766,6 +3777,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -3843,6 +3855,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -3919,6 +3932,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -3961,6 +3975,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -4013,6 +4028,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -4055,6 +4071,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
             },
@@ -4277,6 +4294,7 @@
         "properties": {
           "uuid": {
             "type": "string",
+            "format": "uuid",
             "title": "Uuid"
           },
           "rotation": {
@@ -4333,6 +4351,7 @@
         "properties": {
           "uuid": {
             "type": "string",
+            "format": "uuid",
             "title": "Uuid",
             "description": "Canonical UUID of the VM to back up."
           },
@@ -4648,6 +4667,7 @@
         "properties": {
           "uuid": {
             "type": "string",
+            "format": "uuid",
             "title": "Uuid"
           },
           "name": {

@@ -15,11 +15,12 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+import uuid as uuidlib
 
 from typing import Annotated, Any
 
 from fastapi import HTTPException, Path, Query
-from pydantic import BeforeValidator, ValidationError
+from pydantic import AfterValidator, PlainSerializer, ValidationError
 from starlette.datastructures import State
 
 from .. import catalog
@@ -29,7 +30,6 @@ from ..config import (
     Cluster,
     CoreConfig,
     Vm,
-    canonical_uuid,
     masked_secret_fields,
     save_service_section,
 )
@@ -39,36 +39,32 @@ from ..security import CallerIdentity
 logger = logging.getLogger(__name__)
 
 
-def _canonical_uuid(value: Any) -> str:
-    """`config._canonical_uuid` for request params: 422 instead of a stack."""
-    try:
-        return canonical_uuid(str(value))
-    except (ValueError, AttributeError, TypeError):
-        raise ValueError("not a valid UUID") from None
+# VM uuids are declared as `uuid.UUID`, so pydantic does the parsing (422 on
+# junk; `format: uuid` in the schema) — then the AfterValidator hands handlers
+# the canonical lowercase-hyphenated STRING, because downstream the uuid is a
+# filesystem path component, argv token, SQL key and URL id, and config-side
+# `Vm.uuid` is the same canonical string (`config.DomainUUID`). One conversion
+# point; no UUID-vs-str comparisons anywhere past the boundary.
 
-
-def _canonical_uuid_or_none(value: Any) -> str | None:
-    return None if value is None else _canonical_uuid(value)
-
-
-# Shared path parameter: a VM's canonical UUID, pydantic-validated and
-# canonicalized (lowercase-hyphenated) at the boundary — downstream code
-# (filesystem paths, DB keys, argv) only ever sees the canonical string form.
+# Shared path parameter (`/vms/{uuid}/...` routes).
 VmUuid = Annotated[
-    str,
-    BeforeValidator(_canonical_uuid),
+    uuidlib.UUID,
+    AfterValidator(str),
     Path(description="Canonical UUID of the target VM (8-4-4-4-12 form)."),
 ]
 
 # Same, as an optional collection filter (`?uuid=`).
 VmUuidFilter = Annotated[
-    str | None,
-    BeforeValidator(_canonical_uuid_or_none),
+    uuidlib.UUID | None,
+    AfterValidator(lambda u: None if u is None else str(u)),
     Query(description="Filter to a single VM by its canonical UUID."),
 ]
 
-# Same, for request-body fields carrying a VM UUID.
-VmUuidField = Annotated[str, BeforeValidator(_canonical_uuid)]
+# Same, for request-body fields carrying a VM UUID (the serializer matches the
+# runtime str, so echoing a request model back never warns).
+VmUuidField = Annotated[
+    uuidlib.UUID, AfterValidator(str), PlainSerializer(str, return_type=str)
+]
 
 # The `/config` API manages `backup_server.config` — these sections
 # (system, backup, runner, notifications, api), each viewable and replaceable on
