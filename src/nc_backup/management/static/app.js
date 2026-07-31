@@ -731,17 +731,6 @@ async function fleet(path) {
   return handleResponse(await fetch(`/fleet${path}`));
 }
 
-/* Read `path` from every configured server in parallel (via the proxy). Returns
- * [{server, data}|{server, error}] — used by cross-server ("all servers") views
- * for resources not held in the fleet cache (clusters/repositories/metrics).
- * Unlike the cache-backed /fleet/* reads, a down server yields an error here. */
-async function fanout(path) {
-  return Promise.all(availableServers.map((s) =>
-    apiServer(s.id, path).then(
-      (data) => ({ server: s.id, data }),
-      (err) => ({ server: s.id, error: err.message }))));
-}
-
 /* Make `id` the active server (per-server views/streams/permissions target it)
  * without changing the view scope — used when drilling into a specific server's
  * detail from a cross-server list. */
@@ -2580,13 +2569,13 @@ function clusterFoldAll(server, c, simple) {
   </details>`;
 }
 
-/* Cross-server clusters: polled live from each server, read-only. */
+/* Cross-server clusters: one gateway call (shared live fan-out), read-only. */
 async function renderClustersAll() {
-  const results = await fanout("/clusters");
+  const results = (await fleet("/clusters")).servers || [];
   const simple = clusterView === "simple";
   const blocks = results.flatMap((r) => r.error
-    ? [`<div class="panel status-err small">${srvChip(r.server)} — ${esc(r.error)}</div>`]
-    : (r.data || []).map((c) => clusterFoldAll(r.server, c, simple)));
+    ? [`<div class="panel status-err small">${srvChip(r.server_id)} — ${esc(r.error)}</div>`]
+    : (r.clusters || []).map((c) => clusterFoldAll(r.server_id, c, simple)));
   main.innerHTML = `
     <div class="toolbar"><h1>Clusters</h1><span class="spacer"></span>
       ${segmentedHtml("cluster-view", simple)}</div>
@@ -4070,13 +4059,13 @@ function repoVmTable(r) {
 /* Cross-server repositories: polled live from each server (repository config +
  * usage isn't in the fleet cache). Read only — a card drills into its server. */
 async function renderReposAll() {
-  const results = await fanout("/repositories");
+  const results = (await fleet("/repositories")).servers || [];
   const cards = results.flatMap((r) => r.error
-    ? [`<div class="card"><div class="card-label">${srvChip(r.server)}</div>
+    ? [`<div class="card"><div class="card-label">${srvChip(r.server_id)}</div>
         <div class="status-err small">${esc(r.error)}</div></div>`]
-    : (r.data || []).map((repo) => `
-      <div class="card clickable" onclick="openRepo('${esc(r.server)}','${esc(repo.name)}')">
-        <div class="card-label">${srvChip(r.server)}</div>
+    : (r.repositories || []).map((repo) => `
+      <div class="card clickable" onclick="openRepo('${esc(r.server_id)}','${esc(repo.name)}')">
+        <div class="card-label">${srvChip(r.server_id)}</div>
         <div class="card-value" style="font-size:15px">${repo.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(repo.name)}</div>
         ${repoUsage(repo)}
         <div class="card-sub mono small">${esc(repo.dir)}</div>

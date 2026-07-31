@@ -46,7 +46,7 @@ from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from .broker import EventBroker
 from .cache import FleetCache
-from .fleet import make_fleet_routes
+from .fleet import SharedResults, make_fleet_routes
 from .ingest import FleetIngest
 from .metrics_relay import MetricsRelay
 from .store import GatewayStore
@@ -286,6 +286,12 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         if mgmt.servers
         else None
     )
+    # Shared fan-out results for the /fleet/* live sweeps (clusters,
+    # repositories, host/repo metrics): single-flight + short TTL across
+    # viewers; invalidated by the proxy after any mutating backend call so a
+    # post-edit cross-server read is never stale.
+    shared_results = SharedResults()
+
     ingest: FleetIngest | None = None
     if mgmt.cache.enabled and mgmt.servers:
         ingest = FleetIngest(
@@ -480,6 +486,11 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             except httpx.HTTPError as exc:
                 return _bad_gateway(client, request, upstream_path, exc)
         assert upstream_response is not None
+        if not retriable and upstream_response.status_code < 400:
+            # A mutating call may have changed config-derived state (clusters,
+            # repositories) — drop shared fan-out results so the next
+            # cross-server read reflects it.
+            shared_results.invalidate()
         return StreamingResponse(
             upstream_response.aiter_raw(),
             status_code=upstream_response.status_code,
@@ -699,6 +710,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             mint_assertion=_mint_assertion,
             session_identity=_session_identity,
             relay=metrics_relay,
+            shared=shared_results,
         ),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),

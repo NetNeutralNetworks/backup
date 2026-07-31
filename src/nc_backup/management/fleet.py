@@ -24,6 +24,7 @@ import asyncio
 import datetime
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -57,6 +58,60 @@ def _bucket_ts(value: str) -> object:
     return int(dt.timestamp()) // _FANOUT_KEY_BUCKET
 
 
+class SharedResults:
+    """Single-flight + short-TTL sharing for identical upstream sweeps.
+
+    Concurrent callers of the same key collapse onto one in-flight fetch and
+    the result is reused for `ttl` seconds, so N viewers cost one sweep per
+    window. `invalidate()` (called by the proxy after a mutating request)
+    drops everything and generation-guards in-flight fetches so a sweep that
+    started before the write can't re-cache pre-write data."""
+
+    def __init__(self, ttl: float = _FANOUT_TTL) -> None:
+        self._ttl = ttl
+        self._cache: dict[tuple, tuple[float, Any]] = {}
+        self._inflight: dict[tuple, asyncio.Task] = {}
+        self._gen = 0
+
+    def invalidate(self) -> None:
+        self._gen += 1
+        self._cache.clear()
+        self._inflight.clear()  # running fetches finish but won't be cached
+
+    async def get(self, key: tuple, fetch: Callable[[], Awaitable[Any]]) -> Any:
+        now = asyncio.get_event_loop().time()
+        hit = self._cache.get(key)
+        if hit is not None and now - hit[0] < self._ttl:
+            return hit[1]
+        task = self._inflight.get(key)
+        if task is None:
+            gen = self._gen
+
+            async def run() -> Any:
+                res = await fetch()
+                done = asyncio.get_event_loop().time()
+                if gen == self._gen:
+                    self._cache[key] = (done, res)
+                    for k in [  # sweep expired entries while we're here
+                        k
+                        for k, (ts, _) in self._cache.items()
+                        if done - ts >= self._ttl
+                    ]:
+                        del self._cache[k]
+                return res
+
+            task = asyncio.create_task(run())
+            self._inflight[key] = task
+            task.add_done_callback(
+                lambda t: (
+                    self._inflight.pop(key, None)
+                    if self._inflight.get(key) is t
+                    else None
+                )
+            )
+        return await task
+
+
 def make_fleet_routes(
     *,
     cache,
@@ -69,7 +124,9 @@ def make_fleet_routes(
     mint_assertion: Callable[[str, str, str], str | None] | None = None,
     session_identity: Callable[[Request], tuple[str | None, str | None]] | None = None,
     relay=None,
+    shared: SharedResults | None = None,
 ) -> list[Route]:
+    shared = shared or SharedResults()
     server_ids = [s.id for s in mgmt.servers]
     servers_meta = [{"id": s.id, "label": s.label, "url": s.url} for s in mgmt.servers]
     known = set(server_ids)
@@ -150,11 +207,6 @@ def make_fleet_routes(
         await asyncio.gather(*(one(sid) for sid in ids))
         return results, errors
 
-    # Shared fan-out state: (path, scope, bucketed params) → cached result /
-    # in-flight task. Lives per app instance (closure), not module-global.
-    fanout_cache: dict[tuple, tuple[float, tuple]] = {}
-    fanout_inflight: dict[tuple, asyncio.Task] = {}
-
     def _fanout_key(scope: list[str] | None, path: str, params: dict) -> tuple:
         parts = tuple(
             (k, _bucket_ts(params[k]) if k in ("since", "until") else params[k])
@@ -165,37 +217,15 @@ def make_fleet_routes(
     async def _shared_fanout(
         request: Request, scope: list[str] | None, path: str, params: dict
     ) -> tuple[dict[str, dict], dict[str, str]]:
-        """`_fanout`, shared: concurrent identical requests collapse to one
-        upstream sweep (single-flight) and the result is reused for _FANOUT_TTL
-        seconds — N viewers polling cost one fan-out per TTL window, not N.
+        """`_fanout` through `SharedResults`: one upstream sweep per identical
+        window per TTL, whatever the viewer count.
 
         The window edge can be off by a few seconds versus the exact `since`
         asked for (see `_bucket_ts`); charts trim to their domain client-side.
         Upstream reads run as the first requester's identity — every sharer has
         already passed the same permission gate here."""
         key = _fanout_key(scope, path, params)
-        now = asyncio.get_event_loop().time()
-        hit = fanout_cache.get(key)
-        if hit is not None and now - hit[0] < _FANOUT_TTL:
-            return hit[1]
-
-        task = fanout_inflight.get(key)
-        if task is None:
-
-            async def run() -> tuple[dict[str, dict], dict[str, str]]:
-                res = await _fanout(request, scope, path, params)
-                done = asyncio.get_event_loop().time()
-                fanout_cache[key] = (done, res)
-                for k in [  # sweep expired entries while we're here
-                    k for k, (ts, _) in fanout_cache.items() if done - ts >= _FANOUT_TTL
-                ]:
-                    del fanout_cache[k]
-                return res
-
-            task = asyncio.create_task(run())
-            fanout_inflight[key] = task
-            task.add_done_callback(lambda _t: fanout_inflight.pop(key, None))
-        return await task
+        return await shared.get(key, lambda: _fanout(request, scope, path, params))
 
     async def fleet_servers(request: Request) -> Response:
         """Per-server freshness + ingest liveness for the connected/cached badge."""
@@ -258,6 +288,61 @@ def make_fleet_routes(
             return err
         return JSONResponse(
             {"vms": cache.vm_states(servers=scope), "as_of": _as_of(scope)}
+        )
+
+    def _per_server_fanout_payload(
+        scope: list[str] | None,
+        results: dict[str, dict],
+        errors: dict[str, str],
+        key: str,
+    ) -> list[dict]:
+        """[{server_id, <key>: [...]} | {server_id, error}] in configured order."""
+        out: list[dict] = []
+        for sid in scope if scope is not None else server_ids:
+            if sid in errors:
+                out.append({"server_id": sid, "error": errors[sid]})
+            else:
+                rows = results.get(sid)
+                out.append(
+                    {"server_id": sid, key: rows if isinstance(rows, list) else []}
+                )
+        return out
+
+    async def fleet_clusters(request: Request) -> Response:
+        """Cluster inventory across servers — live shared fan-out.
+
+        Config-derived, so not mirrored into the cache (a post-edit read must
+        not be stale); instead identical sweeps are shared briefly and the
+        proxy invalidates on mutating requests."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.ALL_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        results, errors = await _shared_fanout(request, scope, "/clusters", {})
+        return JSONResponse(
+            {"servers": _per_server_fanout_payload(scope, results, errors, "clusters")}
+        )
+
+    async def fleet_repositories(request: Request) -> Response:
+        """Repository list + usage across servers — live shared fan-out (same
+        freshness contract as `fleet_clusters`)."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.ALL_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        results, errors = await _shared_fanout(request, scope, "/repositories", {})
+        return JSONResponse(
+            {
+                "servers": _per_server_fanout_payload(
+                    scope, results, errors, "repositories"
+                )
+            }
         )
 
     async def fleet_schedules(request: Request) -> Response:
@@ -505,6 +590,8 @@ def make_fleet_routes(
         Route("/fleet/jobs/stream", fleet_jobs_stream, methods=["GET"]),
         Route("/fleet/jobs", fleet_jobs, methods=["GET"]),
         Route("/fleet/vms", fleet_vms, methods=["GET"]),
+        Route("/fleet/clusters", fleet_clusters, methods=["GET"]),
+        Route("/fleet/repositories", fleet_repositories, methods=["GET"]),
         Route("/fleet/schedules", fleet_schedules, methods=["GET"]),
         Route("/fleet/audit/stream", fleet_audit_stream, methods=["GET"]),
         Route("/fleet/audit", fleet_audit, methods=["GET"]),

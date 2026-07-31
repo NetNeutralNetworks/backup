@@ -184,6 +184,33 @@ paths:
             text/event-stream: { schema: { type: string } }
         "503": { $ref: "#/components/responses/BrokerUnavailable" }
 
+  /fleet/clusters:
+    get:
+      tags: [fleet]
+      summary: Cross-server cluster inventory (live fan-out, shared)
+      description: >
+        Config-derived, so never mirrored: fanned out live to each scoped
+        backend, shared across viewers for ~10s, and invalidated after any
+        mutating proxy call so a post-edit read is never stale.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        server_id: { type: string }
+                        clusters: { type: array, items: { type: object } }
+                        error: { type: string }
+        "400": { $ref: "#/components/responses/BadServers" }
+
   /fleet/jobs:
     get:
       tags: [fleet]
@@ -331,6 +358,32 @@ paths:
                   bucket: { type: integer }
                   samples: { type: array, items: { type: object } }
                   as_of: { $ref: "#/components/schemas/AsOf" }
+
+  /fleet/repositories:
+    get:
+      tags: [fleet]
+      summary: Cross-server repository inventory + usage (live fan-out, shared)
+      description: >
+        Same freshness contract as /fleet/clusters — live shared fan-out,
+        invalidated on writes through the proxy.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        server_id: { type: string }
+                        repositories: { type: array, items: { type: object } }
+                        error: { type: string }
+        "400": { $ref: "#/components/responses/BadServers" }
 
   /fleet/schedules:
     get:

@@ -348,7 +348,7 @@ def test_fleet_jobs_stream_rejects_unknown_server(app):
 # ---- live fan-out metrics (host + repositories) -----------------------------
 
 
-def _metrics_app(*, authed=True, role="admin", clients=None):
+def _metrics_app(*, authed=True, role="admin", clients=None, shared=None):
     """A minimal Starlette app mounting just the fleet routes, with injected
     stubs — so the fan-out (which needs working clients + mint) is testable
     without real backends or key files."""
@@ -373,6 +373,7 @@ def _metrics_app(*, authed=True, role="admin", clients=None):
         mint_assertion=lambda sid, user, role: "tok",
         session_identity=lambda _r: ("u", role),
         relay=MagicMock(),
+        shared=shared,
     )
     return Starlette(routes=routes), httpx
 
@@ -492,6 +493,69 @@ def test_fleet_metrics_fanout_shared_across_viewers_and_keyed():
         c.get("/fleet/metrics/repositories")
         c.get("/fleet/metrics/repositories")
         assert calls["n"] == 4
+
+
+def test_fleet_clusters_and_repositories_merge_and_fail_soft():
+    import httpx2 as httpx
+
+    def backend_a(request):
+        if request.url.path.endswith("/clusters"):
+            return httpx.Response(200, json=[{"name": "c1", "vms": []}])
+        return httpx.Response(200, json=[{"name": "primary", "dir": "/b"}])
+
+    def down(request):
+        raise httpx.ConnectError("unreachable")
+
+    clients = {
+        "a": httpx.AsyncClient(
+            transport=httpx.MockTransport(backend_a), base_url="https://a"
+        ),
+        "b": httpx.AsyncClient(
+            transport=httpx.MockTransport(down), base_url="https://b"
+        ),
+    }
+    app, _ = _metrics_app(clients=clients)
+    with TestClient(app, base_url="https://testserver") as c:
+        body = c.get("/fleet/clusters").json()
+        # Per-server rows in configured order; a down server fails soft.
+        assert [r["server_id"] for r in body["servers"]] == ["a", "b"]
+        assert body["servers"][0]["clusters"][0]["name"] == "c1"
+        assert "error" in body["servers"][1]
+        repos = c.get("/fleet/repositories").json()
+        assert repos["servers"][0]["repositories"][0]["name"] == "primary"
+        assert "error" in repos["servers"][1]
+        # Scoping.
+        scoped = c.get("/fleet/clusters?servers=a").json()
+        assert [r["server_id"] for r in scoped["servers"]] == ["a"]
+
+
+def test_fleet_inventory_shared_until_invalidated():
+    import httpx2 as httpx
+
+    from nc_backup.management.fleet import SharedResults
+
+    calls = {"n": 0}
+
+    def counting(request):
+        calls["n"] += 1
+        return httpx.Response(200, json=[])
+
+    clients = {
+        "a": httpx.AsyncClient(
+            transport=httpx.MockTransport(counting), base_url="https://a"
+        )
+    }
+    shared = SharedResults()
+    app, _ = _metrics_app(clients=clients, shared=shared)
+    with TestClient(app, base_url="https://testserver") as c:
+        c.get("/fleet/clusters")
+        c.get("/fleet/clusters")
+        assert calls["n"] == 1  # second read served from the shared result
+        # A mutating proxy call invalidates (the proxy calls this hook) — the
+        # next read re-fans-out instead of serving pre-write data.
+        shared.invalidate()
+        c.get("/fleet/clusters")
+        assert calls["n"] == 2
 
 
 def test_fleet_metrics_stream_gates():
