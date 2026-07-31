@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .. import discovery, hostkeys
-from ..config import RESERVED_HYPERVISOR_NAMES, Cluster, Hypervisor, Vm
+from ..config import Cluster, Hypervisor, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
@@ -40,13 +40,6 @@ router = APIRouter(
 
 # Cluster/hypervisor/VM mutations all edit the inventory.
 _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
-
-
-def _reject_reserved_hv(name: str) -> None:
-    """A reserved name can never be a real hypervisor (it's a fixed API path),
-    so any method addressing it fails cleanly instead of a generic not-found."""
-    if name.lower() in RESERVED_HYPERVISOR_NAMES:
-        raise HTTPException(404, f"'{name}' is a reserved hypervisor name")
 
 
 @router.get("/clusters")
@@ -204,9 +197,9 @@ def add_hypervisor(
     return {**dump(hypervisor), "hostkeys": _scan_hostkeys(state, hypervisor)}
 
 
-@router.get("/clusters/{cluster}/hypervisors/status")
-async def hypervisors_status(request: Request, cluster: str) -> Any:
-    """Per-hypervisor libvirt reachability for the cluster (up/down/unverified).
+@router.get("/clusters/{cluster}/status")
+async def cluster_status(request: Request, cluster: str) -> Any:
+    """Cluster status: per-hypervisor libvirt reachability (up/down/unverified).
 
     Computed on demand (when the UI shows the cluster) and cached with a TTL, so
     a page view probes each host at most once per window — the service still makes
@@ -220,7 +213,6 @@ async def hypervisors_status(request: Request, cluster: str) -> Any:
 @router.get("/clusters/{cluster}/hypervisors/{name}")
 def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
     """Get one hypervisor in a cluster; 404 if unknown."""
-    _reject_reserved_hv(name)
     _, c = cluster_or_404(request.app.state, cluster)
     return dump(child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)[1])
 
@@ -234,7 +226,6 @@ async def list_hypervisor_pools(request: Request, cluster: str, name: str) -> li
 
     These are the valid `pool` choices for a restore that targets this host.
     """
-    _reject_reserved_hv(name)
     state = request.app.state
     _, c = cluster_or_404(state, cluster)
     _, hv = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
@@ -258,7 +249,6 @@ def put_hypervisor(
     When the replacement changes where the host is reached (fqdn/uri), its SSH
     keys are re-scanned — see `add_hypervisor` for the `hostkeys` field.
     """
-    _reject_reserved_hv(name)
     require_body_matches(body.name, name, "hypervisor name")
     state = request.app.state
     with state.config_lock:
@@ -282,7 +272,6 @@ def delete_hypervisor(
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
     """Delete a hypervisor from a cluster; 404 if unknown."""
-    _reject_reserved_hv(name)
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)

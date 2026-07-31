@@ -2078,7 +2078,7 @@ async function loadHvStatus(clusters) {
       .filter((c) => c.hypervisors?.length)
       .map(async (c) => {
         try {
-          const data = await api(`/clusters/${encodeURIComponent(c.name)}/hypervisors/status`);
+          const data = await api(`/clusters/${encodeURIComponent(c.name)}/status`);
           byCluster[c.name] = data.hypervisors || {};
         } catch {
           byCluster[c.name] = {};

@@ -966,11 +966,11 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /health`, `GET /api/v1/status` | liveness; service/scheduler/mTLS summary |
 | `GET/PUT /config`, `GET/PUT /config/{section}` | read/replace whole or one section (redacted) |
 | `GET/POST /clusters`, `GET/PUT/DELETE /clusters/{cluster}` | cluster CRUD |
-| `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{name}` | hypervisor CRUD (`status` is a reserved name — it's a fixed sub-path) |
+| `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{name}` | hypervisor CRUD |
 | `GET /clusters/{cluster}/hypervisors/{name}/pools` | writable storage pools (dir/fs/netfs) on a host — the valid restore `pool` choices |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
 | `GET /clusters/{cluster}/vms/discovered` | discover all libvirt domains on the cluster's hosts (each flagged `configured`) |
-| `GET /clusters/{cluster}/hypervisors/status` | per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
+| `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
 | `POST /vms/{uuid}/backup` | manual backup (202) |
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |

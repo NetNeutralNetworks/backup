@@ -1,9 +1,11 @@
 """Route-shape guardrails: no static path is shadowed by a `{param}` sibling.
 
 FastAPI matches routes in registration order, so a static segment sharing a
-level with a `{param}` must be registered first (else it's unreachable), and
-where the param is a user-controlled name the static word must be reserved so it
-can't be taken. These tests fail if a future route reintroduces the collision.
+level with a `{param}` must be registered first (else it's unreachable). The
+convention is to avoid putting a static word beside a user-controlled `{param}`
+at all (e.g. cluster status lives at `/clusters/{cluster}/status`, a sibling of
+the static `hypervisors`/`vms` collections, not under `hypervisors/{name}`).
+These tests fail if a future route reintroduces the collision.
 """
 
 from __future__ import annotations
@@ -11,12 +13,8 @@ from __future__ import annotations
 import pathlib
 import tempfile
 
-import pytest
-from pydantic import ValidationError
-from starlette.testclient import TestClient
-
 from nc_backup.api import create_api_app
-from nc_backup.config import RESERVED_HYPERVISOR_NAMES, AppConfig, Cluster, Hypervisor
+from nc_backup.config import AppConfig, Hypervisor
 
 
 def _app():
@@ -85,44 +83,21 @@ def test_no_static_route_is_shadowed_by_a_param_sibling():
         )
 
 
-def test_user_named_static_siblings_are_reserved():
-    """A static segment next to a user-named `{param}` must be reserved for that
-    resource, or a resource of that name would make it unreachable."""
-    routes = _api_routes(_app())
-    # Map the user-named param level -> its reserved-name set.
-    reserved_for = {
-        "/api/v1/clusters/{cluster}/hypervisors/{name}": RESERVED_HYPERVISOR_NAMES,
-    }
-    for param_path, reserved in reserved_for.items():
-        siblings = {
-            seg
-            for static_path, _si, pp, _pi, seg in _collisions(routes)
-            if pp == param_path
-        }
-        missing = {s for s in siblings if s.lower() not in reserved}
-        assert not missing, (
-            f"static sibling(s) {missing} of {param_path} are not reserved — "
-            f"add them to the resource's reserved-name set"
-        )
+# ---- cluster status is a cluster-level route, so no name needs reserving ----
 
 
-# ---- reserved hypervisor name is unusable across the model + API ----------
+def test_cluster_status_is_a_cluster_level_route():
+    """Status lives at /clusters/{cluster}/status — a sibling of the static
+    `hypervisors`/`vms` collections, not under `hypervisors/{name}` — so nothing
+    sits beside a user-named param and no hypervisor name needs reserving."""
+    paths = {p for p, _r, _i in _api_routes(_app())}
+    assert "/api/v1/clusters/{cluster}/status" in paths
+    assert "/api/v1/clusters/{cluster}/hypervisors/status" not in paths
 
 
-def test_hypervisor_named_status_is_rejected():
-    with pytest.raises(ValidationError):
-        Hypervisor(name="status", fqdn="h")
-    with pytest.raises(ValidationError):
-        Hypervisor(name="STATUS", fqdn="h")  # case-insensitive
-    with pytest.raises(ValidationError):
-        Cluster(name="c1", hypervisors=[{"name": "status", "fqdn": "h"}], vms=[])
-
-
-def test_reserved_hypervisor_name_rejected_by_mutations():
-    c = TestClient(_app())
-    # DELETE addresses /hypervisors/{name} with name="status" -> reserved 404.
-    r = c.delete("/api/v1/clusters/c1/hypervisors/status")
-    assert r.status_code == 404 and "reserved" in r.json()["detail"].lower()
+def test_hypervisor_named_status_is_allowed():
+    # The reservation is gone: `status` no longer collides with any path.
+    Hypervisor(name="status", fqdn="h")
 
 
 def test_jobs_stream_is_not_shadowed_by_job_id():

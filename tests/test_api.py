@@ -377,14 +377,14 @@ def test_hypervisor_status_endpoint_probes_once_within_ttl(tmp_path, monkeypatch
     client.post(
         "/api/v1/clusters/c1/hypervisors", json={"name": "hv1", "fqdn": "hv1.example"}
     )
-    r = client.get("/api/v1/clusters/c1/hypervisors/status")
+    r = client.get("/api/v1/clusters/c1/status")
     assert r.status_code == 200
     assert r.json()["hypervisors"]["hv1"]["status"] == "up"
     # A second view within the TTL is served from cache — probed only once.
-    client.get("/api/v1/clusters/c1/hypervisors/status")
+    client.get("/api/v1/clusters/c1/status")
     assert len(calls) == 1
     # Unknown cluster → 404 (not an empty probe).
-    assert client.get("/api/v1/clusters/nope/hypervisors/status").status_code == 404
+    assert client.get("/api/v1/clusters/nope/status").status_code == 404
 
 
 def test_hypervisor_status_ttl_zero_disables_cache(tmp_path, monkeypatch):
@@ -407,8 +407,8 @@ def test_hypervisor_status_ttl_zero_disables_cache(tmp_path, monkeypatch):
     client.post(
         "/api/v1/clusters/c1/hypervisors", json={"name": "hv1", "fqdn": "hv1.example"}
     )
-    client.get("/api/v1/clusters/c1/hypervisors/status")
-    client.get("/api/v1/clusters/c1/hypervisors/status")
+    client.get("/api/v1/clusters/c1/status")
+    client.get("/api/v1/clusters/c1/status")
     assert len(calls) == 2  # ttl=0 → probed on every view
 
 
