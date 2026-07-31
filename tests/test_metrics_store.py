@@ -149,6 +149,20 @@ def test_repository_and_summary_series_roundtrip(tmp_path):
     latest = store.latest_repository()
     assert latest[0]["repository"] == "r1" and latest[0]["free_bytes"] == 900
 
+    # Batched all-repos view: repo-total series + latest snapshot per repository.
+    all_series = store.all_repository_series()
+    assert len(all_series) == 1
+    r = all_series[0]
+    assert r["repository"] == "r1"
+    assert r["latest"] == {
+        "ts": r["latest"]["ts"],
+        "used_bytes": 100,
+        "total_bytes": 1000,
+        "free_bytes": 900,
+    }
+    assert [s["used_bytes"] for s in r["samples"]] == [100]  # only the uuid IS NULL row
+    assert "days_until_full" in r  # None here (single point), key always present
+
     store.record_summary(
         {
             "job_id": "j1",

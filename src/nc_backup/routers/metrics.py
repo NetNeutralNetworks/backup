@@ -751,6 +751,23 @@ async def repository_latest(request: Request) -> list[dict[str, Any]]:
     return await asyncio.to_thread(store.latest_repository)
 
 
+@router.get("/metrics/repositories/series")
+async def repositories_series(
+    request: Request,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict[str, Any]:
+    """All repositories' usage-over-time + latest + forecast in one payload.
+
+    Batches the per-repo `/metrics/repository[/forecast]` endpoints so the
+    gateway's cross-server view is one call per server (not one per repository)."""
+    store = _store(request)
+    repositories = await asyncio.to_thread(
+        lambda: store.all_repository_series(since=since, until=until)
+    )
+    return {"repositories": repositories}
+
+
 @router.get("/metrics/vms/{uuid}/repository")
 async def vm_repository_metrics(
     request: Request,

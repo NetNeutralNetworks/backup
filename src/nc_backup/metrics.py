@@ -737,6 +737,37 @@ class MetricsStore:
             anchors = self._conn.execute(anchor_sql, aparams).fetchall()
         return [dict(r) for r in anchors] + rows
 
+    def all_repository_series(
+        self, *, since: str | None = None, until: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Every repository's repo-total usage series + latest point + forecast.
+
+        Batches what the per-repo `/metrics/repository[/forecast]` endpoints
+        return, so a cross-server fleet view is one request per server (not one
+        per repository). `samples` carries just ts+used_bytes (the trend line);
+        `latest` carries used/total/free for the capacity summary."""
+        out: list[dict[str, Any]] = []
+        for latest in self.latest_repository():
+            name = latest["repository"]
+            samples = self.repository_series(name, since=since, until=until)
+            forecast = self.repository_forecast(name)
+            out.append(
+                {
+                    "repository": name,
+                    "latest": {
+                        k: latest[k]
+                        for k in ("ts", "used_bytes", "total_bytes", "free_bytes")
+                    },
+                    "days_until_full": forecast["days_until_full"]
+                    if forecast
+                    else None,
+                    "samples": [
+                        {"ts": s["ts"], "used_bytes": s["used_bytes"]} for s in samples
+                    ],
+                }
+            )
+        return out
+
     def latest_repository(self) -> list[dict[str, Any]]:
         """Newest repo-total point per repository (dashboard/overview tiles)."""
         with self._lock:

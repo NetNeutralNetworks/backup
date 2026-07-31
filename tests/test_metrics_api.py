@@ -102,6 +102,15 @@ def test_metrics_endpoints(tmp_path):
     repo = client.get("/api/v1/metrics/repository/default").json()
     assert [s["total_bytes"] for s in repo["samples"]] == [1000]
 
+    # Batched all-repos endpoint (one call per server for the fleet view).
+    batch = client.get("/api/v1/metrics/repositories/series").json()
+    assert len(batch["repositories"]) == 1
+    r = batch["repositories"][0]
+    assert r["repository"] == "default"
+    assert r["latest"]["free_bytes"] == 900
+    assert [s["used_bytes"] for s in r["samples"]] == [100]  # repo-total rows only
+    assert "days_until_full" in r
+
     vm = client.get("/api/v1/metrics/vms/u1/repository").json()
     assert [s["used_bytes"] for s in vm["samples"]] == [100, 150]
 
