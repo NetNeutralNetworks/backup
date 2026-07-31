@@ -226,6 +226,11 @@ def test_reconcile_snapshots_fans_out_per_vm(tmp_path):
                 "chain": "t0",
                 "size_bytes": 100,
                 "points": 3,
+                # The origin sends these as JSON arrays; SQLite can't bind a list,
+                # so the cache must serialize them (regression: "type 'list' is
+                # not supported" during reconcile).
+                "restore_points": ["2026-07-01T00:00:00", "2026-07-02T00:00:00"],
+                "disks": ["vda", "vdb"],
             }
         ],
         "u2": [],
@@ -235,8 +240,16 @@ def test_reconcile_snapshots_fans_out_per_vm(tmp_path):
     asyncio.run(ing._reconcile_snapshots("s1"))
     assert {v["uuid"] for v in cache.vm_states()} == {"u1", "u2"}
     with cache._lock:
-        n = cache._conn.execute("SELECT COUNT(*) FROM chain_stats").fetchone()[0]
-    assert n == 1  # only u1 had a chain
+        rows = cache._conn.execute(
+            "SELECT restore_points, disks FROM chain_stats"
+        ).fetchall()
+    assert len(rows) == 1  # only u1 had a chain
+    # Stored as JSON text, round-trippable.
+    assert json.loads(rows[0]["restore_points"]) == [
+        "2026-07-01T00:00:00",
+        "2026-07-02T00:00:00",
+    ]
+    assert json.loads(rows[0]["disks"]) == ["vda", "vdb"]
     assert cache.get_cursor("s1", "vm_state") is not None
     cache.close()
 

@@ -18,6 +18,7 @@ per-job) — fetch those from the origin on demand.
 from __future__ import annotations
 
 import datetime
+import json
 import pathlib
 import sqlite3
 import threading
@@ -208,6 +209,18 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
+def _bind(value: Any) -> Any:
+    """Coerce a value for SQLite binding.
+
+    SQLite can't bind a list/dict. The columns that receive them from the origin
+    API are declared TEXT and hold JSON (chain_stats.restore_points/disks,
+    jobs.commands, …), so serialize defensively; scalars pass through unchanged.
+    """
+    if isinstance(value, (list, dict)):
+        return json.dumps(value)
+    return value
+
+
 def _upsert_sql(table: str, cols: Sequence[str], pk: Sequence[str]) -> str:
     """Build an idempotent INSERT … ON CONFLICT upsert over `cols` (pk = key)."""
     placeholders = ", ".join("?" * len(cols))
@@ -265,7 +278,7 @@ class FleetCache:
             src = {**r, "server_id": server_id}
             if "remote_id" in cols and "remote_id" not in src:
                 src["remote_id"] = r.get("id")
-            params.append(tuple(src.get(c) for c in cols))
+            params.append(tuple(_bind(src.get(c)) for c in cols))
         if not params:
             return 0
         with self._lock:
