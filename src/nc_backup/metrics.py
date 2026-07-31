@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import datetime
 import json
+import logging
 import pathlib
 import sqlite3
 import threading
@@ -33,6 +34,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from .store import open_versioned
+
+logger = logging.getLogger(__name__)
 
 # The CURRENT schema (version _VERSION), executed directly on a fresh DB; the
 # deltas below upgrade existing DBs to the same end state (drift is guarded by
@@ -1015,8 +1018,9 @@ class MetricsStore:
 
     def chain_stats(
         self, uuid: str | None = None, repository: str | None = None
-    ) -> list[dict[str, Any]]:
-        """chain_stats rows (JSON columns decoded), newest chain first."""
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """(chain_stats rows with JSON columns decoded, truncated) — newest
+        chain first; truncated=True means the cap dropped the oldest rows."""
         clauses, params = [], []
         for col, val in (("uuid", uuid), ("repository", repository)):
             if val is not None:
@@ -1027,8 +1031,17 @@ class MetricsStore:
             rows = self._conn.execute(
                 f"SELECT * FROM chain_stats {where} "
                 "ORDER BY rotation DESC, chain DESC LIMIT ?",
-                (*params, _MAX_SERIES),
+                (*params, _MAX_SERIES + 1),
             ).fetchall()
+        truncated = len(rows) > _MAX_SERIES
+        if truncated:
+            logger.warning(
+                "chain_stats read truncated at %d rows (uuid=%s repository=%s)",
+                _MAX_SERIES,
+                uuid,
+                repository,
+            )
+            rows = rows[:_MAX_SERIES]
         out = []
         for r in rows:
             d = dict(r)
@@ -1038,7 +1051,7 @@ class MetricsStore:
                 except (TypeError, ValueError):
                     d[c] = []
             out.append(d)
-        return out
+        return out, truncated
 
     def get_chain(
         self, repository: str, uuid: str, rotation: str, chain: str

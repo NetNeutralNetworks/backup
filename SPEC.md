@@ -962,7 +962,9 @@ return 503 and nothing records).
   (walk-owned) + logical/stored/compression (finalize-owned; disjoint columns).
   The repository walk writes through, reconciles deleted chains, and seeds the
   mtime-keyed `ChainSizeCache` on restart, so unchanged chains are never
-  re-stat'ed or re-dumped. Catalog routes stay filesystem-derived (§14).
+  re-stat'ed or re-dumped. Reads are row-capped (newest first) and report
+  `truncated` when the cap drops rows — never a silent cut. Catalog routes
+  stay filesystem-derived (§14).
 - *Host:* scalars every `metrics_sample_seconds` (CPU%/iowait/per-core, memory
   + cache + swap, load average, proc counts, context switches, own-process
   CPU/RSS/fds); per-device disk/network/filesystem detail rows at a fixed
@@ -1035,7 +1037,9 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 
 Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
 `DELETE` → 204 (404 if absent); missing parent → 404; post-splice validation
-failure → 422.
+failure → 422. VM uuids and `rotation`/`chain` components are validated at the
+boundary (malformed → 422); catalog re-checks path components before touching
+disk.
 
 ---
 

@@ -1980,7 +1980,7 @@
     "/api/v1/metrics/chains": {
       "get": {
         "summary": "Chains Metrics",
-        "description": "Compute-once chain stats (sizes, restore points, logical/stored bytes +\ncompression) \u2014 a DB read, never a walk. All VMs in one payload (serves\ngateway snapshot ingest); `uuid`/`repository` narrow the result.",
+        "description": "Compute-once chain stats (sizes, restore points, logical/stored bytes +\ncompression) \u2014 a DB read, never a walk. All VMs in one payload (serves\ngateway snapshot ingest); `uuid`/`repository` narrow the result.\n`truncated=true` means the row cap dropped the oldest chains.",
         "operationId": "chains_metrics_api_v1_metrics_chains_get",
         "parameters": [
           {

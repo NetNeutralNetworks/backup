@@ -402,7 +402,7 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
     assert client.get(
         "/api/v1/metrics/chains",
         params={"uuid": "99999999-9999-9999-9999-999999999999"},
-    ).json() == {"chains": []}
+    ).json() == {"chains": [], "truncated": False}
     assert (
         client.get("/api/v1/metrics/chains", params={"uuid": "nope"}).status_code == 422
     )

@@ -976,6 +976,34 @@ def test_backups_list_and_detail(tmp_path):
     )
 
 
+def test_chain_components_rejected_at_boundary(tmp_path):
+    """rotation/chain that aren't single safe path segments 422 before any
+    disk lookup — path params and request-body fields alike."""
+    c = TestClient(_catalog_app(tmp_path))
+    vm = "a1a1a1a1-1111-1111-1111-111111111111"
+    # %5C decodes to a backslash, %2e%2e to ".." — both must be rejected.
+    for bad in ("r%5Cx", "%2e%2e"):
+        assert c.get(f"/api/v1/vms/{vm}/backups/{bad}/c").status_code == 422
+        assert (
+            c.delete(f"/api/v1/vms/{vm}/backups/{bad}/c?force=true").status_code == 422
+        )
+    body = {"rotation": "../escape", "chain": "c"}
+    assert c.post(f"/api/v1/vms/{vm}/verify", json=body).status_code == 422
+    assert (
+        c.post(
+            f"/api/v1/vms/{vm}/restore",
+            json={"pool": "p", "rotation": "r", "chain": "a/b"},
+        ).status_code
+        == 422
+    )
+    assert (
+        c.post(
+            "/api/v1/mounts", json={"uuid": vm, "rotation": "..", "chain": "c"}
+        ).status_code
+        == 422
+    )
+
+
 def test_backups_aggregate_across_repositories(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     _seed_chain(

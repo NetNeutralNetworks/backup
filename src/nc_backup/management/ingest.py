@@ -231,7 +231,14 @@ class FleetIngest:
         states = [vm["state"] for vm in vms if vm.get("state")]
         if states:
             await asyncio.to_thread(self._cache.upsert_vm_states, server_id, states)
-        chains = (await self._get(server_id, "/metrics/chains")).get("chains", [])
+        data = await self._get(server_id, "/metrics/chains")
+        if data.get("truncated"):
+            logger.warning(
+                "ingest %s: /metrics/chains hit the backend row cap; "
+                "mirrored chain stats are incomplete (oldest chains dropped)",
+                server_id,
+            )
+        chains = data.get("chains", [])
         if chains:
             await asyncio.to_thread(self._cache.upsert_chain_stats, server_id, chains)
         now = datetime.datetime.now(datetime.UTC).isoformat()

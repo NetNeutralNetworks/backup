@@ -103,7 +103,9 @@ class RepositoryCache:
             return
         try:
             snapshot = store.latest_breakdown()
-            for row in store.chain_stats():
+            # A truncated read only under-seeds the mtime cache (extra re-stats
+            # on the first walk); chain_stats logs the truncation itself.
+            for row in store.chain_stats()[0]:
                 if row.get("mtime") is None:
                     continue
                 self._chain_cache.put(

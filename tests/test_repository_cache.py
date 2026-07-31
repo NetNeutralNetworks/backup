@@ -254,7 +254,7 @@ def test_walk_writes_chain_stats_and_reconciles(tmp_path):
     cache = RepositoryCache(lambda: cfg, _FakeJobs(), metrics=lambda: store)
 
     asyncio.run(cache.refresh())
-    rows = store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111")
+    rows, _ = store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111")
     assert len(rows) == 1
     assert rows[0]["size_bytes"] == 20 and rows[0]["repository"] == "default"
     assert rows[0]["mtime"] == chain_dir.stat().st_mtime
@@ -267,7 +267,7 @@ def test_walk_writes_chain_stats_and_reconciles(tmp_path):
         "20260101_000000",
     )
     asyncio.run(cache.refresh())
-    assert store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111") == []
+    assert store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111") == ([], False)
 
 
 def test_restart_seeds_chain_cache_from_store(tmp_path, monkeypatch):
@@ -298,7 +298,9 @@ def test_restart_seeds_chain_cache_from_store(tmp_path, monkeypatch):
     asyncio.run(second.refresh())
     assert calls  # walked the changed chain
     assert (
-        store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111")[0]["size_bytes"]
+        store.chain_stats(uuid="a1a1a1a1-1111-1111-1111-111111111111")[0][0][
+            "size_bytes"
+        ]
         == 25
     )
 

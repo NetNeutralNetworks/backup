@@ -23,7 +23,14 @@ from pydantic import BaseModel
 from ..mount import MountNotFound, tar_gz_stream
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import VmUuidField, VmUuidFilter, audit, find_vm, resolve_chain_repo
+from .common import (
+    ChainComponent,
+    VmUuidField,
+    VmUuidFilter,
+    audit,
+    find_vm,
+    resolve_chain_repo,
+)
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
@@ -36,8 +43,8 @@ _MOUNT_RUN = [Depends(require_perm(Permission.MOUNT_RUN))]
 
 class MountRequest(BaseModel):
     uuid: VmUuidField  # canonical UUID of the VM whose chain to mount
-    rotation: str  # the chain's rotation-period folder
-    chain: str  # the chain folder
+    rotation: ChainComponent  # the chain's rotation-period folder
+    chain: ChainComponent  # the chain folder
     point: str | None = None  # restore-point checkpoint; default = latest state
     disk: str | None = None  # target dev to map; default = the chain's first disk
     repository: str | None = None  # disambiguates a chain present in several repos

@@ -17,6 +17,7 @@ from ..config import Cluster, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
 from .common import (
+    ChainComponent,
     VmUuid,
     VmUuidFilter,
     audit,
@@ -37,8 +38,8 @@ class RestoreMode(str, enum.Enum):
 
 class RestoreRequest(BaseModel):
     pool: str  # a listed libvirt storage pool; images land in <pool>/<uuid>
-    rotation: str | None = None  # chain to restore from; default = latest
-    chain: str | None = None
+    rotation: ChainComponent | None = None  # chain to restore from; default = latest
+    chain: ChainComponent | None = None
     repository: str | None = None  # disambiguates a chain present in several repos
     until: str | None = None  # point-in-time: restore up to this checkpoint
     target_cluster: str | None = None  # default: the VM's own cluster
@@ -116,8 +117,8 @@ def _restore_target_vm(
 
 
 class VerifyRequest(BaseModel):
-    rotation: str | None = None  # chain to verify; default = latest
-    chain: str | None = None
+    rotation: ChainComponent | None = None  # chain to verify; default = latest
+    chain: ChainComponent | None = None
     repository: str | None = None  # disambiguates a chain present in several repos
 
 

@@ -66,6 +66,18 @@ VmUuidField = Annotated[
     uuidlib.UUID, AfterValidator(str), PlainSerializer(str, return_type=str)
 ]
 
+
+def _chain_component(value: str) -> str:
+    if not catalog._components_safe(value):
+        raise ValueError("must be a single path segment (no separators, '.' or '..')")
+    return value
+
+
+# rotation/chain arrive from clients and become path components under a
+# repository dir. Reject anything that isn't a single safe segment at the
+# boundary (422); catalog re-checks before touching disk (defense in depth).
+ChainComponent = Annotated[str, AfterValidator(_chain_component)]
+
 # The `/config` API manages `backup_server.config` — these sections
 # (system, backup, runner, notifications, api), each viewable and replaceable on
 # its own. `repositories` and `clusters` have their own resources and are edited

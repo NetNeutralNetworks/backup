@@ -730,12 +730,13 @@ async def chains_metrics(
 ) -> dict[str, Any]:
     """Compute-once chain stats (sizes, restore points, logical/stored bytes +
     compression) — a DB read, never a walk. All VMs in one payload (serves
-    gateway snapshot ingest); `uuid`/`repository` narrow the result."""
+    gateway snapshot ingest); `uuid`/`repository` narrow the result.
+    `truncated=true` means the row cap dropped the oldest chains."""
     store = _store(request)
-    chains = await asyncio.to_thread(
+    chains, truncated = await asyncio.to_thread(
         lambda: store.chain_stats(uuid=uuid, repository=repository)
     )
-    return {"chains": chains}
+    return {"chains": chains, "truncated": truncated}
 
 
 @router.get("/metrics/host")

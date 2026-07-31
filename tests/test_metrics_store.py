@@ -536,6 +536,24 @@ def _walk_row(**over):
     return row
 
 
+def test_chain_stats_reports_truncation(tmp_path, monkeypatch):
+    """Over the row cap: newest rows kept, truncated flag raised — never a
+    silent drop."""
+    import nc_backup.metrics as metrics_mod
+
+    store = MetricsStore(tmp_path / "m.db")
+    store.upsert_chain_walk(
+        [
+            _walk_row(rotation=f"2026010{i}_000000", chain=f"2026010{i}_000000")
+            for i in range(3)
+        ]
+    )
+    monkeypatch.setattr(metrics_mod, "_MAX_SERIES", 2)
+    rows, truncated = store.chain_stats()
+    assert truncated is True
+    assert [r["rotation"] for r in rows] == ["20260102_000000", "20260101_000000"]
+
+
 def test_chain_stats_disjoint_writers(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
     store.upsert_chain_walk([_walk_row()])
@@ -600,8 +618,9 @@ def test_chain_rollup_and_reconcile(tmp_path):
 
     # Reconcile drops rows the walk no longer sees (chain deleted on disk).
     store.reconcile_chains("r1", {("u1", "20260201_000000", "20260201_000000")})
-    chains = store.chain_stats(uuid="u1")
+    chains, truncated = store.chain_stats(uuid="u1")
     assert [c["chain"] for c in chains] == ["20260201_000000"]
+    assert truncated is False
 
 
 def test_last_verify_upsert_is_disjoint(tmp_path):
@@ -844,4 +863,4 @@ def test_v2_db_upgrades_in_place_with_data(tmp_path):
     conn.close()
     store = MetricsStore(path)
     assert store.host_series()[0]["cpu_percent"] == 5.0  # data survived
-    assert store.chain_stats() == []  # new table exists and is queryable
+    assert store.chain_stats() == ([], False)  # new table exists and is queryable

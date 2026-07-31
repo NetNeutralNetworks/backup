@@ -17,6 +17,7 @@ from ..config import AppConfig
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
+    ChainComponent,
     VmUuid,
     VmUuidFilter,
     all_vm_uuids,
@@ -199,8 +200,8 @@ def list_backups(
 def delete_backup(
     request: Request,
     uuid: VmUuid,
-    rotation: str,
-    chain: str,
+    rotation: ChainComponent,
+    chain: ChainComponent,
     force: bool = False,
     repository: str | None = None,
     ident: CallerIdentity = Depends(require_perm(Permission.CATALOG_DELETE)),
@@ -243,8 +244,8 @@ def delete_backup(
 def backup_detail(
     request: Request,
     uuid: VmUuid,
-    rotation: str,
-    chain: str,
+    rotation: ChainComponent,
+    chain: ChainComponent,
     repository: str | None = None,
 ) -> Any:
     """Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent.
