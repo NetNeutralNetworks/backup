@@ -96,8 +96,16 @@ def test_metrics_endpoints(tmp_path):
     client = TestClient(app)
     _seed(app.state.metrics())
 
-    repo = client.get("/api/v1/metrics/repository/default").json()
-    assert [s["total_bytes"] for s in repo["samples"]] == [1000]
+    # Narrowed form of the batched endpoint: one repository by name.
+    repo = client.get(
+        "/api/v1/metrics/repositories/series", params={"repository": "default"}
+    ).json()["repositories"][0]
+    assert repo["repository"] == "default"
+    assert repo["latest"]["total_bytes"] == 1000
+    # Unknown names filter to empty, not 404.
+    assert client.get(
+        "/api/v1/metrics/repositories/series", params={"repository": "nope"}
+    ).json() == {"repositories": []}
 
     # Batched all-repos endpoint (one call per server for the fleet view).
     batch = client.get("/api/v1/metrics/repositories/series").json()
@@ -119,13 +127,13 @@ def test_metrics_endpoints(tmp_path):
     assert [s["used_bytes"] for s in vm_since["samples"]] == [100, 150]
     assert vm_since["samples"][0]["ts"] == _T0
 
-    backups = client.get("/api/v1/metrics/backups/u1").json()
+    backups = client.get("/api/v1/metrics/backups", params={"uuid": "u1"}).json()
     assert backups["samples"][0]["disk_write_bytes"] == 7
 
     recent = client.get("/api/v1/metrics/backups?limit=20").json()
     assert recent["samples"][0]["job_id"] == "j1"
 
-    job = client.get("/api/v1/metrics/jobs/j1").json()
+    job = client.get("/api/v1/metrics/jobs", params={"job_id": "j1"}).json()
     assert job["block_io"] is True and job["fstype"] == "ext4"
     assert len(job["samples"]) == 1 and job["summary"]["net_in_bytes"] == 9
 
@@ -146,14 +154,15 @@ def test_metrics_endpoints(tmp_path):
     assert host["samples"][0]["cpu_percent"] == 20.0
 
 
-def test_unknown_job_is_404(tmp_path):
+def test_unknown_job_is_empty(tmp_path):
     app = _app(tmp_path)
-    assert TestClient(app).get("/api/v1/metrics/jobs/nope").status_code == 404
+    body = TestClient(app).get("/api/v1/metrics/jobs", params={"job_id": "nope"}).json()
+    assert body["samples"] == [] and body["summary"] is None
 
 
 def test_metrics_disabled_returns_503(tmp_path):
     app = _app(tmp_path, metrics_enabled=False)
-    assert TestClient(app).get("/api/v1/metrics/repository/default").status_code == 503
+    assert TestClient(app).get("/api/v1/metrics/repositories/series").status_code == 503
 
 
 # ---- new endpoints: prometheus, host detail, chains, forecast, success, vms --
@@ -456,19 +465,21 @@ def test_backups_kind_filter(tmp_path):
             "block_io": 1,
         }
     )
-    all_rows = client.get("/api/v1/metrics/backups/u1").json()["samples"]
+    all_rows = client.get("/api/v1/metrics/backups?uuid=u1").json()["samples"]
     assert {r["job_id"] for r in all_rows} == {"j1", "v1"}
     # NULL kind counts as backup; verify is excluded.
     backups = client.get(
-        "/api/v1/metrics/backups/u1", params={"kind": "backup"}
+        "/api/v1/metrics/backups", params={"uuid": "u1", "kind": "backup"}
     ).json()["samples"]
     assert {r["job_id"] for r in backups} == {"j1"}
     verifies = client.get(
-        "/api/v1/metrics/backups/u1", params={"kind": "verify"}
+        "/api/v1/metrics/backups", params={"uuid": "u1", "kind": "verify"}
     ).json()["samples"]
     assert {r["job_id"] for r in verifies} == {"v1"}
     assert (
-        client.get("/api/v1/metrics/backups/u1", params={"kind": "bogus"}).status_code
+        client.get(
+            "/api/v1/metrics/backups", params={"uuid": "u1", "kind": "bogus"}
+        ).status_code
         == 422
     )
     assert (
@@ -506,18 +517,26 @@ def test_repository_io_endpoint(tmp_path, monkeypatch):
         "backing_device",
         lambda path, **kw: storage.DeviceInfo("ext4", True, "/dev/sda", "sda", ()),
     )
-    resp = client.get("/api/v1/metrics/repository/default/io").json()
+    resp = client.get(
+        "/api/v1/metrics/repositories/io", params={"repository": "default"}
+    ).json()
     assert resp["device"] == "sda" and resp["block_io"] is True
     assert resp["samples"][0]["write_bytes"] == 200
 
-    assert client.get("/api/v1/metrics/repository/nope/io").status_code == 404
+    # Unknown repository is an empty structure, not a 404.
+    nope = client.get(
+        "/api/v1/metrics/repositories/io", params={"repository": "nope"}
+    ).json()
+    assert nope["device"] is None and nope["samples"] == []
 
     monkeypatch.setattr(
         storage,
         "backing_device",
         lambda path, **kw: storage.DeviceInfo("nfs", False, "srv:/e", None, ()),
     )
-    off = client.get("/api/v1/metrics/repository/default/io").json()
+    off = client.get(
+        "/api/v1/metrics/repositories/io", params={"repository": "default"}
+    ).json()
     assert off["device"] is None and off["block_io"] is False
     assert off["samples"] == []
 
@@ -583,8 +602,13 @@ def test_forecast_endpoint(tmp_path):
             },
         ]
     )
-    f = client.get("/api/v1/metrics/repository/default/forecast").json()
+    f = client.get(
+        "/api/v1/metrics/repositories/forecast", params={"repository": "default"}
+    ).json()["forecasts"][0]
     assert round(f["growth_bytes_per_day"]) == 100
     assert round(f["days_until_full"]) == 7
-    empty = client.get("/api/v1/metrics/repository/nothing/forecast").json()
-    assert empty["days_until_full"] is None
+    # Unknown repository filters to an empty list, not a 404.
+    empty = client.get(
+        "/api/v1/metrics/repositories/forecast", params={"repository": "nothing"}
+    ).json()
+    assert empty["forecasts"] == []

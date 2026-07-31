@@ -35,18 +35,20 @@ router = APIRouter(
 @router.post("/cleanup")
 def run_cleanup(
     request: Request,
-    delete: bool = False,
+    force: bool = False,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> Any:
     """Apply retention to every configured VM's chains.
 
-    Dry run by default — the response lists what *would* go; `?delete=true`
-    actually deletes (and requires `catalog.delete`). Per VM the effective policy
-    is its override else `backup.retention` (None = keep forever → skipped). The
-    newest functional chain is never deleted. VMs with a running job are skipped
-    (reported in `skipped_busy`). Orphans are untouched — prune those explicitly.
+    Dry run by default — the response lists what *would* go; `?force=true`
+    actually deletes (and requires `catalog.delete`; same confirmation flag as
+    the destructive DELETEs). Per VM the effective policy is its override else
+    `backup.retention` (None = keep forever → skipped). The newest functional
+    chain is never deleted. VMs with a running job are skipped (reported in
+    `skipped_busy`). Orphans are untouched — prune those explicitly.
     """
     state = request.app.state
+    delete = force
     if delete:
         ident.require(Permission.CATALOG_DELETE)
     cfg: AppConfig = state.config
@@ -135,7 +137,7 @@ def prune_vm_backups(
     """
     state = request.app.state
     if not force:
-        raise HTTPException(409, "pruning a VM's backups requires ?force=true")
+        raise HTTPException(400, "pruning a VM's backups requires ?force=true")
     if find_vm(state.config, uuid) is not None:
         raise HTTPException(
             409,
@@ -187,7 +189,7 @@ def delete_backup(
     the VM. `?repository=` disambiguates a chain present in several repositories."""
     state = request.app.state
     if not force:
-        raise HTTPException(409, "deleting a backup requires ?force=true")
+        raise HTTPException(400, "deleting a backup requires ?force=true")
     if state.jobs.is_active(uuid):
         raise HTTPException(409, f"a job is running for VM '{uuid}'")
     repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)

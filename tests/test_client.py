@@ -145,8 +145,8 @@ def test_parser_wires_backup_locate_jobs():
 def test_parser_wires_cleanup():
     parser = client.build_parser()
     a = parser.parse_args(["cleanup"])
-    assert a.func is client._cmd_cleanup and a.delete is False
-    assert parser.parse_args(["cleanup", "--delete"]).delete is True
+    assert a.func is client._cmd_cleanup and a.force is False
+    assert parser.parse_args(["cleanup", "--force"]).force is True
 
 
 def test_parser_wires_orphans():

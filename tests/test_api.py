@@ -1036,7 +1036,7 @@ def test_backup_delete_requires_force_and_no_running_job(tmp_path, monkeypatch):
         c.delete(
             "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups/r/c"
         ).status_code
-        == 409
+        == 400
     )  # no ?force
     monkeypatch.setattr(app.state.jobs, "is_active", lambda uuid: True)
     assert (
@@ -1428,7 +1428,7 @@ def test_cleanup_dry_run_then_delete(tmp_path):
             tmp_path / "b" / "a1a1a1a1-1111-1111-1111-111111111111" / "r1"
         ).exists()  # nothing deleted yet
 
-        real = c.post("/api/v1/cleanup?delete=true").json()
+        real = c.post("/api/v1/cleanup?force=true").json()
         assert real["deleted"] is True
         assert not (
             tmp_path / "b" / "a1a1a1a1-1111-1111-1111-111111111111" / "r1"
@@ -1476,7 +1476,7 @@ def test_cleanup_keep_forever_and_busy_skip(tmp_path, monkeypatch):
             "is_active",
             lambda u: u == "a2a2a2a2-2222-2222-2222-222222222222",
         )
-        result = c.post("/api/v1/cleanup?delete=true").json()
+        result = c.post("/api/v1/cleanup?force=true").json()
         assert (
             result["vms"] == []
         )  # a1a1a1a1-1111-1111-1111-111111111111 keeps forever, a2a2a2a2-2222-2222-2222-222222222222 skipped
@@ -1684,7 +1684,7 @@ def test_prune_orphan(tmp_path, monkeypatch):
 
     assert (
         c.delete("/api/v1/vms/a9a9a9a9-9999-9999-9999-999999999999/backups").status_code
-        == 409
+        == 400
     )  # no force
     # configured VMs are refused — remove the VM first
     assert (

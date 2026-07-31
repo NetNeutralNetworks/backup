@@ -153,17 +153,17 @@
     "/api/v1/cleanup": {
       "post": {
         "summary": "Run Cleanup",
-        "description": "Apply retention to every configured VM's chains.\n\nDry run by default \u2014 the response lists what *would* go; `?delete=true`\nactually deletes (and requires `catalog.delete`). Per VM the effective policy\nis its override else `backup.retention` (None = keep forever \u2192 skipped). The\nnewest functional chain is never deleted. VMs with a running job are skipped\n(reported in `skipped_busy`). Orphans are untouched \u2014 prune those explicitly.",
+        "description": "Apply retention to every configured VM's chains.\n\nDry run by default \u2014 the response lists what *would* go; `?force=true`\nactually deletes (and requires `catalog.delete`; same confirmation flag as\nthe destructive DELETEs). Per VM the effective policy is its override else\n`backup.retention` (None = keep forever \u2192 skipped). The newest functional\nchain is never deleted. VMs with a running job are skipped (reported in\n`skipped_busy`). Orphans are untouched \u2014 prune those explicitly.",
         "operationId": "run_cleanup_api_v1_cleanup_post",
         "parameters": [
           {
-            "name": "delete",
+            "name": "force",
             "in": "query",
             "required": false,
             "schema": {
               "type": "boolean",
               "default": false,
-              "title": "Delete"
+              "title": "Force"
             }
           }
         ],
@@ -1397,7 +1397,7 @@
             "description": "Filter by job status."
           },
           {
-            "name": "type",
+            "name": "kind",
             "in": "query",
             "required": false,
             "schema": {
@@ -1410,7 +1410,7 @@
                 }
               ],
               "description": "Filter by job kind (backup/restore/verify/mount).",
-              "title": "Type"
+              "title": "Kind"
             },
             "description": "Filter by job kind (backup/restore/verify/mount)."
           },
@@ -1749,18 +1749,24 @@
     },
     "/api/v1/metrics/backups": {
       "get": {
-        "summary": "Recent Backups",
-        "description": "The most recent backups across all VMs (backup-performance table).",
-        "operationId": "recent_backups_api_v1_metrics_backups_get",
+        "summary": "Backup Metrics",
+        "description": "Backup-performance summaries. Without `uuid`: the newest `limit` across\nall VMs (backup-performance table; `until` unused). With `?uuid=`: that\nVM's full series over time (backup-speed trend; `limit` unused).",
+        "operationId": "backup_metrics_api_v1_metrics_backups_get",
         "parameters": [
           {
-            "name": "limit",
+            "name": "uuid",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "default": 20,
-              "title": "Limit"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Uuid"
             }
           },
           {
@@ -1778,66 +1784,6 @@
               ],
               "title": "Kind"
             }
-          },
-          {
-            "name": "since",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Since"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Recent Backups Api V1 Metrics Backups Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/metrics/backups/{uuid}": {
-      "get": {
-        "summary": "Backup Metrics",
-        "description": "A VM's per-backup speed summaries over time (backup-speed trend).",
-        "operationId": "backup_metrics_api_v1_metrics_backups__uuid__get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
-              "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "since",
@@ -1872,19 +1818,13 @@
             }
           },
           {
-            "name": "kind",
+            "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Kind"
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
             }
           }
         ],
@@ -1896,7 +1836,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Backup Metrics Api V1 Metrics Backups  Uuid  Get"
+                  "title": "Response Backup Metrics Api V1 Metrics Backups Get"
                 }
               }
             }
@@ -2297,15 +2237,15 @@
         }
       }
     },
-    "/api/v1/metrics/jobs/{job_id}": {
+    "/api/v1/metrics/jobs": {
       "get": {
         "summary": "Job Metrics",
-        "description": "A job's fine resource series (within 6 mo) plus its coarse summary.\n\n`block_io`/`fstype` tell the client which disk streams are meaningful:\nphysical `read_bytes`/`write_bytes` on a local repo, else the syscall\napproximation. Network is `sock_rx`/`sock_tx`.",
-        "operationId": "job_metrics_api_v1_metrics_jobs__job_id__get",
+        "description": "A job's fine resource series (within 6 mo) plus its coarse summary.\n\n`block_io`/`fstype` tell the client which disk streams are meaningful:\nphysical `read_bytes`/`write_bytes` on a local repo, else the syscall\napproximation. Network is `sock_rx`/`sock_tx`. An unknown job (or one\nwithout metrics) returns empty samples and a null summary.",
+        "operationId": "job_metrics_api_v1_metrics_jobs_get",
         "parameters": [
           {
             "name": "job_id",
-            "in": "path",
+            "in": "query",
             "required": true,
             "schema": {
               "type": "string",
@@ -2321,7 +2261,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Job Metrics Api V1 Metrics Jobs  Job Id  Get"
+                  "title": "Response Job Metrics Api V1 Metrics Jobs Get"
                 }
               }
             }
@@ -2356,12 +2296,151 @@
         }
       }
     },
+    "/api/v1/metrics/repositories/forecast": {
+      "get": {
+        "summary": "Repositories Forecast",
+        "description": "Growth/day + days-until-full per repository from its recent usage trend.\n\nAll repositories by default; `?repository=` narrows to one (unknown names\nfilter to an empty list). Rows with too little data carry nulls.",
+        "operationId": "repositories_forecast_api_v1_metrics_repositories_forecast_get",
+        "parameters": [
+          {
+            "name": "repository",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repository"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Repositories Forecast Api V1 Metrics Repositories Forecast Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/metrics/repositories/io": {
+      "get": {
+        "summary": "Repositories Io",
+        "description": "Block-device I/O counters for the disk backing a repository.\n\nResolves the repository's `dir` to its /sys/block device and returns that\ndevice's cumulative counters (same shape as /metrics/host/disks; the client\nderives rates). The device is host-wide, so samples include any non-\nrepository traffic on a shared disk. Network-backed repositories (NFS/\u2026),\nunresolvable mounts, and unknown names return no device and an empty series.",
+        "operationId": "repositories_io_api_v1_metrics_repositories_io_get",
+        "parameters": [
+          {
+            "name": "repository",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repository"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Until"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Repositories Io Api V1 Metrics Repositories Io Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/metrics/repositories/series": {
       "get": {
         "summary": "Repositories Series",
-        "description": "All repositories' usage-over-time + latest + forecast in one payload.\n\nBatches the per-repo `/metrics/repository[/forecast]` endpoints so the\ngateway's cross-server view is one call per server (not one per repository).",
+        "description": "Repositories' usage-over-time + latest + forecast in one payload.\n\nAll repositories by default (one call per server for the gateway's\ncross-server view); `?repository=` narrows to one. Unknown names filter to\nan empty list.",
         "operationId": "repositories_series_api_v1_metrics_repositories_series_get",
         "parameters": [
+          {
+            "name": "repository",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repository"
+            }
+          },
           {
             "name": "since",
             "in": "query",
@@ -2404,196 +2483,6 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Repositories Series Api V1 Metrics Repositories Series Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/metrics/repository/{name}": {
-      "get": {
-        "summary": "Repository Metrics",
-        "description": "A repository's used/total/free over time (repository page).",
-        "operationId": "repository_metrics_api_v1_metrics_repository__name__get",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          },
-          {
-            "name": "since",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Since"
-            }
-          },
-          {
-            "name": "until",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Until"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Repository Metrics Api V1 Metrics Repository  Name  Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/metrics/repository/{name}/forecast": {
-      "get": {
-        "summary": "Repository Forecast",
-        "description": "Growth/day + days-until-full from the repo's recent usage trend.",
-        "operationId": "repository_forecast_api_v1_metrics_repository__name__forecast_get",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Repository Forecast Api V1 Metrics Repository  Name  Forecast Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/metrics/repository/{name}/io": {
-      "get": {
-        "summary": "Repository Io",
-        "description": "Block-device I/O counters for the disk backing a repository.\n\nResolves the repository's `dir` to its /sys/block device and returns that\ndevice's cumulative counters (same shape as /metrics/host/disks; the client\nderives rates). The device is host-wide, so samples include any non-\nrepository traffic on a shared disk. Network-backed repositories (NFS/\u2026) and\nunresolvable mounts return no device and an empty series.",
-        "operationId": "repository_io_api_v1_metrics_repository__name__io_get",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          },
-          {
-            "name": "since",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Since"
-            }
-          },
-          {
-            "name": "until",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Until"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Repository Io Api V1 Metrics Repository  Name  Io Get"
                 }
               }
             }

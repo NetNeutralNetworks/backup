@@ -1597,8 +1597,7 @@ async function loadDashboardHealth(repos) {
       : "no backups recorded yet";
   } catch { /* metrics disabled */ }
   try {
-    const fcs = await Promise.all((repos || []).map((r) =>
-      cachedApi(`/metrics/repository/${encodeURIComponent(r.name)}/forecast`).catch(() => null)));
+    const fcs = ((await cachedApi("/metrics/repositories/forecast").catch(() => null))?.forecasts) || [];
     const days = fcs.filter((f) => f && f.days_until_full != null).map((f) => f.days_until_full);
     const el = document.getElementById("dash-days-full");
     if (el) {
@@ -1640,7 +1639,7 @@ function loadVmCharts(uuid) {
   el.innerHTML = "";
   // backup summaries only (exclude verify rows) for the per-backup charts.
   const backupsUrl = (since) =>
-    `/metrics/backups/${encodeURIComponent(uuid)}?kind=backup${sinceQ(since, "&")}`;
+    `/metrics/backups?uuid=${encodeURIComponent(uuid)}&kind=backup${sinceQ(since, "&")}`;
 
   // Time-series: storage + throughput.
   ncChart(el, async (since) => {
@@ -1702,7 +1701,7 @@ function loadVmCharts(uuid) {
   ncChart(el, async (since) => {
     // All kinds: a backup's inline verify phase and standalone (manual) verify
     // jobs both carry verify_seconds; older verify rows fall back to duration.
-    const d = await cachedApi(`/metrics/backups/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/backups?uuid=${encodeURIComponent(uuid)}${sinceQ(since, "&")}`);
     const rows = (d.samples || [])
       .map((s) => ({ ...s, verify: s.verify_seconds ?? (s.kind === "verify" ? s.duration_seconds : null) }))
       .filter((s) => s.verify != null);
@@ -1817,7 +1816,7 @@ function loadRepoChart(name, vms) {
   // Per-device throughput + IOPS (raw cumulative counters → client rates).
   // Hidden when the repository is on network storage (no local block device).
   const ioLoader = (fields) => async (since) => {
-    const d = await cachedApi(`/metrics/repository/${encodeURIComponent(name)}/io${sinceQ(since)}`)
+    const d = await cachedApi(`/metrics/repositories/io?repository=${encodeURIComponent(name)}${sinceQ(since, "&")}`)
       .catch(() => null);
     if (!d || !d.block_io || !(d.samples || []).length) return [];
     return fields.map((f) => ({ label: f.label, color: f.color, points: ratePoints(d.samples, f.field) }));
@@ -1847,10 +1846,10 @@ function highlightRepoSeries(uuid) {
   else repoUsageInst.dispatchAction({ type: "downplay" });
 }
 
-// The job page's charts + tiles all read the same /metrics/jobs/{id} response;
+// The job page's charts + tiles all read the same /metrics/jobs response;
 // cachedApi collapses them to one request per redraw tick.
 function fetchJobMetrics(jobId) {
-  return cachedApi(`/metrics/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
+  return cachedApi(`/metrics/jobs?job_id=${encodeURIComponent(jobId)}`).catch(() => null);
 }
 
 /* Per-job resource charts + summary tiles. Built once; the charts fix their X
@@ -2006,16 +2005,16 @@ function loadDashboardTrends(repos) {
     }];
   }, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct, live: true, kind: "summary" });
 
-  // Repository usage growth — one stacked band per repository.
+  // Repository usage growth — one stacked band per repository (one bulk call).
   const list = repos || [];
   ncChart(el, async (since) => {
-    const results = await Promise.all(list.map((r) =>
-      cachedApi(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`)
-        .catch(() => ({ samples: [] }))));
-    return list.map((r, i) => ({
+    const d = await cachedApi(`/metrics/repositories/series${sinceQ(since)}`)
+      .catch(() => ({ repositories: [] }));
+    const byName = new Map((d.repositories || []).map((r) => [r.repository, r.samples || []]));
+    return list.map((r) => ({
       key: r.name,
       label: r.name,
-      points: (results[i].samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })),
+      points: (byName.get(r.name) || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })),
     })).filter((s) => s.points.length);
   }, {
     title: "Repository usage", defaultRange: 2592000, fmtY: fmtBytes,
@@ -2298,8 +2297,8 @@ async function renderMetrics() {
   if (!repos.length) reposEl.innerHTML = `<div class="empty">no repositories configured</div>`;
   for (const r of repos) {
     ncChart(reposEl, async (since) => {
-      const d = await cachedApi(`/metrics/repository/${encodeURIComponent(r.name)}${sinceQ(since)}`);
-      return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
+      const d = await cachedApi(`/metrics/repositories/series?repository=${encodeURIComponent(r.name)}${sinceQ(since, "&")}`);
+      return [{ label: "used", points: ((d.repositories?.[0]?.samples) || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
     }, {
       title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
       live: true, kind: "repository"
@@ -4268,7 +4267,7 @@ async function cleanupDialog() {
       <button class="danger" data-go ${total ? "" : "disabled"}>Delete ${total} chain${total === 1 ? "" : "s"}</button>
     </div>`;
   wireForm(backdrop, async () => {
-    const result = await api("/cleanup?delete=true", { method: "POST" });
+    const result = await api("/cleanup?force=true", { method: "POST" });
     backdrop.remove();
     const deleted = result.vms.reduce((n, v) => n + v.chains.length, 0);
     const busy = result.skipped_busy.length;
@@ -4359,7 +4358,7 @@ async function renderJobs() {
     const status = $("#f-status").value;
     const type = $("#f-type").value;
     if (status) params.set("status", status);
-    if (type) params.set("kind", type);  // fleet uses `kind`
+    if (type) params.set("kind", type);
     let data;
     try {
       data = await fleet(`/jobs?${params}`);
@@ -4394,7 +4393,7 @@ async function renderJobs() {
     const status = $("#f-status").value;
     const type = $("#f-type").value;
     if (status) params.set("status", status);
-    if (type) params.set("type", type);
+    if (type) params.set("kind", type);
     // The job history (server-side filtered) already includes finished mounts,
     // persisted as kind "mount"; only currently-active mounts need the live feed.
     const [jobs, mounts] = await Promise.all([

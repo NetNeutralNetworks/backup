@@ -700,36 +700,28 @@ def _check_kind(kind: str | None) -> None:
 
 
 @router.get("/metrics/backups")
-async def recent_backups(
-    request: Request,
-    limit: int = 20,
-    kind: str | None = None,
-    since: str | None = None,
-) -> dict[str, Any]:
-    """The most recent backups across all VMs (backup-performance table)."""
-    store = _store(request)
-    _check_kind(kind)
-    samples = await asyncio.to_thread(
-        lambda: store.recent_summaries(limit, kind=kind, since=since)
-    )
-    return {"samples": samples}
-
-
-@router.get("/metrics/backups/{uuid}")
 async def backup_metrics(
     request: Request,
-    uuid: VmUuid,
+    uuid: str | None = None,
+    kind: str | None = None,
     since: str | None = None,
     until: str | None = None,
-    kind: str | None = None,
+    limit: int = 20,
 ) -> dict[str, Any]:
-    """A VM's per-backup speed summaries over time (backup-speed trend)."""
+    """Backup-performance summaries. Without `uuid`: the newest `limit` across
+    all VMs (backup-performance table; `until` unused). With `?uuid=`: that
+    VM's full series over time (backup-speed trend; `limit` unused)."""
     store = _store(request)
     _check_kind(kind)
-    samples = await asyncio.to_thread(
-        lambda: store.summary_series(uuid, since=since, until=until, kind=kind)
-    )
-    return {"uuid": uuid, "samples": samples}
+    if uuid:
+        samples = await asyncio.to_thread(
+            lambda: store.summary_series(uuid, since=since, until=until, kind=kind)
+        )
+    else:
+        samples = await asyncio.to_thread(
+            lambda: store.recent_summaries(limit, kind=kind, since=since)
+        )
+    return {"samples": samples}
 
 
 @router.get("/metrics/chains")
@@ -809,21 +801,20 @@ async def host_net_metrics(
     return {"samples": samples}
 
 
-@router.get("/metrics/jobs/{job_id}")
+@router.get("/metrics/jobs")
 async def job_metrics(request: Request, job_id: str) -> dict[str, Any]:
     """A job's fine resource series (within 6 mo) plus its coarse summary.
 
     `block_io`/`fstype` tell the client which disk streams are meaningful:
     physical `read_bytes`/`write_bytes` on a local repo, else the syscall
-    approximation. Network is `sock_rx`/`sock_tx`.
+    approximation. Network is `sock_rx`/`sock_tx`. An unknown job (or one
+    without metrics) returns empty samples and a null summary.
     """
     store = _store(request)
     samples, summary = await asyncio.gather(
         asyncio.to_thread(store.resource_series, job_id),
         asyncio.to_thread(store.get_summary, job_id),
     )
-    if not samples and summary is None:
-        raise HTTPException(404, f"no metrics for job '{job_id}'")
     return {
         "job_id": job_id,
         "samples": samples,
@@ -863,51 +854,48 @@ async def prometheus_metrics(request: Request) -> Response:
 @router.get("/metrics/repositories/series")
 async def repositories_series(
     request: Request,
+    repository: str | None = None,
     since: str | None = None,
     until: str | None = None,
 ) -> dict[str, Any]:
-    """All repositories' usage-over-time + latest + forecast in one payload.
+    """Repositories' usage-over-time + latest + forecast in one payload.
 
-    Batches the per-repo `/metrics/repository[/forecast]` endpoints so the
-    gateway's cross-server view is one call per server (not one per repository)."""
+    All repositories by default (one call per server for the gateway's
+    cross-server view); `?repository=` narrows to one. Unknown names filter to
+    an empty list."""
     store = _store(request)
     repositories = await asyncio.to_thread(
         lambda: store.all_repository_series(since=since, until=until)
     )
+    if repository is not None:
+        repositories = [r for r in repositories if r["repository"] == repository]
     return {"repositories": repositories}
 
 
-@router.get("/metrics/repository/{name}")
-async def repository_metrics(
-    request: Request,
-    name: str,
-    since: str | None = None,
-    until: str | None = None,
+@router.get("/metrics/repositories/forecast")
+async def repositories_forecast(
+    request: Request, repository: str | None = None
 ) -> dict[str, Any]:
-    """A repository's used/total/free over time (repository page)."""
+    """Growth/day + days-until-full per repository from its recent usage trend.
+
+    All repositories by default; `?repository=` narrows to one (unknown names
+    filter to an empty list). Rows with too little data carry nulls."""
     store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.repository_series(name, since=since, until=until)
-    )
-    return {"repository": name, "samples": samples}
+    names = [r.name for r in request.app.state.config.repositories.repositories]
+    if repository is not None:
+        names = [n for n in names if n == repository]
+    forecasts = [
+        await asyncio.to_thread(lambda n=name: store.repository_forecast(n))
+        or {"repository": name, "days_until_full": None, "growth_bytes_per_day": None}
+        for name in names
+    ]
+    return {"forecasts": forecasts}
 
 
-@router.get("/metrics/repository/{name}/forecast")
-async def repository_forecast(request: Request, name: str) -> dict[str, Any]:
-    """Growth/day + days-until-full from the repo's recent usage trend."""
-    store = _store(request)
-    forecast = await asyncio.to_thread(lambda: store.repository_forecast(name))
-    return forecast or {
-        "repository": name,
-        "days_until_full": None,
-        "growth_bytes_per_day": None,
-    }
-
-
-@router.get("/metrics/repository/{name}/io")
-async def repository_io(
+@router.get("/metrics/repositories/io")
+async def repositories_io(
     request: Request,
-    name: str,
+    repository: str,
     since: str | None = None,
     until: str | None = None,
 ) -> dict[str, Any]:
@@ -916,14 +904,22 @@ async def repository_io(
     Resolves the repository's `dir` to its /sys/block device and returns that
     device's cumulative counters (same shape as /metrics/host/disks; the client
     derives rates). The device is host-wide, so samples include any non-
-    repository traffic on a shared disk. Network-backed repositories (NFS/…) and
-    unresolvable mounts return no device and an empty series.
+    repository traffic on a shared disk. Network-backed repositories (NFS/…),
+    unresolvable mounts, and unknown names return no device and an empty series.
     """
     store = _store(request)
     repos = request.app.state.config.repositories.repositories
-    repo = next((r for r in repos if r.name == name), None)
+    repo = next((r for r in repos if r.name == repository), None)
     if repo is None:
-        raise HTTPException(404, f"unknown repository '{name}'")
+        return {
+            "repository": repository,
+            "device": None,
+            "source": None,
+            "fstype": None,
+            "block_io": None,
+            "slaves": [],
+            "samples": [],
+        }
     info = await asyncio.to_thread(storage.backing_device, repo.dir)
     samples: list[dict[str, Any]] = []
     if info.device is not None:
@@ -931,7 +927,7 @@ async def repository_io(
             lambda: store.host_disk_series(info.device, since=since, until=until)
         )
     return {
-        "repository": name,
+        "repository": repository,
         "device": info.device,
         "source": info.source,
         "fstype": info.fstype,

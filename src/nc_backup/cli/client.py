@@ -461,7 +461,7 @@ def _cmd_backups_rm(args: argparse.Namespace) -> int:
 
 
 def _cmd_cleanup(args: argparse.Namespace) -> int:
-    params = {"delete": "true"} if args.delete else {}
+    params = {"force": "true"} if args.force else {}
     return _emit(args, _api_request(args, "POST", "/api/v1/cleanup", params=params))
 
 
@@ -563,7 +563,7 @@ def _cmd_jobs_list(args: argparse.Namespace) -> int:
         for k, v in (
             ("status", args.status),
             ("uuid", args.uuid),
-            ("type", args.type),
+            ("kind", args.kind),
             ("limit", args.limit),
         )
         if v is not None
@@ -882,7 +882,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     jobs_list = jobs_sub.add_parser("list", help="job history (newest first)")
     jobs_list.add_argument("--status")
     jobs_list.add_argument("--uuid", help="filter by VM uuid")
-    jobs_list.add_argument("--type", help="backup | restore")
+    jobs_list.add_argument("--kind", help="backup | restore | verify | mount")
     jobs_list.add_argument("--limit", type=int)
     jobs_list.set_defaults(
         func=_cmd_jobs_list,
@@ -957,10 +957,10 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_backups_rm)
 
     cleanup = subparsers.add_parser(
-        "cleanup", help="apply retention to all VMs (dry run unless --delete)"
+        "cleanup", help="apply retention to all VMs (dry run unless --force)"
     )
     cleanup.add_argument(
-        "--delete", action="store_true", help="actually delete (default: dry run)"
+        "--force", action="store_true", help="actually delete (default: dry run)"
     )
     cleanup.set_defaults(func=_cmd_cleanup)
 

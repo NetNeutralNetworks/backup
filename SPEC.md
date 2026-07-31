@@ -468,7 +468,7 @@ the `config` block):
 Everything else in `system`/`backup`/`runner`, and the **entire `api` section**
 (including `api.rbac`), needs `config.admin`. Other notable gates:
 `inventory.write` for all clusters/hypervisors/vms/repositories mutations;
-`catalog.delete` for deleting a chain (and `cleanup?delete=true`), `catalog.purge`
+`catalog.delete` for deleting a chain (and `cleanup?force=true`), `catalog.purge`
 for deleting a VM's **last** chain or pruning an orphan; `hostkey.scan` to scan,
 `hostkey.trust` to confirm/reject; `audit.read` for `GET /audit`.
 
@@ -845,7 +845,8 @@ distinct `command` events on the stream; suppressed by
   victim like any other, not a shield.
 - Applied **automatically after every successful backup** (under the per-VM
   lock) and **on demand** via `POST /cleanup` (dry-run by default;
-  `?delete=true` acts; busy VMs reported in `skipped_busy`; orphans untouched).
+  `?force=true` acts (the same confirmation flag as the destructive
+  DELETEs); busy VMs reported in `skipped_busy`; orphans untouched).
 
 ### Orphans (VM removed from config, backups kept)
 
@@ -1028,7 +1029,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /metrics/prometheus` | Prometheus/OpenMetrics text exposition |
 | `GET /metrics/stream` | SSE push of fresh host/resource samples |
 | `POST /jobs/{id}/cancel` | request cancellation (202) |
-| `POST /cleanup?delete=` | apply retention (dry-run default) |
+| `POST /cleanup?force=` | apply retention (dry-run default) |
 | `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/scan`, `POST /hostkeys/{action}` (`action` ∈ `confirm`\|`reject`) | SSH host-key trust |
 
 Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);

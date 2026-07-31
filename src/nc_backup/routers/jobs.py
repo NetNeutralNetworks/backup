@@ -126,7 +126,7 @@ def _require_job(request: Request, job_id: str) -> None:
 def list_jobs(
     request: Request,
     status: str | None = Query(None, description="Filter by job status."),
-    type: str | None = Query(
+    kind: str | None = Query(
         None, description="Filter by job kind (backup/restore/verify/mount)."
     ),
     uuid: str | None = Query(
@@ -148,7 +148,7 @@ def list_jobs(
     Filter by VM with `?uuid=<vm-uuid>`."""
     return request.app.state.jobs.history(
         status=status,
-        kind=type,
+        kind=kind,
         uuid=uuid,
         since=since,
         until=until,
