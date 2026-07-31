@@ -577,6 +577,9 @@ table.fixed-cols td { overflow-wrap: anywhere; }
 /* page heading + section layout (redesign) */
 .pagehead { margin-bottom: 16px; }
 .pagehead .sub { color: var(--text-dim); font-size: 12.5px; }
+.back-link { color: var(--text-dim); text-decoration: none; font-size: 12.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.back-link:hover { color: var(--accent); }
+h1 .crumb { color: var(--text-dim); font-weight: 400; }
 .panel .panel-sub { color: var(--text-dim); font-size: 12px; margin: -2px 0 12px; }
 .table-wrap { overflow-x: auto; }
 .dash-grid { display: grid; grid-template-columns: 1.7fr 1fr 1fr; gap: 16px; align-items: start; }

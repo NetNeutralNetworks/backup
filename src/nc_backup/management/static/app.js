@@ -1214,10 +1214,7 @@ const NAV = [
     { id: "vms", icon: "▣", label: "VMs" },
   ] },
   { group: "Jobs", items: [{ id: "jobs", icon: "≡", label: "Jobs" }] },
-  { group: "System", items: [
-    { id: "config", icon: "⚙", label: "Config" },
-    { id: "audit", icon: "☰", label: "Audit" },
-  ] },
+  { group: "Audit", items: [{ id: "audit", icon: "☰", label: "Audit" }] },
 ];
 
 function renderNav() {
@@ -1250,6 +1247,7 @@ async function route() {
   main.innerHTML = `<p class="muted">Loading…</p>`;
   try {
     if (view === "vms" && arg) await renderVmDetail(decodeURIComponent(arg));
+    else if (view === "servers" && arg) await renderServerDetail(decodeURIComponent(arg));
     else if (view === "repositories" && arg) await renderRepositoryDetail(decodeURIComponent(arg));
     else if (view === "jobs" && arg) await renderJobDetail(decodeURIComponent(arg));
     else if (view === "mounts" && arg && arg2) {
@@ -2064,48 +2062,100 @@ async function renderMetrics() {
 /* ---------------- servers ---------------- */
 
 async function renderServers() {
-  main.innerHTML = `<h1>Backup servers</h1>
-    <p class="muted small">The backends this web UI manages (configured on the proxy host).
-    The active one is used across the rest of the UI.</p>
-    <div id="servers-list"><p class="muted">Loading…</p></div>`;
+  main.innerHTML = `<div class="pagehead"><h1>Backup servers</h1>
+    <div class="sub">The backends this web UI manages. Open a server for its status and to edit its configuration.</div></div>
+    <div class="panel table-wrap"><table id="servers-table">
+      <thead><tr><th>Server</th><th>Connection</th><th>Version</th><th>Scheduler</th><th>Status</th><th></th></tr></thead>
+      <tbody><tr><td colspan="6" class="muted">Loading…</td></tr></tbody></table></div>`;
 
   const statuses = await Promise.all(
     availableServers.map((s) => apiServer(s.id, "/status").catch((err) => ({ _error: err.message })))
   );
 
-  $("#servers-list").innerHTML = availableServers.map((s, i) => {
+  $("#servers-table tbody").innerHTML = availableServers.map((s, i) => {
     const st = statuses[i];
     const reachable = st && !st._error;
-    const isCurrent = s.id === currentServer;
     const nextRuns = reachable ? Object.keys(st.scheduler?.next_runs || {}).length : 0;
-    return `<div class="panel">
-      <div class="toolbar" style="margin-bottom:8px">
-        <h2 style="margin:0">${esc(s.label)}
-          ${isCurrent ? `<span class="pill pill-running">active</span>`
-        : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`}
-        </h2>
-        <span class="spacer"></span>
-        ${isCurrent ? "" : `<button class="slim" data-switch="${esc(s.id)}">Switch to this server</button>`}
-      </div>
-      <dl class="kv">
-        <dt>Server id</dt><dd class="mono">${esc(s.id)}</dd>
-        <dt>Connection</dt><dd class="mono">${esc(s.url)}</dd>
-        ${reachable ? `
-        <dt>Service</dt><dd>${esc(st.service)} <span class="muted small">v${esc(st.version)}</span></dd>
-        <dt>Config file</dt><dd class="mono small">${esc(st.config_file || "—")}</dd>
-        <dt>Backup dir</dt><dd class="mono small">${esc(st.backup_dir || "—")}</dd>
-        <dt>Scheduler</dt><dd>${st.scheduler?.running ? "running" : "stopped"} · ${nextRuns} scheduled VM${nextRuns === 1 ? "" : "s"}</dd>
-        <dt>Notifications</dt><dd>${st.notifications?.enabled ? "enabled" : "off"}</dd>
-        <dt>mTLS listener</dt><dd class="mono small">${esc(st.listeners?.https?.host || "?")}:${esc(st.listeners?.https?.port || "?")}</dd>
-        <dt>Client certs</dt><dd class="mono small">${st.listeners?.client_identities ? Object.values(st.listeners.client_identities).map(esc).join(", ") : "—"}</dd>`
-        : `<dt>Status</dt><dd style="color:var(--err)">${esc(st?._error || "unreachable")}</dd>`}
-      </dl>
-    </div>`;
+    const statusPill = s.id === currentServer
+      ? `<span class="pill pill-running">active</span>`
+      : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`;
+    return `<tr class="clickable" data-open="${esc(s.id)}">
+      <td><b>${esc(s.label)}</b></td>
+      <td class="mono small muted">${esc(s.url)}</td>
+      <td class="small">${reachable ? `v${esc(st.version)}` : "—"}</td>
+      <td class="small">${reachable ? (st.scheduler?.running ? `running · ${nextRuns} VM${nextRuns === 1 ? "" : "s"}` : "stopped") : `<span style="color:var(--err)">${esc(st?._error || "unreachable")}</span>`}</td>
+      <td>${statusPill}</td>
+      <td class="row-actions"><div class="actions"><button class="slim" data-open="${esc(s.id)}">Open ›</button></div></td>
+    </tr>`;
   }).join("");
 
-  main.querySelectorAll("[data-switch]").forEach((btn) => {
-    btn.addEventListener("click", () => { switchServer(btn.dataset.switch); location.hash = "#/dashboard"; });
+  main.querySelectorAll("#servers-table [data-open]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      location.hash = `#/servers/${encodeURIComponent(el.dataset.open)}`;
+    });
   });
+}
+
+/* Per-server detail: Overview (from /status) + a Configuration tab that embeds
+ * the schema-driven config editor, scoped to this server. Opening a server
+ * makes it the active server (per-server data/permissions target it). */
+async function renderServerDetail(id) {
+  if (!availableServers.some((s) => s.id === id)) return renderServers();
+  // Focus this server: it becomes the active server AND the view scope, so the
+  // sidebar selector reflects it. Done without setScope() to avoid re-routing.
+  if (currentServer !== id || scope !== id) {
+    currentServer = id;
+    scope = id;
+    localStorage.setItem("nc-server", id);
+    localStorage.setItem("nc-scope", id);
+    CALLER_PERMS = {};  // permissions are per server
+    populateServerPicker();
+    updateAuditNav();
+    loadFooterVersion();
+    connectEvents();
+    connectMetricsStream();
+  }
+  main.innerHTML = `
+    <a class="back-link" href="#/servers">‹ Backup servers</a>
+    <div class="pagehead"><h1>${esc(serverLabel(id))} <span class="crumb">/ server</span></h1>
+      <div class="sub">Status and configuration for this backup server — configuration is scoped here, not global.</div></div>
+    <div class="tabs" id="sd-tabs">
+      <button class="tab active" data-sd="overview">Overview</button>
+      <button class="tab" data-sd="config">Configuration</button>
+    </div>
+    <div id="sd-body"><p class="muted">Loading…</p></div>`;
+
+  async function showOverview() {
+    const body = $("#sd-body");
+    if (!body) return;
+    let st;
+    try { st = await api("/status"); }
+    catch (err) { body.innerHTML = `<div class="panel empty">${esc(err.message)}</div>`; return; }
+    const nextRuns = Object.keys(st.scheduler?.next_runs || {}).length;
+    const certs = st.listeners?.client_identities;
+    body.innerHTML = `<div class="panel"><dl class="kv">
+      <dt>Server id</dt><dd class="mono">${esc(id)}</dd>
+      <dt>Connection</dt><dd class="mono">${esc(currentServerInfo()?.url || "—")}</dd>
+      <dt>Service</dt><dd>${esc(st.service)} <span class="muted small">v${esc(st.version)}</span></dd>
+      <dt>Config file</dt><dd class="mono small">${esc(st.config_file || "—")}</dd>
+      <dt>Backup dir</dt><dd class="mono small">${esc(st.backup_dir || "—")}</dd>
+      <dt>Scheduler</dt><dd>${st.scheduler?.running ? "running" : "stopped"} · ${nextRuns} scheduled VM${nextRuns === 1 ? "" : "s"}</dd>
+      <dt>Notifications</dt><dd>${st.notifications?.enabled ? "enabled" : "off"}</dd>
+      <dt>mTLS listener</dt><dd class="mono small">${esc(st.listeners?.https?.host || "?")}:${esc(st.listeners?.https?.port || "?")}</dd>
+      <dt>Client certs</dt><dd class="mono small">${certs ? Object.values(certs).map(esc).join(", ") : "—"}</dd>
+    </dl></div>`;
+  }
+
+  function showTab(t) {
+    main.querySelectorAll("#sd-tabs .tab").forEach((b) => b.classList.toggle("active", b.dataset.sd === t));
+    const body = $("#sd-body");
+    if (t === "overview") showOverview();
+    else renderConfig(body, { embedded: true });  // scoped to currentServer (= id)
+  }
+  main.querySelectorAll("#sd-tabs [data-sd]").forEach((b) =>
+    b.addEventListener("click", () => showTab(b.dataset.sd)));
+  showTab("overview");
 }
 
 /* ---------------- clusters ---------------- */
@@ -4681,7 +4731,7 @@ function wireSchemaForm(root) {
   });
 }
 
-async function renderConfig() {
+async function renderConfig(root = main, opts = {}) {
   const [config, , perms] = await Promise.all([api("/config"), configSchema(), callerPerms()]);
   // clusters/hypervisors/VMs are managed on the dedicated Clusters page, and
   // repositories on the dedicated Repositories page — not as raw JSON here.
@@ -4725,7 +4775,10 @@ async function renderConfig() {
   function render() {
     const gateNote = perms.admin ? "" :
       ` Fields marked <span class="admin-only-tag">admin only</span> can only be changed with the admin certificate.`;
-    main.innerHTML = `<h1>Config</h1>
+    // Embedded (server-detail Config tab) drops the page H1 — the detail page
+    // supplies its own header.
+    const head = opts.embedded ? "" : `<h1>Config</h1>`;
+    root.innerHTML = `${head}
       <p class="muted small">Saving replaces the whole section (the full config is re-validated
       server-side, other sections untouched). Secrets are shown redacted — re-enter them before
       saving a section that contains any.${gateNote}</p>
@@ -4734,7 +4787,7 @@ async function renderConfig() {
       <div class="panel" id="cfg-body">${tabBody()}</div>`;
     wireSchemaForm($("#cfg-body"));
     gateFields($("#cfg-body"));
-    main.querySelectorAll("[data-tab]").forEach((tab) => {
+    root.querySelectorAll("[data-tab]").forEach((tab) => {
       tab.onclick = () => { active = tab.dataset.tab; render(); };
     });
     $("#cfg-save").onclick = async () => {
