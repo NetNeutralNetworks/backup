@@ -4215,8 +4215,8 @@ async function renderAudit() {
     authRole === "admin"
       ? [...AUDIT_TABS, { key: "signin", label: "Sign-in" }]
       : AUDIT_TABS;
-  main.innerHTML = `<h1>Audit</h1>
-    <p class="muted small">Who performed which mutating action, newest first.</p>
+  main.innerHTML = `<div class="pagehead"><h1>Audit</h1>
+    <div class="sub">Who performed which mutating action, newest first.</div></div>
     <div id="audit-ctx"></div>
     <div class="tabs" id="audit-tabs">${tabs
       .map(
