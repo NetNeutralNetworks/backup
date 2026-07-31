@@ -48,6 +48,7 @@ from .broker import EventBroker
 from .cache import FleetCache
 from .fleet import make_fleet_routes
 from .ingest import FleetIngest
+from .metrics_relay import MetricsRelay
 from .store import GatewayStore
 
 logger = logging.getLogger(__name__)
@@ -269,6 +270,22 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     # they land, and the /fleet/*/stream endpoints subscribe to push them to the
     # browser. Same event loop, so no locking.
     broker = EventBroker()
+
+    # On-demand relay of each backend's /metrics/stream to the all-scope Metrics
+    # page (host/repo telemetry is fanned out, never stored). Authenticates as a
+    # fixed least-privilege metrics-read identity; upstream connections open only
+    # while a browser is watching. Independent of the fleet cache.
+    metrics_relay = (
+        MetricsRelay(
+            clients=clients,
+            mint_assertion=_mint_assertion,
+            servers=[s.id for s in mgmt.servers],
+            user="gateway-metrics",
+            role="metrics",
+        )
+        if mgmt.servers
+        else None
+    )
     ingest: FleetIngest | None = None
     if mgmt.cache.enabled and mgmt.servers:
         ingest = FleetIngest(
@@ -396,6 +413,15 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         if mode == AuthMode.NONE and not role:
             return dev_role
         return role
+
+    def _session_identity(request: Request) -> tuple[str | None, str | None]:
+        """The session's (user, role) as the proxy would mint it — for fleet
+        fan-out reads that hit each backend as the signed-in user."""
+        user = request.session.get("user")
+        role = request.session.get("role")
+        if mode == AuthMode.NONE and not user:
+            user, role = "dev", dev_role
+        return user, role
 
     async def proxy_to(
         client: httpx.AsyncClient, upstream_path: str, request: Request
@@ -646,6 +672,8 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         yield
         if ingest is not None:
             await ingest.aclose()
+        if metrics_relay is not None:
+            await metrics_relay.aclose()
         for client in clients.values():
             await client.aclose()
         store.close()
@@ -667,6 +695,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             session_role=_session_role,
             ingest=ingest,
             broker=broker,
+            clients=clients,
+            mint_assertion=_mint_assertion,
+            session_identity=_session_identity,
+            relay=metrics_relay,
         ),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),
@@ -700,4 +732,5 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     app.state.cache = cache
     app.state.ingest = ingest
     app.state.broker = broker
+    app.state.metrics_relay = metrics_relay
     return app

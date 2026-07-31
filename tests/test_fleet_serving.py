@@ -299,3 +299,125 @@ def test_fleet_jobs_stream_rejects_unknown_server(app):
         _login(client)
         r = client.get("/fleet/jobs/stream?servers=nope")
         assert r.status_code == 400
+
+
+# ---- live fan-out metrics (host + repositories) -----------------------------
+
+
+def _metrics_app(*, authed=True, role="admin", clients=None):
+    """A minimal Starlette app mounting just the fleet routes, with injected
+    stubs — so the fan-out (which needs working clients + mint) is testable
+    without real backends or key files."""
+    from unittest.mock import MagicMock
+
+    import httpx2 as httpx
+    from starlette.applications import Starlette
+
+    from nc_backup.management.fleet import make_fleet_routes
+
+    async def _authed_ok(_request):
+        return authed
+
+    routes = make_fleet_routes(
+        cache=MagicMock(),
+        mgmt=_cfg(),
+        authed_ok=_authed_ok,
+        session_role=lambda _r: role,
+        ingest=None,
+        broker=None,
+        clients=clients or {},
+        mint_assertion=lambda sid, user, role: "tok",
+        session_identity=lambda _r: ("u", role),
+        relay=MagicMock(),
+    )
+    return Starlette(routes=routes), httpx
+
+
+def test_fleet_metrics_host_gates_and_scope():
+    app, _ = _metrics_app(authed=False)
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/fleet/metrics/host").status_code == 401
+    app, _ = _metrics_app(role="nobody")  # a role without metrics.read
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/fleet/metrics/host").status_code == 403
+        assert c.get("/fleet/metrics/repositories").status_code == 403
+    app, _ = _metrics_app()  # admin
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/fleet/metrics/host?servers=nope").status_code == 400
+
+
+def test_fleet_metrics_host_merges_and_fails_soft():
+    import httpx2 as httpx
+
+    def ok_host(request):
+        return httpx.Response(
+            200, json={"samples": [{"ts": "2026-01-01T00:00:00", "cpu_percent": 12}]}
+        )
+
+    def down(request):
+        raise httpx.ConnectError("unreachable")
+
+    clients = {
+        "a": httpx.AsyncClient(
+            transport=httpx.MockTransport(ok_host), base_url="https://a"
+        ),
+        "b": httpx.AsyncClient(
+            transport=httpx.MockTransport(down), base_url="https://b"
+        ),
+    }
+    app, _ = _metrics_app(clients=clients)
+    with TestClient(app, base_url="https://testserver") as c:
+        body = c.get("/fleet/metrics/host").json()
+    # Server a's samples are tagged with server_id; b failed soft into errors.
+    assert [s["server_id"] for s in body["samples"]] == ["a"]
+    assert body["samples"][0]["cpu_percent"] == 12
+    assert "b" in body["errors"] and "a" not in body["errors"]
+    assert body["as_of"]["a"] == "2026-01-01T00:00:00"
+
+
+def test_fleet_metrics_repositories_merges():
+    import httpx2 as httpx
+
+    def repos(request):
+        return httpx.Response(
+            200,
+            json={
+                "repositories": [
+                    {
+                        "repository": "default",
+                        "latest": {
+                            "ts": "2026-01-02T00:00:00",
+                            "used_bytes": 5,
+                            "total_bytes": 10,
+                            "free_bytes": 5,
+                        },
+                        "days_until_full": 30,
+                        "samples": [{"ts": "2026-01-01T00:00:00", "used_bytes": 4}],
+                    }
+                ]
+            },
+        )
+
+    clients = {
+        "a": httpx.AsyncClient(
+            transport=httpx.MockTransport(repos), base_url="https://a"
+        ),
+        "b": httpx.AsyncClient(
+            transport=httpx.MockTransport(repos), base_url="https://b"
+        ),
+    }
+    app, _ = _metrics_app(clients=clients)
+    with TestClient(app, base_url="https://testserver") as c:
+        body = c.get("/fleet/metrics/repositories").json()
+    assert {r["server_id"] for r in body["repos"]} == {"a", "b"}
+    assert all(r["repository"] == "default" for r in body["repos"])
+    assert body["errors"] == {}
+
+
+def test_fleet_metrics_stream_gates():
+    app, _ = _metrics_app(authed=False)
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/fleet/metrics/stream").status_code == 401
+    app, _ = _metrics_app()  # admin, unknown server → 400 before streaming
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/fleet/metrics/stream?servers=nope").status_code == 400

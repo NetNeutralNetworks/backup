@@ -30,11 +30,13 @@ from starlette.routing import Route
 
 from ..config import ManagementConfig
 from ..rbac import BUILTIN_ROLES, Permission
+from ..security import ASSERTION_HEADER
 
 _MAX_LIMIT = 1000
 _DEFAULT_LIMIT = 100
 _SSE_KEEPALIVE = 15.0  # seconds between heartbeats when no event flows
 _SSE_HEADERS = {"cache-control": "no-cache", "x-accel-buffering": "no"}
+_FANOUT_CONCURRENCY = 12  # cap simultaneous upstream reads in a fan-out
 
 
 def make_fleet_routes(
@@ -45,6 +47,10 @@ def make_fleet_routes(
     session_role: Callable[[Request], str | None],
     ingest,
     broker=None,
+    clients: dict | None = None,
+    mint_assertion: Callable[[str, str, str], str | None] | None = None,
+    session_identity: Callable[[Request], tuple[str | None, str | None]] | None = None,
+    relay=None,
 ) -> list[Route]:
     server_ids = [s.id for s in mgmt.servers]
     servers_meta = [{"id": s.id, "label": s.label, "url": s.url} for s in mgmt.servers]
@@ -89,6 +95,42 @@ def make_fleet_routes(
         except (TypeError, ValueError):
             v = _DEFAULT_LIMIT
         return max(1, min(v, _MAX_LIMIT))
+
+    async def _fanout(
+        request: Request, scope: list[str] | None, path: str, params: dict
+    ) -> tuple[dict[str, dict], dict[str, str]]:
+        """GET `/api/v1{path}` from each scoped server concurrently, as the
+        session user. Returns (results, errors) keyed by server_id — a mint
+        failure or unreachable backend becomes that server's error, never a
+        whole-request failure (fail soft per server)."""
+        ids = scope if scope is not None else server_ids
+        user, role = session_identity(request) if session_identity else (None, None)
+        results: dict[str, dict] = {}
+        errors: dict[str, str] = {}
+        sem = asyncio.Semaphore(_FANOUT_CONCURRENCY)
+
+        async def one(sid: str) -> None:
+            client = (clients or {}).get(sid)
+            token = (
+                mint_assertion(sid, user, role) if (mint_assertion and user) else None
+            )
+            if client is None or token is None:
+                errors[sid] = "no signing key or client for server"
+                return
+            try:
+                async with sem:
+                    resp = await client.get(
+                        "/api/v1" + path,
+                        params=params,
+                        headers={ASSERTION_HEADER: token},
+                    )
+                resp.raise_for_status()
+                results[sid] = resp.json()
+            except Exception as exc:  # noqa: BLE001 — one bad backend must not fail all
+                errors[sid] = str(exc)
+
+        await asyncio.gather(*(one(sid) for sid in ids))
+        return results, errors
 
     async def fleet_servers(request: Request) -> Response:
         """Per-server freshness + ingest liveness for the connected/cached badge."""
@@ -173,8 +215,9 @@ def make_fleet_routes(
     async def fleet_metrics_backups(request: Request) -> Response:
         """Backup-performance samples across servers (duration/throughput/sizes).
 
-        Backup-level metrics only — host/resource series aren't mirrored into the
-        fleet cache, so those stay per-server."""
+        Cache-backed (backup-level). Host/repository series aren't cached — those
+        are served cross-server by live fan-out (see `fleet_metrics_host` /
+        `fleet_metrics_repositories`)."""
         if not await authed_ok(request):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
         if not _perm(request, Permission.METRICS_READ):
@@ -211,6 +254,64 @@ def make_fleet_routes(
         return JSONResponse(
             {"bucket": bucket, "samples": samples, "as_of": _as_of(scope)}
         )
+
+    # ---- live fan-out (host + repository) served from each backend on demand ----
+
+    async def fleet_metrics_host(request: Request) -> Response:
+        """Host + service resource samples across servers, fanned out live.
+
+        Not cached — the api servers own and expose these; the gateway seeds the
+        charts here and the SSE relay keeps them live. Each sample is tagged with
+        `server_id` so the UI splits them into per-server overlays."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.METRICS_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        params: dict = {}
+        for p in ("since", "until", "cores"):
+            v = request.query_params.get(p)
+            if v is not None:
+                params[p] = v
+        results, errors = await _fanout(request, scope, "/metrics/host", params)
+        samples: list[dict] = []
+        as_of: dict[str, str | None] = {}
+        for sid, data in results.items():
+            rows = data.get("samples", []) if isinstance(data, dict) else []
+            for row in rows:
+                samples.append({"server_id": sid, **row})
+            as_of[sid] = rows[-1]["ts"] if rows else None
+        return JSONResponse({"samples": samples, "errors": errors, "as_of": as_of})
+
+    async def fleet_metrics_repositories(request: Request) -> Response:
+        """Every repository's usage-over-time + latest + forecast across servers,
+        fanned out live (one batched call per server). Tagged with `server_id`."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.METRICS_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        params: dict = {}
+        for p in ("since", "until"):
+            v = request.query_params.get(p)
+            if v is not None:
+                params[p] = v
+        results, errors = await _fanout(
+            request, scope, "/metrics/repositories/series", params
+        )
+        repos: list[dict] = []
+        as_of: dict[str, str | None] = {}
+        for sid, data in results.items():
+            rows = data.get("repositories", []) if isinstance(data, dict) else []
+            for repo in rows:
+                repos.append({"server_id": sid, **repo})
+            times = [r["latest"]["ts"] for r in rows if r.get("latest")]
+            as_of[sid] = max(times) if times else None
+        return JSONResponse({"repos": repos, "errors": errors, "as_of": as_of})
 
     async def _sse(
         request: Request, channel: str, key: str, scope: list[str] | None
@@ -279,6 +380,46 @@ def make_fleet_routes(
             return err
         return _stream_response(request, "audit", "row", scope)
 
+    async def _metrics_sse(
+        request: Request, scope: list[str] | None
+    ) -> AsyncIterator[bytes]:
+        """Forward relayed metric events for `scope`; keepalive doubles as the
+        disconnect check (same shape as `_sse`)."""
+        q = relay.subscribe(scope)
+        try:
+            yield b": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=_SSE_KEEPALIVE)
+                except asyncio.TimeoutError:
+                    yield b": keepalive\n\n"
+                    continue
+                yield f"data: {json.dumps(event)}\n\n".encode()
+        finally:
+            relay.unsubscribe(q)
+
+    async def fleet_metrics_stream(request: Request) -> Response:
+        """Live SSE of host/repository samples across servers, relayed on demand
+        from each backend's /metrics/stream (metrics.read only)."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.METRICS_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        if relay is None:
+            return JSONResponse(
+                {"detail": "live metrics stream unavailable"}, status_code=503
+            )
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        return StreamingResponse(
+            _metrics_sse(request, scope),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
     return [
         Route("/fleet/servers", fleet_servers, methods=["GET"]),
         Route("/fleet/jobs/stream", fleet_jobs_stream, methods=["GET"]),
@@ -288,4 +429,9 @@ def make_fleet_routes(
         Route("/fleet/audit", fleet_audit, methods=["GET"]),
         Route("/fleet/metrics/backups", fleet_metrics_backups, methods=["GET"]),
         Route("/fleet/metrics/success", fleet_metrics_success, methods=["GET"]),
+        Route("/fleet/metrics/host", fleet_metrics_host, methods=["GET"]),
+        Route(
+            "/fleet/metrics/repositories", fleet_metrics_repositories, methods=["GET"]
+        ),
+        Route("/fleet/metrics/stream", fleet_metrics_stream, methods=["GET"]),
     ]
