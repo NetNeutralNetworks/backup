@@ -19,7 +19,7 @@ from nc_backup.security import ASSERTION_HEADER
 
 
 def _settings(**over):
-    # Mirrors FleetCacheConfig defaults (audit on, read-only `cache` identity).
+    # Mirrors FleetCacheConfig defaults (read-only `cache` identity).
     base = dict(
         ingest_role="cache",
         ingest_user="nc-backup-ui (cache)",
@@ -27,7 +27,6 @@ def _settings(**over):
         snapshot_interval_seconds=300,
         backfill_limit=5000,
         retention_days=None,
-        audit=True,
     )
     base.update(over)
     return types.SimpleNamespace(**base)
@@ -112,9 +111,9 @@ def test_fleetcache_config_defaults():
 
     c = ManagementConfig().cache
     assert c.enabled is True
-    assert c.audit is True  # audit mirrored out of the box
     assert c.ingest_role == "cache"
-    # the default identity actually carries audit.read (so audit=True works)
+    # audit is mirrored unconditionally, so the default identity must carry
+    # audit.read (the `cache` role does).
     assert Permission.AUDIT_READ in BUILTIN_ROLES[c.ingest_role]
 
 
@@ -242,7 +241,9 @@ def test_reconcile_snapshots_fans_out_per_vm(tmp_path):
     cache.close()
 
 
-def test_audit_gating(tmp_path):
+def test_audit_always_syncs(tmp_path):
+    # Audit is an unconditional stream (like jobs/metrics) — a reconcile cycle
+    # always mirrors it; there is no opt-out.
     audit = [
         {"id": 1, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}
     ]
@@ -251,21 +252,12 @@ def test_audit_gating(tmp_path):
     async def one_cycle(ing):
         await ing._reconcile_jobs("s1", backfill=True)
         await ing._reconcile_backups("s1")
-        if ing._audit:
-            await ing._reconcile_audit("s1")
+        await ing._reconcile_audit("s1")
 
-    # default (audit on) → audit is mirrored
     cache, ing = _ingest(tmp_path, client)
-    assert ing._audit is True
     asyncio.run(one_cycle(ing))
     assert len(cache.recent_audit()) == 1
     cache.close()
-
-    # audit=False → the reconcile loop must not touch /audit
-    cache2, ing2 = _ingest(tmp_path, client, audit=False)
-    asyncio.run(one_cycle(ing2))
-    assert cache2.recent_audit() == []
-    cache2.close()
 
 
 # ---- ingest: SSE ---------------------------------------------------------

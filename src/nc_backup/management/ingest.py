@@ -8,8 +8,11 @@ Per backup server, up to three cooperating async tasks fill `FleetCache`:
   `vm_state`/`chain_stats`;
 - a **job event loop** — subscribes to `/jobs/stream` and upserts each job the
   moment it changes, so live status lands without waiting for a poll;
-- an **audit event loop** (when `audit` is enabled) — subscribes to
-  `/audit/stream` for the same immediacy on the audit log.
+- an **audit event loop** — subscribes to `/audit/stream` for the same immediacy
+  on the audit log.
+
+Jobs, metrics and audit are all mirrored unconditionally; the ingest role must
+hold `audit.read` (the default `cache` role does).
 
 Requests carry the same signed user assertion the proxy mints, as a
 least-privilege identity (the read-only `cache` role by default — `all.read` +
@@ -90,7 +93,6 @@ class FleetIngest:
         self._snapshot_interval = settings.snapshot_interval_seconds
         self._backfill_limit = settings.backfill_limit
         self._retention_days = settings.retention_days
-        self._audit = settings.audit
         self._tasks: list[asyncio.Task] = []
         # Per-server liveness for the gateway's /fleet/servers freshness badge.
         # `reconcile_ok`/`reconcile_error` describe the last poll cycle; the
@@ -111,8 +113,7 @@ class FleetIngest:
         for sid in self._servers:
             self._tasks.append(asyncio.create_task(self._reconcile_loop(sid)))
             self._tasks.append(asyncio.create_task(self._events_loop(sid)))
-            if self._audit:
-                self._tasks.append(asyncio.create_task(self._audit_events_loop(sid)))
+            self._tasks.append(asyncio.create_task(self._audit_events_loop(sid)))
 
     async def aclose(self) -> None:
         for t in self._tasks:
@@ -244,8 +245,7 @@ class FleetIngest:
             try:
                 await self._reconcile_jobs(server_id, backfill=first)
                 await self._reconcile_backups(server_id)
-                if self._audit:
-                    await self._reconcile_audit(server_id)
+                await self._reconcile_audit(server_id)
                 if first or (started - last_snapshot) >= self._snapshot_interval:
                     await self._reconcile_snapshots(server_id)
                     last_snapshot = started

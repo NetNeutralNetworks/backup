@@ -737,14 +737,14 @@ class ManagedServer(_Model):
 class FleetCacheConfig(_Model):
     """Background ingest into the gateway's fleet aggregation cache.
 
-    The gateway mirrors each backend's read-models (jobs, metrics rollups and the
-    audit log) into a local SQLite cache so cross-server views are fast and
-    survive an unreachable backend. Least privilege: the ingester authenticates
-    with the same signed assertion the proxy uses, as `ingest_role`/`ingest_user`.
-    The default `cache` role is read-only across the API plus `audit.read` and
-    nothing that mutates — so audit is mirrored out of the box without running as
-    admin. Point `ingest_role` at a role without `audit.read` (e.g. `viewer`) and
-    set `audit=false` to skip the audit log.
+    The gateway mirrors each backend's read-models — jobs, metrics rollups and
+    the audit log — into a local SQLite cache so cross-server views are fast and
+    survive an unreachable backend. All three streams are mirrored unconditionally
+    (there is no per-stream opt-out). Least privilege: the ingester authenticates
+    with the same signed assertion the proxy uses, as `ingest_role`/`ingest_user`;
+    the default `cache` role is read-only across the API plus `audit.read` and
+    nothing that mutates. `ingest_role` must hold `audit.read` (the `cache` role
+    does) — a role without it makes the audit pull 403 each cycle.
     """
 
     enabled: bool = True
@@ -759,8 +759,6 @@ class FleetCacheConfig(_Model):
     # Read-only fleet-mirror identity (all.read + metrics.read + audit.read).
     ingest_role: str = "cache"
     ingest_user: str = "nc-backup-ui (cache)"
-    # Mirror the audit log. Needs an `ingest_role` holding `audit.read`.
-    audit: bool = True
 
 
 class ManagementConfig(_Model):
