@@ -10,8 +10,13 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const main = $("#main");
 
 /* The backend the UI is currently pointed at, and the servers available to the
- * signed-in user. `currentServer` is threaded into every data-plane URL. */
+ * signed-in user. `currentServer` is threaded into every per-server data URL.
+ * `scope` is the view scope: "__all__" (cross-server, served from the gateway
+ * fleet cache) or a specific server id. In all-scope, `currentServer` still
+ * holds the active real server for per-server views, streams and permissions. */
+const ALL = "__all__";
 let currentServer = localStorage.getItem("nc-server") || null;
+let scope = localStorage.getItem("nc-scope") || null;
 let clusterView = localStorage.getItem("nc-cluster-view") || "simple";  // simple | advanced
 let vmView = localStorage.getItem("nc-vm-view") || "simple";  // simple | advanced
 let availableServers = [];
@@ -26,6 +31,45 @@ function serverBase() {
 /* The {id, label, url} of the currently selected backup server. */
 function currentServerInfo() {
   return availableServers.find((s) => s.id === currentServer) || null;
+}
+
+/* Cross-server ("all servers") view scope. */
+function isAllScope() {
+  return scope === ALL;
+}
+
+function serverLabel(id) {
+  return availableServers.find((s) => s.id === id)?.label || id;
+}
+
+/* Compact relative-age text for freshness badges (e.g. "12s", "4m", "2h"). */
+function agoText(iso) {
+  if (!iso) return "never";
+  const secs = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (secs < 60) return `${Math.round(secs)}s ago`;
+  if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
+  if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
+  return `${Math.round(secs / 86400)}d ago`;
+}
+
+/* A small connected/cached server chip (dot + label). */
+function srvChip(id) {
+  return `<span class="srv-chip"><span class="dot dot-ok"></span>${esc(serverLabel(id))}</span>`;
+}
+
+/* The per-page scope/freshness line. In all-scope it reports the aggregation
+ * cache freshness (from a payload's `as_of` map); otherwise the active server. */
+function scopeContextHtml(asOf) {
+  if (isAllScope()) {
+    const times = Object.values(asOf || {}).filter(Boolean).sort();
+    const freshest = times.length ? times[times.length - 1] : null;
+    const badge = freshest
+      ? `<span class="cache-badge" title="Cross-server views are served from the UI gateway's local cache, reconciled from each server and topped up by live event-stream deltas.">◴ aggregated from UI cache · reconciled ${esc(agoText(freshest))}</span>`
+      : `<span class="cache-badge warn">◴ cache warming…</span>`;
+    return `<div class="ctx-line">Showing <span class="srv-tag">all backup servers</span> ${badge}</div>`;
+  }
+  return `<div class="ctx-line">Backup server: <span class="srv-tag">${esc(serverLabel(currentServer))}</span>
+    <span class="cache-badge ok" title="Live via this server's event stream">● live</span></div>`;
 }
 
 /* Substitute {fqdn} in a hypervisor URI — the actual connection string the
@@ -593,6 +637,25 @@ function toast(message, kind = "info") {
   node.textContent = message;
   $("#toasts").appendChild(node);
   setTimeout(() => node.remove(), 5000);
+}
+
+/* Gateway-local fleet endpoint (cross-server, served from the aggregation
+ * cache): GET /fleet/{path}. Not proxied to any single backend. */
+async function fleet(path) {
+  const response = await fetch(`/fleet${path}`);
+  if (response.status === 401) {
+    renderLogin();
+    throw new Error("authentication required");
+  }
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      const d = (await response.json()).detail;
+      if (typeof d === "string") detail = d;
+    } catch { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  return response.json();
 }
 
 async function api(path, options = {}) {
@@ -3877,13 +3940,18 @@ async function cleanupDialog() {
 
 /* ---------------- jobs ---------------- */
 
-function jobsTable(jobs) {
+function jobsTable(jobs, opts = {}) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
-  // Every job kind — including mounts — links to the same job-detail view.
+  const showServer = !!opts.showServer;
+  // Per-server: a row opens the job-detail view. In all-scope, job detail isn't
+  // cross-server yet, so rows are not clickable (the Server column shows origin).
+  const rowAttrs = (job) =>
+    showServer ? "" : ` class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'"`;
   return `<table>
-    <thead><tr><th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
+    <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
-      <tr class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'">
+      <tr${rowAttrs(job)}>
+        ${showServer ? `<td class="small">${srvChip(job.server_id)}</td>` : ""}
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
         <td>${esc(job.level || "—")}</td>
@@ -3914,6 +3982,7 @@ function mountsTable(mounts) {
 
 async function renderJobs() {
   main.innerHTML = `<h1>Jobs</h1>
+    <div id="jobs-ctx"></div>
     <div id="mounts-section"></div>
     <div class="toolbar">
       <select id="f-status">
@@ -3928,7 +3997,32 @@ async function renderJobs() {
     </div>
     <div class="panel" id="jobs-panel"></div>`;
 
-  async function refresh() {
+  async function refreshAll() {
+    // Cross-server: read the gateway fleet cache. Mounts are per-server, so the
+    // active-mounts panel isn't shown here.
+    const params = new URLSearchParams({ limit: "100" });
+    const status = $("#f-status").value;
+    const type = $("#f-type").value;
+    if (status) params.set("status", status);
+    if (type) params.set("kind", type);  // fleet uses `kind`
+    let data;
+    try {
+      data = await fleet(`/jobs?${params}`);
+    } catch (err) {
+      toast(err.message, "error");
+      data = { jobs: [], as_of: {} };
+    }
+    const sec = $("#mounts-section");
+    if (sec) sec.innerHTML = "";
+    $("#jobs-ctx").innerHTML = scopeContextHtml(data.as_of);
+    const panel = $("#jobs-panel");
+    if (panel) {
+      panel.innerHTML = jobsTable(data.jobs, { showServer: true });
+      $("#jobs-count").textContent = `${data.jobs.length} item${data.jobs.length === 1 ? "" : "s"}`;
+    }
+  }
+
+  async function refreshOne() {
     const params = new URLSearchParams({ limit: "100" });
     const status = $("#f-status").value;
     const type = $("#f-type").value;
@@ -3947,6 +4041,7 @@ async function renderJobs() {
     const active = mounts.filter((m) => m.status === "mapping" || m.status === "ready");
     const activeIds = new Set(active.map((m) => m.id));
     const tableJobs = jobs.filter((j) => !activeIds.has(j.id));
+    $("#jobs-ctx").innerHTML = scopeContextHtml();
     const sec = $("#mounts-section");
     if (sec) {
       sec.innerHTML = active.length
@@ -3961,6 +4056,8 @@ async function renderJobs() {
       $("#jobs-count").textContent = `${tableJobs.length} item${tableJobs.length === 1 ? "" : "s"}`;
     }
   }
+
+  const refresh = () => (isAllScope() ? refreshAll() : refreshOne());
   $("#f-status").onchange = refresh;
   $("#f-type").onchange = refresh;
   const listener = () => refresh();
@@ -4664,23 +4761,39 @@ function showAppChrome(show) {
 function populateServerPicker() {
   const sel = $("#scope");
   if (!sel) return;
-  sel.innerHTML = availableServers
-    .map((s) => `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`)
-    .join("");
-  sel.onchange = () => switchServer(sel.value);
+  const multi = availableServers.length > 1;
+  const allOpt = multi
+    ? `<option value="${ALL}" ${isAllScope() ? "selected" : ""}>All servers</option>`
+    : "";
+  const cur = isAllScope() ? ALL : currentServer;
+  sel.innerHTML =
+    allOpt +
+    availableServers
+      .map((s) => `<option value="${esc(s.id)}" ${s.id === cur ? "selected" : ""}>${esc(s.label)}</option>`)
+      .join("");
+  sel.onchange = () => setScope(sel.value);
   // Only worth showing when there's a choice to make.
-  $("#scope-wrap").style.display = availableServers.length > 1 ? "block" : "none";
+  $("#scope-wrap").style.display = multi ? "block" : "none";
 }
 
-function switchServer(id) {
-  if (id === currentServer) return;
-  currentServer = id;
-  localStorage.setItem("nc-server", id);
-  updateAuditNav();  // audit.read can differ per backend
+/* Change the view scope. "__all__" = cross-server (fleet cache); otherwise a
+ * specific server, which also becomes the active server for per-server views. */
+function setScope(value) {
+  scope = value;
+  localStorage.setItem("nc-scope", value);
+  // The active real server backing per-server views / streams / permissions.
+  const active = value === ALL ? availableServers[0]?.id || currentServer : value;
+  const serverChanged = active !== currentServer;
+  currentServer = active;
+  if (serverChanged) {
+    localStorage.setItem("nc-server", active);
+    CALLER_PERMS = {};  // permissions are per server
+  }
+  updateAuditNav();
   loadFooterVersion();
-  connectEvents();   // close+reopen the streams against the new backend
+  connectEvents();   // stream the active server (fleet has no aggregate SSE yet)
   connectMetricsStream();
-  route();           // re-render the current view with the new server's data
+  route();
 }
 
 /* Fetch session state; render the app if authed, the login screen otherwise. */
@@ -4705,6 +4818,12 @@ async function boot() {
   if (!currentServer) {
     main.innerHTML = `<div class="panel">No backup servers are configured.</div>`;
     return;
+  }
+  // Resolve the persisted scope: keep "__all__" only with >1 server; otherwise
+  // pin to a specific server (the active one). Single-server → no all-scope.
+  if (scope === ALL && availableServers.length < 2) scope = currentServer;
+  if (scope !== ALL && !availableServers.some((s) => s.id === scope)) {
+    scope = currentServer;
   }
   showAppChrome(true);
   populateServerPicker();
