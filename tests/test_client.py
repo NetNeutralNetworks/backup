@@ -226,10 +226,12 @@ def test_restore_list_pools_hits_endpoint(monkeypatch):
         return httpx.Response(200, json=[])
 
     monkeypatch.setattr(client, "_api_request", fake_req)
-    rc = client._cmd_restore(_restore_args(list_pools=True, target="hv1"))
+    rc = client._cmd_restore(
+        _restore_args(list_pools=True, target_cluster="c1", target="hv1")
+    )
     assert rc == 0
     assert captured["method"] == "GET"
-    assert captured["path"] == "/api/v1/vms/u-1/restore-pools?target_hypervisor=hv1"
+    assert captured["path"] == "/api/v1/clusters/c1/hypervisors/hv1/pools"
 
 
 def test_restore_list_pools_with_cluster(monkeypatch):
@@ -243,9 +245,27 @@ def test_restore_list_pools_with_cluster(monkeypatch):
     client._cmd_restore(
         _restore_args(list_pools=True, target_cluster="c2", target="hv1")
     )
-    assert captured["path"] == (
-        "/api/v1/vms/u-1/restore-pools?target_cluster=c2&target_hypervisor=hv1"
-    )
+    assert captured["path"] == "/api/v1/clusters/c2/hypervisors/hv1/pools"
+
+
+def test_restore_list_pools_resolves_owner(monkeypatch):
+    # No explicit target: resolve the VM's current owner via /location, then
+    # query that host's pools.
+    calls = []
+
+    def fake_req(args, method, path, **kw):
+        calls.append(path)
+        if path.endswith("/location"):
+            return httpx.Response(200, json={"cluster": "c1", "hypervisor": "hvX"})
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    rc = client._cmd_restore(_restore_args(list_pools=True))
+    assert rc == 0
+    assert calls == [
+        "/api/v1/vms/u-1/location",
+        "/api/v1/clusters/c1/hypervisors/hvX/pools",
+    ]
 
 
 def test_audit_sends_only_set_filters(monkeypatch):

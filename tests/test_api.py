@@ -613,7 +613,7 @@ def test_cluster_domains_discovery(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "list_domains", fake_list_domains)
     # ?refresh=true forces a live virsh fan-out and surfaces per-hypervisor errors;
     # the result is persisted to the vm_state read-model.
-    data = client.get("/api/v1/clusters/c1/domains?refresh=true").json()
+    data = client.get("/api/v1/clusters/c1/vms/discovered?refresh=true").json()
     assert data["errors"] == ["hv2: unreachable"]
     by_uuid = {d["uuid"]: d for d in data["domains"]}
     assert (
@@ -623,12 +623,12 @@ def test_cluster_domains_discovery(tmp_path, monkeypatch):
         by_uuid["a2a2a2a2-2222-2222-2222-222222222222"]["configured"] is False
     )  # available to add
     # A second read without refresh serves the persisted snapshot (no live probe).
-    cached = client.get("/api/v1/clusters/c1/domains").json()
+    cached = client.get("/api/v1/clusters/c1/vms/discovered").json()
     assert {d["uuid"] for d in cached["domains"]} == {
         "a1a1a1a1-1111-1111-1111-111111111111",
         "a2a2a2a2-2222-2222-2222-222222222222",
     }
-    assert client.get("/api/v1/clusters/nope/domains").status_code == 404
+    assert client.get("/api/v1/clusters/nope/vms/discovered").status_code == 404
 
 
 # ---- backups & jobs (step 4) ----------------------------------------------
@@ -1334,9 +1334,7 @@ def test_restore_pools_endpoint_lists_pools(tmp_path, monkeypatch):
         ],
     )
     c = TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
-    resp = c.get(
-        "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/restore-pools?target_hypervisor=hv1"
-    )
+    resp = c.get("/api/v1/clusters/c1/hypervisors/hv1/pools")
     assert resp.status_code == 200
     data = resp.json()
     assert [p["name"] for p in data] == ["default", "scratch"]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import enum
 from typing import Any
 
@@ -179,35 +178,6 @@ def _restore_target_vm(
     return matches[0][0], vm
 
 
-@router.get(
-    "/vms/{uuid}/restore-pools",
-    dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
-)
-async def list_restore_pools(
-    request: Request,
-    uuid: str,
-    target_cluster: str | None = None,
-    target_hypervisor: str | None = None,
-) -> list[Any]:
-    """Filesystem storage pools on the VM's restore-target hypervisor.
-
-    These are the valid choices for a restore's `pool`: only dir/fs/netfs pools
-    (those with a writable target path) are returned. `?target_cluster=` picks
-    the cluster (default: the VM's own) and `?target_hypervisor=` the host within
-    it (required for an orphan without a cluster; else defaults to the restore
-    target).
-    """
-    state = request.app.state
-    cluster, vm = _restore_target_vm(state, uuid, target_cluster, target_hypervisor)
-    try:
-        pools = await state.jobs.list_restore_pools(cluster, vm, target_hypervisor)
-    except discovery.PoolQueryError as exc:
-        raise HTTPException(502, str(exc))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    return [dataclasses.asdict(p) for p in pools]
-
-
 @router.post("/vms/{uuid}/restore", status_code=202)
 async def trigger_restore(
     request: Request,
@@ -349,6 +319,17 @@ def list_vm_jobs(
     )
 
 
+@router.get("/jobs/stream", response_class=EventSourceResponse)
+async def stream_jobs(request: Request) -> Any:
+    """SSE of global job lifecycle events (queued/started/finished).
+
+    Registered before `/jobs/{job_id}` so the static path isn't captured as a
+    job id (the collision class this router avoids).
+    """
+    async for event in request.app.state.jobs.events():
+        yield event
+
+
 @router.get("/jobs/{job_id}")
 def get_job(request: Request, job_id: str) -> Any:
     """Get one job (live or from history), incl. executed commands; 404 if unknown."""
@@ -399,13 +380,6 @@ async def stream_job(request: Request, job_id: str) -> Any:
         if kind == "command" and not expose_commands:
             continue
         yield {"type": kind, "data": data}
-
-
-@router.get("/jobs/stream", response_class=EventSourceResponse)
-async def stream_jobs(request: Request) -> Any:
-    """SSE of global job lifecycle events (queued/started/finished)."""
-    async for event in request.app.state.jobs.events():
-        yield event
 
 
 @router.post("/jobs/{job_id}/cancel", status_code=202)

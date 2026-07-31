@@ -361,7 +361,8 @@ def _cmd_locate(args: argparse.Namespace) -> int:
 
 def _cmd_domains(args: argparse.Namespace) -> int:
     return _emit(
-        args, _api_request(args, "GET", f"/api/v1/clusters/{args.cluster}/domains")
+        args,
+        _api_request(args, "GET", f"/api/v1/clusters/{args.cluster}/vms/discovered"),
     )
 
 
@@ -472,14 +473,27 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     # `--list-pools`: show the eligible storage pools on the target hypervisor
     # (the valid `--pool` values) and exit.
     if getattr(args, "list_pools", False):
-        path = f"/api/v1/vms/{args.uuid}/restore-pools"
-        params = []
-        if args.target_cluster:
-            params.append(f"target_cluster={quote(args.target_cluster, safe='')}")
-        if args.target:
-            params.append(f"target_hypervisor={quote(args.target, safe='')}")
-        if params:
-            path += "?" + "&".join(params)
+        # Pools live on a specific host. Use the explicit target, else resolve
+        # the VM's current owner (the default restore target) via discovery.
+        cluster = args.target_cluster
+        host = args.target
+        if not host:
+            loc = _api_request(args, "GET", f"/api/v1/vms/{args.uuid}/location")
+            if not loc.is_success:
+                return _emit(args, loc)
+            info = loc.json()
+            host = info.get("hypervisor")
+            cluster = cluster or info.get("cluster")
+        if not cluster or not host:
+            print(
+                "Error: --target-cluster and --target are required to list pools.",
+                file=sys.stderr,
+            )
+            return 2
+        path = (
+            f"/api/v1/clusters/{quote(cluster, safe='')}"
+            f"/hypervisors/{quote(host, safe='')}/pools"
+        )
         return _emit(args, _api_request(args, "GET", path))
     if not args.pool:
         print("Error: --pool is required (or use --list-pools).", file=sys.stderr)

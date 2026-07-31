@@ -751,7 +751,7 @@ async def repository_latest(request: Request) -> list[dict[str, Any]]:
     return await asyncio.to_thread(store.latest_repository)
 
 
-@router.get("/metrics/repository/vms/{uuid}")
+@router.get("/metrics/vms/{uuid}/repository")
 async def vm_repository_metrics(
     request: Request,
     uuid: str,

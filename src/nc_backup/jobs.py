@@ -1086,17 +1086,10 @@ class JobManager:
         job.run_task = asyncio.create_task(self._run(job, argv, [], "verify"))
         return job
 
-    async def list_restore_pools(
-        self, cluster: Cluster, vm: Vm, target_hypervisor: str | None = None
-    ) -> "list[discovery.StoragePool]":
-        """Filesystem storage pools on the VM's restore-target hypervisor.
-
-        Same hypervisor `submit_restore` would target (explicit override, else
-        the current owner, else the first in the cluster), so the operator picks
-        from the pools a restore would actually land in.
-        """
+    async def list_pools(self, hv: Hypervisor) -> "list[discovery.StoragePool]":
+        """Writable storage pools (dir/fs/netfs) on a hypervisor — the valid
+        `pool` choices for a restore that targets this host."""
         cfg = self._config()
-        hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, [])
         return await asyncio.to_thread(
             discovery.list_pools,
             hv,

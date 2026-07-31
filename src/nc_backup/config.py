@@ -245,6 +245,13 @@ _SAFE_HOST_RE = re.compile(r"^(?!-)[A-Za-z0-9._:\[\]-]+$")
 _SAFE_SSH_USER_RE = re.compile(r"^(?!-)[A-Za-z0-9._-]+$")
 
 
+# Hypervisor names that would collide with a fixed sub-path under
+# /clusters/{cluster}/hypervisors/ (see routers/clusters.py). Reserved so the
+# static route stays unambiguous for every method. Keep in sync with the static
+# segments there — the route-collision test (tests/test_routes.py) enforces it.
+RESERVED_HYPERVISOR_NAMES = frozenset({"status"})
+
+
 class Hypervisor(_Model):
     name: str
     # Substituted into `uri`'s {fqdn}. Optional: a local URI (qemu:///system)
@@ -256,6 +263,14 @@ class Hypervisor(_Model):
     # Per-hypervisor override for the max simultaneous backups on this host;
     # None uses system.max_concurrent_backups_per_hypervisor.
     max_concurrent_backups: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _name_not_reserved(self) -> Hypervisor:
+        if self.name.lower() in RESERVED_HYPERVISOR_NAMES:
+            raise ValueError(
+                f"name: {self.name!r} is reserved (collides with a fixed API path)"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_uri(self) -> Hypervisor:

@@ -15,8 +15,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .. import hostkeys
-from ..config import Cluster, Hypervisor, Vm
+from .. import discovery, hostkeys
+from ..config import RESERVED_HYPERVISOR_NAMES, Cluster, Hypervisor, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
@@ -40,6 +40,13 @@ router = APIRouter(
 
 # Cluster/hypervisor/VM mutations all edit the inventory.
 _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
+
+
+def _reject_reserved_hv(name: str) -> None:
+    """A reserved name can never be a real hypervisor (it's a fixed API path),
+    so any method addressing it fails cleanly instead of a generic not-found."""
+    if name.lower() in RESERVED_HYPERVISOR_NAMES:
+        raise HTTPException(404, f"'{name}' is a reserved hypervisor name")
 
 
 @router.get("/clusters")
@@ -213,8 +220,29 @@ async def hypervisors_status(request: Request, cluster: str) -> Any:
 @router.get("/clusters/{cluster}/hypervisors/{name}")
 def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
     """Get one hypervisor in a cluster; 404 if unknown."""
+    _reject_reserved_hv(name)
     _, c = cluster_or_404(request.app.state, cluster)
     return dump(child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)[1])
+
+
+@router.get(
+    "/clusters/{cluster}/hypervisors/{name}/pools",
+    dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
+)
+async def list_hypervisor_pools(request: Request, cluster: str, name: str) -> list[Any]:
+    """Writable storage pools on a hypervisor (dir/fs/netfs).
+
+    These are the valid `pool` choices for a restore that targets this host.
+    """
+    _reject_reserved_hv(name)
+    state = request.app.state
+    _, c = cluster_or_404(state, cluster)
+    _, hv = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+    try:
+        pools = await state.jobs.list_pools(hv)
+    except discovery.PoolQueryError as exc:
+        raise HTTPException(502, str(exc))
+    return [asdict(p) for p in pools]
 
 
 @router.put("/clusters/{cluster}/hypervisors/{name}", dependencies=_INVENTORY)
@@ -230,6 +258,7 @@ def put_hypervisor(
     When the replacement changes where the host is reached (fqdn/uri), its SSH
     keys are re-scanned — see `add_hypervisor` for the `hostkeys` field.
     """
+    _reject_reserved_hv(name)
     require_body_matches(body.name, name, "hypervisor name")
     state = request.app.state
     with state.config_lock:
@@ -253,6 +282,7 @@ def delete_hypervisor(
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
     """Delete a hypervisor from a cluster; 404 if unknown."""
+    _reject_reserved_hv(name)
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
@@ -306,8 +336,8 @@ def add_vm(
     return [dump(v) for v in batch]
 
 
-@router.get("/clusters/{cluster}/domains")
-async def list_cluster_domains(
+@router.get("/clusters/{cluster}/vms/discovered")
+async def list_cluster_discovered_vms(
     request: Request, cluster: str, refresh: bool = False
 ) -> Any:
     """The cluster's VMs from the persisted discovery read-model (`vm_state`).

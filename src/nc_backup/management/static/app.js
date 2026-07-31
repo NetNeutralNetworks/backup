@@ -1350,7 +1350,7 @@ function loadVmCharts(uuid) {
 
   // Time-series: storage + throughput.
   ncChart(el, async (since) => {
-    const d = await cachedApi(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/vms/${encodeURIComponent(uuid)}/repository${sinceQ(since)}`);
     return [{ label: "used", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
   }, {
     title: "Storage over time", defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
@@ -1373,7 +1373,7 @@ function loadVmCharts(uuid) {
 
   // Per-backup bars (one bar per backup, newest right).
   ncChart(el, async (since) => {
-    const d = await cachedApi(`/metrics/repository/vms/${encodeURIComponent(uuid)}${sinceQ(since)}`);
+    const d = await cachedApi(`/metrics/vms/${encodeURIComponent(uuid)}/repository${sinceQ(since)}`);
     // Usage samples are recorded whenever used_bytes changes (several times
     // during one backup); keep a bar only when the charted counts change.
     const rows = [];
@@ -1487,7 +1487,7 @@ function loadRepoChart(name, vms) {
   ncChart(el, async (since) => {
     const s = since ? `&since=${encodeURIComponent(since)}` : "";
     const results = await Promise.all(list.map((v) =>
-      cachedApi(`/metrics/repository/vms/${encodeURIComponent(v.uuid)}?repository=${encodeURIComponent(name)}${s}`)
+      cachedApi(`/metrics/vms/${encodeURIComponent(v.uuid)}/repository?repository=${encodeURIComponent(name)}${s}`)
         .catch(() => ({ samples: [] }))));
     // Samples are change-deduped: each row's value persists until the next
     // one. Resample every VM onto the union time grid with carry-forward so
@@ -2412,7 +2412,7 @@ async function vmAddDialog(clusterName) {
   ]);
   let data;
   try {
-    data = await api(`/clusters/${encodeURIComponent(clusterName)}/domains`);
+    data = await api(`/clusters/${encodeURIComponent(clusterName)}/vms/discovered`);
   } catch (err) {
     data = { domains: [], errors: [err.message] };
   }
@@ -2624,7 +2624,7 @@ function hypervisorRemoveDialog(clusterName, hvName) {
 async function lastBackupByVm(clusterNames) {
   const lists = await Promise.all(
     clusterNames.map((n) =>
-      api(`/clusters/${encodeURIComponent(n)}/domains`).catch(() => ({ domains: [] }))
+      api(`/clusters/${encodeURIComponent(n)}/vms/discovered`).catch(() => ({ domains: [] }))
     )
   );
   const map = {};
@@ -3514,9 +3514,25 @@ function restoreDialog(uuid, chains, opts = {}) {
     }
     poolSel.innerHTML = `<option value="">loading pools…</option>`;
     try {
-      const params = new URLSearchParams({ target_cluster: clusterName });
-      if (target) params.set("target_hypervisor", target);
-      const pools = await api(`/vms/${encodeURIComponent(uuid)}/restore-pools?${params}`);
+      // Pools live on a specific host. For the "auto (current owner)" case,
+      // resolve the owning hypervisor via discovery (falling back to the
+      // cluster's first host), so we can query that host's pools directly.
+      let host = target;
+      if (!host) {
+        try {
+          host = (await api(`/vms/${encodeURIComponent(uuid)}/location`)).hypervisor;
+        } catch {
+          const hvs = hypervisorsOf(clusterName);
+          host = hvs.length ? hvs[0].name : "";
+        }
+      }
+      if (!host) {
+        poolSel.innerHTML = `<option value="">no hypervisor to query</option>`;
+        return;
+      }
+      const pools = await api(
+        `/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(host)}/pools`,
+      );
       if (!pools.length) {
         poolSel.innerHTML = `<option value="">no eligible pools on this hypervisor</option>`;
         return;
