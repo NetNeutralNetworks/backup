@@ -867,8 +867,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "responses": {
@@ -907,8 +909,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "responses": {
@@ -954,8 +958,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "requestBody": {
@@ -1250,45 +1256,6 @@
         }
       }
     },
-    "/api/v1/hostkeys/confirm": {
-      "post": {
-        "summary": "Confirm",
-        "description": "Trust selected pending keys: write them to known_hosts.",
-        "operationId": "confirm_api_v1_hostkeys_confirm_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SelectRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Confirm Api V1 Hostkeys Confirm Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/hostkeys/pending": {
       "get": {
         "summary": "List Pending",
@@ -1301,45 +1268,6 @@
               "application/json": {
                 "schema": {
                   "title": "Response List Pending Api V1 Hostkeys Pending Get"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/hostkeys/reject": {
-      "post": {
-        "summary": "Reject",
-        "description": "Drop selected pending keys without trusting them.",
-        "operationId": "reject_api_v1_hostkeys_reject_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SelectRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Reject Api V1 Hostkeys Reject Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -1393,10 +1321,61 @@
         }
       }
     },
+    "/api/v1/hostkeys/{action}": {
+      "post": {
+        "summary": "Resolve Pending",
+        "description": "Confirm (trust) or reject selected pending host keys.\n\nSelect the entries via the body: exactly one of `fingerprints`, `host` or\n`all`. Both actions need `hostkey.trust`.",
+        "operationId": "resolve_pending_api_v1_hostkeys__action__post",
+        "parameters": [
+          {
+            "name": "action",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HostkeyAction",
+              "description": "`confirm` trusts the selected pending keys (writes known_hosts); `reject` drops them without trusting."
+            },
+            "description": "`confirm` trusts the selected pending keys (writes known_hosts); `reject` drops them without trusting."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelectRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Resolve Pending Api V1 Hostkeys  Action  Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/jobs": {
       "get": {
         "summary": "List Jobs",
-        "description": "Global job history, newest first; filter + keyset-paginate via query params.",
+        "description": "Global job history, newest first; filter + keyset-paginate via query params.\n\nFilter by VM with `?uuid=<vm-uuid>`.",
         "operationId": "list_jobs_api_v1_jobs_get",
         "parameters": [
           {
@@ -1412,8 +1391,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Filter by job status.",
               "title": "Status"
-            }
+            },
+            "description": "Filter by job status."
           },
           {
             "name": "type",
@@ -1428,8 +1409,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Filter by job kind (backup/restore/verify/mount).",
               "title": "Type"
-            }
+            },
+            "description": "Filter by job kind (backup/restore/verify/mount)."
           },
           {
             "name": "uuid",
@@ -1444,8 +1427,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Filter to a single VM by its canonical UUID.",
               "title": "Uuid"
-            }
+            },
+            "description": "Filter to a single VM by its canonical UUID."
           },
           {
             "name": "since",
@@ -1460,8 +1445,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Only jobs created at/after this ISO 8601 time.",
               "title": "Since"
-            }
+            },
+            "description": "Only jobs created at/after this ISO 8601 time."
           },
           {
             "name": "until",
@@ -1476,8 +1463,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Only jobs created at/before this ISO 8601 time.",
               "title": "Until"
-            }
+            },
+            "description": "Only jobs created at/before this ISO 8601 time."
           },
           {
             "name": "limit",
@@ -1487,9 +1476,11 @@
               "type": "integer",
               "maximum": 500,
               "minimum": 1,
+              "description": "Max rows (newest first).",
               "default": 50,
               "title": "Limit"
-            }
+            },
+            "description": "Max rows (newest first)."
           },
           {
             "name": "cursor",
@@ -1504,8 +1495,10 @@
                   "type": "null"
                 }
               ],
+              "description": "Keyset pagination cursor from a prior page.",
               "title": "Cursor"
-            }
+            },
+            "description": "Keyset pagination cursor from a prior page."
           }
         ],
         "responses": {
@@ -1841,8 +1834,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "since",
@@ -1931,8 +1926,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "repository",
@@ -2846,8 +2843,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "responses": {
@@ -2888,8 +2887,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "repository",
@@ -3415,8 +3416,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "force",
@@ -3472,8 +3475,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "responses": {
@@ -3514,8 +3519,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "rotation",
@@ -3589,8 +3596,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "rotation",
@@ -3651,108 +3660,6 @@
         }
       }
     },
-    "/api/v1/vms/{uuid}/jobs": {
-      "get": {
-        "summary": "List Vm Jobs",
-        "description": "Job history for one VM (same filters/pagination as /jobs).",
-        "operationId": "list_vm_jobs_api_v1_vms__uuid__jobs_get",
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Uuid"
-            }
-          },
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Status"
-            }
-          },
-          {
-            "name": "type",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Type"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 500,
-              "minimum": 1,
-              "default": 50,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "cursor",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Cursor"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {},
-                  "title": "Response List Vm Jobs Api V1 Vms  Uuid  Jobs Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/vms/{uuid}/location": {
       "get": {
         "summary": "Vm Location",
@@ -3765,8 +3672,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "responses": {
@@ -3805,8 +3714,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "responses": {
@@ -3845,8 +3756,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "requestBody": {
@@ -3895,8 +3808,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "mount_id",
@@ -3935,8 +3850,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "mount_id",
@@ -3984,8 +3901,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "mount_id",
@@ -4046,8 +3965,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "mount_id",
@@ -4105,8 +4026,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           },
           {
             "name": "mount_id",
@@ -4169,8 +4092,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "requestBody": {
@@ -4219,8 +4144,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "responses": {
@@ -4259,8 +4186,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
               "title": "Uuid"
-            }
+            },
+            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
           }
         ],
         "requestBody": {
@@ -4417,6 +4346,14 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "HostkeyAction": {
+        "type": "string",
+        "enum": [
+          "confirm",
+          "reject"
+        ],
+        "title": "HostkeyAction"
+      },
       "Hypervisor": {
         "properties": {
           "name": {
@@ -4530,7 +4467,8 @@
         "properties": {
           "uuid": {
             "type": "string",
-            "title": "Uuid"
+            "title": "Uuid",
+            "description": "Canonical UUID of the VM to back up."
           },
           "run_at": {
             "anyOf": [
@@ -4541,7 +4479,8 @@
                 "type": "null"
               }
             ],
-            "title": "Run At"
+            "title": "Run At",
+            "description": "ISO 8601 time to run at; omitted or in the past runs immediately."
           },
           "level": {
             "anyOf": [
@@ -4551,7 +4490,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Backup level override; defaults to the VM's type."
           }
         },
         "type": "object",

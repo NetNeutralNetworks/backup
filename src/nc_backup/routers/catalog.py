@@ -17,6 +17,7 @@ from ..config import AppConfig
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
+    VmUuid,
     all_vm_uuids,
     audit,
     find_vm,
@@ -120,7 +121,7 @@ def list_orphans(request: Request) -> list[Any]:
 @router.delete("/vms/{uuid}/backups", status_code=204)
 def prune_vm_backups(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     force: bool = False,
     repository: str | None = None,
     ident: CallerIdentity = Depends(require_perm(Permission.CATALOG_PURGE)),
@@ -165,7 +166,7 @@ def prune_vm_backups(
 
 
 @router.get("/vms/{uuid}/backups")
-def list_backups(request: Request, uuid: str) -> list[Any]:
+def list_backups(request: Request, uuid: VmUuid) -> list[Any]:
     """List a VM's backup chains across all repositories (filesystem-derived;
     works without the DB). Each entry carries its `repository`."""
     state = request.app.state
@@ -175,7 +176,7 @@ def list_backups(request: Request, uuid: str) -> list[Any]:
 @router.delete("/vms/{uuid}/backups/{rotation}/{chain}", status_code=204)
 def delete_backup(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     rotation: str,
     chain: str,
     force: bool = False,
@@ -219,7 +220,7 @@ def delete_backup(
 @router.get("/vms/{uuid}/backups/{rotation}/{chain}")
 def backup_detail(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     rotation: str,
     chain: str,
     repository: str | None = None,
@@ -239,7 +240,7 @@ def backup_detail(
 
 
 @router.get("/vms/{uuid}/storage")
-def vm_storage_usage(request: Request, uuid: str) -> Any:
+def vm_storage_usage(request: Request, uuid: VmUuid) -> Any:
     """A VM's backup usage: total across repositories + a per-repository breakdown."""
     state = request.app.state
     repos = state.config.repositories.repositories

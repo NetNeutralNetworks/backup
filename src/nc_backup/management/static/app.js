@@ -3253,7 +3253,7 @@ async function renderVmDetail(uuid) {
   const [storage, chains, jobs, orphans, backupCfg] = await Promise.all([
     api(`/vms/${encodeURIComponent(uuid)}/storage`).catch(() => null),
     api(`/vms/${encodeURIComponent(uuid)}/backups`).catch(() => []),
-    api(`/vms/${encodeURIComponent(uuid)}/jobs?limit=15`).catch(() => []),
+    api(`/jobs?uuid=${encodeURIComponent(uuid)}&limit=15`).catch(() => []),
     vm ? Promise.resolve([]) : api("/orphans").catch(() => []),
     vm ? api("/config/backup").catch(() => null) : Promise.resolve(null),
   ]);

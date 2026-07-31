@@ -18,7 +18,7 @@ import uuid as uuidlib
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
@@ -32,9 +32,14 @@ router = APIRouter(
 
 
 class OneoffRequest(BaseModel):
-    uuid: str
-    run_at: str | None = None  # ISO 8601; omitted/past → run immediately
-    level: BackupLevel | None = None  # overrides the VM's default type
+    uuid: str = Field(description="Canonical UUID of the VM to back up.")
+    run_at: str | None = Field(
+        default=None,
+        description="ISO 8601 time to run at; omitted or in the past runs immediately.",
+    )
+    level: BackupLevel | None = Field(
+        default=None, description="Backup level override; defaults to the VM's type."
+    )
 
 
 def _now() -> datetime.datetime:

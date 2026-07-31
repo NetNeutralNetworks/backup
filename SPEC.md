@@ -1010,14 +1010,14 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
 | `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{name}`, `PUT /repositories/{name}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{name}` the default; writes are admin-only |
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
-| `GET /jobs`, `GET /vms/{uuid}/jobs`, `GET /jobs/{id}` | history + detail |
+| `GET /jobs` (filter with `?uuid=`), `GET /jobs/{id}` | history + detail |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /jobs/stream` | log / SSE |
 | `GET /metrics/{repository,throughput,host,backups,…}` | JSON trend series (see §Metrics) |
 | `GET /metrics/prometheus` | Prometheus/OpenMetrics text exposition |
 | `GET /metrics/stream` | SSE push of fresh host/resource samples |
 | `POST /jobs/{id}/cancel` | request cancellation (202) |
 | `POST /cleanup?delete=` | apply retention (dry-run default) |
-| `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/{scan,confirm,reject}` | SSH host-key trust |
+| `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/scan`, `POST /hostkeys/{action}` (`action` ∈ `confirm`\|`reject`) | SSH host-key trust |
 
 Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
 `DELETE` → 204 (404 if absent); missing parent → 404; post-splice validation

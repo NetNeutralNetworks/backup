@@ -15,9 +15,9 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Path
 from pydantic import ValidationError
 from starlette.datastructures import State
 
@@ -35,6 +35,12 @@ from ..rbac import Permission
 from ..security import CallerIdentity
 
 logger = logging.getLogger(__name__)
+
+# Shared path parameter: a VM's canonical UUID. Centralised so the OpenAPI spec
+# describes it identically on every `/vms/{uuid}/...` route.
+VmUuid = Annotated[
+    str, Path(description="Canonical UUID of the target VM (8-4-4-4-12 form).")
+]
 
 # The `/config` API manages `backup_server.config` — these sections
 # (system, backup, runner, notifications, api), each viewable and replaceable on

@@ -16,7 +16,7 @@ from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..config import Cluster, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import audit, find_vm, index_by, repositories_for_uuid
+from .common import VmUuid, audit, find_vm, index_by, repositories_for_uuid
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
@@ -125,15 +125,27 @@ def _require_job(request: Request, job_id: str) -> None:
 @router.get("/jobs")
 def list_jobs(
     request: Request,
-    status: str | None = None,
-    type: str | None = None,
-    uuid: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
-    limit: int = Query(50, ge=1, le=500),
-    cursor: str | None = None,
+    status: str | None = Query(None, description="Filter by job status."),
+    type: str | None = Query(
+        None, description="Filter by job kind (backup/restore/verify/mount)."
+    ),
+    uuid: str | None = Query(
+        None, description="Filter to a single VM by its canonical UUID."
+    ),
+    since: str | None = Query(
+        None, description="Only jobs created at/after this ISO 8601 time."
+    ),
+    until: str | None = Query(
+        None, description="Only jobs created at/before this ISO 8601 time."
+    ),
+    limit: int = Query(50, ge=1, le=500, description="Max rows (newest first)."),
+    cursor: str | None = Query(
+        None, description="Keyset pagination cursor from a prior page."
+    ),
 ) -> list[Any]:
-    """Global job history, newest first; filter + keyset-paginate via query params."""
+    """Global job history, newest first; filter + keyset-paginate via query params.
+
+    Filter by VM with `?uuid=<vm-uuid>`."""
     return request.app.state.jobs.history(
         status=status,
         kind=type,
@@ -223,23 +235,8 @@ async def stream_job(request: Request, job_id: str) -> Any:
         yield {"type": kind, "data": data}
 
 
-@router.get("/vms/{uuid}/jobs")
-def list_vm_jobs(
-    request: Request,
-    uuid: str,
-    status: str | None = None,
-    type: str | None = None,
-    limit: int = Query(50, ge=1, le=500),
-    cursor: str | None = None,
-) -> list[Any]:
-    """Job history for one VM (same filters/pagination as /jobs)."""
-    return request.app.state.jobs.history(
-        uuid=uuid, status=status, kind=type, limit=limit, cursor=cursor
-    )
-
-
 @router.get("/vms/{uuid}/location")
-async def vm_location(request: Request, uuid: str) -> Any:
+async def vm_location(request: Request, uuid: VmUuid) -> Any:
     """Find which hypervisor currently defines the VM (via virsh discovery)."""
     state = request.app.state
     found = find_vm(state.config, uuid)
@@ -272,7 +269,7 @@ async def vm_location(request: Request, uuid: str) -> Any:
 @router.post("/vms/{uuid}/restore", status_code=202)
 async def trigger_restore(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     body: RestoreRequest,
     ident: CallerIdentity = Depends(require_perm(Permission.RESTORE_RUN)),
 ) -> Any:
@@ -330,7 +327,7 @@ async def trigger_restore(
 @router.post("/vms/{uuid}/verify", status_code=202)
 async def trigger_verify(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     body: VerifyRequest | None = None,
     ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
 ) -> Any:

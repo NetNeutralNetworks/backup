@@ -20,6 +20,7 @@ from ..config import Cluster, Hypervisor, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
+    VmUuid,
     all_vm_uuids,
     audit,
     child_or_404,
@@ -369,7 +370,7 @@ def add_vm(
 def delete_vm(
     request: Request,
     cluster: str,
-    uuid: str,
+    uuid: VmUuid,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
     """Delete a VM from config; its backups are trimmed to the newest chain
@@ -394,7 +395,7 @@ def delete_vm(
 
 
 @router.get("/clusters/{cluster}/vms/{uuid}")
-def get_vm(request: Request, cluster: str, uuid: str) -> Any:
+def get_vm(request: Request, cluster: str, uuid: VmUuid) -> Any:
     """Get one VM in a cluster; 404 if unknown."""
     _, c = cluster_or_404(request.app.state, cluster)
     return dump(child_or_404(c.vms, "uuid", uuid, "VM", cluster)[1])
@@ -404,7 +405,7 @@ def get_vm(request: Request, cluster: str, uuid: str) -> Any:
 def put_vm(
     request: Request,
     cluster: str,
-    uuid: str,
+    uuid: VmUuid,
     body: Vm,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> Any:

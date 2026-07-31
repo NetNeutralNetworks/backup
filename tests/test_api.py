@@ -718,7 +718,7 @@ def test_jobs_list_limit_is_bounded(tmp_path):
     assert c.get("/api/v1/jobs?limit=0").status_code == 422  # below the floor
     assert (
         c.get(
-            "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/jobs?limit=99999"
+            "/api/v1/jobs?uuid=a1a1a1a1-1111-1111-1111-111111111111&limit=99999"
         ).status_code
         == 422
     )
@@ -842,7 +842,9 @@ def test_job_history_persists_across_restart(tmp_path, monkeypatch):
     ) as c2:
         jobs = c2.get("/api/v1/jobs").json()
         assert any(j["id"] == job_id and j["status"] == "succeeded" for j in jobs)
-        vm_jobs = c2.get("/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/jobs").json()
+        vm_jobs = c2.get(
+            "/api/v1/jobs?uuid=a1a1a1a1-1111-1111-1111-111111111111"
+        ).json()
         assert [j["id"] for j in vm_jobs] == [job_id]
 
 
@@ -2117,6 +2119,10 @@ def test_hostkeys_pending_confirm_reject_flow(tmp_path):
     resp = client.post("/api/v1/hostkeys/reject", json={"all": True})
     assert resp.status_code == 200 and resp.json()["remaining_pending"] == 0
     assert client.get("/api/v1/hostkeys/pending").json() == []
+
+    # {action} only accepts confirm/reject — an unknown action is a 422, and the
+    # literal /hostkeys/scan route is not shadowed by the {action} param route.
+    assert client.post("/api/v1/hostkeys/bogus", json={"all": True}).status_code == 422
 
 
 def test_add_hypervisor_scans_and_reports_pending(tmp_path, monkeypatch):

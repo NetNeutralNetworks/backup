@@ -27,6 +27,7 @@ from fastapi.sse import EventSourceResponse
 from .. import storage
 from ..rbac import Permission
 from ..security import require_perm
+from .common import VmUuid
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.METRICS_READ))]
@@ -717,7 +718,7 @@ async def recent_backups(
 @router.get("/metrics/backups/{uuid}")
 async def backup_metrics(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     since: str | None = None,
     until: str | None = None,
     kind: str | None = None,
@@ -733,7 +734,7 @@ async def backup_metrics(
 
 @router.get("/metrics/chains/{uuid}")
 async def chain_metrics(
-    request: Request, uuid: str, repository: str | None = None
+    request: Request, uuid: VmUuid, repository: str | None = None
 ) -> dict[str, Any]:
     """Compute-once per-chain stats for a VM (sizes, restore points,
     logical/stored bytes + compression) — a DB read, never a walk."""
@@ -1008,7 +1009,7 @@ async def throughput_window(
 
 
 @router.get("/metrics/vms/{uuid}")
-async def vm_metrics(request: Request, uuid: str) -> dict[str, Any]:
+async def vm_metrics(request: Request, uuid: VmUuid) -> dict[str, Any]:
     """One VM's read-model header: last backup/verify, chain rollup, success
     rate. Feeds the VM page header without any filesystem walk."""
     store = _store(request)
@@ -1029,7 +1030,7 @@ async def vm_metrics(request: Request, uuid: str) -> dict[str, Any]:
 @router.get("/metrics/vms/{uuid}/repository")
 async def vm_repository_metrics(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     repository: str | None = None,
     since: str | None = None,
     until: str | None = None,

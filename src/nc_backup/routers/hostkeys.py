@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import enum
 from dataclasses import asdict
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel
 
 from .. import hostkeys
@@ -34,9 +35,14 @@ class ScanRequest(BaseModel):
 class SelectRequest(BaseModel):
     """Selects pending entries: exactly one of the three."""
 
-    fingerprints: list[str] | None = None
-    host: str | None = None
-    all: bool = False
+    fingerprints: list[str] | None = None  # specific pending fingerprints
+    host: str | None = None  # every pending key for this host
+    all: bool = False  # every pending key
+
+
+class HostkeyAction(str, enum.Enum):
+    confirm = "confirm"  # trust the selected pending keys (write known_hosts)
+    reject = "reject"  # drop the selected pending keys without trusting them
 
 
 def _selection(body: SelectRequest) -> dict[str, Any]:
@@ -66,63 +72,11 @@ def list_trusted(request: Request) -> Any:
     ]
 
 
-@router.post("/hostkeys/confirm")
-def confirm(
-    request: Request,
-    body: SelectRequest,
-    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
-) -> Any:
-    """Trust selected pending keys: write them to known_hosts."""
-    ssh_dir = request.app.state.config.config.system.qemu_ssh
-    try:
-        confirmed = hostkeys.confirm(ssh_dir, **_selection(body))
-    except ValueError as exc:
-        raise HTTPException(404, str(exc))
-    except OSError as exc:
-        raise HTTPException(500, f"could not write known_hosts: {exc}")
-    audit(
-        request.app.state,
-        ident,
-        "hostkey.confirm",
-        detail=", ".join(e.fingerprint for e in confirmed),
-    )
-    return {
-        "confirmed": [asdict(e) for e in confirmed],
-        "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
-    }
-
-
 @router.get("/hostkeys/pending")
 def list_pending(request: Request) -> Any:
     """Scanned keys awaiting review; `status: changed` = possible MITM."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
     return [asdict(e) for e in hostkeys.list_pending(ssh_dir)]
-
-
-@router.post("/hostkeys/reject")
-def reject(
-    request: Request,
-    body: SelectRequest,
-    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
-) -> Any:
-    """Drop selected pending keys without trusting them."""
-    ssh_dir = request.app.state.config.config.system.qemu_ssh
-    try:
-        rejected = hostkeys.reject(ssh_dir, **_selection(body))
-    except ValueError as exc:
-        raise HTTPException(404, str(exc))
-    except OSError as exc:
-        raise HTTPException(500, f"could not update the pending store: {exc}")
-    audit(
-        request.app.state,
-        ident,
-        "hostkey.reject",
-        detail=", ".join(e.fingerprint for e in rejected),
-    )
-    return {
-        "rejected": [asdict(e) for e in rejected],
-        "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
-    }
 
 
 @router.post(
@@ -167,4 +121,47 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
         "results": [asdict(r) for r in results],
         "pending_total": len(pending),
         "changed_total": sum(1 for p in pending if p.status == "changed"),
+    }
+
+
+@router.post("/hostkeys/{action}")
+def resolve_pending(
+    request: Request,
+    action: Annotated[
+        HostkeyAction,
+        Path(
+            description="`confirm` trusts the selected pending keys (writes "
+            "known_hosts); `reject` drops them without trusting."
+        ),
+    ],
+    body: SelectRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.HOSTKEY_TRUST)),
+) -> Any:
+    """Confirm (trust) or reject selected pending host keys.
+
+    Select the entries via the body: exactly one of `fingerprints`, `host` or
+    `all`. Both actions need `hostkey.trust`."""
+    ssh_dir = request.app.state.config.config.system.qemu_ssh
+    op = hostkeys.confirm if action is HostkeyAction.confirm else hostkeys.reject
+    try:
+        entries = op(ssh_dir, **_selection(body))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except OSError as exc:
+        what = (
+            "write known_hosts"
+            if action is HostkeyAction.confirm
+            else "update the pending store"
+        )
+        raise HTTPException(500, f"could not {what}: {exc}")
+    audit(
+        request.app.state,
+        ident,
+        f"hostkey.{action.value}",
+        detail=", ".join(e.fingerprint for e in entries),
+    )
+    result_key = "confirmed" if action is HostkeyAction.confirm else "rejected"
+    return {
+        result_key: [asdict(e) for e in entries],
+        "remaining_pending": len(hostkeys.list_pending(ssh_dir)),
     }

@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from ..mount import MountNotFound, tar_gz_stream
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import audit, find_vm, resolve_chain_repo
+from .common import VmUuid, audit, find_vm, resolve_chain_repo
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
@@ -45,7 +45,7 @@ def _vm_or_404(request: Request, uuid: str) -> None:
         raise MountNotFound(f"unknown VM '{uuid}'")
 
 
-def _owned_mount_or_404(request: Request, uuid: str, mount_id: str) -> Any:
+def _owned_mount_or_404(request: Request, uuid: VmUuid, mount_id: str) -> Any:
     session = request.app.state.mounts._session_or_404(mount_id)
     if session.uuid != uuid:
         raise MountNotFound(f"mount '{mount_id}' is not for VM '{uuid}'")
@@ -66,7 +66,7 @@ def list_all_mounts(request: Request) -> list[Any]:
 
 
 @router.get("/vms/{uuid}/mounts")
-def list_mounts(request: Request, uuid: str) -> list[Any]:
+def list_mounts(request: Request, uuid: VmUuid) -> list[Any]:
     """Open mounts for this VM."""
     return [m for m in request.app.state.mounts.list() if m["uuid"] == uuid]
 
@@ -74,7 +74,7 @@ def list_mounts(request: Request, uuid: str) -> list[Any]:
 @router.post("/vms/{uuid}/mounts", status_code=201)
 async def open_mount(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     body: MountRequest,
     ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
 ) -> Any:
@@ -107,7 +107,7 @@ async def open_mount(
 @router.delete("/vms/{uuid}/mounts/{mount_id}", status_code=204)
 async def close_mount(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     mount_id: str,
     ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
 ) -> None:
@@ -124,7 +124,7 @@ async def close_mount(
 
 
 @router.get("/vms/{uuid}/mounts/{mount_id}")
-def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
+def mount_detail(request: Request, uuid: VmUuid, mount_id: str) -> Any:
     """Full record for the mount page: status/error + captured output, plus the
     executed commands when `api.expose_commands` is set."""
     _owned_mount_or_404(request, uuid, mount_id)
@@ -138,7 +138,7 @@ def mount_detail(request: Request, uuid: str, mount_id: str) -> Any:
 @router.get("/vms/{uuid}/mounts/{mount_id}/download")
 def download_from_mount(
     request: Request,
-    uuid: str,
+    uuid: VmUuid,
     mount_id: str,
     path: list[str] = Query(default=[]),
     ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
@@ -173,7 +173,7 @@ def download_from_mount(
 
 
 @router.get("/vms/{uuid}/mounts/{mount_id}/ls", dependencies=_MOUNT_RUN)
-def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
+def ls_mount(request: Request, uuid: VmUuid, mount_id: str, path: str = "") -> Any:
     """List a directory within the mount (`path` relative to the mount root)."""
     _owned_mount_or_404(request, uuid, mount_id)
     return request.app.state.mounts.ls(mount_id, path)
@@ -184,7 +184,7 @@ def ls_mount(request: Request, uuid: str, mount_id: str, path: str = "") -> Any:
     response_class=EventSourceResponse,
     dependencies=[Depends(_owned_mount_or_404)],
 )
-async def stream_mount(request: Request, uuid: str, mount_id: str) -> Any:
+async def stream_mount(request: Request, uuid: VmUuid, mount_id: str) -> Any:
     """SSE stream of a mount's live output — command/line/progress/status events,
     the same shape as a job's stream, so the UI renders mount progress like a backup.
 
