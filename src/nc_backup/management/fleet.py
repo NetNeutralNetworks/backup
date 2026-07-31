@@ -21,6 +21,7 @@ same permission gate and `?servers=` scoping as their polled counterparts.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 
@@ -37,6 +38,23 @@ _DEFAULT_LIMIT = 100
 _SSE_KEEPALIVE = 15.0  # seconds between heartbeats when no event flows
 _SSE_HEADERS = {"cache-control": "no-cache", "x-accel-buffering": "no"}
 _FANOUT_CONCURRENCY = 12  # cap simultaneous upstream reads in a fan-out
+_FANOUT_TTL = 10.0  # seconds a fan-out result is shared across viewers
+_FANOUT_KEY_BUCKET = 10  # seconds; since/until quantized in the cache key
+
+
+def _bucket_ts(value: str) -> object:
+    """An ISO timestamp's _FANOUT_KEY_BUCKET-second bucket, for key equality.
+
+    Charts quantize `since` per redraw tick, so exact values never repeat across
+    polls or viewers; bucketing lets near-identical windows share one fan-out.
+    Unparseable values key as themselves (fail safe: no sharing)."""
+    try:
+        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    return int(dt.timestamp()) // _FANOUT_KEY_BUCKET
 
 
 def make_fleet_routes(
@@ -131,6 +149,53 @@ def make_fleet_routes(
 
         await asyncio.gather(*(one(sid) for sid in ids))
         return results, errors
+
+    # Shared fan-out state: (path, scope, bucketed params) → cached result /
+    # in-flight task. Lives per app instance (closure), not module-global.
+    fanout_cache: dict[tuple, tuple[float, tuple]] = {}
+    fanout_inflight: dict[tuple, asyncio.Task] = {}
+
+    def _fanout_key(scope: list[str] | None, path: str, params: dict) -> tuple:
+        parts = tuple(
+            (k, _bucket_ts(params[k]) if k in ("since", "until") else params[k])
+            for k in sorted(params)
+        )
+        return (path, tuple(scope or ()), parts)
+
+    async def _shared_fanout(
+        request: Request, scope: list[str] | None, path: str, params: dict
+    ) -> tuple[dict[str, dict], dict[str, str]]:
+        """`_fanout`, shared: concurrent identical requests collapse to one
+        upstream sweep (single-flight) and the result is reused for _FANOUT_TTL
+        seconds — N viewers polling cost one fan-out per TTL window, not N.
+
+        The window edge can be off by a few seconds versus the exact `since`
+        asked for (see `_bucket_ts`); charts trim to their domain client-side.
+        Upstream reads run as the first requester's identity — every sharer has
+        already passed the same permission gate here."""
+        key = _fanout_key(scope, path, params)
+        now = asyncio.get_event_loop().time()
+        hit = fanout_cache.get(key)
+        if hit is not None and now - hit[0] < _FANOUT_TTL:
+            return hit[1]
+
+        task = fanout_inflight.get(key)
+        if task is None:
+
+            async def run() -> tuple[dict[str, dict], dict[str, str]]:
+                res = await _fanout(request, scope, path, params)
+                done = asyncio.get_event_loop().time()
+                fanout_cache[key] = (done, res)
+                for k in [  # sweep expired entries while we're here
+                    k for k, (ts, _) in fanout_cache.items() if done - ts >= _FANOUT_TTL
+                ]:
+                    del fanout_cache[k]
+                return res
+
+            task = asyncio.create_task(run())
+            fanout_inflight[key] = task
+            task.add_done_callback(lambda _t: fanout_inflight.pop(key, None))
+        return await task
 
     async def fleet_servers(request: Request) -> Response:
         """Per-server freshness + ingest liveness for the connected/cached badge."""
@@ -229,9 +294,9 @@ def make_fleet_routes(
     async def fleet_metrics_backups(request: Request) -> Response:
         """Backup-performance samples across servers (duration/throughput/sizes).
 
-        Cache-backed (backup-level). Host/repository series aren't cached — those
-        are served cross-server by live fan-out (see `fleet_metrics_host` /
-        `fleet_metrics_repositories`)."""
+        Cache-backed (backup-level). Host/repository series aren't mirrored —
+        those are fanned out live, shared briefly across viewers (see
+        `fleet_metrics_host` / `fleet_metrics_repositories`)."""
         if not await authed_ok(request):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
         if not _perm(request, Permission.METRICS_READ):
@@ -274,9 +339,10 @@ def make_fleet_routes(
     async def fleet_metrics_host(request: Request) -> Response:
         """Host + service resource samples across servers, fanned out live.
 
-        Not cached — the api servers own and expose these; the gateway seeds the
-        charts here and the SSE relay keeps them live. Each sample is tagged with
-        `server_id` so the UI splits them into per-server overlays."""
+        The api servers own and expose these; the gateway seeds the charts here
+        (one shared fan-out per TTL window across all viewers) and the SSE relay
+        keeps them live. Each sample is tagged with `server_id` so the UI splits
+        them into per-server overlays."""
         if not await authed_ok(request):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
         if not _perm(request, Permission.METRICS_READ):
@@ -289,7 +355,7 @@ def make_fleet_routes(
             v = request.query_params.get(p)
             if v is not None:
                 params[p] = v
-        results, errors = await _fanout(request, scope, "/metrics/host", params)
+        results, errors = await _shared_fanout(request, scope, "/metrics/host", params)
         samples: list[dict] = []
         as_of: dict[str, str | None] = {}
         for sid, data in results.items():
@@ -314,7 +380,7 @@ def make_fleet_routes(
             v = request.query_params.get(p)
             if v is not None:
                 params[p] = v
-        results, errors = await _fanout(
+        results, errors = await _shared_fanout(
             request, scope, "/metrics/repositories/series", params
         )
         repos: list[dict] = []

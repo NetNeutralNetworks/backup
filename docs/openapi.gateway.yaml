@@ -243,6 +243,10 @@ paths:
     get:
       tags: [fleet]
       summary: Cross-server host metrics (live fan-out)
+      description: >
+        Fanned out live to each scoped backend. Identical requests share one
+        upstream sweep for ~10s (since/until are time-bucketed in the share
+        key), so concurrent viewers don't multiply backend load.
       parameters:
         - $ref: "#/components/parameters/Servers"
         - { name: since, in: query, schema: { type: string } }
@@ -270,6 +274,10 @@ paths:
     get:
       tags: [fleet]
       summary: Cross-server repository metrics (live fan-out)
+      description: >
+        Fanned out live to each scoped backend (one batched
+        /metrics/repositories/series call per server). Identical requests share
+        one upstream sweep for ~10s, as on /fleet/metrics/host.
       parameters:
         - $ref: "#/components/parameters/Servers"
         - { name: since, in: query, schema: { type: string } }

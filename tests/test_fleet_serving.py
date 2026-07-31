@@ -458,6 +458,42 @@ def test_fleet_metrics_repositories_merges():
     assert body["errors"] == {}
 
 
+def test_fleet_metrics_fanout_shared_across_viewers_and_keyed():
+    import httpx2 as httpx
+
+    calls = {"n": 0}
+
+    def counting(request):
+        calls["n"] += 1
+        return httpx.Response(200, json={"samples": []})
+
+    clients = {
+        "a": httpx.AsyncClient(
+            transport=httpx.MockTransport(counting), base_url="https://a"
+        )
+    }
+    app, _ = _metrics_app(clients=clients)
+    with TestClient(app, base_url="https://testserver") as c:
+        # Exact `since` values never repeat across polls/viewers (charts
+        # quantize per tick) — same 10s bucket must share one upstream sweep.
+        c.get("/fleet/metrics/host", params={"since": "2026-07-31T00:00:00+00:00"})
+        c.get("/fleet/metrics/host", params={"since": "2026-07-31T00:00:01+00:00"})
+        assert calls["n"] == 1
+        # A different bucket is a different window — refetch.
+        c.get("/fleet/metrics/host", params={"since": "2026-07-31T00:05:00+00:00"})
+        assert calls["n"] == 2
+        # Scope is part of the key.
+        c.get(
+            "/fleet/metrics/host",
+            params={"servers": "a", "since": "2026-07-31T00:00:00+00:00"},
+        )
+        assert calls["n"] == 3
+        # And so is the path: repositories shares independently of host.
+        c.get("/fleet/metrics/repositories")
+        c.get("/fleet/metrics/repositories")
+        assert calls["n"] == 4
+
+
 def test_fleet_metrics_stream_gates():
     app, _ = _metrics_app(authed=False)
     with TestClient(app, base_url="https://testserver") as c:
