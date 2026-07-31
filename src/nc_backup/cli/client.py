@@ -486,6 +486,84 @@ def _cmd_orphans_prune(args: argparse.Namespace) -> int:
     )
 
 
+def _mount_path(args: argparse.Namespace, suffix: str = "") -> str:
+    return f"/api/v1/mounts/{quote(args.id, safe='')}{suffix}"
+
+
+def _cmd_mounts_list(args: argparse.Namespace) -> int:
+    params = {"uuid": args.uuid} if args.uuid else {}
+    return _emit(args, _api_request(args, "GET", "/api/v1/mounts", params=params))
+
+
+def _cmd_mounts_open(args: argparse.Namespace) -> int:
+    body: dict[str, Any] = {
+        "uuid": args.uuid,
+        "rotation": args.rotation,
+        "chain": args.chain,
+    }
+    for key in ("point", "disk", "repository"):
+        value = getattr(args, key, None)
+        if value is not None:
+            body[key] = value
+    return _emit(args, _api_request(args, "POST", "/api/v1/mounts", json=body))
+
+
+def _cmd_mounts_get(args: argparse.Namespace) -> int:
+    return _emit(args, _api_request(args, "GET", _mount_path(args)))
+
+
+def _cmd_mounts_ls(args: argparse.Namespace) -> int:
+    params = {"path": args.path} if args.path else {}
+    return _emit(
+        args, _api_request(args, "GET", _mount_path(args, "/ls"), params=params)
+    )
+
+
+_CD_FILENAME_RE = re.compile(r'filename="([^"]+)"')
+
+
+def _cmd_mounts_download(args: argparse.Namespace) -> int:
+    """Stream a download to a local file. Never overwrites an existing file."""
+    base, client_kwargs = _transport(args)
+    url = base + _mount_path(args, "/download")
+    params = [("path", p) for p in args.paths]
+    with httpx.Client(timeout=None, **client_kwargs) as client:
+        with client.stream("GET", url, params=params) as response:
+            if response.status_code != 200:
+                body = response.read().decode(errors="replace")
+                print(f"Error: {response.status_code} {body}", file=sys.stderr)
+                return 1
+            match = _CD_FILENAME_RE.search(
+                response.headers.get("content-disposition", "")
+            )
+            # basename only — a server-suggested name must not steer the path
+            suggested = pathlib.PurePosixPath(match.group(1)).name if match else None
+            out = pathlib.Path(args.output or suggested or "restore.bin")
+            try:
+                with open(out, "xb") as fh:
+                    for chunk in response.iter_bytes():
+                        fh.write(chunk)
+            except FileExistsError:
+                print(
+                    f"Error: {out} already exists; use -o to pick another name.",
+                    file=sys.stderr,
+                )
+                return 1
+            except OSError as exc:
+                print(f"Error: cannot write {out}: {exc}", file=sys.stderr)
+                return 1
+    print(f"wrote {out} ({out.stat().st_size} bytes)")
+    return 0
+
+
+def _cmd_mounts_stream(args: argparse.Namespace) -> int:
+    return _stream_sse(args, _mount_path(args, "/stream"))
+
+
+def _cmd_mounts_close(args: argparse.Namespace) -> int:
+    return _emit(args, _api_request(args, "DELETE", _mount_path(args)))
+
+
 def _cmd_restore(args: argparse.Namespace) -> int:
     # `--list-pools`: show the eligible storage pools on the target hypervisor
     # (the valid `--pool` values) and exit.
@@ -973,6 +1051,69 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.add_argument("--repository", help="disambiguate a chain present in several repos")
     p.set_defaults(func=_cmd_backups_rm)
+
+    mounts = subparsers.add_parser(
+        "mounts", help="file restore: browse a backup chain via a read-only mount"
+    )
+    m_sub = mounts.add_subparsers(dest="op", required=True)
+    p = m_sub.add_parser("list", help="open + recent mounts (all VMs, or one uuid)")
+    p.add_argument("uuid", nargs="?", help="limit to one VM")
+    p.set_defaults(
+        func=_cmd_mounts_list,
+        unwrap="mounts",
+        table_columns=[
+            "id",
+            "uuid",
+            "rotation",
+            "chain",
+            "disk",
+            "point",
+            "status",
+            "created_at",
+        ],
+    )
+    p = m_sub.add_parser("open", help="mount a chain read-only for browsing")
+    p.add_argument("uuid")
+    p.add_argument("rotation")
+    p.add_argument("chain")
+    p.add_argument("--point", help="restore-point checkpoint (default: latest state)")
+    p.add_argument("--disk", help="target dev to map (default: the chain's first disk)")
+    p.add_argument("--repository", help="disambiguate a chain present in several repos")
+    p.set_defaults(func=_cmd_mounts_open)
+    p = m_sub.add_parser("get", help="one mount's full record (status + output)")
+    p.add_argument("id", help="mount id")
+    p.set_defaults(func=_cmd_mounts_get)
+    p = m_sub.add_parser("ls", help="list a directory inside the mount")
+    p.add_argument("id", help="mount id")
+    p.add_argument(
+        "path", nargs="?", default="", help="directory relative to the mount root"
+    )
+    p.set_defaults(
+        func=_cmd_mounts_ls,
+        unwrap="entries",
+        table_columns=["name", "type", "size", "modified", "fstype"],
+    )
+    p = m_sub.add_parser(
+        "download",
+        help="download from the mount: one file as-is, anything else as one .tar.gz",
+    )
+    p.add_argument("id", help="mount id")
+    p.add_argument(
+        "paths",
+        nargs="*",
+        metavar="PATH",
+        help="files/folders relative to the mount root (default: everything)",
+    )
+    p.add_argument(
+        "-o", "--output", help="output file (default: the server-suggested name)"
+    )
+    p.set_defaults(func=_cmd_mounts_download)
+    p = m_sub.add_parser("stream", help="follow a mount's live output (SSE)")
+    p.add_argument("id", help="mount id")
+    p.set_defaults(func=_cmd_mounts_stream)
+    p = m_sub.add_parser("close", help="unmount and free the device")
+    p.add_argument("id", help="mount id")
+    p.set_defaults(func=_cmd_mounts_close)
 
     cleanup = subparsers.add_parser(
         "cleanup", help="apply retention to all VMs (dry run unless --force)"

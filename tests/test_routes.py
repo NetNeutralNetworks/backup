@@ -4,7 +4,7 @@ FastAPI matches routes in registration order, so a static segment sharing a
 level with a `{param}` must be registered first (else it's unreachable). The
 convention is to avoid putting a static word beside a user-controlled `{param}`
 at all (e.g. cluster status lives at `/clusters/{cluster}/status`, a sibling of
-the static `hypervisors`/`vms` collections, not under `hypervisors/{name}`).
+the static `hypervisors`/`vms` collections, not under `hypervisors/{hypervisor}`).
 These tests fail if a future route reintroduces the collision.
 """
 
@@ -88,7 +88,7 @@ def test_no_static_route_is_shadowed_by_a_param_sibling():
 
 def test_cluster_status_is_a_cluster_level_route():
     """Status lives at /clusters/{cluster}/status — a sibling of the static
-    `hypervisors`/`vms` collections, not under `hypervisors/{name}` — so nothing
+    `hypervisors`/`vms` collections, not under `hypervisors/{hypervisor}` — so nothing
     sits beside a user-named param and no hypervisor name needs reserving."""
     paths = {p for p, _r, _i in _api_routes(_app())}
     assert "/api/v1/clusters/{cluster}/status" in paths

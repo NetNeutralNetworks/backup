@@ -102,10 +102,10 @@ def add_repository(
     return dump(repository)
 
 
-@router.delete("/repositories/{name}", status_code=204, dependencies=_INVENTORY)
+@router.delete("/repositories/{repository}", status_code=204, dependencies=_INVENTORY)
 def delete_repository(
     request: Request,
-    name: str,
+    repository: str,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
     """Remove a repository.
@@ -118,72 +118,76 @@ def delete_repository(
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
-        idx = index_by(current.repositories, "name", name)
+        idx = index_by(current.repositories, "name", repository)
         if idx < 0:
-            raise HTTPException(404, f"unknown repository '{name}'")
+            raise HTTPException(404, f"unknown repository '{repository}'")
         using = [
-            v.uuid for c in state.config.clusters for v in c.vms if v.repository == name
+            v.uuid
+            for c in state.config.clusters
+            for v in c.vms
+            if v.repository == repository
         ]
         if using:
             raise HTTPException(
                 409,
-                f"repository '{name}' is still used by VMs ({', '.join(using)}); "
-                "reassign them first",
+                f"repository '{repository}' is still used by VMs "
+                f"({', '.join(using)}); reassign them first",
             )
-        remaining = [r for r in current.repositories if r.name != name]
+        remaining = [r for r in current.repositories if r.name != repository]
         default = current.default_repository
-        if default == name:
+        if default == repository:
             if remaining:
                 raise HTTPException(
                     409,
-                    f"repository '{name}' is the default; set another default first",
+                    f"repository '{repository}' is the default; "
+                    "set another default first",
                 )
             default = None  # removing the last repository clears the default
         save_repositories(state, remaining, default)
-    audit(state, ident, "inventory.repository.delete", target=name)
+    audit(state, ident, "inventory.repository.delete", target=repository)
 
 
-@router.get("/repositories/{name}")
+@router.get("/repositories/{repository}")
 async def get_repository(
-    request: Request, name: str, vms: bool = False, refresh: bool = False
+    request: Request, repository: str, vms: bool = False, refresh: bool = False
 ) -> dict[str, Any]:
     """One repository with its usage (and per-VM breakdown with `?vms=true`)."""
-    buckets = await _usage_buckets(request, name, vms, refresh)
+    buckets = await _usage_buckets(request, repository, vms, refresh)
     if not buckets:
-        raise HTTPException(404, f"unknown repository '{name}'")
+        raise HTTPException(404, f"unknown repository '{repository}'")
     return buckets[0]
 
 
-@router.put("/repositories/{name}", dependencies=_INVENTORY)
+@router.put("/repositories/{repository}", dependencies=_INVENTORY)
 def put_repository(
     request: Request,
-    name: str,
+    repository: str,
     body: BackupRepository,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> Any:
     """Replace a repository's settings. The name is the URL key and must match
     the body; edit `dir`/`max_concurrent`. 404 if absent."""
-    require_body_matches(body.name, name, "repository name")
+    require_body_matches(body.name, repository, "repository name")
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
-        idx = index_by(current.repositories, "name", name)
+        idx = index_by(current.repositories, "name", repository)
         if idx < 0:
-            raise HTTPException(404, f"unknown repository '{name}'")
+            raise HTTPException(404, f"unknown repository '{repository}'")
         repos = list(current.repositories)
         repos[idx] = body
         save_repositories(state, repos, current.default_repository)
-    audit(state, ident, "inventory.repository.update", target=name)
+    audit(state, ident, "inventory.repository.update", target=repository)
     return dump(body)
 
 
-@router.put("/repositories/{name}/default", dependencies=_INVENTORY)
+@router.put("/repositories/{repository}/default", dependencies=_INVENTORY)
 def set_default_repository(
     request: Request,
-    name: str,
+    repository: str,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> Any:
-    """Make repository `name` the default (where VMs with no explicit repository
+    """Make `repository` the default (where VMs with no explicit repository
     write new backups). 404 if unknown.
 
     The target is in the URL, not a body: a body-based `PUT /repositories/default`
@@ -193,8 +197,8 @@ def set_default_repository(
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
-        if index_by(current.repositories, "name", name) < 0:
-            raise HTTPException(404, f"unknown repository '{name}'")
-        save_repositories(state, list(current.repositories), name)
-    audit(state, ident, "inventory.repository.set-default", target=name)
-    return {"default_repository": name}
+        if index_by(current.repositories, "name", repository) < 0:
+            raise HTTPException(404, f"unknown repository '{repository}'")
+        save_repositories(state, list(current.repositories), repository)
+    audit(state, ident, "inventory.repository.set-default", target=repository)
+    return {"default_repository": repository}

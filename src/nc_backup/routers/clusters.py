@@ -238,36 +238,40 @@ def add_hypervisor(
 
 
 @router.delete(
-    "/clusters/{cluster}/hypervisors/{name}", status_code=204, dependencies=_INVENTORY
+    "/clusters/{cluster}/hypervisors/{hypervisor}",
+    status_code=204,
+    dependencies=_INVENTORY,
 )
 def delete_hypervisor(
     request: Request,
     cluster: str,
-    name: str,
+    hypervisor: str,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
     """Delete a hypervisor from a cluster; 404 if unknown."""
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
-        j, _ = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+        j, _ = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
         hvs = [h for k, h in enumerate(c.hypervisors) if k != j]
         replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
-    audit(state, ident, "inventory.hypervisor.delete", target=f"{cluster}/{name}")
+    audit(state, ident, "inventory.hypervisor.delete", target=f"{cluster}/{hypervisor}")
 
 
-@router.get("/clusters/{cluster}/hypervisors/{name}")
-def get_hypervisor(request: Request, cluster: str, name: str) -> Any:
+@router.get("/clusters/{cluster}/hypervisors/{hypervisor}")
+def get_hypervisor(request: Request, cluster: str, hypervisor: str) -> Any:
     """Get one hypervisor in a cluster; 404 if unknown."""
     _, c = cluster_or_404(request.app.state, cluster)
-    return dump(child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)[1])
+    return dump(
+        child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)[1]
+    )
 
 
-@router.put("/clusters/{cluster}/hypervisors/{name}", dependencies=_INVENTORY)
+@router.put("/clusters/{cluster}/hypervisors/{hypervisor}", dependencies=_INVENTORY)
 def put_hypervisor(
     request: Request,
     cluster: str,
-    name: str,
+    hypervisor: str,
     body: Hypervisor,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> Any:
@@ -276,25 +280,25 @@ def put_hypervisor(
     When the replacement changes where the host is reached (fqdn/uri), its SSH
     keys are re-scanned — see `add_hypervisor` for the `hostkeys` field.
     """
-    require_body_matches(body.name, name, "hypervisor name")
+    require_body_matches(body.name, hypervisor, "hypervisor name")
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
-        j, old = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+        j, old = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
         hvs = list(c.hypervisors)
         hvs[j] = body
         replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
-    audit(state, ident, "inventory.hypervisor.update", target=f"{cluster}/{name}")
+    audit(state, ident, "inventory.hypervisor.update", target=f"{cluster}/{hypervisor}")
     rescan = body.fqdn != old.fqdn or body.uri != old.uri
     return {**dump(body), "hostkeys": _scan_hostkeys(state, body) if rescan else None}
 
 
 @router.get(
-    "/clusters/{cluster}/hypervisors/{name}/pools",
+    "/clusters/{cluster}/hypervisors/{hypervisor}/pools",
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
 )
 async def list_hypervisor_pools(
-    request: Request, cluster: str, name: str
+    request: Request, cluster: str, hypervisor: str
 ) -> dict[str, Any]:
     """Writable storage pools on a hypervisor (dir/fs/netfs).
 
@@ -302,7 +306,7 @@ async def list_hypervisor_pools(
     """
     state = request.app.state
     _, c = cluster_or_404(state, cluster)
-    _, hv = child_or_404(c.hypervisors, "name", name, "hypervisor", cluster)
+    _, hv = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
     try:
         pools = await state.jobs.list_pools(hv)
     except discovery.PoolQueryError as exc:

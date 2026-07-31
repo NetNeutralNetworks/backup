@@ -593,11 +593,11 @@
         }
       }
     },
-    "/api/v1/clusters/{cluster}/hypervisors/{name}": {
+    "/api/v1/clusters/{cluster}/hypervisors/{hypervisor}": {
       "delete": {
         "summary": "Delete Hypervisor",
         "description": "Delete a hypervisor from a cluster; 404 if unknown.",
-        "operationId": "delete_hypervisor_api_v1_clusters__cluster__hypervisors__name__delete",
+        "operationId": "delete_hypervisor_api_v1_clusters__cluster__hypervisors__hypervisor__delete",
         "parameters": [
           {
             "name": "cluster",
@@ -609,12 +609,12 @@
             }
           },
           {
-            "name": "name",
+            "name": "hypervisor",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Hypervisor"
             }
           }
         ],
@@ -637,7 +637,7 @@
       "get": {
         "summary": "Get Hypervisor",
         "description": "Get one hypervisor in a cluster; 404 if unknown.",
-        "operationId": "get_hypervisor_api_v1_clusters__cluster__hypervisors__name__get",
+        "operationId": "get_hypervisor_api_v1_clusters__cluster__hypervisors__hypervisor__get",
         "parameters": [
           {
             "name": "cluster",
@@ -649,12 +649,12 @@
             }
           },
           {
-            "name": "name",
+            "name": "hypervisor",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Hypervisor"
             }
           }
         ],
@@ -664,7 +664,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "title": "Response Get Hypervisor Api V1 Clusters  Cluster  Hypervisors  Name  Get"
+                  "title": "Response Get Hypervisor Api V1 Clusters  Cluster  Hypervisors  Hypervisor  Get"
                 }
               }
             }
@@ -684,7 +684,7 @@
       "put": {
         "summary": "Put Hypervisor",
         "description": "Replace a hypervisor (body name must match the URL).\n\nWhen the replacement changes where the host is reached (fqdn/uri), its SSH\nkeys are re-scanned \u2014 see `add_hypervisor` for the `hostkeys` field.",
-        "operationId": "put_hypervisor_api_v1_clusters__cluster__hypervisors__name__put",
+        "operationId": "put_hypervisor_api_v1_clusters__cluster__hypervisors__hypervisor__put",
         "parameters": [
           {
             "name": "cluster",
@@ -696,12 +696,12 @@
             }
           },
           {
-            "name": "name",
+            "name": "hypervisor",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Hypervisor"
             }
           }
         ],
@@ -721,7 +721,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "title": "Response Put Hypervisor Api V1 Clusters  Cluster  Hypervisors  Name  Put"
+                  "title": "Response Put Hypervisor Api V1 Clusters  Cluster  Hypervisors  Hypervisor  Put"
                 }
               }
             }
@@ -739,11 +739,11 @@
         }
       }
     },
-    "/api/v1/clusters/{cluster}/hypervisors/{name}/pools": {
+    "/api/v1/clusters/{cluster}/hypervisors/{hypervisor}/pools": {
       "get": {
         "summary": "List Hypervisor Pools",
         "description": "Writable storage pools on a hypervisor (dir/fs/netfs).\n\nThese are the valid `pool` choices for a restore that targets this host.",
-        "operationId": "list_hypervisor_pools_api_v1_clusters__cluster__hypervisors__name__pools_get",
+        "operationId": "list_hypervisor_pools_api_v1_clusters__cluster__hypervisors__hypervisor__pools_get",
         "parameters": [
           {
             "name": "cluster",
@@ -755,12 +755,12 @@
             }
           },
           {
-            "name": "name",
+            "name": "hypervisor",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Hypervisor"
             }
           }
         ],
@@ -772,7 +772,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response List Hypervisor Pools Api V1 Clusters  Cluster  Hypervisors  Name  Pools Get"
+                  "title": "Response List Hypervisor Pools Api V1 Clusters  Cluster  Hypervisors  Hypervisor  Pools Get"
                 }
               }
             }
@@ -3408,19 +3408,19 @@
         }
       }
     },
-    "/api/v1/repositories/{name}": {
+    "/api/v1/repositories/{repository}": {
       "delete": {
         "summary": "Delete Repository",
         "description": "Remove a repository.\n\nRefused (409) while a VM still names it (reassign those VMs first) or while\nit is the default and other repositories remain (set another default first).\nOn-disk backups are not touched; dropping the config entry leaves that data\nunmanaged.",
-        "operationId": "delete_repository_api_v1_repositories__name__delete",
+        "operationId": "delete_repository_api_v1_repositories__repository__delete",
         "parameters": [
           {
-            "name": "name",
+            "name": "repository",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Repository"
             }
           }
         ],
@@ -3443,15 +3443,15 @@
       "get": {
         "summary": "Get Repository",
         "description": "One repository with its usage (and per-VM breakdown with `?vms=true`).",
-        "operationId": "get_repository_api_v1_repositories__name__get",
+        "operationId": "get_repository_api_v1_repositories__repository__get",
         "parameters": [
           {
-            "name": "name",
+            "name": "repository",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Repository"
             }
           },
           {
@@ -3483,7 +3483,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Get Repository Api V1 Repositories  Name  Get"
+                  "title": "Response Get Repository Api V1 Repositories  Repository  Get"
                 }
               }
             }
@@ -3503,15 +3503,15 @@
       "put": {
         "summary": "Put Repository",
         "description": "Replace a repository's settings. The name is the URL key and must match\nthe body; edit `dir`/`max_concurrent`. 404 if absent.",
-        "operationId": "put_repository_api_v1_repositories__name__put",
+        "operationId": "put_repository_api_v1_repositories__repository__put",
         "parameters": [
           {
-            "name": "name",
+            "name": "repository",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Repository"
             }
           }
         ],
@@ -3531,7 +3531,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "title": "Response Put Repository Api V1 Repositories  Name  Put"
+                  "title": "Response Put Repository Api V1 Repositories  Repository  Put"
                 }
               }
             }
@@ -3549,19 +3549,19 @@
         }
       }
     },
-    "/api/v1/repositories/{name}/default": {
+    "/api/v1/repositories/{repository}/default": {
       "put": {
         "summary": "Set Default Repository",
-        "description": "Make repository `name` the default (where VMs with no explicit repository\nwrite new backups). 404 if unknown.\n\nThe target is in the URL, not a body: a body-based `PUT /repositories/default`\nwould collide with editing the repository literally named `default` (the\nshipped default), silently swallowing its edits.",
-        "operationId": "set_default_repository_api_v1_repositories__name__default_put",
+        "description": "Make `repository` the default (where VMs with no explicit repository\nwrite new backups). 404 if unknown.\n\nThe target is in the URL, not a body: a body-based `PUT /repositories/default`\nwould collide with editing the repository literally named `default` (the\nshipped default), silently swallowing its edits.",
+        "operationId": "set_default_repository_api_v1_repositories__repository__default_put",
         "parameters": [
           {
-            "name": "name",
+            "name": "repository",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Name"
+              "title": "Repository"
             }
           }
         ],
@@ -3571,7 +3571,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "title": "Response Set Default Repository Api V1 Repositories  Name  Default Put"
+                  "title": "Response Set Default Repository Api V1 Repositories  Repository  Default Put"
                 }
               }
             }

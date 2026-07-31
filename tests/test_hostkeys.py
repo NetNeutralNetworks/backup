@@ -41,7 +41,7 @@ def _keyscan_runner(keys_by_host, stderr=""):
         return subprocess.CompletedProcess(
             argv,
             0 if lines else 1,
-            stdout="".join(f"{l}\n" for l in lines),
+            stdout="".join(f"{line}\n" for line in lines),
             stderr=stderr,
         )
 

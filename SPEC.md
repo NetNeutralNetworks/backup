@@ -870,7 +870,7 @@ distinct `command` events on the stream; suppressed by
   standalone `kind="verify"` job running `virtnbdrestore -o verify` on the chosen
   (default newest) chain, under the per-VM lock. Works for orphans too. 202.
 - **Restore:** `POST /vms/{uuid}/restore` — body: `pool` (required; a libvirt
-  storage pool from `GET /clusters/{cluster}/hypervisors/{name}/pools`, images land in
+  storage pool from `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools`, images land in
   `<pool>/<uuid>`, never an arbitrary path), `rotation`+`chain` (default latest),
   `repository` (disambiguates a chain in several), `until` (point-in-time
   checkpoint token, e.g. `virtnbdbackup.2`), `target_cluster` (default: the VM's
@@ -1004,8 +1004,8 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /health`, `GET /api/v1/status` | liveness; service/scheduler/mTLS summary |
 | `GET/PUT /config`, `GET/PUT /config/{section}` | read/replace whole or one section (redacted) |
 | `GET/POST /clusters`, `GET/PUT/DELETE /clusters/{cluster}` | cluster CRUD |
-| `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{name}` | hypervisor CRUD |
-| `GET /clusters/{cluster}/hypervisors/{name}/pools` | writable storage pools (dir/fs/netfs) on a host — the valid restore `pool` choices |
+| `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
+| `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools` | writable storage pools (dir/fs/netfs) on a host — the valid restore `pool` choices |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
 | `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
@@ -1022,7 +1022,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
 | `DELETE /mounts/{id}` | close a mount (unmap + unmount) |
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
-| `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{name}`, `PUT /repositories/{name}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{name}` the default; writes are admin-only |
+| `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{repository}`, `PUT /repositories/{repository}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{repository}` the default; writes are admin-only |
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
 | `GET /jobs` (filter with `?uuid=`), `GET /jobs/{id}` | history + detail |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /jobs/stream` | log / SSE |
@@ -1054,9 +1054,9 @@ Commands: `health`, `status`, `config get/set`, `pki init`,
 `locate`, `hostkeys scan/list/pending/confirm/reject`,
 `jobs list/get/log/stream/cancel`, `events`,
 `audit` (`--actor`, `--action`, `--category`, `--since`, `--limit`),
-`backups list/get/rm`, `restore`
-(`--until`, `--disk` repeatable, `--mode`, …), `cleanup`, `orphans list/prune`,
-`storage`.
+`backups list/get/rm`, `mounts list/open/get/ls/download/stream/close`,
+`restore` (`--until`, `--disk` repeatable, `--mode`, …), `cleanup`,
+`orphans list/prune`, `storage`.
 
 - `backup <uuid> --follow` triggers then streams the job in one command;
   `verify` supports `--follow` the same way.

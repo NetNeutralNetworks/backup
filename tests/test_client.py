@@ -142,6 +142,116 @@ def test_parser_wires_backup_locate_jobs():
     assert loc.func is client._cmd_locate and loc.uuid == "u-1"
 
 
+def test_parser_wires_mounts():
+    parser = client.build_parser()
+
+    a = parser.parse_args(["mounts", "list"])
+    assert a.func is client._cmd_mounts_list and a.uuid is None
+
+    a = parser.parse_args(["mounts", "open", "u-1", "r", "c", "--point", "p1"])
+    assert a.func is client._cmd_mounts_open
+    assert (a.uuid, a.rotation, a.chain, a.point) == ("u-1", "r", "c", "p1")
+
+    a = parser.parse_args(["mounts", "ls", "m1", "etc"])
+    assert a.func is client._cmd_mounts_ls and (a.id, a.path) == ("m1", "etc")
+
+    a = parser.parse_args(["mounts", "download", "m1", "etc/hosts", "-o", "out.bin"])
+    assert a.func is client._cmd_mounts_download
+    assert a.paths == ["etc/hosts"] and a.output == "out.bin"
+
+    assert parser.parse_args(["mounts", "get", "m1"]).func is client._cmd_mounts_get
+    stream = parser.parse_args(["mounts", "stream", "m1"])
+    assert stream.func is client._cmd_mounts_stream
+    assert parser.parse_args(["mounts", "close", "m1"]).func is client._cmd_mounts_close
+
+
+def test_mounts_cli_paths(monkeypatch):
+    captured = {}
+
+    def fake_req(args, method, path, **kw):
+        captured.update(method=method, path=path, kwargs=kw)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    parser = client.build_parser()
+
+    args = parser.parse_args(["mounts", "list", "u-1"])
+    assert args.func(args) == 0
+    assert captured["path"] == "/api/v1/mounts"
+    assert captured["kwargs"]["params"] == {"uuid": "u-1"}
+
+    args = parser.parse_args(["mounts", "open", "u-1", "r", "c", "--repository", "r2"])
+    assert args.func(args) == 0
+    assert captured["method"] == "POST" and captured["path"] == "/api/v1/mounts"
+    assert captured["kwargs"]["json"] == {
+        "uuid": "u-1",
+        "rotation": "r",
+        "chain": "c",
+        "repository": "r2",
+    }
+
+    args = parser.parse_args(["mounts", "ls", "m 1", "etc"])
+    assert args.func(args) == 0
+    assert captured["path"] == "/api/v1/mounts/m%201/ls"  # mount id is URL-quoted
+    assert captured["kwargs"]["params"] == {"path": "etc"}
+
+    args = parser.parse_args(["mounts", "close", "m1"])
+    assert args.func(args) == 0
+    assert captured["method"] == "DELETE" and captured["path"] == "/api/v1/mounts/m1"
+
+
+class _FakeDownloadResponse:
+    def __init__(self, chunks, headers):
+        self.status_code = 200
+        self.headers = headers
+        self._chunks = chunks
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_bytes(self):
+        return iter(self._chunks)
+
+
+class _FakeDownloadClient:
+    def __init__(self, chunks, headers):
+        self._response = _FakeDownloadResponse(chunks, headers)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def stream(self, method, url, params=None):
+        return self._response
+
+
+def test_mounts_download_writes_file_and_refuses_overwrite(
+    tmp_path, monkeypatch, capsys
+):
+    # Server-suggested filename is reduced to its basename (no path steering);
+    # an existing file is never overwritten.
+    headers = {"content-disposition": 'attachment; filename="../evil.tar.gz"'}
+    monkeypatch.setattr(client, "_transport", lambda args: ("https://x", {}))
+    monkeypatch.setattr(
+        client.httpx,
+        "Client",
+        lambda **kw: _FakeDownloadClient([b"ab", b"cd"], headers),
+    )
+    monkeypatch.chdir(tmp_path)
+    parser = client.build_parser()
+    args = parser.parse_args(["mounts", "download", "m1", "etc/hosts"])
+    assert args.func(args) == 0
+    assert (tmp_path / "evil.tar.gz").read_bytes() == b"abcd"
+    assert not (tmp_path.parent / "evil.tar.gz").exists()
+    assert args.func(args) == 1  # same name again → refused
+    assert "already exists" in capsys.readouterr().err
+
+
 def test_parser_wires_cleanup():
     parser = client.build_parser()
     a = parser.parse_args(["cleanup"])

@@ -312,8 +312,8 @@ def test_prometheus_exposition(tmp_path):
     assert 'nc_backup_host_fs_used_bytes{mount="/"} 5' in body
     assert "nc_backup_jobs_running 0" in body
     # Every HELP has a TYPE (loose format sanity, no stray label chars).
-    helps = [l.split()[2] for l in body.splitlines() if l.startswith("# HELP")]
-    types = [l.split()[2] for l in body.splitlines() if l.startswith("# TYPE")]
+    helps = [ln.split()[2] for ln in body.splitlines() if ln.startswith("# HELP")]
+    types = [ln.split()[2] for ln in body.splitlines() if ln.startswith("# TYPE")]
     assert helps == types
 
 
