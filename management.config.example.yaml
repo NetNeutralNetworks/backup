@@ -68,3 +68,21 @@ management:
       key: /etc/ncubed/nc-backup/management/mtls/ui-user.key
       cacert: /etc/ncubed/nc-backup/management/mtls/cacert.pem
       default: true               # preselected in the UI picker
+
+  # Fleet aggregation cache. A background task mirrors each backend's read-models
+  # (jobs, backup summaries, audit, per-VM state) into a local disposable SQLite
+  # file (fleet-cache.db in state_dir) so the UI can serve fast cross-server
+  # ("all servers") views and stay readable when a backend is briefly
+  # unreachable. Requests run as a least-privilege identity; nothing here is
+  # authoritative — losing the file only costs aggregate-view speed until the
+  # next reconcile.
+  cache:
+    enabled: true                 # false → no ingest; /fleet/* serve whatever is already cached
+    poll_interval_seconds: 60     # reconcile poll cadence (jobs / backup summaries / audit)
+    snapshot_interval_seconds: 300 # slower per-VM state + chain-stats snapshot cadence
+    backfill_limit: 5000          # max jobs pulled on the first sync per server
+    retention_days:               # unset → keep as long as the origin does
+    # Least-privilege mirror identity. Jobs, metrics and audit are all mirrored
+    # unconditionally, so this role must hold audit.read (the `cache` role does).
+    ingest_role: cache            # all.read + metrics.read + audit.read
+    ingest_user: "nc-backup-ui (cache)"   # actor label recorded in each backend's audit log

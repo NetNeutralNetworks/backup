@@ -285,6 +285,7 @@ backup_server:
     runner:
       backup_command: virtnbdbackup             # may be a `docker run …` template
       restore_command: virtnbdrestore
+      map_command: virtnbdmap                   # maps a chain to /dev/nbdN for file-restore mounts
       virsh_command: virsh                      # discovery + recovery (same privilege)
       keyscan_command: ssh-keyscan              # collects hypervisor SSH host keys
       start_domain: true                        # append --start-domain
@@ -356,9 +357,8 @@ management:
     snapshot_interval_seconds: 300              # slower vm-state/chain snapshot cadence
     backfill_limit: 5000                        # max jobs pulled on first sync per server
     retention_days:                             # unset = keep as long as the origin does
-    ingest_role: cache                          # least-privilege mirror identity (read + audit.read)
+    ingest_role: cache                          # least-privilege mirror identity; mirrors jobs+metrics+audit (needs audit.read)
     ingest_user: "nc-backup-ui (cache)"         # actor label the backend audit records
-    audit: true                                 # also mirror the audit log (needs audit.read)
 ```
 
 - Writes are **atomic** (`tempfile` + `os.replace` + `fsync`). Section writes

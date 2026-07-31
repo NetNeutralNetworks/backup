@@ -34,7 +34,8 @@ backup_server:
       qemu_ssh: /etc/ncubed/nc-backup/api/qemu-ssh
       # Client certs for qemu+tls:// connections (default /etc/ncubed/nc-backup/api/qemu-tls).
       qemu_tls: /etc/ncubed/nc-backup/api/qemu-tls
-      max_workers: 4                             # max simultaneous backups (default: CPU count)
+      max_workers: 4                             # global cap: max simultaneous backups across all hosts (default: CPU count)
+      max_concurrent_backups_per_hypervisor: 2   # per-host cap (default: 2); a hypervisor's own max_concurrent_backups overrides it
       # Operational state (job/history DB), kept off the backup volumes.
       state_dir: /var/lib/nc-backup
 
@@ -55,6 +56,7 @@ backup_server:
     runner:
       backup_command: virtnbdbackup
       restore_command: virtnbdrestore
+      map_command: virtnbdmap       # maps a chain to an NBD device for file-restore mounts
       virsh_command: virsh          # discovery + recovery (same privilege)
       keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
       start_domain: true            # append --start-domain to backups (default)
@@ -77,9 +79,11 @@ backup_server:
       host: localhost             # loopback only (safe default); "::" = all interfaces (remote access)
       port: 8443
       # Role→permission definitions. Built-in roles: viewer, operator, admin,
-      # metrics. Each cert's role is fixed (admin → superuser, metrics → the
-      # `metrics` role) or, for the UI, carried in a signed assertion. Override or
-      # add roles here (an entry replaces that role's permission set):
+      # metrics, and cache (the management UI's read-only fleet-mirror identity:
+      # all.read + metrics.read + audit.read, nothing mutating). Each cert's role
+      # is fixed (admin → superuser, metrics → the `metrics` role) or, for the UI,
+      # carried in a signed assertion. Override or add roles here (an entry
+      # replaces that role's permission set):
       rbac:
         roles: {}
         # roles:
@@ -99,11 +103,13 @@ backup_server:
   clusters:
     - name: cluster-a
       hypervisors:
+        # `name` must not be "status" (reserved — it collides with a fixed API path).
         - name: hv101
-          fqdn: hv101.example.com
+          fqdn: hv101.example.com                # optional; omit for a local URI (qemu:///system)
           uri: "qemu+ssh://root@{fqdn}/system"   # {fqdn} substituted; qemu+tls://root@{fqdn}/system also supported (keep the ssh login user in the userinfo — it's passed to virtnbdbackup's data-channel ssh session)
           nbd_ip: 10.0.0.101                     # optional; --nbd-ip, falls back to fqdn
           nbd_tls: false
+          max_concurrent_backups:                # optional per-host override; unset → system.max_concurrent_backups_per_hypervisor
       vms:
         - uuid: 550e8400-e29b-41d4-a716-446655440000
           name: FW02
