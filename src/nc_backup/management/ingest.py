@@ -64,6 +64,10 @@ def _sse_data(line: str) -> dict | None:
         return None
 
 
+def _now() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat()
+
+
 class FleetIngest:
     """Owns the per-server ingest tasks; start on lifespan up, aclose on down."""
 
@@ -88,6 +92,18 @@ class FleetIngest:
         self._retention_days = settings.retention_days
         self._audit = settings.audit
         self._tasks: list[asyncio.Task] = []
+        # Per-server liveness for the gateway's /fleet/servers freshness badge.
+        # `reconcile_ok`/`reconcile_error` describe the last poll cycle; the
+        # `*_stream` flags whether each SSE is currently connected.
+        self._status: dict[str, dict] = {
+            sid: {
+                "reconcile_ok": None,
+                "reconcile_error": None,
+                "jobs_stream": False,
+                "audit_stream": False,
+            }
+            for sid in servers
+        }
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -107,6 +123,10 @@ class FleetIngest:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown
                 pass
         self._tasks.clear()
+
+    def status(self) -> dict[str, dict]:
+        """Per-server ingest liveness snapshot (copy) for /fleet/servers."""
+        return {sid: dict(st) for sid, st in self._status.items()}
 
     # -- request helper -----------------------------------------------------
 
@@ -231,22 +251,34 @@ class FleetIngest:
                     last_snapshot = started
                 await self._prune(server_id)
                 first = False
+                st = self._status[server_id]
+                st["reconcile_ok"] = _now()
+                st["reconcile_error"] = None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — one bad cycle must not kill the loop
                 logger.warning("ingest: reconcile failed for %s: %s", server_id, exc)
+                self._status[server_id]["reconcile_error"] = str(exc)
             await asyncio.sleep(self._interval)
 
     async def _events_loop(self, server_id: str) -> None:
         """Follow the job lifecycle SSE, upserting each job as it changes."""
-        await self._stream_sse(server_id, "/jobs/stream", self._consume_event)
+        await self._stream_sse(
+            server_id, "/jobs/stream", self._consume_event, "jobs_stream"
+        )
 
     async def _audit_events_loop(self, server_id: str) -> None:
         """Follow the audit SSE, upserting each new audit row as it lands."""
-        await self._stream_sse(server_id, "/audit/stream", self._consume_audit_event)
+        await self._stream_sse(
+            server_id, "/audit/stream", self._consume_audit_event, "audit_stream"
+        )
 
-    async def _stream_sse(self, server_id: str, path: str, consume) -> None:
-        """Connect a backend SSE endpoint and hand each line to `consume`; reconnect on drop."""
+    async def _stream_sse(self, server_id: str, path: str, consume, flag: str) -> None:
+        """Connect a backend SSE endpoint and hand each line to `consume`; reconnect on drop.
+
+        `flag` is the `_status` key toggled true while connected, false on drop —
+        so /fleet/servers reflects whether live push is currently flowing.
+        """
         client = self._clients[server_id]
         while True:
             try:
@@ -261,6 +293,7 @@ class FleetIngest:
                     timeout=httpx.Timeout(30.0, read=None),
                 ) as resp:
                     resp.raise_for_status()
+                    self._status[server_id][flag] = True
                     async for line in resp.aiter_lines():
                         await consume(server_id, line)
             except asyncio.CancelledError:
@@ -269,6 +302,8 @@ class FleetIngest:
                 logger.debug(
                     "ingest: %s stream for %s dropped: %s", path, server_id, exc
                 )
+            finally:
+                self._status[server_id][flag] = False
             await asyncio.sleep(_EVENT_BACKOFF)
 
     async def _consume_event(self, server_id: str, line: str) -> None:

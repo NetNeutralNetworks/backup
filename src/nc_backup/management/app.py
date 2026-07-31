@@ -45,6 +45,7 @@ from ..config import AuthMode, CoreConfig, ManagementConfig
 from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from .cache import FleetCache
+from .fleet import make_fleet_routes
 from .ingest import FleetIngest
 from .store import GatewayStore
 
@@ -383,6 +384,13 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             return False
         return _authed(request)
 
+    def _session_role(request: Request) -> str | None:
+        """The session's backend role (dev role under mode=none, matching proxy)."""
+        role = request.session.get("role")
+        if mode == AuthMode.NONE and not role:
+            return dev_role
+        return role
+
     async def proxy_to(
         client: httpx.AsyncClient, upstream_path: str, request: Request
     ) -> Response:
@@ -645,6 +653,14 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         Route("/auth/logout", auth_logout, methods=["POST"]),
         Route("/auth/audit", auth_audit, methods=["GET"]),
         Route("/ui/schema", schema, methods=["GET"]),
+        # Cross-server views served from the local aggregation cache.
+        *make_fleet_routes(
+            cache=cache,
+            mgmt=mgmt,
+            authed_ok=_authed_ok,
+            session_role=_session_role,
+            ingest=ingest,
+        ),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),
         Mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static"),

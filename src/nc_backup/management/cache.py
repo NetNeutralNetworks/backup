@@ -318,6 +318,16 @@ class FleetCache:
             ).fetchone()
         return row["at"] if row and row["at"] else None
 
+    def stream_reconciled(self, server_id: str) -> dict[str, str]:
+        """Per-stream last-reconcile times for a server (drives the freshness badge)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT stream, reconciled_at FROM sync_state "
+                "WHERE server_id=? AND reconciled_at IS NOT NULL",
+                (server_id,),
+            ).fetchall()
+        return {r["stream"]: r["reconciled_at"] for r in rows}
+
     # -- reads (aggregate, cross-server) -----------------------------------
 
     @staticmethod

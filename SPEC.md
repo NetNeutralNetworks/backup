@@ -194,7 +194,10 @@ to stdout/stderr instead of logging.
 - `hostkeys.py` — SSH host-key trust store (scan → confirm) + URI augmentation.
 - `serve.py` — uvicorn wiring, HTTPS/mTLS socket setup, graceful shutdown.
 - `api.py` + `routers/` — FastAPI app factory and feature routers.
-- `management/` — the web UI (Starlette app + static vanilla-JS SPA).
+- `management/` — the web UI (Starlette app + static vanilla-JS SPA). Reverse-
+  proxies `/s/{server}/*` to each backend; `cache.py`/`ingest.py` mirror the
+  backends' read-models into a disposable `fleet-cache.db`, and `fleet.py`
+  serves the cross-server `/fleet/*` views from it.
 
 ---
 
@@ -328,7 +331,7 @@ tls:                                            # same shared server cert as the
 management:
   host: localhost                               # loopback only; "::" = all interfaces
   port: 9443                                    # always HTTPS over the shared tls cert (no plain HTTP)
-  state_dir: /var/lib/nc-backup                 # SQLite: OAuth refresh tokens + gateway sign-in audit
+  state_dir: /var/lib/nc-backup                 # SQLite: OAuth refresh tokens + gateway sign-in audit (management.db) + fleet-cache.db
   session_secret:                               # unset → generated + written back on first start
   session_idle_timeout_minutes: 30              # idle logout (local+oauth); 0 = never
   auth:
@@ -347,6 +350,15 @@ management:
       # /etc/ncubed/nc-backup/management/mtls (staged there by the API from its PKI);
       # set only to use a different bundle.
       default: true                             # preselected in the UI picker
+  cache:                                        # fleet aggregation cache (fleet-cache.db) → /fleet/*
+    enabled: true                               # false = no ingest; /fleet/* serve whatever is cached
+    poll_interval_seconds: 60                   # reconcile poll cadence (jobs/backups/audit)
+    snapshot_interval_seconds: 300              # slower vm-state/chain snapshot cadence
+    backfill_limit: 5000                        # max jobs pulled on first sync per server
+    retention_days:                             # unset = keep as long as the origin does
+    ingest_role: cache                          # least-privilege mirror identity (read + audit.read)
+    ingest_user: "nc-backup-ui (cache)"         # actor label the backend audit records
+    audit: true                                 # also mirror the audit log (needs audit.read)
 ```
 
 - Writes are **atomic** (`tempfile` + `os.replace` + `fsync`). Section writes
@@ -609,13 +621,30 @@ timing) and accepts either a hash or plaintext.
 | `POST /auth/logout` | clears the session |
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
 | `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped) |
+| `GET /fleet/servers` | per-server freshness + ingest liveness (drives the connected/cached badge) |
+| `GET /fleet/jobs` | jobs across all servers, keyset-paginated (`servers`,`kind`,`status`,`limit`,`cursor`); needs `all.read` |
+| `GET /fleet/vms` | per-VM protection state across all servers; needs `all.read` |
+| `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
 
-All `/ui/*` and `/s/*` routes require an authenticated session (or `mode: none`
-from a loopback peer — the gateway 401s `none`-mode requests from any
-non-loopback address); unauthenticated requests get **401** `{"detail": …}`.
+All `/ui/*`, `/s/*`, and `/fleet/*` routes require an authenticated session (or
+`mode: none` from a loopback peer — the gateway 401s `none`-mode requests from
+any non-loopback address); unauthenticated requests get **401** `{"detail": …}`.
 `management.servers` lists
 the backends the UI/CLI can reach (`{id, label, url, cert, key, cacert,
 default}`); the failed-login source address is logged.
+
+**Fleet aggregation cache.** The `/fleet/*` views are served from a local,
+disposable SQLite mirror (`fleet-cache.db`, kept in its own file so wiping it
+never drops OAuth sessions). A background ingest task fills it per server —
+reconcile poll for jobs/backup-summaries/audit + a slower vm-state/chain
+snapshot, plus `/jobs/stream` and `/audit/stream` for live upserts — as the
+least-privilege `cache` role. Each `/fleet/*` payload carries per-server `as_of`
+(the last successful reconcile time), so the UI renders "live / cached · as of …"
+and stays readable when a backend is unreachable. Nothing here is authoritative;
+losing the file costs only aggregate-view speed until the next reconcile.
+Permissions are resolved against the built-in role presets, fail-closed: a
+custom (non-built-in) session role is denied the aggregate views and falls back
+to per-server proxy reads (which the backend still authorizes).
 
 ---
 

@@ -1,0 +1,211 @@
+"""Tests for the gateway's cross-server /fleet/* endpoints (served from cache).
+
+The fleet cache is seeded directly via `app.state.cache` — no live backend or
+ingest loop is needed — then the endpoints are exercised over HTTP behind the
+auth gate, covering aggregation, keyset pagination, server scoping, freshness,
+and the audit permission gate.
+"""
+
+from __future__ import annotations
+
+import pytest
+from starlette.testclient import TestClient
+
+from nc_backup.config import ManagementConfig
+from nc_backup.management import app as mgmt
+
+
+@pytest.fixture(autouse=True)
+def _tmp_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path))
+
+
+def _cfg():
+    return ManagementConfig.model_validate(
+        {
+            "session_secret": "test-secret",
+            # No live backends here — seed the cache directly and keep the tests
+            # deterministic (no background reconcile racing the assertions).
+            "cache": {"enabled": False},
+            "auth": {
+                "mode": "local",
+                "local": {
+                    "users": [
+                        {"username": "admin", "password": "pw", "role": "admin"},
+                        {"username": "view", "password": "pw", "role": "viewer"},
+                    ]
+                },
+            },
+            "servers": [
+                {
+                    "id": "a",
+                    "label": "A",
+                    "url": "https://a.example:8443",
+                    "cert": "/c",
+                    "key": "/k",
+                    "cacert": "/ca",
+                },
+                {
+                    "id": "b",
+                    "label": "B",
+                    "url": "https://b.example:8443",
+                    "cert": "/c",
+                    "key": "/k",
+                    "cacert": "/ca",
+                },
+            ],
+        }
+    )
+
+
+@pytest.fixture
+def app(monkeypatch):
+    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    return mgmt.create_app(_cfg())
+
+
+def _login(client, user="admin"):
+    return client.post("/auth/login", json={"username": user, "password": "pw"})
+
+
+def _job(jid, created_at, *, status="success", kind="backup", uuid="u1"):
+    return {
+        "id": jid,
+        "uuid": uuid,
+        "cluster": "c1",
+        "hypervisor": "hv1",
+        "kind": kind,
+        "level": "full",
+        "status": status,
+        "created_at": created_at,
+    }
+
+
+def _seed(app):
+    """Populate the cache with jobs/audit/vm_state across servers a and b."""
+    cache = app.state.cache
+    cache.upsert_jobs(
+        "a", [_job("j1", "2026-01-01T00:00:00"), _job("j3", "2026-01-03T00:00:00")]
+    )
+    cache.upsert_jobs("b", [_job("j2", "2026-01-02T00:00:00", status="failed")])
+    cache.upsert_audit(
+        "a",
+        [{"id": 1, "ts": "2026-01-01T00:00:00", "actor": "x", "action": "backup.run"}],
+    )
+    cache.upsert_vm_states(
+        "a", [{"uuid": "u1", "cluster": "c1", "name": "vm-a", "state": "running"}]
+    )
+    cache.upsert_vm_states(
+        "b", [{"uuid": "u2", "cluster": "c1", "name": "vm-b", "state": "shut off"}]
+    )
+    # cursor = keyset watermark; reconciled_at is stamped wall-clock (freshness).
+    cache.mark_reconciled("a", "jobs", "2026-01-03T00:00:00")
+    cache.mark_reconciled("a", "audit", "2026-01-01T00:00:00")
+    return cache
+
+
+# ---- auth gate --------------------------------------------------------------
+
+
+def test_fleet_endpoints_require_auth(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        for path in ("/fleet/servers", "/fleet/jobs", "/fleet/vms", "/fleet/audit"):
+            assert client.get(path).status_code == 401, path
+
+
+# ---- aggregation + pagination ----------------------------------------------
+
+
+def test_fleet_jobs_aggregates_newest_first(app):
+    _seed(app)
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        body = client.get("/fleet/jobs").json()
+    ids = [(j["server_id"], j["id"]) for j in body["jobs"]]
+    # Newest-first across both servers: j3 (a, 01-03), j2 (b, 01-02), j1 (a, 01-01).
+    assert ids == [("a", "j3"), ("b", "j2"), ("a", "j1")]
+    assert body["next_cursor"] is None
+    assert set(body["as_of"]) == {"a", "b"}
+    assert isinstance(body["as_of"]["a"], str)  # a was reconciled
+    assert body["as_of"]["b"] is None  # b never synced
+
+
+def test_fleet_jobs_keyset_pagination(app):
+    _seed(app)
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        page1 = client.get("/fleet/jobs?limit=2").json()
+        assert [j["id"] for j in page1["jobs"]] == ["j3", "j2"]
+        assert page1["next_cursor"] is not None
+        page2 = client.get(f"/fleet/jobs?limit=2&cursor={page1['next_cursor']}").json()
+    assert [j["id"] for j in page2["jobs"]] == ["j1"]
+    assert page2["next_cursor"] is None
+
+
+def test_fleet_jobs_filters(app):
+    _seed(app)
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        only_a = client.get("/fleet/jobs?servers=a").json()
+        assert {j["server_id"] for j in only_a["jobs"]} == {"a"}
+        assert set(only_a["as_of"]) == {"a"}
+        failed = client.get("/fleet/jobs?status=failed").json()
+        assert [j["id"] for j in failed["jobs"]] == ["j2"]
+
+
+def test_fleet_jobs_unknown_server_is_rejected(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        r = client.get("/fleet/jobs?servers=nope")
+        assert r.status_code == 400 and "unknown" in r.json()["detail"].lower()
+
+
+def test_fleet_jobs_bad_cursor_is_400(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        assert client.get("/fleet/jobs?cursor=garbage").status_code == 400
+
+
+def test_fleet_vms_aggregates(app):
+    _seed(app)
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        body = client.get("/fleet/vms").json()
+    names = {(v["server_id"], v["name"]) for v in body["vms"]}
+    assert names == {("a", "vm-a"), ("b", "vm-b")}
+
+
+# ---- freshness --------------------------------------------------------------
+
+
+def test_fleet_servers_reports_all_configured_with_freshness(app):
+    _seed(app)
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        body = client.get("/fleet/servers").json()
+    by_id = {s["id"]: s for s in body["servers"]}
+    assert set(by_id) == {"a", "b"}  # every configured server is listed
+    assert isinstance(by_id["a"]["reconciled_at"], str)  # a was reconciled
+    assert set(by_id["a"]["streams"]) == {"jobs", "audit"}  # per-stream freshness
+    assert by_id["b"]["reconciled_at"] is None  # never reconciled yet
+    assert by_id["a"]["label"] == "A"
+    assert by_id["a"]["ingest"] is False  # ingest disabled in this cfg
+
+
+# ---- permission gate --------------------------------------------------------
+
+
+def test_fleet_audit_requires_audit_read(app):
+    _seed(app)
+    with TestClient(app, base_url="https://testserver") as client:
+        # viewer lacks audit.read -> 403, but can still read jobs/vms.
+        _login(client, user="view")
+        assert client.get("/fleet/audit").status_code == 403
+        assert client.get("/fleet/jobs").status_code == 200
+        assert client.get("/fleet/vms").status_code == 200
+        client.post("/auth/logout")
+        # admin has audit.read -> 200 and sees the row.
+        _login(client, user="admin")
+        r = client.get("/fleet/audit")
+        assert r.status_code == 200
+        assert [row["action"] for row in r.json()["audit"]] == ["backup.run"]
