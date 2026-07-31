@@ -185,7 +185,9 @@ to stdout/stderr instead of logging.
   read-only, serves a path-guarded browse/download surface, and reaps idle
   sessions. Best-effort idempotent teardown; all mounts torn down on shutdown.
 - `recovery.py` — conservative hypervisor cleanup after failure/cancel.
-- `scheduler.py` — APScheduler `AsyncIOScheduler` driving scheduled backups.
+- `scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
+  recurring backups + per-request date triggers for one-off (future) backups,
+  re-registered from the durable store on start/reload so they survive a restart.
 - `notifications.py` — pluggable failure alerts (JSM).
 - `cli/` — standalone client + local PKI (`cli/ca.py`, `cli/pki.py`): CA/leaf
   primitives, `pki init` bootstrap of the CA + server cert + the three client
@@ -627,6 +629,8 @@ timing) and accepts either a hash or plaintext.
 | `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
 | `GET /fleet/metrics/backups` | backup-performance samples across servers (each carries `server_id`; duration/throughput/sizes); needs `metrics.read` |
 | `GET /fleet/metrics/success` | per-server backup success counts bucketed over time (`bucket`,`since`); needs `metrics.read` |
+| `GET /fleet/jobs/stream` | aggregate SSE of job lifecycle events across servers (`servers` scope); each frame `{server_id, job}`; needs `all.read` |
+| `GET /fleet/audit/stream` | aggregate SSE of audit rows across servers (`servers` scope); each frame `{server_id, row}`; needs `audit.read` |
 
 All `/ui/*`, `/s/*`, and `/fleet/*` routes require an authenticated session (or
 `mode: none` from a loopback peer — the gateway 401s `none`-mode requests from
@@ -640,7 +644,11 @@ disposable SQLite mirror (`fleet-cache.db`, kept in its own file so wiping it
 never drops OAuth sessions). A background ingest task fills it per server —
 reconcile poll for jobs/backup-summaries/audit + a slower vm-state/chain
 snapshot, plus `/jobs/stream` and `/audit/stream` for live upserts — as the
-least-privilege `cache` role. Each `/fleet/*` payload carries per-server `as_of`
+least-privilege `cache` role. Those live upserts are also fanned out through an
+in-process broker to the aggregate SSE endpoints (`/fleet/{jobs,audit}/stream`),
+so a browser in "all servers" scope updates from every backend at once (a slow
+subscriber has events dropped rather than stalling ingest; the reconcile poll
+backfills). Each `/fleet/*` payload carries per-server `as_of`
 (the last successful reconcile time), so the UI renders "live / cached · as of …"
 and stays readable when a backend is unreachable. Nothing here is authoritative;
 losing the file costs only aggregate-view speed until the next reconcile.
@@ -974,6 +982,9 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /clusters/{cluster}/vms/discovered` | discover all libvirt domains on the cluster's hosts (each flagged `configured`) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
 | `POST /vms/{uuid}/backup` | manual backup (202) |
+| `GET /schedules` | recurring cron schedules (with next-run times) + pending/recent one-off backups |
+| `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |
+| `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
 | `GET /vms/{uuid}/location` | which hypervisor currently defines the VM |
@@ -1135,9 +1146,11 @@ behaviour.
 ## 14. Durability invariants
 
 - SQLite (`state/history.db`) is **only** operational history (job records +
-  the audit log). Catalog, restore, delete, and storage are filesystem-derived —
-  losing/deleting `history.db` still lets you browse, restore, and delete backups
-  (recreated empty at next boot); only run/audit history is lost.
+  the audit log + pending one-off backup requests). Catalog, restore, delete, and
+  storage are filesystem-derived — losing/deleting `history.db` still lets you
+  browse, restore, and delete backups (recreated empty at next boot); only
+  run/audit history and any not-yet-fired one-off backups are lost (recurring
+  schedules live in config and are unaffected).
 - Backups for a UUID **missing from config** still list (as orphans); config only
   enriches names/labels.
 - Per-job logs on disk and virtnbdbackup's own logfiles survive DB loss.
