@@ -1,0 +1,154 @@
+"""Backup schedules: recurring (cron) read-model + one-off (future) backups.
+
+`GET /schedules` is the read-model behind the UI's Scheduled jobs page: every
+VM with a cron `schedule` (joined with the scheduler's next-run times) plus the
+pending/recent one-off requests.
+
+A one-off unifies "run now" and "run later" behind one endpoint: `POST
+/schedules/oneoff` with no (or a past) `run_at` submits the backup immediately as
+a normal tracked job, while a future `run_at` persists a durable pending request
+the scheduler fires at that time (surviving restart/reload) and that
+`DELETE /schedules/oneoff/{id}` can cancel while still pending.
+"""
+
+from __future__ import annotations
+
+import datetime
+import uuid as uuidlib
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+
+from ..engine import BackupLevel
+from ..rbac import Permission
+from ..security import CallerIdentity, require_perm
+from .common import audit, find_vm
+
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+)
+
+
+class OneoffRequest(BaseModel):
+    uuid: str
+    run_at: str | None = None  # ISO 8601; omitted/past → run immediately
+    level: BackupLevel | None = None  # overrides the VM's default type
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _parse_run_at(run_at: str) -> datetime.datetime:
+    """ISO run_at → tz-aware UTC datetime; raises 400 on an unparseable value."""
+    try:
+        dt = datetime.datetime.fromisoformat(run_at)
+    except ValueError:
+        raise HTTPException(400, f"invalid run_at (expected ISO 8601): {run_at!r}")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    return dt.astimezone(datetime.UTC)
+
+
+@router.get("/schedules")
+def list_schedules(request: Request) -> dict[str, Any]:
+    """Recurring cron schedules (with next-run times) + one-off requests."""
+    state = request.app.state
+    next_runs = state.scheduler.next_runs() if state.scheduler is not None else {}
+    recurring = [
+        {
+            "cluster": cluster.name,
+            "uuid": vm.uuid,
+            "name": vm.name,
+            "schedule": vm.schedule,
+            "type": vm.type.value,
+            "next_run": next_runs.get(vm.uuid),
+        }
+        for cluster in state.config.clusters
+        for vm in cluster.vms
+        if vm.schedule
+    ]
+    return {"recurring": recurring, "oneoff": state.jobs.list_oneoff()}
+
+
+@router.post("/schedules/oneoff", status_code=202)
+async def create_oneoff(
+    request: Request,
+    body: OneoffRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
+) -> Any:
+    """Run a backup now (no/past `run_at`) or schedule one for a future time.
+
+    Immediate runs return the started job; a future run persists a pending
+    one-off (409 if the VM is busy only applies to the immediate path)."""
+    state = request.app.state
+    found = find_vm(state.config, body.uuid)
+    if found is None:
+        raise HTTPException(404, f"unknown VM '{body.uuid}'")
+    cluster, vm = found
+    level = body.level.value if body.level else None
+
+    run_at = _parse_run_at(body.run_at) if body.run_at else None
+    if run_at is None or run_at <= _now():
+        # Immediate: a normal tracked backup (JobConflict → 409 via app handler).
+        job = await state.jobs.submit_backup(
+            cluster, vm, level, requested_by=ident.subject
+        )
+        audit(
+            state,
+            ident,
+            "job.backup.start",
+            target=body.uuid,
+            detail=f"job={job.id}" + (f" level={level}" if level else ""),
+        )
+        return {"mode": "started", "job": job.summary()}
+
+    # Future: persist a durable pending request and register its trigger.
+    oneoff_id = uuidlib.uuid4().hex[:12]
+    row = {
+        "id": oneoff_id,
+        "uuid": vm.uuid,
+        "cluster": cluster.name,
+        "name": vm.name,
+        "level": level,
+        "run_at": run_at.isoformat(),
+        "status": "pending",
+        "requested_by": ident.subject,
+        "created_at": _now().isoformat(),
+        "job_id": None,
+    }
+    try:
+        state.jobs.add_oneoff(row)
+    except RuntimeError as exc:  # history store unavailable
+        raise HTTPException(503, str(exc))
+    if state.scheduler is not None:
+        state.scheduler.schedule_oneoff(oneoff_id, row["run_at"])
+    audit(
+        state,
+        ident,
+        "schedule.oneoff.create",
+        target=body.uuid,
+        detail=f"id={oneoff_id} run_at={row['run_at']}"
+        + (f" level={level}" if level else ""),
+    )
+    return {"mode": "scheduled", "oneoff": row}
+
+
+@router.delete("/schedules/oneoff/{oneoff_id}", status_code=200)
+async def cancel_oneoff(
+    request: Request,
+    oneoff_id: str,
+    ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
+) -> Any:
+    """Cancel a still-pending one-off; 404 unknown, 409 if already run/cancelled."""
+    state = request.app.state
+    if not state.jobs.cancel_oneoff(oneoff_id):
+        existing = state.jobs.get_oneoff(oneoff_id)
+        if existing is None:
+            raise HTTPException(404, f"unknown one-off '{oneoff_id}'")
+        raise HTTPException(409, f"one-off '{oneoff_id}' is {existing['status']}")
+    if state.scheduler is not None:
+        state.scheduler.unschedule_oneoff(oneoff_id)
+    audit(state, ident, "schedule.oneoff.cancel", target=oneoff_id)
+    return {"ok": True}

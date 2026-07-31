@@ -1,10 +1,18 @@
-"""Cron-driven backup scheduler (APScheduler `AsyncIOScheduler`).
+"""Backup scheduler (APScheduler `AsyncIOScheduler`).
 
-One `CronTrigger` per VM that has a `schedule`, calling `JobManager.submit_backup`
-on the service's event loop. Misfire grace + coalescing mean a window missed
-while the service was down fires once on restart rather than storming. Rebuilt
-from config whenever it changes. `rotation` stays on croniter (folder math);
-this owns only *when to fire*.
+Two trigger kinds, both calling `JobManager.submit_backup` on the service's
+event loop:
+
+- **recurring** — one `CronTrigger` per VM that has a `schedule`. Misfire grace
+  + coalescing mean a window missed while the service was down fires once on
+  restart rather than storming. Rebuilt from config whenever it changes.
+- **one-off** — a `DateTrigger` per pending row in the durable `oneoff_backups`
+  table (a backup requested for a specific future time). The store is the source
+  of truth, so one-offs are re-registered on start and after every config reload
+  and thus survive a restart; a claim guard prevents a double-fire. One missed
+  while the service was down fires once on recovery (`misfire_grace_time=None`).
+
+`rotation` stays on croniter (folder math); this owns only *when to fire*.
 """
 
 from __future__ import annotations
@@ -13,13 +21,17 @@ import datetime
 import logging
 from collections.abc import Callable
 
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 
 from .config import AppConfig
 from .jobs import JobConflict, JobManager
 
 logger = logging.getLogger(__name__)
+
+_ONEOFF_PREFIX = "oneoff:"  # APScheduler job-id namespace for one-off triggers
 
 
 class BackupScheduler:
@@ -43,7 +55,11 @@ class BackupScheduler:
             self._scheduler.shutdown(wait=False)
 
     def reload(self) -> None:
-        """(Re)build one cron trigger per scheduled VM from the current config."""
+        """(Re)build all triggers: one cron per scheduled VM + pending one-offs.
+
+        The `oneoff_backups` store is the source of truth for one-offs, so
+        rebuilding from it here is what makes them survive a config reload (and,
+        via `start`, a restart)."""
         self._scheduler.remove_all_jobs()
         cfg = self._config()
         grace = cfg.config.backup.misfire_grace_time
@@ -60,6 +76,95 @@ class BackupScheduler:
                     coalesce=True,
                     misfire_grace_time=grace,
                 )
+        for row in self._jobs.list_oneoff(status="pending"):
+            self._register_oneoff(row["id"], row["run_at"])
+
+    # -- one-off (future) backups ------------------------------------------
+
+    @staticmethod
+    def _parse_run_at(run_at: str) -> datetime.datetime:
+        """ISO run_at → tz-aware UTC datetime (a naive value is assumed UTC)."""
+        dt = datetime.datetime.fromisoformat(run_at)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.UTC)
+        return dt.astimezone(datetime.UTC)
+
+    def _register_oneoff(self, oneoff_id: str, run_at: str) -> None:
+        """Add (or replace) the date trigger for one pending one-off.
+
+        `misfire_grace_time=None` so a one-off whose time passed while the
+        service was down still fires once on recovery rather than being dropped —
+        a deliberate single request shouldn't vanish."""
+        self._scheduler.add_job(
+            self._fire_oneoff,
+            DateTrigger(run_date=self._parse_run_at(run_at), timezone="UTC"),
+            args=[oneoff_id],
+            id=f"{_ONEOFF_PREFIX}{oneoff_id}",
+            replace_existing=True,
+            coalesce=True,
+            misfire_grace_time=None,
+        )
+
+    def schedule_oneoff(self, oneoff_id: str, run_at: str) -> None:
+        """Register a live one-off trigger (the row is already persisted)."""
+        self._register_oneoff(oneoff_id, run_at)
+
+    def unschedule_oneoff(self, oneoff_id: str) -> None:
+        """Remove a one-off's trigger; a no-op if it already fired/never ran."""
+        try:
+            self._scheduler.remove_job(f"{_ONEOFF_PREFIX}{oneoff_id}")
+        except JobLookupError:
+            pass
+
+    async def _fire_oneoff(self, oneoff_id: str) -> None:
+        # Claim atomically: a re-registered/duplicate trigger can't double-fire.
+        if not self._jobs.claim_oneoff(oneoff_id):
+            return
+        row = self._jobs.get_oneoff(oneoff_id)
+        if row is None:  # pragma: no cover - claimed then vanished
+            return
+        requested_by = row.get("requested_by") or "scheduler"
+        cfg = self._config()
+        cluster = next((c for c in cfg.clusters if c.name == row["cluster"]), None)
+        vm = (
+            next((v for v in cluster.vms if v.uuid == row["uuid"]), None)
+            if cluster
+            else None
+        )
+        if cluster is None or vm is None:
+            logger.warning(
+                "one-off backup %s: VM %s no longer configured; marking missed",
+                oneoff_id,
+                row["uuid"],
+            )
+            self._jobs.set_oneoff_status(oneoff_id, "missed")
+            return
+        try:
+            job = await self._jobs.submit_backup(
+                cluster, vm, row.get("level"), requested_by=requested_by
+            )
+            self._jobs.set_oneoff_status(oneoff_id, "fired", job_id=job.id)
+        except JobConflict:
+            logger.info("one-off backup %s skipped: %s busy", oneoff_id, row["uuid"])
+            try:
+                await self._jobs.record_skipped_backup(
+                    cluster,
+                    vm,
+                    "skipped: a backup is already running for this VM",
+                    requested_by=requested_by,
+                )
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("could not record skipped one-off %s", oneoff_id)
+            self._jobs.set_oneoff_status(oneoff_id, "skipped")
+        except Exception as exc:
+            logger.exception("one-off backup %s failed to start", oneoff_id)
+            try:
+                await self._jobs.record_failed_submission(
+                    cluster, vm, exc, requested_by=requested_by
+                )
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("could not record failed one-off %s", oneoff_id)
+            self._jobs.set_oneoff_status(oneoff_id, "missed")
 
     async def _fire(self, cluster_name: str, uuid: str) -> None:
         # Re-resolve from current config; the VM may have moved/changed since scheduling.

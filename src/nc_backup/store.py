@@ -73,8 +73,15 @@ _SCHEMA = """
       consecutive_backup_failures INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS oneoff_backups (
+      id TEXT PRIMARY KEY,
+      uuid TEXT NOT NULL, cluster TEXT NOT NULL, name TEXT, level TEXT,
+      run_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      requested_by TEXT, created_at TEXT NOT NULL, job_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_oneoff_status ON oneoff_backups(status);
 """
-_VERSION = 6  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 7  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. The DB's
@@ -122,6 +129,18 @@ _MIGRATIONS: tuple[str, ...] = (
     # continuable): 1 = chain intact, else NULL. Lets the next backup continue
     # an incremental instead of forcing a full.
     "ALTER TABLE jobs ADD COLUMN chain_intact INTEGER",
+    # 7 — persistent one-off (future) backups: durable pending requests the
+    # scheduler re-registers on start/reload, so a run scheduled for later
+    # survives a restart. Terminal rows are pruned with job history.
+    """
+    CREATE TABLE IF NOT EXISTS oneoff_backups (
+      id TEXT PRIMARY KEY,
+      uuid TEXT NOT NULL, cluster TEXT NOT NULL, name TEXT, level TEXT,
+      run_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      requested_by TEXT, created_at TEXT NOT NULL, job_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_oneoff_status ON oneoff_backups(status);
+    """,
 )
 
 # Non-terminal statuses: a row left in one of these by a crashed process is an
@@ -400,6 +419,89 @@ class JobStore:
             )
             self._conn.commit()
 
+    # ---- one-off (future) backups -----------------------------------------
+
+    _ONEOFF_COLUMNS = (
+        "id",
+        "uuid",
+        "cluster",
+        "name",
+        "level",
+        "run_at",
+        "status",
+        "requested_by",
+        "created_at",
+        "job_id",
+    )
+
+    def add_oneoff(self, row: dict[str, Any]) -> None:
+        """Insert a pending one-off backup request."""
+        cols = self._ONEOFF_COLUMNS
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO oneoff_backups ({', '.join(cols)}) "
+                f"VALUES ({', '.join('?' * len(cols))})",
+                [row.get(c) for c in cols],
+            )
+            self._conn.commit()
+
+    def list_oneoff(
+        self, *, status: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """One-off rows, soonest run_at first; optionally filtered by status."""
+        where = " WHERE status = ?" if status is not None else ""
+        params: list[Any] = [status] if status is not None else []
+        params.append(max(1, min(limit, 1000)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM oneoff_backups{where} ORDER BY run_at ASC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_oneoff(self, oneoff_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM oneoff_backups WHERE id = ?", (oneoff_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def claim_oneoff(self, oneoff_id: str) -> bool:
+        """Atomically move a pending one-off to 'firing'; True iff we won the claim.
+
+        The conditional UPDATE is the guard against a double-fire (e.g. a config
+        reload re-registering a trigger that is already firing)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE oneoff_backups SET status = 'firing' "
+                "WHERE id = ? AND status = 'pending'",
+                (oneoff_id,),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def set_oneoff_status(
+        self, oneoff_id: str, status: str, *, job_id: str | None = None
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE oneoff_backups SET status = ?, job_id = COALESCE(?, job_id) "
+                "WHERE id = ?",
+                (status, job_id, oneoff_id),
+            )
+            self._conn.commit()
+
+    def cancel_oneoff(self, oneoff_id: str) -> bool:
+        """Cancel a still-pending one-off; True iff it was pending (else no-op)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE oneoff_backups SET status = 'cancelled' "
+                "WHERE id = ? AND status = 'pending'",
+                (oneoff_id,),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
     def counts_by_status(self) -> list[dict[str, Any]]:
         """Job counts grouped by (kind, status) — cheap aggregate for metrics."""
         with self._lock:
@@ -533,7 +635,14 @@ class JobStore:
                 self._conn.execute(
                     "DELETE FROM jobs WHERE created_at < ?", (before_ts,)
                 )
-                self._conn.commit()
+            # Terminal one-offs age out with history; pending ones (a future
+            # request) are always kept regardless of when they were created.
+            self._conn.execute(
+                "DELETE FROM oneoff_backups WHERE created_at < ? "
+                "AND status IN ('fired', 'cancelled', 'missed', 'skipped')",
+                (before_ts,),
+            )
+            self._conn.commit()
         return ids
 
     def recover_orphans(self) -> int:

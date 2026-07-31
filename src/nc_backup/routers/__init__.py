@@ -15,6 +15,7 @@ from . import (
     metrics,
     mounts,
     repositories,
+    schedules,
 )
 
 ALL_ROUTERS = (
@@ -23,6 +24,7 @@ ALL_ROUTERS = (
     repositories.router,
     hostkeys.router,
     jobs.router,
+    schedules.router,
     catalog.router,
     mounts.router,
     metrics.router,

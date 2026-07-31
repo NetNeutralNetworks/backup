@@ -422,3 +422,65 @@ def test_migration_window_consistency_guard(tmp_path):
             floor=0,
             name="x.db",
         )
+
+
+# ---- one-off (future) backups ----------------------------------------------
+
+
+def _oneoff(
+    oneoff_id, *, uuid="u1", run_at="2026-08-01T00:00:00+00:00", status="pending"
+):
+    return {
+        "id": oneoff_id,
+        "uuid": uuid,
+        "cluster": "c1",
+        "name": "vm",
+        "level": None,
+        "run_at": run_at,
+        "status": status,
+        "requested_by": "alice",
+        "created_at": "2026-07-30T00:00:00+00:00",
+        "job_id": None,
+    }
+
+
+def test_oneoff_add_list_get(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    store.add_oneoff(_oneoff("o2", run_at="2026-08-02T00:00:00+00:00"))
+    store.add_oneoff(_oneoff("o1", run_at="2026-08-01T00:00:00+00:00"))
+    # Listed soonest-first by run_at.
+    assert [r["id"] for r in store.list_oneoff()] == ["o1", "o2"]
+    assert store.get_oneoff("o1")["uuid"] == "u1"
+    assert store.get_oneoff("nope") is None
+    assert [r["id"] for r in store.list_oneoff(status="pending")] == ["o1", "o2"]
+
+
+def test_oneoff_claim_is_single_winner(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    store.add_oneoff(_oneoff("o1"))
+    assert store.claim_oneoff("o1") is True  # pending -> firing
+    assert store.claim_oneoff("o1") is False  # already firing (no double-fire)
+    assert store.get_oneoff("o1")["status"] == "firing"
+
+
+def test_oneoff_status_and_cancel(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    store.add_oneoff(_oneoff("o1"))
+    store.set_oneoff_status("o1", "fired", job_id="job1")
+    assert store.get_oneoff("o1")["status"] == "fired"
+    assert store.get_oneoff("o1")["job_id"] == "job1"
+    # A cancel only succeeds while pending.
+    assert store.cancel_oneoff("o1") is False
+    store.add_oneoff(_oneoff("o2"))
+    assert store.cancel_oneoff("o2") is True
+    assert store.get_oneoff("o2")["status"] == "cancelled"
+
+
+def test_prune_keeps_pending_drops_terminal(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    old = "2000-01-01T00:00:00+00:00"
+    store.add_oneoff({**_oneoff("keep"), "created_at": old, "status": "pending"})
+    store.add_oneoff({**_oneoff("drop"), "created_at": old, "status": "fired"})
+    store.prune("2001-01-01T00:00:00+00:00")
+    ids = {r["id"] for r in store.list_oneoff()}
+    assert ids == {"keep"}  # pending survives regardless of age; terminal pruned

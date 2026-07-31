@@ -536,6 +536,41 @@ class JobManager:
         store = self._job_store()
         return store.list_audit(**kwargs) if store is not None else []
 
+    # ---- one-off (future) backups -----------------------------------------
+    # Thin pass-throughs so the scheduler/router reach persistence through the
+    # JobManager (the single owner of the store) rather than the store directly.
+
+    def add_oneoff(self, row: dict[str, Any]) -> None:
+        store = self._job_store()
+        if store is None:
+            raise RuntimeError("history store unavailable; cannot schedule backups")
+        store.add_oneoff(row)
+
+    def list_oneoff(
+        self, *, status: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        store = self._job_store()
+        return store.list_oneoff(status=status, limit=limit) if store else []
+
+    def get_oneoff(self, oneoff_id: str) -> dict[str, Any] | None:
+        store = self._job_store()
+        return store.get_oneoff(oneoff_id) if store else None
+
+    def claim_oneoff(self, oneoff_id: str) -> bool:
+        store = self._job_store()
+        return bool(store and store.claim_oneoff(oneoff_id))
+
+    def set_oneoff_status(
+        self, oneoff_id: str, status: str, *, job_id: str | None = None
+    ) -> None:
+        store = self._job_store()
+        if store is not None:
+            store.set_oneoff_status(oneoff_id, status, job_id=job_id)
+
+    def cancel_oneoff(self, oneoff_id: str) -> bool:
+        store = self._job_store()
+        return bool(store and store.cancel_oneoff(oneoff_id))
+
     # ---- lookups -----------------------------------------------------------
 
     def get(self, job_id: str) -> Job | None:

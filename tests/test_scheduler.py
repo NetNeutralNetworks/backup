@@ -132,3 +132,135 @@ def test_no_internal_jobs_scheduled(tmp_path):
     assert {j.id for j in sched._scheduler.get_jobs()} == {
         "a1a1a1a1-1111-1111-1111-111111111111"
     }
+
+
+# ---- one-off (future) backups ----------------------------------------------
+
+_U1 = "a1a1a1a1-1111-1111-1111-111111111111"
+
+
+def _cfg_with_state(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.config.system.state_dir = tmp_path  # persistent store lives here
+    return cfg
+
+
+class _FakeJob:
+    id = "job000111222x"
+
+
+def test_oneoff_reload_registers_pending(tmp_path):
+    cfg = _cfg_with_state(tmp_path)
+    jm = JobManager(lambda: cfg)
+    jm.add_oneoff(
+        {
+            "id": "off1",
+            "uuid": _U1,
+            "cluster": "c1",
+            "name": "vm",
+            "level": None,
+            "run_at": "2999-01-01T00:00:00+00:00",
+            "status": "pending",
+            "requested_by": "alice",
+            "created_at": "2026-07-30T00:00:00+00:00",
+            "job_id": None,
+        }
+    )
+    sched = BackupScheduler(jm, lambda: cfg)
+    sched.reload()
+    ids = {j.id for j in sched._scheduler.get_jobs()}
+    assert _U1 in ids and "oneoff:off1" in ids  # cron VM + the pending one-off
+
+
+def test_fire_oneoff_submits_and_marks_fired(tmp_path, monkeypatch):
+    cfg = _cfg_with_state(tmp_path)
+    jm = JobManager(lambda: cfg)
+    seen = {}
+
+    async def fake_submit(cluster, vm, level, *, requested_by=None):
+        seen["uuid"] = vm.uuid
+        seen["requested_by"] = requested_by
+        return _FakeJob()
+
+    monkeypatch.setattr(jm, "submit_backup", fake_submit)
+    jm.add_oneoff(
+        {
+            "id": "off1",
+            "uuid": _U1,
+            "cluster": "c1",
+            "name": "vm",
+            "level": "full",
+            "run_at": "2026-07-30T00:00:00+00:00",
+            "status": "pending",
+            "requested_by": "alice",
+            "created_at": "2026-07-30T00:00:00+00:00",
+            "job_id": None,
+        }
+    )
+    sched = BackupScheduler(jm, lambda: cfg)
+    asyncio.run(sched._fire_oneoff("off1"))
+    assert seen == {"uuid": _U1, "requested_by": "alice"}
+    row = jm.get_oneoff("off1")
+    assert row["status"] == "fired" and row["job_id"] == "job000111222x"
+
+
+def test_fire_oneoff_claim_prevents_double_fire(tmp_path, monkeypatch):
+    cfg = _cfg_with_state(tmp_path)
+    jm = JobManager(lambda: cfg)
+    calls = []
+
+    async def fake_submit(cluster, vm, level, *, requested_by=None):
+        calls.append(vm.uuid)
+        return _FakeJob()
+
+    monkeypatch.setattr(jm, "submit_backup", fake_submit)
+    jm.add_oneoff(
+        {
+            "id": "off1",
+            "uuid": _U1,
+            "cluster": "c1",
+            "name": "vm",
+            "level": None,
+            "run_at": "2026-07-30T00:00:00+00:00",
+            "status": "pending",
+            "requested_by": None,
+            "created_at": "2026-07-30T00:00:00+00:00",
+            "job_id": None,
+        }
+    )
+    sched = BackupScheduler(jm, lambda: cfg)
+    asyncio.run(sched._fire_oneoff("off1"))
+    asyncio.run(sched._fire_oneoff("off1"))  # already fired → claim fails, no-op
+    assert calls == [_U1]  # submitted exactly once
+
+
+def test_fire_oneoff_unknown_vm_marks_missed(tmp_path):
+    cfg = _cfg_with_state(tmp_path)
+    jm = JobManager(lambda: cfg)
+    jm.add_oneoff(
+        {
+            "id": "off1",
+            "uuid": "does-not-exist",
+            "cluster": "c1",
+            "name": "x",
+            "level": None,
+            "run_at": "2026-07-30T00:00:00+00:00",
+            "status": "pending",
+            "requested_by": None,
+            "created_at": "2026-07-30T00:00:00+00:00",
+            "job_id": None,
+        }
+    )
+    sched = BackupScheduler(jm, lambda: cfg)
+    asyncio.run(sched._fire_oneoff("off1"))
+    assert jm.get_oneoff("off1")["status"] == "missed"
+
+
+def test_unschedule_oneoff_removes_trigger(tmp_path):
+    cfg = _cfg_with_state(tmp_path)
+    sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)
+    sched.schedule_oneoff("off1", "2999-01-01T00:00:00+00:00")
+    assert "oneoff:off1" in {j.id for j in sched._scheduler.get_jobs()}
+    sched.unschedule_oneoff("off1")
+    assert "oneoff:off1" not in {j.id for j in sched._scheduler.get_jobs()}
+    sched.unschedule_oneoff("off1")  # idempotent — no error when already gone
