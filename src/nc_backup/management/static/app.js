@@ -1748,7 +1748,8 @@ function ageClass(iso) {
 /* VM-page health header: last backup/verify, success rate, compression —
  * one read-model call, no filesystem walk. Silent when metrics are off. */
 async function loadVmHealth(uuid) {
-  const d = await cachedApi(`/metrics/vms/${encodeURIComponent(uuid)}`).catch(() => null);
+  const r = await cachedApi(`/metrics/vms?uuid=${encodeURIComponent(uuid)}`).catch(() => null);
+  const d = r?.vms?.[0];
   if (!d) return;
   const s = d.state || {};
   const backupEl = document.getElementById("vm-last-backup");

@@ -612,8 +612,15 @@ class MetricsStore:
             self._conn.execute(sql, [row.get(c) for c in cols])
             self._conn.commit()
 
-    def vm_state(self, cluster: str | None = None) -> list[dict[str, Any]]:
-        where, params = ("WHERE cluster = ?", [cluster]) if cluster else ("", [])
+    def vm_state(
+        self, cluster: str | None = None, uuid: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses, params = [], []
+        for col, val in (("cluster", cluster), ("uuid", uuid)):
+            if val is not None:
+                clauses.append(f"{col} = ?")
+                params.append(val)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT * FROM vm_state {where} ORDER BY uuid", params
@@ -1051,24 +1058,26 @@ class MetricsStore:
                 d[c] = []
         return d
 
-    def chain_rollup(self) -> list[dict[str, Any]]:
+    def chain_rollup(self, uuid: str | None = None) -> list[dict[str, Any]]:
         """Per-(repository, uuid) chain aggregates for tiles/exposition.
 
         `oldest_chain`/`newest_chain` are chain-folder names (the full's start
         timestamp — they sort chronologically); compression is recomputed from
         the summed byte totals, not averaged.
         """
+        where, params = ("WHERE uuid = ?", [uuid]) if uuid else ("", [])
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT repository, uuid, COUNT(*) AS chains,
                        SUM(points) AS points, SUM(size_bytes) AS size_bytes,
                        SUM(logical_bytes) AS logical_bytes,
                        SUM(stored_bytes) AS stored_bytes,
                        MIN(chain) AS oldest_chain, MAX(chain) AS newest_chain,
                        MAX(modified) AS newest_modified
-                FROM chain_stats GROUP BY repository, uuid ORDER BY uuid
-                """
+                FROM chain_stats {where} GROUP BY repository, uuid ORDER BY uuid
+                """,
+                params,
             ).fetchall()
         out = []
         for r in rows:

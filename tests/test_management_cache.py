@@ -2,7 +2,7 @@
 
 The ingest tests drive a fake backend via `httpx.MockTransport` (no live server),
 exercising job keyset pagination, `since`-watermarked summary/audit pulls, the
-per-VM snapshot fan-out, audit gating, and the SSE upsert path.
+bulk vm-state/chain snapshot pull, audit gating, and the SSE upsert path.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def _settings(**over):
 # ---- fake backend --------------------------------------------------------
 
 
-def _backend(jobs, summaries, clusters, vm_states, chains, audit):
+def _backend(jobs, summaries, vm_states, chains, audit):
     """A MockTransport handler emulating the backend read endpoints."""
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -60,17 +60,19 @@ def _backend(jobs, summaries, clusters, vm_states, chains, audit):
             if since:
                 rows = [r for r in rows if r["ts"] > since]
             return httpx.Response(200, json={"samples": rows})
-        if path == "/api/v1/clusters":
-            return httpx.Response(200, json=clusters)
-        if path.startswith("/api/v1/metrics/vms/"):
-            uuid = path.rsplit("/", 1)[-1]
+        if path == "/api/v1/metrics/vms":
             return httpx.Response(
-                200, json={"uuid": uuid, "state": vm_states.get(uuid)}
+                200,
+                json={
+                    "vms": [
+                        {"uuid": u, "state": s, "chains": [], "success": None}
+                        for u, s in vm_states.items()
+                    ]
+                },
             )
-        if path.startswith("/api/v1/metrics/chains/"):
-            uuid = path.rsplit("/", 1)[-1]
+        if path == "/api/v1/metrics/chains":
             return httpx.Response(
-                200, json={"uuid": uuid, "chains": chains.get(uuid, [])}
+                200, json={"chains": [c for rows in chains.values() for c in rows]}
             )
         if path == "/api/v1/audit":
             rows = audit
@@ -165,7 +167,7 @@ def test_reconcile_jobs_paginates_and_watermarks(tmp_path):
         }
         for n in range(1200, 0, -1)
     ]
-    client = _backend(jobs, [], [], {}, {}, [])
+    client = _backend(jobs, [], {}, {}, [])
     cache, ing = _ingest(tmp_path, client)
 
     def job_count():
@@ -200,7 +202,7 @@ def test_reconcile_backups_uses_since(tmp_path):
         {"job_id": "j1", "uuid": "u", "ts": "2026-07-01T00:00:00", "stored_bytes": 10},
         {"job_id": "j2", "uuid": "u", "ts": "2026-07-02T00:00:00", "stored_bytes": 20},
     ]
-    client = _backend([], summaries, [], {}, {}, [])
+    client = _backend([], summaries, {}, {}, [])
     cache, ing = _ingest(tmp_path, client)
     asyncio.run(ing._reconcile_backups("s1"))
     assert cache.get_cursor("s1", "backup_summary") == "2026-07-02T00:00:00"
@@ -211,8 +213,7 @@ def test_reconcile_backups_uses_since(tmp_path):
     cache.close()
 
 
-def test_reconcile_snapshots_fans_out_per_vm(tmp_path):
-    clusters = [{"name": "c1", "vms": [{"uuid": "u1"}, {"uuid": "u2"}]}]
+def test_reconcile_snapshots_bulk_pull(tmp_path):
     vm_states = {
         "u1": {"uuid": "u1", "name": "web", "state": "running"},
         "u2": {"uuid": "u2", "name": "db", "state": "running"},
@@ -235,7 +236,7 @@ def test_reconcile_snapshots_fans_out_per_vm(tmp_path):
         ],
         "u2": [],
     }
-    client = _backend([], [], clusters, vm_states, chains, [])
+    client = _backend([], [], vm_states, chains, [])
     cache, ing = _ingest(tmp_path, client)
     asyncio.run(ing._reconcile_snapshots("s1"))
     assert {v["uuid"] for v in cache.vm_states()} == {"u1", "u2"}
@@ -260,7 +261,7 @@ def test_audit_always_syncs(tmp_path):
     audit = [
         {"id": 1, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}
     ]
-    client = _backend([], [], [], {}, {}, audit)
+    client = _backend([], [], {}, {}, audit)
 
     async def one_cycle(ing):
         await ing._reconcile_jobs("s1", backfill=True)
@@ -277,7 +278,7 @@ def test_audit_always_syncs(tmp_path):
 
 
 def test_sse_event_upserts_job(tmp_path):
-    client = _backend([], [], [], {}, {}, [])
+    client = _backend([], [], {}, {}, [])
     cache, ing = _ingest(tmp_path, client)
     summary = {
         "id": "j1",
@@ -312,7 +313,7 @@ def test_sse_event_upserts_job(tmp_path):
 
 
 def test_sse_audit_event_upserts_row(tmp_path):
-    client = _backend([], [], [], {}, {}, [])
+    client = _backend([], [], {}, {}, [])
     cache, ing = _ingest(tmp_path, client)
     row = {
         "id": 5,
@@ -345,7 +346,7 @@ def test_sse_events_publish_to_broker(tmp_path):
     """Live job/audit SSE events are also fanned out to the broker (aggregate SSE)."""
     from nc_backup.management.broker import EventBroker
 
-    client = _backend([], [], [], {}, {}, [])
+    client = _backend([], [], {}, {}, [])
     cache = FleetCache(tmp_path / "fleet-broker.db")
     broker = EventBroker()
     ing = FleetIngest(

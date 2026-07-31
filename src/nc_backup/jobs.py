@@ -606,10 +606,10 @@ class JobManager:
         return store.counts_by_status() if store is not None else []
 
     def success_rates(
-        self, kind: str = "backup", window: int = 20
+        self, kind: str = "backup", window: int = 20, uuid: str | None = None
     ) -> list[dict[str, Any]]:
         store = self._job_store()
-        return store.vm_success_rates(kind, window) if store is not None else []
+        return store.vm_success_rates(kind, window, uuid) if store is not None else []
 
     def success_series(
         self,

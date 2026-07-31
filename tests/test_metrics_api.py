@@ -381,17 +381,28 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
     fs = client.get("/api/v1/metrics/host/fs").json()
     assert fs["samples"][0]["mount"] == "/"
 
-    chains = client.get("/api/v1/metrics/chains/u1").json()
+    chains = client.get("/api/v1/metrics/chains", params={"uuid": "u1"}).json()
     assert chains["chains"][0]["restore_points"] == ["virtnbdbackup.0"]
     assert chains["chains"][0]["compression_ratio"] == 3.0
+    # Unknown uuid filters to empty, no 404 — same shape either way.
+    assert client.get("/api/v1/metrics/chains", params={"uuid": "nope"}).json() == {
+        "chains": []
+    }
 
     success = client.get("/api/v1/metrics/success").json()
     assert success["window"] == 20
     assert "rates" in success and "counts" in success
 
-    vm = client.get("/api/v1/metrics/vms/u1").json()
+    vm = client.get("/api/v1/metrics/vms", params={"uuid": "u1"}).json()["vms"][0]
     assert vm["state"]["last_backup_status"] == "succeeded"
     assert vm["chains"][0]["compression_ratio"] == 3.0
+
+    # Unfiltered = every VM in one payload (gateway snapshot ingest).
+    bulk_chains = client.get("/api/v1/metrics/chains").json()["chains"]
+    assert [c["uuid"] for c in bulk_chains] == ["u1"]
+    vms = client.get("/api/v1/metrics/vms").json()["vms"]
+    assert [v["uuid"] for v in vms] == ["u1"]
+    assert vms[0] == vm
 
 
 def test_host_series_broadened_and_cores(tmp_path):

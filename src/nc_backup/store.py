@@ -511,16 +511,17 @@ class JobStore:
         return [dict(r) for r in rows]
 
     def vm_success_rates(
-        self, kind: str = "backup", window: int = 20
+        self, kind: str = "backup", window: int = 20, uuid: str | None = None
     ) -> list[dict[str, Any]]:
         """Per-VM success ratio over each VM's last `window` terminal jobs.
 
         `skipped` is a clean no-op (threshold / already-busy), not an outcome —
-        excluded, as are non-terminal rows.
+        excluded, as are non-terminal rows. `uuid` narrows to one VM.
         """
+        uuid_clause, params = ("AND uuid = ?", [uuid]) if uuid else ("", [])
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT uuid, COUNT(*) AS total,
                        SUM(status = 'succeeded') AS succeeded
                 FROM (
@@ -531,10 +532,11 @@ class JobStore:
                   FROM jobs
                   WHERE kind = ? AND status IN
                         ('succeeded', 'failed', 'cancelled', 'interrupted')
+                        {uuid_clause}
                 )
                 WHERE rn <= ? GROUP BY uuid ORDER BY uuid
                 """,
-                (kind, window),
+                (kind, *params, window),
             ).fetchall()
         return [
             {

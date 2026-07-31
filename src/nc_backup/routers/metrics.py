@@ -732,17 +732,18 @@ async def backup_metrics(
     return {"uuid": uuid, "samples": samples}
 
 
-@router.get("/metrics/chains/{uuid}")
-async def chain_metrics(
-    request: Request, uuid: VmUuid, repository: str | None = None
+@router.get("/metrics/chains")
+async def chains_metrics(
+    request: Request, uuid: str | None = None, repository: str | None = None
 ) -> dict[str, Any]:
-    """Compute-once per-chain stats for a VM (sizes, restore points,
-    logical/stored bytes + compression) — a DB read, never a walk."""
+    """Compute-once chain stats (sizes, restore points, logical/stored bytes +
+    compression) — a DB read, never a walk. All VMs in one payload (serves
+    gateway snapshot ingest); `uuid`/`repository` narrow the result."""
     store = _store(request)
     chains = await asyncio.to_thread(
         lambda: store.chain_stats(uuid=uuid, repository=repository)
     )
-    return {"uuid": uuid, "chains": chains}
+    return {"chains": chains}
 
 
 @router.get("/metrics/host")
@@ -1008,22 +1009,34 @@ async def throughput_window(
     return {"samples": samples}
 
 
-@router.get("/metrics/vms/{uuid}")
-async def vm_metrics(request: Request, uuid: VmUuid) -> dict[str, Any]:
-    """One VM's read-model header: last backup/verify, chain rollup, success
-    rate. Feeds the VM page header without any filesystem walk."""
+@router.get("/metrics/vms")
+async def vms_metrics(request: Request, uuid: str | None = None) -> dict[str, Any]:
+    """VM read-model headers: state (last backup/verify) + chain rollup +
+    success rate per uuid, no filesystem walk. All VMs in one payload (three
+    aggregate queries — serves gateway snapshot ingest); `uuid` narrows to one
+    (VM page header)."""
     store = _store(request)
     jobs = request.app.state.jobs
-    state, rollup, rates = await asyncio.gather(
-        asyncio.to_thread(lambda: store.get_vm(uuid)),
-        asyncio.to_thread(store.chain_rollup),
-        asyncio.to_thread(lambda: jobs.success_rates()),
+    states, rollup, rates = await asyncio.gather(
+        asyncio.to_thread(lambda: store.vm_state(uuid=uuid)),
+        asyncio.to_thread(lambda: store.chain_rollup(uuid=uuid)),
+        asyncio.to_thread(lambda: jobs.success_rates(uuid=uuid)),
     )
+    state_by = {s["uuid"]: s for s in states}
+    success_by = {r["uuid"]: r for r in rates}
+    chains_by: dict[str, list[dict[str, Any]]] = {}
+    for r in rollup:
+        chains_by.setdefault(r["uuid"], []).append(r)
     return {
-        "uuid": uuid,
-        "state": state,
-        "chains": [r for r in rollup if r["uuid"] == uuid],
-        "success": next((r for r in rates if r["uuid"] == uuid), None),
+        "vms": [
+            {
+                "uuid": u,
+                "state": state_by.get(u),
+                "chains": chains_by.get(u, []),
+                "success": success_by.get(u),
+            }
+            for u in sorted(state_by | chains_by | success_by)
+        ]
     }
 
 

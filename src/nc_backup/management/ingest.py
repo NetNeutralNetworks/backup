@@ -4,8 +4,8 @@ Per backup server, up to three cooperating async tasks fill `FleetCache`:
 
 - a **reconcile loop** — periodic pull of the incremental streams (jobs via the
   keyset `/jobs` cursor, `backup_summary` via `/metrics/backups?since=`, and
-  `audit` via `/audit?since=`), plus a slower per-VM snapshot of
-  `vm_state`/`chain_stats`;
+  `audit` via `/audit?since=`), plus a slower bulk snapshot of
+  `vm_state`/`chain_stats` (`/metrics/vms` + `/metrics/chains`);
 - a **job event loop** — subscribes to `/jobs/stream` and upserts each job the
   moment it changes, so live status lands without waiting for a poll;
 - an **audit event loop** — subscribes to `/audit/stream` for the same immediacy
@@ -206,25 +206,17 @@ class FleetIngest:
         await asyncio.to_thread(self._cache.mark_reconciled, server_id, "audit", newest)
 
     async def _reconcile_snapshots(self, server_id: str) -> None:
-        """Per-VM current-state pull: vm_state + chain_stats (no incremental key)."""
-        clusters = await self._get(server_id, "/clusters")
-        uuids = [
-            vm["uuid"] for c in clusters for vm in c.get("vms", []) if vm.get("uuid")
-        ]
-        for uuid in uuids:
-            vm = await self._get(server_id, f"/metrics/vms/{uuid}")
-            state = vm.get("state")
-            if state:
-                await asyncio.to_thread(
-                    self._cache.upsert_vm_states, server_id, [state]
-                )
-            chains = (await self._get(server_id, f"/metrics/chains/{uuid}")).get(
-                "chains", []
-            )
-            if chains:
-                await asyncio.to_thread(
-                    self._cache.upsert_chain_stats, server_id, chains
-                )
+        """Bulk current-state pull: vm_state + chain_stats (no incremental key).
+
+        Two requests per server regardless of VM count — the backend serves
+        both from its read model in one query each."""
+        vms = (await self._get(server_id, "/metrics/vms")).get("vms", [])
+        states = [vm["state"] for vm in vms if vm.get("state")]
+        if states:
+            await asyncio.to_thread(self._cache.upsert_vm_states, server_id, states)
+        chains = (await self._get(server_id, "/metrics/chains")).get("chains", [])
+        if chains:
+            await asyncio.to_thread(self._cache.upsert_chain_stats, server_id, chains)
         now = datetime.datetime.now(datetime.UTC).isoformat()
         for stream in ("vm_state", "chain_stats"):
             await asyncio.to_thread(self._cache.mark_reconciled, server_id, stream, now)

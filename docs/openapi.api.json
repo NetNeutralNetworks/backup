@@ -1914,22 +1914,27 @@
         }
       }
     },
-    "/api/v1/metrics/chains/{uuid}": {
+    "/api/v1/metrics/chains": {
       "get": {
-        "summary": "Chain Metrics",
-        "description": "Compute-once per-chain stats for a VM (sizes, restore points,\nlogical/stored bytes + compression) \u2014 a DB read, never a walk.",
-        "operationId": "chain_metrics_api_v1_metrics_chains__uuid__get",
+        "summary": "Chains Metrics",
+        "description": "Compute-once chain stats (sizes, restore points, logical/stored bytes +\ncompression) \u2014 a DB read, never a walk. All VMs in one payload (serves\ngateway snapshot ingest); `uuid`/`repository` narrow the result.",
+        "operationId": "chains_metrics_api_v1_metrics_chains_get",
         "parameters": [
           {
             "name": "uuid",
-            "in": "path",
-            "required": true,
+            "in": "query",
+            "required": false,
             "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
+            }
           },
           {
             "name": "repository",
@@ -1956,7 +1961,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Chain Metrics Api V1 Metrics Chains  Uuid  Get"
+                  "title": "Response Chains Metrics Api V1 Metrics Chains Get"
                 }
               }
             }
@@ -2831,22 +2836,27 @@
         }
       }
     },
-    "/api/v1/metrics/vms/{uuid}": {
+    "/api/v1/metrics/vms": {
       "get": {
-        "summary": "Vm Metrics",
-        "description": "One VM's read-model header: last backup/verify, chain rollup, success\nrate. Feeds the VM page header without any filesystem walk.",
-        "operationId": "vm_metrics_api_v1_metrics_vms__uuid__get",
+        "summary": "Vms Metrics",
+        "description": "VM read-model headers: state (last backup/verify) + chain rollup +\nsuccess rate per uuid, no filesystem walk. All VMs in one payload (three\naggregate queries \u2014 serves gateway snapshot ingest); `uuid` narrows to one\n(VM page header).",
+        "operationId": "vms_metrics_api_v1_metrics_vms_get",
         "parameters": [
           {
             "name": "uuid",
-            "in": "path",
-            "required": true,
+            "in": "query",
+            "required": false,
             "schema": {
-              "type": "string",
-              "description": "Canonical UUID of the target VM (8-4-4-4-12 form).",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Uuid"
-            },
-            "description": "Canonical UUID of the target VM (8-4-4-4-12 form)."
+            }
           }
         ],
         "responses": {
@@ -2857,7 +2867,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "title": "Response Vm Metrics Api V1 Metrics Vms  Uuid  Get"
+                  "title": "Response Vms Metrics Api V1 Metrics Vms Get"
                 }
               }
             }
