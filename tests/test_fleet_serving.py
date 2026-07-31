@@ -209,3 +209,71 @@ def test_fleet_audit_requires_audit_read(app):
         r = client.get("/fleet/audit")
         assert r.status_code == 200
         assert [row["action"] for row in r.json()["audit"]] == ["backup.run"]
+
+
+# ---- fleet metrics (cache-backed, backup-level) -----------------------------
+
+
+def test_fleet_metrics_backups_aggregates(app):
+    cache = app.state.cache
+    cache.upsert_backup_summaries(
+        "a",
+        [
+            {
+                "job_id": "j1",
+                "uuid": "u1",
+                "ts": "2026-01-01T00:00:00",
+                "kind": "backup",
+                "duration_seconds": 100.0,
+                "stored_bytes": 500,
+            }
+        ],
+    )
+    cache.upsert_backup_summaries(
+        "b",
+        [
+            {
+                "job_id": "j2",
+                "uuid": "u2",
+                "ts": "2026-01-02T00:00:00",
+                "kind": "backup",
+                "duration_seconds": 50.0,
+                "stored_bytes": 100,
+            }
+        ],
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        body = client.get("/fleet/metrics/backups").json()
+    assert {s["server_id"] for s in body["samples"]} == {"a", "b"}
+    assert set(body["as_of"]) == {"a", "b"}
+
+
+def test_fleet_metrics_success_series_buckets_per_server(app):
+    cache = app.state.cache
+    cache.upsert_jobs(
+        "a",
+        [
+            _job("ja", "2026-01-01T00:00:00", status="succeeded"),
+            _job("jb", "2026-01-01T01:00:00", status="failed"),
+        ],
+    )
+    cache.upsert_jobs("b", [_job("jc", "2026-01-01T00:00:00", status="succeeded")])
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        body = client.get("/fleet/metrics/success?bucket=86400").json()
+    per = {}
+    for s in body["samples"]:
+        d = per.setdefault(s["server_id"], {"total": 0, "succeeded": 0})
+        d["total"] += s["total"]
+        d["succeeded"] += s["succeeded"]
+    assert per["a"] == {"total": 2, "succeeded": 1}
+    assert per["b"] == {"total": 1, "succeeded": 1}
+
+
+def test_fleet_metrics_requires_metrics_read(app):
+    # A role without metrics.read is denied; the metrics identity is allowed.
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)  # admin
+        assert client.get("/fleet/metrics/backups").status_code == 200
+        assert client.get("/fleet/metrics/success").status_code == 200

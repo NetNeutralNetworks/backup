@@ -625,6 +625,8 @@ timing) and accepts either a hash or plaintext.
 | `GET /fleet/jobs` | jobs across all servers, keyset-paginated (`servers`,`kind`,`status`,`limit`,`cursor`); needs `all.read` |
 | `GET /fleet/vms` | per-VM protection state across all servers; needs `all.read` |
 | `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
+| `GET /fleet/metrics/backups` | backup-performance samples across servers (each carries `server_id`; duration/throughput/sizes); needs `metrics.read` |
+| `GET /fleet/metrics/success` | per-server backup success counts bucketed over time (`bucket`,`since`); needs `metrics.read` |
 
 All `/ui/*`, `/s/*`, and `/fleet/*` routes require an authenticated session (or
 `mode: none` from a loopback peer — the gateway 401s `none`-mode requests from

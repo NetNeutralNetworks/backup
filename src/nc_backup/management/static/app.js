@@ -147,6 +147,18 @@ function _alpha(hex, a) {
   return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
 }
 
+/* Split fleet-metrics samples (each carrying `server_id`) into one chart series
+ * per server, mapping each row to a {x,y} point via `pt`. */
+function bySrvSeries(samples, pt) {
+  const groups = {};
+  for (const s of samples || []) (groups[s.server_id] ||= []).push(s);
+  return Object.keys(groups).sort().map((sid) => ({
+    key: sid,
+    label: serverLabel(sid),
+    points: groups[sid].map(pt).filter((p) => p.y != null).sort((a, b) => a.x - b.x),
+  }));
+}
+
 /* Vertical area gradient (strong at the line, fading to transparent) — the
  * polished fill used under line charts, matching the design mockup. */
 function _areaGradient(color) {
@@ -1861,6 +1873,22 @@ function loadDashboardTrends(repos) {
   if (!el) return;
   el.innerHTML = "";
 
+  // All-scope: overlay one series per server from the fleet cache (host/repo
+  // volume metrics aren't mirrored, so only backup-level trends aggregate).
+  if (isAllScope()) {
+    ncChart(el, async (since) => {
+      const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
+      const bucket = secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
+      const d = await fleet(`/metrics/success?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`);
+      return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
+    }, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
+    ncChart(el, async (since) => {
+      const d = await fleet(`/metrics/backups?kind=backup&limit=500${since ? `&since=${encodeURIComponent(since)}` : ""}`);
+      return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.duration_seconds }));
+    }, { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
+    return;
+  }
+
   // Backup success rate over time (bucketed server-side from jobs.db).
   ncChart(el, async (since) => {
     const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
@@ -1903,7 +1931,39 @@ function loadDashboardTrends(repos) {
 
 /* ---------------- metrics / reports page ---------------- */
 
+/* Cross-server metrics: only backup-level series are mirrored to the fleet
+ * cache, so the all-scope page shows those (one line per server) and points at
+ * a single server for host/device/repository metrics. */
+async function renderMetricsAll() {
+  const asOf = {};
+  try {
+    const s = await fleet("/servers");
+    for (const x of s.servers || []) asOf[x.id] = x.reconciled_at;
+  } catch { /* freshness is best-effort */ }
+  main.innerHTML = `
+    <div class="pagehead"><h1>Metrics</h1><div class="sub">Backup activity across all servers.</div></div>
+    ${scopeContextHtml(asOf)}
+    <div class="callout">Host, service, device and repository-usage metrics aren't mirrored to the fleet cache —
+      <strong>select a single server</strong> to view them.</div>
+    <h2>Backup activity</h2>
+    <div class="panel chart-grid" id="m-fleet"></div>`;
+  const el = $("#m-fleet");
+  ncChart(el, async (since) => {
+    const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
+    const bucket = secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
+    const d = await fleet(`/metrics/success?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`);
+    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
+  }, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
+  const backupsLoader = (field, fmt) => async (since) => {
+    const d = await fleet(`/metrics/backups?kind=backup&limit=1000${since ? `&since=${encodeURIComponent(since)}` : ""}`);
+    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] }));
+  };
+  ncChart(el, backupsLoader("duration_seconds"), { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
+  ncChart(el, backupsLoader("stored_bytes"), { title: "Stored data per backup", defaultRange: 2592000, fmtY: fmtBytes });
+}
+
 async function renderMetrics() {
+  if (isAllScope()) return renderMetricsAll();
   const [repos] = await Promise.all([
     api("/repositories").catch(() => []),
     loadVmNames(),  // so the backup table can label VMs by name

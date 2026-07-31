@@ -209,6 +209,23 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
+def _iso_to_epoch(s: str | None) -> float | None:
+    """Parse an ISO timestamp to a UTC epoch; naive values are treated as UTC."""
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    return dt.timestamp()
+
+
+def _epoch_to_iso(epoch: float) -> str:
+    return datetime.datetime.fromtimestamp(epoch, datetime.UTC).isoformat()
+
+
 def _bind(value: Any) -> Any:
     """Coerce a value for SQLite binding.
 
@@ -430,6 +447,82 @@ class FleetCache:
                 f"SELECT * FROM vm_state {where} ORDER BY server_id, name", params
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def backup_summaries(
+        self,
+        *,
+        servers: Sequence[str] | None = None,
+        kind: str | None = None,
+        since: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Backup-performance samples across servers, newest-first. Each row
+        carries `server_id` so the UI can split one series per server."""
+        limit = max(1, min(limit, 5000))
+        where = "WHERE 1=1"
+        params: list[Any] = []
+        sf, sp = self._server_filter(servers)
+        where += sf
+        params += sp
+        if kind:
+            where += " AND kind=?"
+            params.append(kind)
+        if since:
+            where += " AND ts >= ?"
+            params.append(since)
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM backup_summary {where} ORDER BY ts DESC LIMIT ?", params
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def backup_success_series(
+        self,
+        *,
+        servers: Sequence[str] | None = None,
+        since: str | None = None,
+        bucket: int = 86400,
+    ) -> list[dict[str, Any]]:
+        """Per-server backup success counts bucketed over time (from `jobs`).
+
+        Returns [{server_id, ts, total, succeeded}] with `ts` the bucket start
+        (ISO, UTC). Bucketed in Python so ISO parsing is robust across formats.
+        """
+        bucket = max(3600, min(bucket, 604800))
+        where = "WHERE kind='backup'"
+        params: list[Any] = []
+        sf, sp = self._server_filter(servers)
+        where += sf
+        params += sp
+        if since:
+            where += " AND created_at >= ?"
+            params.append(since)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT server_id, created_at, status FROM jobs {where}", params
+            ).fetchall()
+        agg: dict[tuple[str, int], dict[str, int]] = {}
+        for r in rows:
+            epoch = _iso_to_epoch(r["created_at"])
+            if epoch is None:
+                continue
+            b = (int(epoch) // bucket) * bucket
+            d = agg.setdefault((r["server_id"], b), {"total": 0, "succeeded": 0})
+            d["total"] += 1
+            if r["status"] == "succeeded":
+                d["succeeded"] += 1
+        out = []
+        for (server_id, b), d in sorted(agg.items()):
+            out.append(
+                {
+                    "server_id": server_id,
+                    "ts": _epoch_to_iso(b),
+                    "total": d["total"],
+                    "succeeded": d["succeeded"],
+                }
+            )
+        return out
 
     # -- maintenance --------------------------------------------------------
 

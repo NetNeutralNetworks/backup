@@ -164,9 +164,53 @@ def make_fleet_routes(
         )
         return JSONResponse({"audit": rows, "as_of": _as_of(scope)})
 
+    async def fleet_metrics_backups(request: Request) -> Response:
+        """Backup-performance samples across servers (duration/throughput/sizes).
+
+        Backup-level metrics only — host/resource series aren't mirrored into the
+        fleet cache, so those stay per-server."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.METRICS_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        samples = cache.backup_summaries(
+            servers=scope,
+            kind=request.query_params.get("kind") or None,
+            since=request.query_params.get("since") or None,
+            limit=_limit(request),
+        )
+        return JSONResponse({"samples": samples, "as_of": _as_of(scope)})
+
+    async def fleet_metrics_success(request: Request) -> Response:
+        """Per-server backup success counts bucketed over time (success-rate trend)."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.METRICS_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        try:
+            bucket = int(request.query_params.get("bucket", 86400))
+        except (TypeError, ValueError):
+            bucket = 86400
+        samples = cache.backup_success_series(
+            servers=scope,
+            since=request.query_params.get("since") or None,
+            bucket=bucket,
+        )
+        return JSONResponse(
+            {"bucket": bucket, "samples": samples, "as_of": _as_of(scope)}
+        )
+
     return [
         Route("/fleet/servers", fleet_servers, methods=["GET"]),
         Route("/fleet/jobs", fleet_jobs, methods=["GET"]),
         Route("/fleet/vms", fleet_vms, methods=["GET"]),
         Route("/fleet/audit", fleet_audit, methods=["GET"]),
+        Route("/fleet/metrics/backups", fleet_metrics_backups, methods=["GET"]),
+        Route("/fleet/metrics/success", fleet_metrics_success, methods=["GET"]),
     ]
