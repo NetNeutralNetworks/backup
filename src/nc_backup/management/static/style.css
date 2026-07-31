@@ -15,6 +15,11 @@
   --warn: #e0a63a;
   --err: #e05a4e;
   --run: #4da3ff;
+  /* soft tints for pills/badges */
+  --accent-soft: rgba(77, 163, 255, .15);
+  --ok-soft: rgba(63, 185, 106, .15);
+  --warn-soft: rgba(224, 166, 58, .15);
+  --err-soft: rgba(224, 90, 78, .15);
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -33,6 +38,10 @@
   --warn: #b0741a;
   --err: #cf3b2f;
   --run: #2563eb;
+  --accent-soft: rgba(37, 99, 235, .12);
+  --ok-soft: rgba(31, 157, 84, .14);
+  --warn-soft: rgba(176, 116, 26, .14);
+  --err-soft: rgba(207, 59, 47, .12);
 }
 /* Follow the OS when no explicit choice is stored (the theme default). */
 @media (prefers-color-scheme: light) {
@@ -50,24 +59,15 @@
     --warn: #b0741a;
     --err: #cf3b2f;
     --run: #2563eb;
+    --accent-soft: rgba(37, 99, 235, .12);
+    --ok-soft: rgba(31, 157, 84, .14);
+    --warn-soft: rgba(176, 116, 26, .14);
+    --err-soft: rgba(207, 59, 47, .12);
   }
 }
-/* Explicit dark overrides the media query in both directions. */
-:root[data-theme="dark"] {
-  --bg: #0f1419;
-  --bg-panel: #171d24;
-  --bg-hover: #1e2630;
-  --bg-code: #0a0e13;
-  --border: #2a3441;
-  --text: #d6dde6;
-  --text-dim: #8494a7;
-  --accent: #4da3ff;
-  --on-accent: #08111c;
-  --ok: #3fb96a;
-  --warn: #e0a63a;
-  --err: #e05a4e;
-  --run: #4da3ff;
-}
+/* Explicit dark needs no block of its own: the light media rule above is
+   scoped to :root:not([data-theme]), so data-theme="dark" falls back to the
+   :root (dark) defaults in both directions. */
 
 * { box-sizing: border-box; }
 
@@ -131,7 +131,7 @@ body {
 .nav-item.active { background: var(--bg-hover); color: var(--accent); font-weight: 600; }
 .nav-icon { width: 18px; text-align: center; font-size: 15px; }
 .nav-badge { margin-left: auto; font-size: 10.5px; background: var(--bg-hover); color: var(--text-dim); border-radius: 20px; padding: 0 7px; font-weight: 600; }
-.nav-item.active .nav-badge { background: rgba(77,163,255,.15); color: var(--accent); }
+.nav-item.active .nav-badge { background: var(--accent-soft); color: var(--accent); }
 
 /* user chip + popover */
 .user-area { position: relative; margin-top: 6px; }
@@ -166,7 +166,7 @@ body {
 }
 .theme-seg button .ti { font-size: 15px; }
 .theme-seg button:hover { color: var(--text); border-color: var(--text-dim); }
-.theme-seg button.active { border-color: var(--accent); color: var(--accent); background: rgba(77,163,255,.10); }
+.theme-seg button.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .menu-item {
   width: 100%; text-align: left; background: none; border: none; border-radius: 7px;
   padding: 9px 8px; color: var(--text); font-size: 13px; display: flex; align-items: center; gap: 10px; cursor: pointer;
@@ -268,10 +268,10 @@ tr.clickable:hover td { background: var(--bg-hover); }
   font-weight: 600;
   line-height: 1.6;
 }
-.pill-succeeded { background: rgba(63,185,106,.15); color: var(--ok); }
-.pill-failed, .pill-interrupted { background: rgba(224,90,78,.15); color: var(--err); }
-.pill-running, .pill-queued { background: rgba(77,163,255,.15); color: var(--run); }
-.pill-cancelling, .pill-cancelled { background: rgba(224,166,58,.15); color: var(--warn); }
+.pill-succeeded { background: var(--ok-soft); color: var(--ok); }
+.pill-failed, .pill-interrupted { background: var(--err-soft); color: var(--err); }
+.pill-running, .pill-queued { background: var(--accent-soft); color: var(--run); }
+.pill-cancelling, .pill-cancelled { background: var(--warn-soft); color: var(--warn); }
 .pill-skipped { background: var(--bg-hover); color: var(--text-dim); }
 .pill-neutral { background: var(--bg-hover); color: var(--text-dim); }
 
@@ -350,6 +350,9 @@ label.check.admin-only::after { content: " (admin only)"; color: var(--text-dim)
 
 .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
 .toolbar .spacer { flex: 1; }
+/* headings sit flush inside toolbars, fold summaries and at a panel's top */
+.toolbar h1, .toolbar h2, .toolbar h3, summary h2 { margin: 0; }
+.panel > h3:first-child { margin-top: 0; }
 .actions { display: flex; gap: 6px; }
 
 /* log viewer */
@@ -545,15 +548,21 @@ details.chain summary { cursor: pointer; padding: 8px 4px; list-style: none; dis
 details.chain summary:hover { background: var(--bg-hover); }
 details.chain .chain-body { padding: 8px 4px 14px 22px; }
 
-/* foldable cluster sections */
-details.cluster > summary {
+/* foldable sections — shared summary/caret behavior (clusters, page folds,
+ * subfolds); per-variant padding/borders live with each variant below */
+details.cluster > summary, details.fold > summary, details.subfold > summary {
   cursor: pointer; list-style: none; display: flex; gap: 10px; align-items: center;
-  flex-wrap: wrap; margin: -4px -2px 4px; padding: 4px 2px;
 }
-details.cluster > summary::-webkit-details-marker { display: none; }
-details.cluster > summary .spacer { flex: 1; }  /* push the header buttons right */
-details.cluster > summary .fold-caret { color: var(--text-dim); transition: transform .15s; display: inline-block; }
-details.cluster[open] > summary .fold-caret { transform: rotate(90deg); }
+details.cluster > summary::-webkit-details-marker,
+details.fold > summary::-webkit-details-marker,
+details.subfold > summary::-webkit-details-marker { display: none; }
+details.cluster > summary .spacer, details.fold > summary .spacer { flex: 1; }  /* push header buttons right */
+.fold-caret { transition: transform .15s; display: inline-block; }
+details.cluster > summary .fold-caret, details.fold > summary .fold-caret { color: var(--text-dim); }
+details[open] > summary .fold-caret { transform: rotate(90deg); }
+
+/* foldable cluster sections */
+details.cluster > summary { flex-wrap: wrap; margin: -4px -2px 4px; padding: 4px 2px; }
 
 /* Fixed column widths so type/schedule/rotation line up across every cluster's
  * VM table (auto layout sizes each table to its own content, which misaligns). */
@@ -579,26 +588,18 @@ table.fixed-cols td { overflow-wrap: anywhere; }
 .pagehead .sub { color: var(--text-dim); font-size: 12.5px; }
 .back-link { color: var(--text-dim); text-decoration: none; font-size: 12.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 .back-link:hover { color: var(--accent); }
-h1 .crumb { color: var(--text-dim); font-weight: 400; }
 .panel .panel-sub { color: var(--text-dim); font-size: 12px; margin: -2px 0 12px; }
 .table-wrap { overflow-x: auto; }
 /* Wrap on the grid's own width (sidebar-aware), not the viewport: columns drop
    to 2 then 1 as the content area narrows, so the panels stack. */
 .dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
 
-/* collapsible sections (clusters + per-VM) */
+/* collapsible sections (clusters + per-VM) — shared summary rules above */
 details.fold { border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px; background: var(--bg-panel); }
-details.fold > summary { cursor: pointer; list-style: none; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 16px; }
-details.fold > summary::-webkit-details-marker { display: none; }
-details.fold > summary .spacer { flex: 1; }
-details.fold > summary .fold-caret { color: var(--text-dim); transition: transform .15s; display: inline-block; }
-details.fold[open] > summary .fold-caret { transform: rotate(90deg); }
+details.fold > summary { flex-wrap: wrap; padding: 12px 16px; }
 details.fold .fold-body { padding: 0 16px 14px; }
 details.subfold { border: 1px solid var(--border); border-radius: 8px; margin: 8px 0 0; background: var(--bg); }
-details.subfold > summary { cursor: pointer; list-style: none; display: flex; gap: 10px; align-items: center; padding: 9px 12px; font-size: 13px; color: var(--text-dim); }
-details.subfold > summary::-webkit-details-marker { display: none; }
-details.subfold > summary .fold-caret { transition: transform .15s; display: inline-block; }
-details.subfold[open] > summary .fold-caret { transform: rotate(90deg); }
+details.subfold > summary { padding: 9px 12px; font-size: 13px; color: var(--text-dim); }
 details.subfold > summary:hover { color: var(--text); }
 details.subfold .subfold-body { padding: 0 12px 10px; }
 .section-head { display: flex; align-items: center; gap: 8px; margin: 10px 0 6px; }

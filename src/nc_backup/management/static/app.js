@@ -91,6 +91,14 @@ function resolveUri(hv) {
   return (hv.uri || "").replace("{fqdn}", hv.fqdn || "");
 }
 
+/* FQDN / connection-URI / NBD cells for a hypervisor row — shared by every
+ * hypervisor table so they read identically. */
+function hvCells(hv) {
+  return `<td class="mono small">${esc(hv.fqdn || "")}</td>
+    <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
+    <td class="small">${esc(hv.nbd_ip || hv.fqdn || "")}${hv.nbd_tls ? " · tls" : ""}</td>`;
+}
+
 /* Best-effort client-side mirror of the server's Hypervisor.uri validation
  * (config.py _validate_uri) — catches the common mistakes before submit. The
  * server's 422 stays authoritative and renders inline if anything slips past. */
@@ -136,7 +144,23 @@ function fmtRate(bps) {
   return `${fmtBytes(bps)}/s`;
 }
 
-const _CHART_PALETTE = ["#4a90d9", "#e2725b", "#5cb85c", "#c9a227"];
+/* Storage-pressure coloring shared by every usage bar/tile. */
+function usageClass(pct) { return pct > 90 ? "err" : pct > 75 ? "warn" : ""; }
+
+/* Sum total/used/free bytes across repositories; `get` maps a row to the object
+ * carrying the *_bytes fields (e.g. r.latest for fleet snapshots). */
+function sumRepoBytes(repos, get = (r) => r) {
+  return (repos || []).reduce((a, r) => {
+    const l = get(r) || {};
+    a.total += l.total_bytes || 0; a.used += l.used_bytes || 0; a.free += l.free_bytes || 0;
+    return a;
+  }, { total: 0, used: 0, free: 0 });
+}
+
+/* Chart series colors — the single source for every hardcoded series color. */
+const C_BLUE = "#4a90d9", C_TERRA = "#e2725b", C_GREEN = "#5cb85c", C_GOLD = "#c9a227";
+const C_RED = "#e05a4e";  // matches --err (dark)
+const _CHART_PALETTE = [C_BLUE, C_TERRA, C_GREEN, C_GOLD];
 
 /* Hex (#rgb / #rrggbb) → rgba() string at alpha `a`. */
 function _alpha(hex, a) {
@@ -171,6 +195,14 @@ function _areaGradient(color) {
   };
 }
 
+/* Gap threshold: the data's own median inter-sample spacing × maxGapRatio. */
+function gapThreshold(p, opts = {}) {
+  const gaps = [];
+  for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
+  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
+  return Math.max(median * (opts.maxGapRatio || 4), 1);
+}
+
 /* For rate/throughput series a gap means "no activity", so fill it with zeros
  * instead of breaking or interpolating: drop to 0 right after the last sample,
  * stay 0 across the gap, rise at the next. Gaps are detected from the data's own
@@ -179,10 +211,7 @@ function _areaGradient(color) {
 function zeroFillGaps(points, opts = {}) {
   const p = points || [];
   if (!p.length) return p;
-  const gaps = [];
-  for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
-  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
-  const max = Math.max(median * (opts.maxGapRatio || 4), 1);
+  const max = gapThreshold(p, opts);
   const out = [];
   if (opts.domainMin != null && p[0].x - opts.domainMin > max) out.push({ x: opts.domainMin, y: 0 }, { x: p[0].x, y: 0 });
   for (let i = 0; i < p.length; i++) {
@@ -200,9 +229,15 @@ const RANGE_OPTS = [
   ["1y", 31536000], ["all", null],
 ];
 
-function sinceQ(since) { return since ? `?since=${encodeURIComponent(since)}` : ""; }
+function sinceQ(since, joiner = "?") { return since ? `${joiner}since=${encodeURIComponent(since)}` : ""; }
 function fmtPct(v) { return `${Math.round(v)}%`; }
 function fmtCores(v) { return `${v.toFixed(2)} cores`; }
+
+/* Trailing-edge debounce (coalesces live-event refresh bursts). */
+function debounce(fn, ms) {
+  let t;
+  return () => { clearTimeout(t); t = setTimeout(fn, ms); };
+}
 
 /* ============================================================================
  * ECharts charts. `ncChart` wraps an ECharts instance in a `.metric` card with
@@ -325,10 +360,7 @@ function fmtSecs(v) {
 function gapsToNulls(points, opts = {}) {
   const p = points || [];
   if (opts.connectGaps || p.length < 2) return p.map((q) => [q.x, q.y]);
-  const gaps = [];
-  for (let i = 1; i < p.length; i++) gaps.push(p[i].x - p[i - 1].x);
-  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 0;
-  const max = Math.max(median * (opts.maxGapRatio || 4), 1);
+  const max = gapThreshold(p, opts);
   const out = [];
   for (let i = 0; i < p.length; i++) {
     if (i > 0 && p[i].x - p[i - 1].x > max) out.push([p[i - 1].x + 1, null]);
@@ -457,39 +489,30 @@ function buildBarOption(data, opts) {
   };
 }
 
-/* Short-TTL GET cache: charts hitting the same endpoint+window in one redraw
+/* Short-TTL GET memo: callers hitting the same endpoint+window in one redraw
  * tick (the `since` URL is quantized to the second, see ncChart.draw) share a
  * single in-flight request instead of each fetching independently. Caches the
  * promise, so synchronous callers in a tick get the same one; only for
- * idempotent metrics reads (never mutations). */
-const _apiCache = new Map();  // path -> {at, promise}
-function cachedApi(path, ttl = 1500) {
-  const now = Date.now();
-  const hit = _apiCache.get(path);
-  if (hit && now - hit.at < ttl) return hit.promise;
-  const promise = api(path);
-  _apiCache.set(path, { at: now, promise });
-  if (_apiCache.size > 128) {  // opportunistic eviction of stale entries
-    for (const [k, v] of _apiCache) if (now - v.at >= ttl) _apiCache.delete(k);
-  }
-  return promise;
+ * idempotent reads (never mutations). */
+function memoized(fetcher, defaultTtl) {
+  const cache = new Map();  // path -> {at, promise}
+  return (path, ttl = defaultTtl) => {
+    const now = Date.now();
+    const hit = cache.get(path);
+    if (hit && now - hit.at < ttl) return hit.promise;
+    const promise = fetcher(path);
+    cache.set(path, { at: now, promise });
+    if (cache.size > 128) {  // opportunistic eviction of stale entries
+      for (const [k, v] of cache) if (now - v.at >= ttl) cache.delete(k);
+    }
+    return promise;
+  };
 }
-
-/* Same short-TTL memo as cachedApi, but for gateway /fleet/* GETs — so a redraw
- * burst across several all-scope charts sharing the same `since` collapses into
- * one upstream fan-out. Separate cache: fleet paths aren't server-scoped. */
-const _fleetCache = new Map();
-function fleetCached(path, ttl = 2500) {
-  const now = Date.now();
-  const hit = _fleetCache.get(path);
-  if (hit && now - hit.at < ttl) return hit.promise;
-  const promise = fleet(path);
-  _fleetCache.set(path, { at: now, promise });
-  if (_fleetCache.size > 128) {
-    for (const [k, v] of _fleetCache) if (now - v.at >= ttl) _fleetCache.delete(k);
-  }
-  return promise;
-}
+const cachedApi = memoized((path) => api(path), 1500);
+/* Same memo for gateway /fleet/* GETs, so a redraw burst across all-scope
+ * charts sharing one `since` collapses into one upstream fan-out. Separate
+ * cache: fleet paths aren't server-scoped. */
+const fleetCached = memoized((path) => fleet(path), 2500);
 
 /* Mount an ECharts chart with its own range selector into `parent`.
  *   loader(sinceISO|null) -> Promise<series[]>            (time charts)
@@ -585,7 +608,7 @@ function ncChart(parent, loader, opts = {}) {
 function svgGauge(percent, opts = {}) {
   const p = Math.max(0, Math.min(100, percent || 0));
   const r = 42, circ = 2 * Math.PI * r, off = circ * (1 - p / 100);
-  const color = opts.color || (p > 90 ? "#e05a4e" : p > 75 ? "#c9a227" : "#4a90d9");
+  const color = opts.color || (p > 90 ? C_RED : p > 75 ? C_GOLD : C_BLUE);
   return `<svg viewBox="0 0 100 100" class="gauge">
     <circle cx="50" cy="50" r="${r}" class="gauge-track" fill="none" stroke-width="9"/>
     <circle cx="50" cy="50" r="${r}" fill="none" stroke="${color}" stroke-width="9"
@@ -705,20 +728,7 @@ function toast(message, kind = "info") {
 /* Gateway-local fleet endpoint (cross-server, served from the aggregation
  * cache): GET /fleet/{path}. Not proxied to any single backend. */
 async function fleet(path) {
-  const response = await fetch(`/fleet${path}`);
-  if (response.status === 401) {
-    renderLogin();
-    throw new Error("authentication required");
-  }
-  if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`;
-    try {
-      const d = (await response.json()).detail;
-      if (typeof d === "string") detail = d;
-    } catch { /* non-JSON error body */ }
-    throw new Error(detail);
-  }
-  return response.json();
+  return handleResponse(await fetch(`/fleet${path}`));
 }
 
 /* Read `path` from every configured server in parallel (via the proxy). Returns
@@ -740,6 +750,12 @@ function focusServer(id) {
   currentServer = id;
   localStorage.setItem("nc-server", id);
   CALLER_PERMS = {};  // permissions are per server
+  refreshServerBindings();
+}
+
+/* Re-point everything that hangs off the active server: nav gating, footer
+ * version, and the event + metrics streams. */
+function refreshServerBindings() {
   updateAuditNav();
   loadFooterVersion();
   connectEvents();
@@ -759,7 +775,12 @@ async function apiOn(serverId, path, options = {}) {
     opts.body = JSON.stringify(opts.body);
     opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
   }
-  const response = await fetch(`/s/${encodeURIComponent(serverId)}/api/v1${path}`, opts);
+  return handleResponse(await fetch(`/s/${encodeURIComponent(serverId)}/api/v1${path}`, opts));
+}
+
+/* Shared response handling for every gateway fetch: 401 → login screen; error
+ * bodies decoded to a detailed message (incl. pydantic 422 arrays). */
+async function handleResponse(response) {
   if (response.status === 401) {
     // Session expired / not logged in — drop to the login screen.
     renderLogin();
@@ -1031,15 +1052,18 @@ function wireCronField(backdrop, id, mode) {
   const domsWrap = q(`#${id}-doms-wrap`);
   const hasManual = mode === "schedule";
 
-  // True when the raw cron maps cleanly onto the simple picker (single fire time,
-  // month = *, and only one of day-of-month / day-of-week constrained), or when an
-  // empty schedule can mean "manual". Mirrors loadBuilder's acceptance test.
+  // The shape the simple picker can represent: a single fire time, month = *,
+  // and only one of day-of-month / day-of-week constrained.
+  const pickerShape = (c) =>
+    c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar
+    && c.monthStar && (c.domStar || c.dowStar);
+  // True when the raw cron maps onto the picker, or when an empty schedule can
+  // mean "manual".
   const isRepresentable = (raw) => {
     raw = (raw || "").trim();
     if (!raw) return hasManual;
     let c; try { c = parseCron(raw); } catch { return false; }
-    const single = c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar;
-    return single && c.monthStar && (c.domStar || c.dowStar);
+    return pickerShape(c);
   };
   // Flag custom cron so it's obvious the boxes above don't drive the schedule.
   const refreshNote = () => {
@@ -1086,8 +1110,7 @@ function wireCronField(backdrop, id, mode) {
     const raw = input.value.trim();
     if (!raw) { if (hasManual) { freq.value = "manual"; syncRows(); return true; } return false; }
     let c; try { c = parseCron(raw); } catch { return toCustom(); }
-    const single = c.hour.size === 1 && c.minute.size === 1 && !c.hourStar && !c.minuteStar;
-    if (!single || !c.monthStar || (!c.domStar && !c.dowStar)) return toCustom();
+    if (!pickerShape(c)) return toCustom();
     time.value = `${pad([...c.hour][0])}:${pad([...c.minute][0])}`;
     if (!c.domStar) {
       freq.value = "month";
@@ -1147,6 +1170,63 @@ function openModal(title, bodyHtml) {
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
   $("#modal-root").appendChild(backdrop);
   return backdrop;
+}
+
+/* Standard modal-form wiring: [data-cancel] closes; [data-go] runs `go`, and a
+ * thrown error lands in the modal's last .form-error (the submit slot) — or a
+ * toast when the modal has none. Validation inside `go` should throw. */
+function wireForm(backdrop, go) {
+  const cancel = $("[data-cancel]", backdrop);
+  if (cancel) cancel.onclick = () => backdrop.remove();
+  const btn = $("[data-go]", backdrop);
+  if (btn && go) btn.onclick = async () => {
+    const errs = backdrop.querySelectorAll(".form-error");
+    const err = errs.length ? errs[errs.length - 1] : null;
+    if (err) err.textContent = "";
+    try { await go(); }
+    catch (e) { if (err) err.textContent = e.message; else toast(e.message, "error"); }
+  };
+  return backdrop;
+}
+
+/* Enable [data-go] only once the typed confirmation matches `expected`. */
+function wireTypedConfirm(backdrop, inputSel, expected) {
+  const input = $(inputSel, backdrop);
+  const go = $("[data-go]", backdrop);
+  input.addEventListener("input", () => { go.disabled = input.value.trim() !== expected; });
+}
+
+/* Auto-scrolling log panel (job + mount views). `appendLine` adds a line,
+ * sticking to the bottom when already there. `showProgress` renders tqdm-style
+ * bars that redraw in place — one persistent line per bar, keyed by the text
+ * before the percentage (so a 2-disk backup gets one line per disk, and the
+ * varying whitespace before "  3%" vs "100%" doesn't spawn new lines). */
+function logView(node) {
+  const nearBottom = () => node.scrollTop + node.clientHeight >= node.scrollHeight - 30;
+  const progressNodes = new Map();
+  return {
+    appendLine(text, cls = "") {
+      const atBottom = nearBottom();
+      const div = document.createElement("div");
+      if (cls) div.className = cls;
+      div.textContent = text;
+      node.appendChild(div);
+      if (atBottom) node.scrollTop = node.scrollHeight;
+    },
+    showProgress(text) {
+      const atBottom = nearBottom();
+      const label = text.replace(/\s*\d{1,3}%.*$/, "");
+      let line = progressNodes.get(label);
+      if (!line) {
+        line = document.createElement("div");
+        line.className = "progress-line";
+        node.appendChild(line);
+        progressNodes.set(label, line);
+      }
+      line.textContent = text;
+      if (atBottom) node.scrollTop = node.scrollHeight;
+    },
+  };
 }
 
 /* ---------------- global live events (SSE) ---------------- */
@@ -1314,13 +1394,10 @@ function renderNav() {
   updateAuditNav();
 }
 
-/* Fetch from a specific backup server (not necessarily the selected one) —
- * used by the Servers overview to poll every backend. */
-async function apiServer(serverId, path) {
-  const resp = await fetch(`/s/${encodeURIComponent(serverId)}/api/v1${path}`);
-  if (resp.status === 401) { renderLogin(); throw new Error("authentication required"); }
-  if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
-  return resp.json();
+/* GET from a specific backup server (not necessarily the selected one) — used
+ * by the Servers overview and cross-server fan-out. */
+function apiServer(serverId, path) {
+  return apiOn(serverId, path);
 }
 
 async function route() {
@@ -1381,15 +1458,7 @@ async function loadFleetVmNames() {
  * the active server (scope stays "__all__") so the per-server job-detail view
  * fetches the right backend, then navigate. */
 window.openJob = (server, id) => {
-  if (server && server !== currentServer) {
-    currentServer = server;
-    localStorage.setItem("nc-server", server);
-    CALLER_PERMS = {};  // permissions are per server
-    updateAuditNav();
-    loadFooterVersion();
-    connectEvents();
-    connectMetricsStream();
-  }
+  focusServer(server);
   location.hash = `#/jobs/${encodeURIComponent(id)}`;
 };
 
@@ -1425,17 +1494,9 @@ async function renderDashboard() {
 
   const nextRuns = Object.entries(status.scheduler?.next_runs || {});
   // Aggregate volume usage across every repository (each reports its volume).
-  const storage = repos?.length
-    ? repos.reduce(
-      (a, r) => ({
-        total_bytes: a.total_bytes + (r.total_bytes || 0),
-        used_bytes: a.used_bytes + (r.used_bytes || 0),
-        free_bytes: a.free_bytes + (r.free_bytes || 0),
-      }),
-      { total_bytes: 0, used_bytes: 0, free_bytes: 0 })
-    : null;
-  const usedPct = storage && storage.total_bytes ? Math.round((storage.used_bytes / storage.total_bytes) * 100) : null;
-  const barClass = usedPct > 90 ? "err" : usedPct > 75 ? "warn" : "";
+  const storage = repos?.length ? sumRepoBytes(repos) : null;
+  const usedPct = storage && storage.total ? Math.round((storage.used / storage.total) * 100) : null;
+  const barClass = usageClass(usedPct);
 
   main.innerHTML = `
     <div class="pagehead"><h1>Dashboard</h1><div class="sub">Health of the selected backup server</div></div>
@@ -1463,7 +1524,7 @@ async function renderDashboard() {
         <div class="card-label">Repository</div>
         <div class="card-value" id="repo-pct">${usedPct != null ? `${usedPct}% used` : "—"}</div>
         <div class="bar" style="width:180px"><div class="bar-fill ${barClass}" id="repo-bar" style="width:${usedPct || 0}%"></div></div>
-        <div class="card-sub" id="repo-free">${storage ? `${fmtBytes(storage.free_bytes)} free of ${fmtBytes(storage.total_bytes)}` : "backup dir not configured"}</div>
+        <div class="card-sub" id="repo-free">${storage ? `${fmtBytes(storage.free)} free of ${fmtBytes(storage.total)}` : "backup dir not configured"}</div>
         <div class="card-sub muted small">across all repositories</div>
       </div>
       <div class="card">
@@ -1484,23 +1545,23 @@ async function renderDashboard() {
     </div>
 
     <div class="panel">
-      <div class="metric-head"><h3 style="margin:0">Trends</h3></div>
+      <div class="metric-head"><h3>Trends</h3></div>
       <div class="chart-grid" id="dash-metrics"></div>
     </div>
 
     <div class="dash-grid">
       <div class="panel">
-        <h3 style="margin-top:0">Recent jobs</h3><div class="panel-sub">latest 10</div>
+        <h3>Recent jobs</h3><div class="panel-sub">latest 10</div>
         <div class="table-wrap" id="recent-jobs">${jobsTable(jobs.slice(0, 10))}</div>
       </div>
       <div class="panel">
-        <h3 style="margin-top:0">Next scheduled runs</h3><div class="panel-sub">top 10</div>
+        <h3>Next scheduled runs</h3><div class="panel-sub">top 10</div>
         <div class="table-wrap">${nextRuns.length ? `<table><thead><tr><th>VM</th><th>Next run</th></tr></thead><tbody>${nextRuns.slice(0, 10).map(([uuid, at]) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(uuid)}'">
             <td>${vmCell(vmNames[uuid], uuid)}</td><td class="small">${fmtTime(at)}</td></tr>`).join("")
       }</tbody></table>` : `<div class="empty">no scheduled VMs</div>`}</div>
       </div>
       <div class="panel">
-        <h3 style="margin-top:0">Live events</h3>
+        <h3>Live events</h3>
         <div class="feed" id="event-feed">${recentEvents.slice(0, 10).map(feedItem).join("") || `<div class="empty">waiting for events…</div>`}</div>
       </div>
     </div>`;
@@ -1590,7 +1651,7 @@ function loadVmCharts(uuid) {
   el.innerHTML = "";
   // backup summaries only (exclude verify rows) for the per-backup charts.
   const backupsUrl = (since) =>
-    `/metrics/backups/${encodeURIComponent(uuid)}?kind=backup${since ? `&since=${encodeURIComponent(since)}` : ""}`;
+    `/metrics/backups/${encodeURIComponent(uuid)}?kind=backup${sinceQ(since, "&")}`;
 
   // Time-series: storage + throughput.
   ncChart(el, async (since) => {
@@ -1631,7 +1692,7 @@ function loadVmCharts(uuid) {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts) })),
       series: [
         { label: "restore points", data: rows.map((s) => s.points ?? null) },
-        { label: "chains", color: "#e2725b", data: rows.map((s) => s.chains ?? null) },
+        { label: "chains", color: C_TERRA, data: rows.map((s) => s.chains ?? null) },
       ],
     };
   }, {
@@ -1658,7 +1719,7 @@ function loadVmCharts(uuid) {
       .filter((s) => s.verify != null);
     return {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.kind === "verify" ? "manual" : s.level) })),
-      series: [{ label: "verify", color: "#c9a227", data: rows.map((s) => s.verify) }],
+      series: [{ label: "verify", color: C_GOLD, data: rows.map((s) => s.verify) }],
     };
   }, {
     type: "bar", title: `Verify duration <span class="muted small">(per run)</span>`,
@@ -1669,7 +1730,7 @@ function loadVmCharts(uuid) {
     const rows = (d.samples || []).filter((s) => s.compression_ratio != null);
     return {
       categories: rows.map((s) => ({ label: backupBarLabel(s.ts, s.level) })),
-      series: [{ label: "compression", color: "#5cb85c", data: rows.map((s) => s.compression_ratio) }],
+      series: [{ label: "compression", color: C_GREEN, data: rows.map((s) => s.compression_ratio) }],
     };
   }, {
     type: "bar", title: `Compression <span class="muted small">(per backup)</span>`,
@@ -1729,7 +1790,7 @@ function loadRepoChart(name, vms) {
   repoUsageInst = null;
   const list = vms || [];
   ncChart(el, async (since) => {
-    const s = since ? `&since=${encodeURIComponent(since)}` : "";
+    const s = sinceQ(since, "&");
     const results = await Promise.all(list.map((v) =>
       cachedApi(`/metrics/vms/${encodeURIComponent(v.uuid)}/repository?repository=${encodeURIComponent(name)}${s}`)
         .catch(() => ({ samples: [] }))));
@@ -1773,14 +1834,14 @@ function loadRepoChart(name, vms) {
   };
   ncChart(el, ioLoader([
     { field: "read_bytes", label: "read" },
-    { field: "write_bytes", label: "write", color: "#e2725b" },
+    { field: "write_bytes", label: "write", color: C_TERRA },
   ]), {
     title: "Repository throughput <span class='muted small'>(disk)</span>",
     defaultRange: 3600, fmtY: fmtRate, zeroFill: true, live: true, kind: "host_detail"
   });
   ncChart(el, ioLoader([
     { field: "reads", label: "read" },
-    { field: "writes", label: "write", color: "#e2725b" },
+    { field: "writes", label: "write", color: C_TERRA },
   ]), {
     title: "Repository IOPS <span class='muted small'>(disk)</span>",
     defaultRange: 3600, fmtY: (v) => `${Math.round(v)}/s`, zeroFill: true,
@@ -1857,27 +1918,27 @@ function loadJobCharts(job) {
       { label: "read" + sfx, color: cr, points: ratePoints(s, "read_bytes") }]
       : [{ label: "write" + sfx, color: cw, points: ratePoints(s.map((x) => ({ ts: x.ts, w: x.wchar - x.sock_tx })), "w") },
       { label: "read" + sfx, color: cr, points: ratePoints(s.map((x) => ({ ts: x.ts, r: x.rchar - x.sock_rx })), "r") }];
-    return [...disk(primary, "", "#4a90d9", "#e2725b"),
-    ...(verify.length ? disk(verify, " (verify)", "#5cb85c", "#c9a227") : [])];
+    return [...disk(primary, "", C_BLUE, C_TERRA),
+    ...(verify.length ? disk(verify, " (verify)", C_GREEN, C_GOLD) : [])];
   }, { ...opts, title: "Disk throughput", fmtY: fmtRate, zeroFill: true });
   ncChart(chartsEl, async () => {
     const { primary, verify } = split((await fetchJobMetrics(jobId))?.samples || []);
     const net = (s, sfx, ci, co) => [
       { label: "in" + sfx, color: ci, points: ratePoints(s, "sock_rx") },
       { label: "out" + sfx, color: co, points: ratePoints(s, "sock_tx") }];
-    return [...net(primary, "", "#4a90d9", "#e2725b"),
-    ...(verify.length ? net(verify, " (verify)", "#5cb85c", "#c9a227") : [])];
+    return [...net(primary, "", C_BLUE, C_TERRA),
+    ...(verify.length ? net(verify, " (verify)", C_GREEN, C_GOLD) : [])];
   }, { ...opts, title: "Network throughput", fmtY: fmtRate, zeroFill: true });
   ncChart(chartsEl, async () => {
     const { primary, verify } = split((await fetchJobMetrics(jobId))?.samples || []);
-    return [{ label: "cpu", color: "#4a90d9", points: ratePoints(primary, "cpu_seconds") },
-    ...(verify.length ? [{ label: "cpu (verify)", color: "#5cb85c", points: ratePoints(verify, "cpu_seconds") }] : [])];
+    return [{ label: "cpu", color: C_BLUE, points: ratePoints(primary, "cpu_seconds") },
+    ...(verify.length ? [{ label: "cpu (verify)", color: C_GREEN, points: ratePoints(verify, "cpu_seconds") }] : [])];
   }, { ...opts, title: "CPU", fmtY: fmtCores, zeroFill: true });
   ncChart(chartsEl, async () => {
     const { primary, verify } = split((await fetchJobMetrics(jobId))?.samples || []);
     const rss = (s) => s.filter((x) => x.rss_bytes != null).map((x) => ({ x: Date.parse(x.ts), y: x.rss_bytes }));
-    return [{ label: "rss", color: "#4a90d9", points: rss(primary) },
-    ...(verify.length ? [{ label: "rss (verify)", color: "#5cb85c", points: rss(verify) }] : [])];
+    return [{ label: "rss", color: C_BLUE, points: rss(primary) },
+    ...(verify.length ? [{ label: "rss (verify)", color: C_GREEN, points: rss(verify) }] : [])];
   }, { ...opts, title: "Memory (RSS)", fmtY: fmtBytes });
 }
 
@@ -1897,19 +1958,36 @@ async function loadDashboardStats() {
     memEl.innerHTML = svgGauge(100 * last.mem_used_bytes / last.mem_total_bytes,
       { center: fmtBytes(last.mem_used_bytes) });
   }
-  const agg = (repos || []).reduce(
-    (a, r) => ({ t: a.t + (r.total_bytes || 0), u: a.u + (r.used_bytes || 0), f: a.f + (r.free_bytes || 0) }),
-    { t: 0, u: 0, f: 0 });
-  const pct = agg.t ? Math.round(100 * agg.u / agg.t) : null;
+  const agg = sumRepoBytes(repos);
+  const pct = agg.total ? Math.round(100 * agg.used / agg.total) : null;
   const pctEl = document.getElementById("repo-pct");
   const barEl = document.getElementById("repo-bar");
   const freeEl = document.getElementById("repo-free");
   if (pctEl) pctEl.textContent = pct != null ? `${pct}% used` : "—";
   if (barEl) {
     barEl.style.width = `${pct || 0}%`;
-    barEl.className = `bar-fill ${pct > 90 ? "err" : pct > 75 ? "warn" : ""}`;
+    barEl.className = `bar-fill ${usageClass(pct)}`;
   }
-  if (freeEl) freeEl.textContent = agg.t ? `${fmtBytes(agg.f)} free of ${fmtBytes(agg.t)}` : "backup dir not configured";
+  if (freeEl) freeEl.textContent = agg.total ? `${fmtBytes(agg.free)} free of ${fmtBytes(agg.total)}` : "backup dir not configured";
+}
+
+/* Bucket width for success-rate series: ~1 bucket per minute of window, ≥1h. */
+function successBucket(since) {
+  const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
+  return secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
+}
+
+/* All-scope trend loaders (fleet cache), shared by the dashboard and the
+ * Metrics page: one series per server. */
+async function fleetSuccessLoader(since) {
+  const d = await fleet(`/metrics/success?bucket=${successBucket(since)}${sinceQ(since, "&")}`);
+  return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
+}
+function fleetBackupsLoader(field, limit = 1000) {
+  return async (since) => {
+    const d = await fleet(`/metrics/backups?kind=backup&limit=${limit}${sinceQ(since, "&")}`);
+    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] }));
+  };
 }
 
 /* Dashboard trend charts: backup success rate, repository usage growth, and
@@ -1922,24 +2000,14 @@ function loadDashboardTrends(repos) {
   // All-scope: overlay one series per server from the fleet cache (host/repo
   // volume metrics aren't mirrored, so only backup-level trends aggregate).
   if (isAllScope()) {
-    ncChart(el, async (since) => {
-      const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
-      const bucket = secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
-      const d = await fleet(`/metrics/success?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`);
-      return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
-    }, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
-    ncChart(el, async (since) => {
-      const d = await fleet(`/metrics/backups?kind=backup&limit=500${since ? `&since=${encodeURIComponent(since)}` : ""}`);
-      return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.duration_seconds }));
-    }, { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
+    ncChart(el, fleetSuccessLoader, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
+    ncChart(el, fleetBackupsLoader("duration_seconds", 500), { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
     return;
   }
 
   // Backup success rate over time (bucketed server-side from jobs.db).
   ncChart(el, async (since) => {
-    const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
-    const bucket = secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
-    const q = `?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`;
+    const q = `?bucket=${successBucket(since)}${sinceQ(since, "&")}`;
     const d = await cachedApi(`/metrics/success/series${q}`).catch(() => ({ samples: [] }));
     return [{
       label: "success rate",
@@ -1966,7 +2034,7 @@ function loadDashboardTrends(repos) {
 
   // Backup duration trend across all VMs.
   ncChart(el, async (since) => {
-    const d = await cachedApi(`/metrics/backups?kind=backup&limit=200${since ? `&since=${encodeURIComponent(since)}` : ""}`)
+    const d = await cachedApi(`/metrics/backups?kind=backup&limit=200${sinceQ(since, "&")}`)
       .catch(() => ({ samples: [] }));
     const pts = (d.samples || []).filter((s) => s.duration_seconds != null)
       .map((s) => ({ x: Date.parse(s.ts), y: s.duration_seconds }))
@@ -1982,15 +2050,11 @@ function loadDashboardTrends(repos) {
  * a single server for host/device/repository metrics. */
 /* Fleet capacity summary card row, from the per-server repo `latest` snapshots. */
 function fleetRepoSummaryHtml(repos) {
-  const tot = (repos || []).reduce((a, r) => {
-    const l = r.latest || {};
-    a.used += l.used_bytes || 0; a.total += l.total_bytes || 0; a.free += l.free_bytes || 0;
-    return a;
-  }, { used: 0, total: 0, free: 0 });
+  const tot = sumRepoBytes(repos, (r) => r.latest);
   const pct = tot.total ? Math.round((100 * tot.used) / tot.total) : null;
   const days = (repos || []).map((r) => r.days_until_full).filter((d) => d != null);
   const soonest = days.length ? Math.round(Math.min(...days)) : null;
-  const barClass = pct > 90 ? "err" : pct > 75 ? "warn" : "";
+  const barClass = usageClass(pct);
   return `<div class="cards">
     <div class="card">
       <div class="card-label">Fleet storage</div>
@@ -2040,18 +2104,9 @@ async function renderMetricsAll() {
 
   // --- Backup activity (cache-backed) ---
   const el = $("#m-fleet");
-  ncChart(el, async (since) => {
-    const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
-    const bucket = secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
-    const d = await fleet(`/metrics/success?bucket=${bucket}${since ? `&since=${encodeURIComponent(since)}` : ""}`);
-    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
-  }, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
-  const backupsLoader = (field) => async (since) => {
-    const d = await fleet(`/metrics/backups?kind=backup&limit=1000${since ? `&since=${encodeURIComponent(since)}` : ""}`);
-    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] }));
-  };
-  ncChart(el, backupsLoader("duration_seconds"), { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
-  ncChart(el, backupsLoader("stored_bytes"), { title: "Stored data per backup", defaultRange: 2592000, fmtY: fmtBytes });
+  ncChart(el, fleetSuccessLoader, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
+  ncChart(el, fleetBackupsLoader("duration_seconds"), { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
+  ncChart(el, fleetBackupsLoader("stored_bytes"), { title: "Stored data per backup", defaultRange: 2592000, fmtY: fmtBytes });
 
   // --- Host + service (live fan-out, per-server overlays) ---
   const hostEl = $("#m-host-all");
@@ -2144,28 +2199,28 @@ async function renderMetrics() {
   const hostOpts = { defaultRange: 300, live: true, kind: "host" };
   ncChart(hostEl, hostLoader([
     { field: "cpu_percent", label: "busy" },
-    { field: "iowait_percent", label: "iowait", color: "#e2725b" },
+    { field: "iowait_percent", label: "iowait", color: C_TERRA },
   ]), { ...hostOpts, title: "Server CPU", fmtY: fmtPct });
   ncChart(hostEl, hostLoader([
     { field: "mem_used_bytes", label: "used" },
-    { field: "mem_cached_bytes", label: "cache", color: "#c9a227" },
+    { field: "mem_cached_bytes", label: "cache", color: C_GOLD },
   ]), { ...hostOpts, title: "Server memory", fmtY: fmtBytes });
   ncChart(hostEl, hostLoader([
     { field: "load1", label: "1m" },
-    { field: "load5", label: "5m", color: "#e2725b" },
-    { field: "load15", label: "15m", color: "#5cb85c" },
+    { field: "load5", label: "5m", color: C_TERRA },
+    { field: "load15", label: "15m", color: C_GREEN },
   ]), { ...hostOpts, title: "Load average", fmtY: (v) => v.toFixed(2) });
   ncChart(hostEl, hostLoader([{ field: "swap_used_bytes", label: "used" }]),
     { ...hostOpts, title: "Swap (used)", fmtY: fmtBytes });
   ncChart(hostEl, hostLoader([
     { field: "procs_running", label: "running" },
-    { field: "procs_blocked", label: "blocked", color: "#e2725b" },
+    { field: "procs_blocked", label: "blocked", color: C_TERRA },
   ]), { ...hostOpts, title: "Processes", fmtY: (v) => String(Math.round(v)) });
   ncChart(hostEl, hostLoader([{ field: "ctxt_per_second", label: "ctxt/s" }]),
     { ...hostOpts, title: "Context switches", fmtY: (v) => `${Math.round(v)}/s` });
   // Per-core CPU: one series per core from the decoded core_percents list.
   ncChart(hostEl, async (since) => {
-    const d = await cachedApi(`/metrics/host?cores=true${since ? `&since=${encodeURIComponent(since)}` : ""}`);
+    const d = await cachedApi(`/metrics/host?cores=true${sinceQ(since, "&")}`);
     const byCore = [];
     for (const s of d.samples || []) {
       const cores = s.core_percents;
@@ -2232,7 +2287,7 @@ async function renderMetrics() {
       net = net.concat(ratePoints(arr.map((x) => ({ ts: x.ts, n: (x.sock_rx || 0) + (x.sock_tx || 0) })), "n"));
     }
     write.sort((a, b) => a.x - b.x); net.sort((a, b) => a.x - b.x);
-    return [{ points: write, label: "disk write" }, { points: net, label: "network", color: "#e2725b" }];
+    return [{ points: write, label: "disk write" }, { points: net, label: "network", color: C_TERRA }];
   }, { title: "Throughput", defaultRange: 86400, fmtY: fmtRate, live: true, zeroFill: true, kind: "resource" });
   ncChart(resEl, async (since) => {
     let cpu = [];
@@ -2331,16 +2386,10 @@ async function renderServerDetail(id) {
   // Focus this server: it becomes the active server AND the view scope, so the
   // sidebar selector reflects it. Done without setScope() to avoid re-routing.
   if (currentServer !== id || scope !== id) {
-    currentServer = id;
     scope = id;
-    localStorage.setItem("nc-server", id);
     localStorage.setItem("nc-scope", id);
-    CALLER_PERMS = {};  // permissions are per server
-    populateServerPicker();
-    updateAuditNav();
-    loadFooterVersion();
-    connectEvents();
-    connectMetricsStream();
+    focusServer(id);         // no-op when already the active server
+    populateServerPicker();  // reflect the new scope in the sidebar selector
   }
   main.innerHTML = `
     <a class="back-link" href="#/servers">‹ Backup servers</a>
@@ -2426,7 +2475,7 @@ function pendingKeysBanner(pending) {
   return `
     <div class="panel hostkeys-banner">
       <div class="toolbar" style="margin-top:0">
-        <h2 style="margin:0">⚠ SSH host keys awaiting confirmation</h2>
+        <h2>⚠ SSH host keys awaiting confirmation</h2>
         <span class="spacer"></span>
         <button class="slim" data-hk-all-confirm>Confirm all</button>
         <button class="slim danger" data-hk-all-reject>Reject all</button>
@@ -2482,12 +2531,30 @@ async function loadHvStatus(clusters) {
   });
 }
 
+/* Simple/Advanced segmented toggle: markup + wiring (Clusters + VMs pages).
+ * `apply` receives the new mode after it's persisted to `storageKey`. */
+function segmentedHtml(id, simple) {
+  return `<div class="segmented" id="${id}">
+    <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
+    <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
+  </div>`;
+}
+function wireViewToggle(sel, current, storageKey, apply) {
+  main.querySelectorAll(`${sel} [data-view-mode]`).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.viewMode === current) return;
+      localStorage.setItem(storageKey, btn.dataset.viewMode);
+      apply(btn.dataset.viewMode);
+    });
+  });
+}
+
 /* One read-only cluster fold for the cross-server view (no mutation actions;
  * VM rows drill into the owning server). */
 function clusterFoldAll(server, c, simple) {
   const hvRows = (c.hypervisors || []).map((hv) => `<tr>
     <td><b>${esc(hv.name)}</b></td>
-    ${simple ? "" : `<td class="mono small">${esc(hv.fqdn || "")}</td><td class="mono small">${esc(resolveUri(hv))}</td><td class="small">${esc(hv.nbd_ip || hv.fqdn || "")}${hv.nbd_tls ? " · tls" : ""}</td>`}
+    ${simple ? "" : hvCells(hv)}
   </tr>`).join("");
   const vmRows = (c.vms || []).map((vm) => `<tr class="clickable" onclick="openVm('${esc(server)}','${esc(vm.uuid)}')">
     <td>${vmCell(vm.name, vm.uuid)}</td>
@@ -2498,7 +2565,7 @@ function clusterFoldAll(server, c, simple) {
   return `<details class="cluster panel">
     <summary>
       <span class="fold-caret">▸</span>
-      <h2 style="margin:0">⬡ ${esc(c.name)}</h2>
+      <h2>⬡ ${esc(c.name)}</h2>
       ${srvChip(server)}
       <span class="muted small">· ${(c.hypervisors || []).length} hypervisors · ${(c.vms || []).length} VMs</span>
     </summary>
@@ -2520,22 +2587,12 @@ async function renderClustersAll() {
     ? [`<div class="panel status-err small">${srvChip(r.server)} — ${esc(r.error)}</div>`]
     : (r.data || []).map((c) => clusterFoldAll(r.server, c, simple)));
   main.innerHTML = `
-    <div class="toolbar"><h1 style="margin:0">Clusters</h1><span class="spacer"></span>
-      <div class="segmented" id="cluster-view">
-        <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
-        <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
-      </div></div>
+    <div class="toolbar"><h1>Clusters</h1><span class="spacer"></span>
+      ${segmentedHtml("cluster-view", simple)}</div>
     ${fanoutCtxHtml()}
     <div class="note-line" style="margin-bottom:12px">Read-only across all servers — open a VM to manage it, or switch to a single server to edit its clusters.</div>
     ${blocks.length ? blocks.join("") : `<div class="empty">no clusters</div>`}`;
-  main.querySelectorAll("#cluster-view [data-view-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (btn.dataset.viewMode === clusterView) return;
-      clusterView = btn.dataset.viewMode;
-      localStorage.setItem("nc-cluster-view", clusterView);
-      renderClusters();
-    });
-  });
+  wireViewToggle("#cluster-view", clusterView, "nc-cluster-view", (v) => { clusterView = v; renderClusters(); });
 }
 
 async function renderClusters() {
@@ -2557,9 +2614,8 @@ async function renderClusters() {
         <colgroup><col style="width:150px"><col style="width:190px"><col><col style="width:180px"><col style="width:140px"></colgroup>
         <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
         <tbody>${cluster.hypervisors.map((hv) => `<tr>
-          <td>${esc(hv.name)} <span class="hv-status" data-hv-cluster="${esc(cluster.name)}" data-hv-name="${esc(hv.name)}">${hvStatusPill("checking")}</span></td><td class="mono">${esc(hv.fqdn || "")}</td>
-          <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
-          <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
+          <td>${esc(hv.name)} <span class="hv-status" data-hv-cluster="${esc(cluster.name)}" data-hv-name="${esc(hv.name)}">${hvStatusPill("checking")}</span></td>
+          ${hvCells(hv)}
           <td class="row-actions">
             <div class="actions">
               <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
@@ -2569,11 +2625,8 @@ async function renderClusters() {
         </tr>`).join("")}</tbody></table>`;
 
   main.innerHTML = `
-    <div class="toolbar"><h1 style="margin:0">Clusters</h1><span class="spacer"></span>
-      <div class="segmented" id="cluster-view">
-        <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
-        <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
-      </div>
+    <div class="toolbar"><h1>Clusters</h1><span class="spacer"></span>
+      ${segmentedHtml("cluster-view", simple)}
       ${clusters.length ? `<button class="slim" id="expand-all">Expand all</button>
       <button class="slim" id="collapse-all">Collapse all</button>` : ""}
       <button class="primary" id="add-cluster">Add cluster…</button></div>
@@ -2584,7 +2637,7 @@ async function renderClusters() {
     <details class="cluster panel" open>
       <summary>
         <span class="fold-caret">▸</span>
-        <h2 style="margin:0">⬡ ${esc(cluster.name)}</h2>
+        <h2>⬡ ${esc(cluster.name)}</h2>
         <span class="muted small">· ${cluster.hypervisors?.length || 0} hypervisor${cluster.hypervisors?.length === 1 ? "" : "s"} · ${cluster.vms?.length || 0} VM${cluster.vms?.length === 1 ? "" : "s"}</span>
         <span class="spacer"></span>
         <button class="slim" data-add-hv="${esc(cluster.name)}">Add hypervisor…</button>
@@ -2613,14 +2666,7 @@ async function renderClusters() {
     });
   });
   $("#add-cluster").addEventListener("click", clusterAddDialog);
-  main.querySelectorAll("#cluster-view [data-view-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (btn.dataset.viewMode === clusterView) return;
-      clusterView = btn.dataset.viewMode;
-      localStorage.setItem("nc-cluster-view", clusterView);
-      renderClusters();
-    });
-  });
+  wireViewToggle("#cluster-view", clusterView, "nc-cluster-view", (v) => { clusterView = v; renderClusters(); });
   const setAllFolds = (open) =>
     main.querySelectorAll("details.cluster").forEach((d) => { d.open = open; });
   $("#expand-all")?.addEventListener("click", () => setAllFolds(true));
@@ -2649,14 +2695,19 @@ async function renderClusters() {
 
 /* ---------------- VMs ---------------- */
 
-function vmTable(vms, clusterName) {
-  if (!vms.length) return `<div class="empty">no VMs</div>`;
-  const actions = (vm) => `<td class="row-actions" onclick="event.stopPropagation()">
+/* Backup / Edit / Remove actions for a VM row (permission-gated) — shared by
+ * the cluster fold tables and the VMs page. */
+function vmActionsCell(vm) {
+  return `<td class="row-actions" onclick="event.stopPropagation()">
     <div class="actions">
       <button class="slim" data-perm="backup.run" data-backup="${esc(vm.uuid)}">Backup</button>
       <button class="slim" data-perm="inventory.write" data-edit-vm="${esc(vm.uuid)}">Edit</button>
       <button class="slim danger" data-perm="inventory.write" data-rm-vm="${esc(vm.uuid)}">Remove</button>
     </div></td>`;
+}
+
+function vmTable(vms, clusterName) {
+  if (!vms.length) return `<div class="empty">no VMs</div>`;
   if (clusterView === "simple") {
     // Name (no uuid), type and a human-readable schedule; no uuid/rotation.
     return `<table class="fixed-cols">
@@ -2667,7 +2718,7 @@ function vmTable(vms, clusterName) {
           <td>${esc(vm.name || vm.uuid)}</td>
           <td>${esc(vm.type)}</td>
           <td title="${esc(vm.schedule || "manual")}">${esc(cronShort(vm.schedule))}</td>
-          ${actions(vm)}
+          ${vmActionsCell(vm)}
         </tr>`).join("")}</tbody></table>`;
   }
   return `<table class="fixed-cols">
@@ -2679,7 +2730,7 @@ function vmTable(vms, clusterName) {
         <td>${esc(vm.type)}</td>
         <td class="mono small">${esc(vm.schedule || "manual")}</td>
         <td class="mono small">${esc(vm.rotation || "—")}</td>
-        ${actions(vm)}
+        ${vmActionsCell(vm)}
       </tr>`).join("")}</tbody></table>`;
 }
 
@@ -2831,8 +2882,7 @@ async function vmEditDialog(vm) {
   eType.addEventListener("change", eRotToggle);
   eRotToggle();
   wireCompressToggle(backdrop, "e", vm.compress);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {
     const { cluster, ...body } = vm; // model forbids unknown keys
     body.retention = collectRetention(backdrop, "e");
     body.name = $("#e-name", backdrop).value.trim() || null;
@@ -2847,20 +2897,13 @@ async function vmEditDialog(vm) {
     body.raw = $("#e-raw", backdrop).checked;
     body.verify = $("#e-verify", backdrop).checked;
     const threshold = parseSize($("#e-threshold", backdrop).value);
-    if (Number.isNaN(threshold)) {
-      $("#e-error", backdrop).textContent = "invalid incremental threshold (try e.g. 1MB, 2.3GB)";
-      return;
-    }
+    if (Number.isNaN(threshold)) throw new Error("invalid incremental threshold (try e.g. 1MB, 2.3GB)");
     body.threshold = threshold;
-    try {
-      await api(`/clusters/${encodeURIComponent(cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
-      backdrop.remove();
-      toast(`VM ${body.name || vm.uuid.slice(0, 8)} updated`, "success");
-      route();
-    } catch (err) {
-      $("#e-error", backdrop).textContent = err.message;
-    }
-  };
+    await api(`/clusters/${encodeURIComponent(cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
+    backdrop.remove();
+    toast(`VM ${body.name || vm.uuid.slice(0, 8)} updated`, "success");
+    route();
+  });
 }
 
 /* Add VMs to a cluster: discover the hypervisors' domains, check the ones to
@@ -2927,13 +2970,9 @@ async function vmAddDialog(clusterName) {
   aType.addEventListener("change", aRotToggle);
   aRotToggle();
   wireCompressToggle(backdrop, "a");
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {
     const threshold = parseSize($("#a-threshold", backdrop).value);
-    if (Number.isNaN(threshold)) {
-      $("#a-error", backdrop).textContent = "invalid incremental threshold (try e.g. 1MB, 2.3GB)";
-      return;
-    }
+    if (Number.isNaN(threshold)) throw new Error("invalid incremental threshold (try e.g. 1MB, 2.3GB)");
     const addType = $("#a-type", backdrop).value;
     const shared = {
       type: addType,
@@ -2953,19 +2992,12 @@ async function vmAddDialog(clusterName) {
       ...checked.map((d) => ({ uuid: d.uuid, name: d.name, ...shared })),
       ...manual.map((uuid) => ({ uuid, name: null, ...shared })),
     ];
-    if (!batch.length) {
-      $("#a-error", backdrop).textContent = "check at least one domain or enter a UUID";
-      return;
-    }
-    try {
-      await api(`/clusters/${encodeURIComponent(clusterName)}/vms`, { method: "POST", body: batch });
-      backdrop.remove();
-      toast(`${batch.length} VM${batch.length === 1 ? "" : "s"} added to ${clusterName}`, "success");
-      route();
-    } catch (err) {
-      $("#a-error", backdrop).textContent = err.message;
-    }
-  };
+    if (!batch.length) throw new Error("check at least one domain or enter a UUID");
+    await api(`/clusters/${encodeURIComponent(clusterName)}/vms`, { method: "POST", body: batch });
+    backdrop.remove();
+    toast(`${batch.length} VM${batch.length === 1 ? "" : "s"} added to ${clusterName}`, "success");
+    route();
+  });
 }
 
 function clusterAddDialog() {
@@ -2977,19 +3009,14 @@ function clusterAddDialog() {
       <button data-cancel>Cancel</button>
       <button class="primary" data-go>Add cluster</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {
     const name = $("#c-name", backdrop).value.trim();
-    if (!name) { $("#c-error", backdrop).textContent = "name is required"; return; }
-    try {
-      await api("/clusters", { method: "POST", body: { name, hypervisors: [], vms: [] } });
-      backdrop.remove();
-      toast(`cluster ${name} added`, "success");
-      route();
-    } catch (err) {
-      $("#c-error", backdrop).textContent = err.message;
-    }
-  };
+    if (!name) throw new Error("name is required");
+    await api("/clusters", { method: "POST", body: { name, hypervisors: [], vms: [] } });
+    backdrop.remove();
+    toast(`cluster ${name} added`, "success");
+    route();
+  });
 }
 
 /* Edit (PUT) or add (POST) a hypervisor in a cluster. */
@@ -3014,14 +3041,13 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
       <button data-cancel>Cancel</button>
       <button class="primary" data-go>Save</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {
     const name = isNew ? $("#h-name", backdrop).value.trim() : hv.name;
-    if (!name) { $("#h-error", backdrop).textContent = "name is required"; return; }
+    if (!name) throw new Error("name is required");
     const fqdn = $("#h-fqdn", backdrop).value.trim();
     const uri = $("#h-uri", backdrop).value.trim();
     const uriError = hypervisorUriError(uri, fqdn);
-    if (uriError) { $("#h-error", backdrop).textContent = uriError; return; }
+    if (uriError) throw new Error(uriError);
     const maxconc = $("#h-maxconc", backdrop).value.trim();
     // Spread the current hypervisor first so fields without a form input (and any
     // future field) are preserved through the full-replace PUT, then override.
@@ -3032,23 +3058,16 @@ function hypervisorEditDialog(clusterName, hv, isNew = false) {
     body.nbd_ip = $("#h-nbd-ip", backdrop).value.trim() || null;
     body.nbd_tls = $("#h-nbd-tls", backdrop).checked;
     body.max_concurrent_backups = maxconc ? Number(maxconc) : null;
-    try {
-      let saved;
-      if (isNew) {
-        saved = await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors`, { method: "POST", body });
-      } else {
-        saved = await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hv.name)}`, { method: "PUT", body });
-      }
-      backdrop.remove();
-      toast(`hypervisor ${name} ${isNew ? "added" : "updated"}`, "success");
-      // The server keyscans a new/changed host; unconfirmed keys need review.
-      const pending = saved?.hostkeys?.pending?.length || 0;
-      if (pending) toast(`${pending} SSH host key(s) awaiting confirmation`, "info");
-      route();
-    } catch (err) {
-      $("#h-error", backdrop).textContent = err.message;
-    }
-  };
+    const saved = isNew
+      ? await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors`, { method: "POST", body })
+      : await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hv.name)}`, { method: "PUT", body });
+    backdrop.remove();
+    toast(`hypervisor ${name} ${isNew ? "added" : "updated"}`, "success");
+    // The server keyscans a new/changed host; unconfirmed keys need review.
+    const pending = saved?.hostkeys?.pending?.length || 0;
+    if (pending) toast(`${pending} SSH host key(s) awaiting confirmation`, "info");
+    route();
+  });
 }
 
 const NEW_HYPERVISOR = {
@@ -3067,17 +3086,12 @@ function hypervisorRemoveDialog(clusterName, hvName) {
       <button data-cancel>Cancel</button>
       <button class="danger" data-go>Remove hypervisor</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
-    try {
-      await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hvName)}`, { method: "DELETE" });
-      backdrop.remove();
-      toast(`hypervisor ${hvName} removed`, "success");
-      route();
-    } catch (err) {
-      $("#hr-error", backdrop).textContent = err.message;
-    }
-  };
+  wireForm(backdrop, async () => {
+    await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hvName)}`, { method: "DELETE" });
+    backdrop.remove();
+    toast(`hypervisor ${hvName} removed`, "success");
+    route();
+  });
 }
 
 /* uuid -> {status, ended_at} for the last backup, from the vm_state read-model
@@ -3116,7 +3130,7 @@ async function renderVmsAll() {
     ? `${pill(vm.last_backup_status || "—")} <span class="small muted">${fmtTime(vm.last_backup_at)}</span>`
     : `<span class="muted">—</span>`;
   main.innerHTML = `
-    <div class="toolbar"><h1 style="margin:0">VMs</h1><span class="spacer"></span></div>
+    <div class="toolbar"><h1>VMs</h1><span class="spacer"></span></div>
     ${scopeContextHtml(data.as_of)}
     <div class="panel table-wrap">
       ${vms.length ? `<table>
@@ -3150,12 +3164,6 @@ async function renderVms() {
   const clusterNames = [...new Set(vms.map((v) => v.cluster))];
   const lastBackup = await lastBackupByVm(clusterNames);
   const simple = vmView === "simple";
-  const actions = (vm) => `<td class="row-actions" onclick="event.stopPropagation()">
-    <div class="actions">
-      <button class="slim" data-perm="backup.run" data-backup="${esc(vm.uuid)}">Backup</button>
-      <button class="slim" data-perm="inventory.write" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-      <button class="slim danger" data-perm="inventory.write" data-rm-vm="${esc(vm.uuid)}">Remove</button>
-    </div></td>`;
   const vmsTable = simple
     ? `<table class="fixed-cols">
         <colgroup><col><col><col style="width:200px"><col style="width:200px"></colgroup>
@@ -3165,7 +3173,7 @@ async function renderVms() {
             <td>${esc(vm.name || vm.uuid)}</td>
             <td title="${esc(vm.schedule || "manual")}">${esc(cronShort(vm.schedule))}</td>
             <td>${lastBackupCell(lastBackup[vm.uuid])}</td>
-            ${actions(vm)}
+            ${vmActionsCell(vm)}
           </tr>`).join("")}</tbody></table>`
     : `<table class="fixed-cols">
         <colgroup><col><col style="width:130px"><col style="width:80px"><col style="width:150px"><col style="width:200px"><col style="width:150px"><col style="width:200px"></colgroup>
@@ -3178,14 +3186,11 @@ async function renderVms() {
             <td class="mono small">${esc(vm.schedule || "manual")}</td>
             <td>${lastBackupCell(lastBackup[vm.uuid])}</td>
             <td class="small">${nextRuns[vm.uuid] ? fmtTime(nextRuns[vm.uuid]) : "—"}</td>
-            ${actions(vm)}
+            ${vmActionsCell(vm)}
           </tr>`).join("")}</tbody></table>`;
   main.innerHTML = `
-    <div class="toolbar"><h1 style="margin:0">VMs</h1><span class="spacer"></span>
-      <div class="segmented" id="vm-view">
-        <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
-        <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
-      </div>
+    <div class="toolbar"><h1>VMs</h1><span class="spacer"></span>
+      ${segmentedHtml("vm-view", simple)}
     </div>
     ${serverCtxHtml()}
     <div class="panel">
@@ -3217,14 +3222,7 @@ async function renderVms() {
   wireVmEditButtons(vms);
   wireVmRemoveButtons(vms);
   wireOrphanButtons(orphans, clusters);
-  main.querySelectorAll("#vm-view [data-view-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (btn.dataset.viewMode === vmView) return;
-      vmView = btn.dataset.viewMode;
-      localStorage.setItem("nc-vm-view", vmView);
-      renderVms();
-    });
-  });
+  wireViewToggle("#vm-view", vmView, "nc-vm-view", (v) => { vmView = v; renderVms(); });
 }
 
 /* Restore/Prune buttons on orphan rows (VMs + Storage pages). */
@@ -3304,9 +3302,7 @@ async function renderVmDetail(uuid) {
         <thead><tr><th>Hypervisor</th><th>FQDN</th><th>Connection URI</th><th>NBD</th></tr></thead>
         <tbody>${cluster.hypervisors.map((hv) => `<tr>
           <td>${esc(hv.name)}</td>
-          <td class="mono small">${esc(hv.fqdn || "")}</td>
-          <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
-          <td class="small">${esc(hv.nbd_ip || hv.fqdn)}${hv.nbd_tls ? " · tls" : ""}</td>
+          ${hvCells(hv)}
         </tr>`).join("")}</tbody>
       </table>
     </div>` : ""}
@@ -3449,8 +3445,7 @@ async function mountDialog(uuid, rotation, chain) {
       <button data-cancel>Cancel</button>
       <button class="primary" data-go>Open mount</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {
     const go = $("[data-go]", backdrop);
     go.disabled = true;
     go.textContent = "Mapping…";
@@ -3466,11 +3461,11 @@ async function mountDialog(uuid, rotation, chain) {
       backdrop.remove();
       location.hash = `#/jobs/${encodeURIComponent(m.id)}`;
     } catch (err) {
-      $("#mount-error", backdrop).textContent = err.message;
       go.disabled = false;
       go.textContent = "Open mount";
+      throw err;  // → #mount-error via wireForm
     }
-  };
+  });
 }
 
 /* A mount rendered as a job: the standard job layout (status / commands /
@@ -3537,24 +3532,7 @@ async function renderMountJob(job) {
     cmdNode.appendChild(d);
   };
 
-  const logNode = $("#mount-log");
-  const nearBottom = () => logNode.scrollTop + logNode.clientHeight >= logNode.scrollHeight - 30;
-  const appendLine = (text) => {
-    const at = nearBottom();
-    const d = document.createElement("div"); d.textContent = text;
-    logNode.appendChild(d);
-    if (at) logNode.scrollTop = logNode.scrollHeight;
-  };
-  // A tqdm bar (the "replaying.." line) redraws in place: keep one line per label.
-  const progressNodes = new Map();
-  const showProgress = (text) => {
-    const at = nearBottom();
-    const label = text.replace(/\s*\d{1,3}%.*$/, "");
-    let node = progressNodes.get(label);
-    if (!node) { node = document.createElement("div"); node.className = "progress-line"; logNode.appendChild(node); progressNodes.set(label, node); }
-    node.textContent = text;
-    if (at) logNode.scrollTop = logNode.scrollHeight;
-  };
+  const { appendLine, showProgress } = logView($("#mount-log"));
 
   const dlBase = `${serverBase()}/api/v1/vms/${encodeURIComponent(uuid)}/mounts/${encodeURIComponent(mountId)}/download`;
 
@@ -3567,7 +3545,7 @@ async function renderMountJob(job) {
     if ($("#file-tree")) return;  // already rendered
     $("#mount-files").innerHTML = `
       <div class="toolbar" style="margin-bottom:8px">
-        <h2 style="margin:0">Files</h2>
+        <h2>Files</h2>
         <span class="spacer"></span>
         <span class="muted small" id="sel-count">nothing selected</span>
         <button class="slim primary" id="dl-selected" disabled>Download selected</button>
@@ -3783,18 +3761,13 @@ function deleteChainDialog(uuid, rotation, chain) {
       <button data-cancel>Cancel</button>
       <button class="danger" data-go>Delete chain</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {
     const force = $("#force-delete", backdrop).checked;
-    try {
-      await api(`/vms/${encodeURIComponent(uuid)}/backups/${encodeURIComponent(rotation)}/${encodeURIComponent(chain)}?force=${force}`, { method: "DELETE" });
-      backdrop.remove();
-      toast(`chain ${rotation}/${chain} deleted`, "success");
-      route();
-    } catch (err) {
-      $("#del-error", backdrop).textContent = err.message;
-    }
-  };
+    await api(`/vms/${encodeURIComponent(uuid)}/backups/${encodeURIComponent(rotation)}/${encodeURIComponent(chain)}?force=${force}`, { method: "DELETE" });
+    backdrop.remove();
+    toast(`chain ${rotation}/${chain} deleted`, "success");
+    route();
+  });
 }
 
 /* Remove a VM from config: the server trims its backups to the newest chain,
@@ -3810,17 +3783,12 @@ function vmRemoveDialog(vm) {
       <button data-cancel>Cancel</button>
       <button class="danger" data-go>Remove VM</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
-    try {
-      await api(`/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "DELETE" });
-      backdrop.remove();
-      toast(`VM ${vm.name || vm.uuid.slice(0, 8)} removed — newest chain kept as orphan`, "success");
-      route();
-    } catch (err) {
-      $("#vr-error", backdrop).textContent = err.message;
-    }
-  };
+  wireForm(backdrop, async () => {
+    await api(`/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "DELETE" });
+    backdrop.remove();
+    toast(`VM ${vm.name || vm.uuid.slice(0, 8)} removed — newest chain kept as orphan`, "success");
+    route();
+  });
 }
 
 function wireVmRemoveButtons(vms, root = main) {
@@ -3847,21 +3815,14 @@ function pruneOrphanDialog(uuid, name) {
       <button data-cancel>Cancel</button>
       <button class="danger" data-go disabled>Prune everything</button>
     </div>`);
-  const input = $("#prune-confirm", backdrop);
-  const go = $("[data-go]", backdrop);
-  input.addEventListener("input", () => { go.disabled = input.value.trim() !== confirmation; });
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  go.onclick = async () => {
-    try {
-      await api(`/vms/${encodeURIComponent(uuid)}/backups?force=true`, { method: "DELETE" });
-      backdrop.remove();
-      toast(`orphan ${name || confirmation} pruned`, "success");
-      location.hash = "#/vms";
-      route();
-    } catch (err) {
-      $("#prune-error", backdrop).textContent = err.message;
-    }
-  };
+  wireTypedConfirm(backdrop, "#prune-confirm", confirmation);
+  wireForm(backdrop, async () => {
+    await api(`/vms/${encodeURIComponent(uuid)}/backups?force=true`, { method: "DELETE" });
+    backdrop.remove();
+    toast(`orphan ${name || confirmation} pruned`, "success");
+    location.hash = "#/vms";
+    route();
+  });
 }
 
 /* Delete a whole cluster: every VM in it is trimmed to its newest chain and
@@ -3881,20 +3842,13 @@ function clusterRemoveDialog(cluster) {
       <button data-cancel>Cancel</button>
       <button class="danger" data-go disabled>Delete cluster</button>
     </div>`);
-  const input = $("#cr-confirm", backdrop);
-  const go = $("[data-go]", backdrop);
-  input.addEventListener("input", () => { go.disabled = input.value.trim() !== cluster.name; });
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  go.onclick = async () => {
-    try {
-      await api(`/clusters/${encodeURIComponent(cluster.name)}`, { method: "DELETE" });
-      backdrop.remove();
-      toast(`cluster ${cluster.name} deleted — its VMs' backups are now orphans`, "success");
-      route();
-    } catch (err) {
-      $("#cr-error", backdrop).textContent = err.message;
-    }
-  };
+  wireTypedConfirm(backdrop, "#cr-confirm", cluster.name);
+  wireForm(backdrop, async () => {
+    await api(`/clusters/${encodeURIComponent(cluster.name)}`, { method: "DELETE" });
+    backdrop.remove();
+    toast(`cluster ${cluster.name} deleted — its VMs' backups are now orphans`, "success");
+    route();
+  });
 }
 
 /* opts: { clusters (all clusters, for the target selectors), defaultCluster
@@ -4046,19 +4000,12 @@ function restoreDialog(uuid, chains, opts = {}) {
   };
   loadPools();
   targetSel.addEventListener("change", loadPools);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {  // no .form-error here: errors surface as toasts
     const clusterName = clusterSel.value;
-    if (!clusterName) {
-      toast("pick a target cluster", "error");
-      return;
-    }
-    if (!autoAllowed(clusterName) && !targetSel.value) {
-      toast("pick a target hypervisor", "error");
-      return;
-    }
+    if (!clusterName) throw new Error("pick a target cluster");
+    if (!autoAllowed(clusterName) && !targetSel.value) throw new Error("pick a target hypervisor");
     const pool = $("#r-pool", backdrop).value;
-    if (!pool) { toast("pick a storage pool", "error"); return; }
+    if (!pool) throw new Error("pick a storage pool");
     const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
     const body = {
       pool,
@@ -4071,25 +4018,18 @@ function restoreDialog(uuid, chains, opts = {}) {
     if (body.mode === "files_only") {
       const boxes = [...backdrop.querySelectorAll("#r-disks [data-disk]")];
       const checked = boxes.filter((b) => b.checked).map((b) => b.dataset.disk);
-      if (boxes.length && !checked.length) {
-        toast("select at least one disk (or switch mode)", "error");
-        return;
-      }
+      if (boxes.length && !checked.length) throw new Error("select at least one disk (or switch mode)");
       // A strict subset → send it; all (or none available) → omit = all disks.
       if (checked.length && checked.length < boxes.length) body.disks = checked;
     }
     body.target_cluster = clusterName;
     const target = targetSel.value;
     if (target) body.target_hypervisor = target;
-    try {
-      const job = await api(`/vms/${encodeURIComponent(uuid)}/restore`, { method: "POST", body });
-      backdrop.remove();
-      toast(`restore queued (${job.id.slice(0, 8)})`, "success");
-      location.hash = `#/jobs/${job.id}`;
-    } catch (err) {
-      toast(err.message, "error");
-    }
-  };
+    const job = await api(`/vms/${encodeURIComponent(uuid)}/restore`, { method: "POST", body });
+    backdrop.remove();
+    toast(`restore queued (${job.id.slice(0, 8)})`, "success");
+    location.hash = `#/jobs/${job.id}`;
+  });
 }
 
 /* ---------------- repositories ---------------- */
@@ -4097,7 +4037,7 @@ function restoreDialog(uuid, chains, opts = {}) {
 /* Usage bar + used/free line for a repository. */
 function repoUsage(r) {
   const pct = r.total_bytes ? Math.round((r.used_bytes / r.total_bytes) * 100) : 0;
-  const cls = pct > 90 ? "err" : pct > 75 ? "warn" : "";
+  const cls = usageClass(pct);
   return `<div class="card-value">${fmtBytes(r.total_bytes)}</div>
     <div class="bar" style="width:200px"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
     <div class="card-sub">${fmtBytes(r.used_bytes)} used (${pct}%) · ${fmtBytes(r.free_bytes)} free</div>`;
@@ -4141,7 +4081,7 @@ async function renderReposAll() {
         <div class="card-sub mono small">${esc(repo.dir)}</div>
       </div>`));
   main.innerHTML = `
-    <div class="toolbar"><h1 style="margin:0">Repositories</h1><span class="spacer"></span></div>
+    <div class="toolbar"><h1>Repositories</h1><span class="spacer"></span></div>
     ${fanoutCtxHtml()}
     <div class="note-line" style="margin-bottom:12px">Read-only across all servers — open a repository to manage it on its server.</div>
     ${cards.length ? `<div class="cards">${cards.join("")}</div>` : `<div class="empty">no repositories</div>`}`;
@@ -4173,7 +4113,7 @@ async function renderRepositories(opts = {}) {
   </div>`;
 
   main.innerHTML = `
-    <div class="toolbar"><h1 style="margin:0">Repositories</h1><span class="spacer"></span>
+    <div class="toolbar"><h1>Repositories</h1><span class="spacer"></span>
       <button id="repo-refresh-btn">Refresh</button>
       <button id="cleanup-btn">Retention cleanup…</button>
       <button class="primary" id="repo-add-btn">Add repository</button></div>
@@ -4219,7 +4159,7 @@ async function renderRepositoryDetail(name) {
   main.innerHTML = `
     <div class="toolbar">
       <a href="#/repositories" class="muted" style="margin-right:12px">← Repositories</a>
-      <h1 style="margin:0">${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</h1>
+      <h1>${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</h1>
       ${r.vms_as_of ? `<span class="muted small" style="margin-left:12px">per-VM as of ${fmtTime(r.vms_as_of)}</span>` : ""}
       <span class="spacer"></span>${actions}</div>
     <div class="cards"><div class="card">
@@ -4259,24 +4199,19 @@ function repositoryEditDialog(repo) {
       <button data-cancel>Cancel</button>
       <button class="primary" data-go>${isNew ? "Add repository" : "Save"}</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
+  wireForm(backdrop, async () => {
     const name = isNew ? $("#r-name", backdrop).value.trim() : repo.name;
     const dir = $("#r-dir", backdrop).value.trim();
     const maxRaw = $("#r-max", backdrop).value;
-    if (!name) { $("#r-error", backdrop).textContent = "name is required"; return; }
-    if (!dir) { $("#r-error", backdrop).textContent = "directory is required"; return; }
+    if (!name) throw new Error("name is required");
+    if (!dir) throw new Error("directory is required");
     const body = { name, dir, max_concurrent: Number(maxRaw) };
-    try {
-      if (isNew) await api("/repositories", { method: "POST", body });
-      else await api(`/repositories/${encodeURIComponent(name)}`, { method: "PUT", body });
-      backdrop.remove();
-      toast(`repository ${name} ${isNew ? "added" : "saved"}`, "success");
-      route();
-    } catch (err) {
-      $("#r-error", backdrop).textContent = err.message;
-    }
-  };
+    if (isNew) await api("/repositories", { method: "POST", body });
+    else await api(`/repositories/${encodeURIComponent(name)}`, { method: "PUT", body });
+    backdrop.remove();
+    toast(`repository ${name} ${isNew ? "added" : "saved"}`, "success");
+    route();
+  });
 }
 
 function repositoryRemoveDialog(repo) {
@@ -4289,18 +4224,13 @@ function repositoryRemoveDialog(repo) {
       <button data-cancel>Cancel</button>
       <button class="danger" data-go>Remove</button>
     </div>`);
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
-    try {
-      await api(`/repositories/${encodeURIComponent(repo.name)}`, { method: "DELETE" });
-      backdrop.remove();
-      toast(`repository ${repo.name} removed`, "success");
-      location.hash = "#/repositories";
-      route();  // in case we were already on the list
-    } catch (err) {
-      $("#r-error", backdrop).textContent = err.message;
-    }
-  };
+  wireForm(backdrop, async () => {
+    await api(`/repositories/${encodeURIComponent(repo.name)}`, { method: "DELETE" });
+    backdrop.remove();
+    toast(`repository ${repo.name} removed`, "success");
+    location.hash = "#/repositories";
+    route();  // in case we were already on the list
+  });
 }
 
 async function setDefaultRepository(name) {
@@ -4322,7 +4252,7 @@ async function cleanupDialog() {
   } catch (err) {
     $(".modal-body", backdrop).innerHTML = `<div class="form-error">${esc(err.message)}</div>
       <div class="modal-actions"><button data-cancel>Close</button></div>`;
-    $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
+    wireForm(backdrop);
     return;
   }
   if (!backdrop.isConnected) return;
@@ -4347,19 +4277,14 @@ async function cleanupDialog() {
       <button data-cancel>Close</button>
       <button class="danger" data-go ${total ? "" : "disabled"}>Delete ${total} chain${total === 1 ? "" : "s"}</button>
     </div>`;
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
-    try {
-      const result = await api("/cleanup?delete=true", { method: "POST" });
-      backdrop.remove();
-      const deleted = result.vms.reduce((n, v) => n + v.chains.length, 0);
-      const busy = result.skipped_busy.length;
-      toast(`retention cleanup: ${deleted} chain${deleted === 1 ? "" : "s"} deleted${busy ? `, ${busy} VM(s) skipped (busy)` : ""}`, "success");
-      route();
-    } catch (err) {
-      $("#cl-error", backdrop).textContent = err.message;
-    }
-  };
+  wireForm(backdrop, async () => {
+    const result = await api("/cleanup?delete=true", { method: "POST" });
+    backdrop.remove();
+    const deleted = result.vms.reduce((n, v) => n + v.chains.length, 0);
+    const busy = result.skipped_busy.length;
+    toast(`retention cleanup: ${deleted} chain${deleted === 1 ? "" : "s"} deleted${busy ? `, ${busy} VM(s) skipped (busy)` : ""}`, "success");
+    route();
+  });
 }
 
 /* ---------------- jobs ---------------- */
@@ -4485,11 +4410,7 @@ async function renderJobs() {
   }
 
   const refresh = () => (isAllScope() ? refreshAll() : refreshOne());
-  let refreshTimer;
-  const refreshSoon = () => {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refresh, 400);  // coalesce bursts from many servers
-  };
+  const refreshSoon = debounce(refresh, 400);  // coalesce bursts from many servers
   $("#f-status").onchange = refresh;
   $("#f-type").onchange = refresh;
   if (isAllScope()) {
@@ -4583,8 +4504,7 @@ async function renderSchedules() {
 
   // A one-off firing flips its status and adds a job — refresh on live job
   // events (coalesced). All-scope uses the fleet stream; else the active server.
-  let t;
-  const soon = () => { clearTimeout(t); t = setTimeout(refresh, 500); };
+  const soon = debounce(refresh, 500);
   if (isAllScope()) {
     onCleanup(openFleetStream("/jobs/stream", soon));
   } else {
@@ -4629,12 +4549,12 @@ function schedulesBody(recurring, oneoff, d) {
     : `<div class="empty">no one-off backups</div>`;
   return `${errs}
     <div class="panel">
-      <h3 style="margin-top:0">Recurring schedules</h3>
+      <h3>Recurring schedules</h3>
       <div class="panel-sub">VMs with a cron schedule</div>
       <div class="table-wrap">${recRows}</div>
     </div>
     <div class="panel">
-      <h3 style="margin-top:0">One-off backups</h3>
+      <h3>One-off backups</h3>
       <div class="panel-sub">pending and recent scheduled / immediate runs</div>
       <div class="table-wrap">${oneRows}</div>
     </div>`;
@@ -4725,32 +4645,27 @@ async function scheduleDialog(opts = {}) {
     }
   };
 
-  $("[data-cancel]", backdrop).onclick = () => backdrop.remove();
-  $("[data-go]", backdrop).onclick = async () => {
-    const err = $("#sd-error", backdrop);
-    err.textContent = "";
+  wireForm(backdrop, async () => {
     const uuid = fixedUuid || vmSel.value;
-    if (!uuid) { err.textContent = "select a VM"; return; }
+    if (!uuid) throw new Error("select a VM");
     const level = $("#sd-level", backdrop).value;
     const body = { uuid };
     if (level) body.level = level;
     if (whenSel.value === "later") {
       const when = new Date(atInput.value);
-      if (!atInput.value || isNaN(when.getTime())) { err.textContent = "pick a valid time"; return; }
+      if (!atInput.value || isNaN(when.getTime())) throw new Error("pick a valid time");
       body.run_at = when.toISOString();
     }
-    try {
-      const res = await apiOn(serverOf(), "/schedules/oneoff", { method: "POST", body });
-      backdrop.remove();
-      if (res.mode === "started") {
-        toast(`backup started (${res.job.id.slice(0, 8)})`, "success");
-        openJob(serverOf(), res.job.id);
-      } else {
-        toast(`backup scheduled for ${fmtTime(res.oneoff.run_at)}`, "success");
-        if (onDone) onDone();
-      }
-    } catch (e) { err.textContent = e.message; }
-  };
+    const res = await apiOn(serverOf(), "/schedules/oneoff", { method: "POST", body });
+    backdrop.remove();
+    if (res.mode === "started") {
+      toast(`backup started (${res.job.id.slice(0, 8)})`, "success");
+      openJob(serverOf(), res.job.id);
+    } else {
+      toast(`backup scheduled for ${fmtTime(res.oneoff.run_at)}`, "success");
+      if (onDone) onDone();
+    }
+  });
   if (!fixedUuid) await loadVms();
 }
 
@@ -4945,19 +4860,15 @@ async function renderAudit() {
       refresh();
     };
   });
-  let typeTimer;
-  const debounced = () => { clearTimeout(typeTimer); typeTimer = setTimeout(refresh, 300); };
+  const debounced = debounce(refresh, 300);
   $("#f-actor").oninput = debounced;
   $("#f-action").oninput = debounced;
   $("#f-since").onchange = refresh;
   $("#f-limit").onchange = refresh;
   // All-scope: live audit push from every server via the gateway broker.
   if (isAllScope() && (await hasPerm("audit.read").catch(() => false))) {
-    let t;
-    onCleanup(openFleetStream("/audit/stream", () => {
-      clearTimeout(t);
-      t = setTimeout(() => { if (category !== "signin") refreshAll(); }, 500);
-    }));
+    onCleanup(openFleetStream("/audit/stream",
+      debounce(() => { if (category !== "signin") refreshAll(); }, 500)));
   }
   applyTabUi();
   await refresh();
@@ -5018,35 +4929,7 @@ async function renderJobDetail(jobId) {
   renderCommands(job.commands);
   loadJobCharts(job);  // charts self-register for live redraw while running
 
-  const logNode = $("#job-log");
-  const nearBottom = () =>
-    logNode.scrollTop + logNode.clientHeight >= logNode.scrollHeight - 30;
-  const appendLine = (text, cls = "") => {
-    const atBottom = nearBottom();
-    const div = document.createElement("div");
-    if (cls) div.className = cls;
-    div.textContent = text;
-    logNode.appendChild(div);
-    if (atBottom) logNode.scrollTop = logNode.scrollHeight;
-  };
-  // A tqdm progress bar redraws in place. Each bar keeps its own persistent
-  // line — refreshed where it first appeared — keyed by the text before the
-  // percentage (so a 2-disk backup gets one line per disk, and the varying
-  // whitespace before "  3%" vs "100%" doesn't spawn new lines).
-  const progressNodes = new Map();
-  const showProgress = (text) => {
-    const atBottom = nearBottom();
-    const label = text.replace(/\s*\d{1,3}%.*$/, "");
-    let node = progressNodes.get(label);
-    if (!node) {
-      node = document.createElement("div");
-      node.className = "progress-line";
-      logNode.appendChild(node);
-      progressNodes.set(label, node);
-    }
-    node.textContent = text;
-    if (atBottom) logNode.scrollTop = logNode.scrollHeight;
-  };
+  const { appendLine, showProgress } = logView($("#job-log"));
 
   $("#cancel-btn").onclick = async () => {
     try {
@@ -5525,16 +5408,8 @@ function setScope(value) {
   localStorage.setItem("nc-scope", value);
   // The active real server backing per-server views / streams / permissions.
   const active = value === ALL ? availableServers[0]?.id || currentServer : value;
-  const serverChanged = active !== currentServer;
-  currentServer = active;
-  if (serverChanged) {
-    localStorage.setItem("nc-server", active);
-    CALLER_PERMS = {};  // permissions are per server
-  }
-  updateAuditNav();
-  loadFooterVersion();
-  connectEvents();   // active server's stream (all-scope adds fleet streams per page)
-  connectMetricsStream();
+  if (active !== currentServer) focusServer(active);
+  else refreshServerBindings();  // same server, new scope: re-bind streams/nav
   route();
 }
 
