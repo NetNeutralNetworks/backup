@@ -582,8 +582,9 @@ table.fixed-cols td { overflow-wrap: anywhere; }
 h1 .crumb { color: var(--text-dim); font-weight: 400; }
 .panel .panel-sub { color: var(--text-dim); font-size: 12px; margin: -2px 0 12px; }
 .table-wrap { overflow-x: auto; }
-.dash-grid { display: grid; grid-template-columns: 1.7fr 1fr 1fr; gap: 16px; align-items: start; }
-@media (max-width: 1100px) { .dash-grid { grid-template-columns: 1fr; } }
+/* Wrap on the grid's own width (sidebar-aware), not the viewport: columns drop
+   to 2 then 1 as the content area narrows, so the panels stack. */
+.dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
 
 /* collapsible sections (clusters + per-VM) */
 details.fold { border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px; background: var(--bg-panel); }
