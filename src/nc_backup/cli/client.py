@@ -362,7 +362,7 @@ def _cmd_locate(args: argparse.Namespace) -> int:
 def _cmd_domains(args: argparse.Namespace) -> int:
     return _emit(
         args,
-        _api_request(args, "GET", f"/api/v1/clusters/{args.cluster}/vms/discovered"),
+        _api_request(args, "GET", f"/api/v1/clusters/{args.cluster}/discover"),
     )
 
 

@@ -325,7 +325,7 @@ def add_vm(
     return [dump(v) for v in batch]
 
 
-@router.get("/clusters/{cluster}/vms/discovered")
+@router.get("/clusters/{cluster}/discover")
 async def list_cluster_discovered_vms(
     request: Request, cluster: str, refresh: bool = False
 ) -> Any:

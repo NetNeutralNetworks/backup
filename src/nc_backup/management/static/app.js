@@ -2873,7 +2873,7 @@ async function vmAddDialog(clusterName) {
   ]);
   let data;
   try {
-    data = await api(`/clusters/${encodeURIComponent(clusterName)}/vms/discovered`);
+    data = await api(`/clusters/${encodeURIComponent(clusterName)}/discover`);
   } catch (err) {
     data = { domains: [], errors: [err.message] };
   }
@@ -3085,7 +3085,7 @@ function hypervisorRemoveDialog(clusterName, hvName) {
 async function lastBackupByVm(clusterNames) {
   const lists = await Promise.all(
     clusterNames.map((n) =>
-      api(`/clusters/${encodeURIComponent(n)}/vms/discovered`).catch(() => ({ domains: [] }))
+      api(`/clusters/${encodeURIComponent(n)}/discover`).catch(() => ({ domains: [] }))
     )
   );
   const map = {};
