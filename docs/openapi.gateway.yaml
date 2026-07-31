@@ -324,6 +324,28 @@ paths:
                   samples: { type: array, items: { type: object } }
                   as_of: { $ref: "#/components/schemas/AsOf" }
 
+  /fleet/schedules:
+    get:
+      tags: [fleet]
+      summary: Cross-server recurring + one-off schedules (cached)
+      description: >
+        Snapshot-mirrored from each backend's /schedules; a server's backup job
+        events trigger an immediate re-pull, so a one-off firing is visible
+        without waiting for the reconcile poll.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recurring: { type: array, items: { type: object } }
+                  oneoff: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+        "400": { $ref: "#/components/responses/BadServers" }
+
   /fleet/servers:
     get:
       tags: [fleet]

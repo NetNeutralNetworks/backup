@@ -123,6 +123,28 @@ _AUDIT_COLS = (
     "target",
     "detail",
 )
+_RECURRING_COLS = (
+    "server_id",
+    "uuid",
+    "cluster",
+    "name",
+    "schedule",
+    "type",
+    "next_run",
+)
+_ONEOFF_COLS = (
+    "server_id",
+    "id",
+    "uuid",
+    "cluster",
+    "name",
+    "level",
+    "run_at",
+    "status",
+    "requested_by",
+    "created_at",
+    "job_id",
+)
 
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS jobs (
@@ -193,16 +215,48 @@ _SCHEMA = """
     -- UI "live / cached · as of …" freshness badge).
     CREATE TABLE IF NOT EXISTS sync_state (
       server_id TEXT NOT NULL,
-      stream TEXT NOT NULL,          -- jobs | backup_summary | chain_stats | vm_state | audit
+      stream TEXT NOT NULL,          -- jobs | backup_summary | chain_stats | vm_state | audit | schedules
       cursor TEXT,
       reconciled_at TEXT,
       PRIMARY KEY (server_id, stream)
     );
+
+    -- Snapshot mirror of each server's /schedules read-model. Rows vanish at
+    -- the origin (schedule removed, one-off pruned), so each reconcile replaces
+    -- the server's rows whole rather than upserting.
+    CREATE TABLE IF NOT EXISTS schedule_recurring (
+      server_id TEXT NOT NULL,
+      uuid TEXT NOT NULL,
+      cluster TEXT, name TEXT, schedule TEXT, type TEXT, next_run TEXT,
+      PRIMARY KEY (server_id, uuid)
+    );
+    CREATE TABLE IF NOT EXISTS schedule_oneoff (
+      server_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      uuid TEXT, cluster TEXT, name TEXT, level TEXT, run_at TEXT,
+      status TEXT, requested_by TEXT, created_at TEXT, job_id TEXT,
+      PRIMARY KEY (server_id, id)
+    );
 """
-_VERSION = 1
+_MIGRATION_V2 = """
+    CREATE TABLE IF NOT EXISTS schedule_recurring (
+      server_id TEXT NOT NULL,
+      uuid TEXT NOT NULL,
+      cluster TEXT, name TEXT, schedule TEXT, type TEXT, next_run TEXT,
+      PRIMARY KEY (server_id, uuid)
+    );
+    CREATE TABLE IF NOT EXISTS schedule_oneoff (
+      server_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      uuid TEXT, cluster TEXT, name TEXT, level TEXT, run_at TEXT,
+      status TEXT, requested_by TEXT, created_at TEXT, job_id TEXT,
+      PRIMARY KEY (server_id, id)
+    );
+"""
+_VERSION = 2
 _BASELINE = 0
-# A fresh DB runs _SCHEMA; the (single) migration adopts any pre-existing file.
-_MIGRATIONS: tuple[str, ...] = (_SCHEMA,)
+# A fresh DB runs _SCHEMA; deltas adopt pre-existing files (v1 → +schedules).
+_MIGRATIONS: tuple[str, ...] = (_SCHEMA, _MIGRATION_V2)
 
 
 def _now() -> str:
@@ -256,6 +310,15 @@ _CHAIN_UPSERT = _upsert_sql(
 )
 _VM_STATE_UPSERT = _upsert_sql("vm_state", _VM_STATE_COLS, ("server_id", "uuid"))
 _AUDIT_UPSERT = _upsert_sql("audit", _AUDIT_COLS, ("server_id", "remote_id"))
+# Schedules are replaced whole per server (see _SCHEMA), so plain INSERTs.
+_RECURRING_INSERT = (
+    f"INSERT INTO schedule_recurring ({', '.join(_RECURRING_COLS)}) "
+    f"VALUES ({', '.join('?' * len(_RECURRING_COLS))})"
+)
+_ONEOFF_INSERT = (
+    f"INSERT INTO schedule_oneoff ({', '.join(_ONEOFF_COLS)}) "
+    f"VALUES ({', '.join('?' * len(_ONEOFF_COLS))})"
+)
 
 
 class FleetCache:
@@ -317,6 +380,34 @@ class FleetCache:
 
     def upsert_audit(self, server_id: str, rows: Iterable[dict]) -> int:
         return self._upsert(_AUDIT_UPSERT, _AUDIT_COLS, server_id, rows)
+
+    def replace_schedules(
+        self, server_id: str, recurring: Iterable[dict], oneoff: Iterable[dict]
+    ) -> None:
+        """Replace one server's schedules snapshot whole, in one transaction —
+        origin rows can vanish (schedule removed, one-off pruned), so an upsert
+        would leave stale rows behind."""
+
+        def _params(rows: Iterable[dict], cols: Sequence[str]) -> list[tuple]:
+            return [
+                tuple(_bind({**r, "server_id": server_id}.get(c)) for c in cols)
+                for r in rows
+            ]
+
+        rec = _params(recurring, _RECURRING_COLS)
+        one = _params(oneoff, _ONEOFF_COLS)
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM schedule_recurring WHERE server_id=?", (server_id,)
+            )
+            self._conn.execute(
+                "DELETE FROM schedule_oneoff WHERE server_id=?", (server_id,)
+            )
+            if rec:
+                self._conn.executemany(_RECURRING_INSERT, rec)
+            if one:
+                self._conn.executemany(_ONEOFF_INSERT, one)
+            self._conn.commit()
 
     # -- reconcile bookkeeping ---------------------------------------------
 
@@ -448,6 +539,25 @@ class FleetCache:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def schedules(
+        self, *, servers: Sequence[str] | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Recurring + one-off schedules across servers (rows carry server_id)."""
+        sf, sp = self._server_filter(servers)
+        where = "WHERE 1=1" + sf
+        with self._lock:
+            rec = self._conn.execute(
+                f"SELECT * FROM schedule_recurring {where} ORDER BY server_id, name",
+                sp,
+            ).fetchall()
+            one = self._conn.execute(
+                f"SELECT * FROM schedule_oneoff {where} ORDER BY run_at DESC", sp
+            ).fetchall()
+        return {
+            "recurring": [dict(r) for r in rec],
+            "oneoff": [dict(r) for r in one],
+        }
+
     def backup_summaries(
         self,
         *,
@@ -535,6 +645,8 @@ class FleetCache:
                 "chain_stats",
                 "vm_state",
                 "audit",
+                "schedule_recurring",
+                "schedule_oneoff",
                 "sync_state",
             ):
                 self._conn.execute(
@@ -545,7 +657,7 @@ class FleetCache:
     def prune_before(self, cutoff_iso: str) -> None:
         """Drop time-series/history rows older than `cutoff_iso` (own retention).
 
-        vm_state/chain_stats are current-state, not history, so they are kept.
+        vm_state/chain_stats/schedules are current-state, not history — kept.
         """
         with self._lock:
             self._conn.execute("DELETE FROM jobs WHERE created_at < ?", (cutoff_iso,))

@@ -175,6 +175,50 @@ def test_fleet_vms_aggregates(app):
     assert names == {("a", "vm-a"), ("b", "vm-b")}
 
 
+def test_fleet_schedules_aggregates_and_scopes(app):
+    cache = app.state.cache
+    cache.replace_schedules(
+        "a",
+        [
+            {
+                "uuid": "u1",
+                "cluster": "c1",
+                "name": "vm-a",
+                "schedule": "0 1 * * *",
+                "type": "inc",
+                "next_run": "2026-08-01T01:00:00+00:00",
+            }
+        ],
+        [{"id": "o1", "uuid": "u1", "run_at": "2026-08-02", "status": "pending"}],
+    )
+    cache.replace_schedules(
+        "b",
+        [
+            {
+                "uuid": "u2",
+                "cluster": "c2",
+                "name": "vm-b",
+                "schedule": "0 2 * * *",
+                "type": "full",
+                "next_run": None,
+            }
+        ],
+        [],
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        body = client.get("/fleet/schedules").json()
+        assert {(r["server_id"], r["uuid"]) for r in body["recurring"]} == {
+            ("a", "u1"),
+            ("b", "u2"),
+        }
+        assert [(o["server_id"], o["id"]) for o in body["oneoff"]] == [("a", "o1")]
+        assert set(body["as_of"]) == {"a", "b"}
+        scoped = client.get("/fleet/schedules?servers=b").json()
+        assert [r["server_id"] for r in scoped["recurring"]] == ["b"]
+        assert scoped["oneoff"] == []
+
+
 # ---- freshness --------------------------------------------------------------
 
 

@@ -4,8 +4,8 @@ Per backup server, up to three cooperating async tasks fill `FleetCache`:
 
 - a **reconcile loop** — periodic pull of the incremental streams (jobs via the
   keyset `/jobs` cursor, `backup_summary` via `/metrics/backups?since=`, and
-  `audit` via `/audit?since=`), plus a slower bulk snapshot of
-  `vm_state`/`chain_stats` (`/metrics/vms` + `/metrics/chains`);
+  `audit` via `/audit?since=`) and the `/schedules` snapshot, plus a slower bulk
+  snapshot of `vm_state`/`chain_stats` (`/metrics/vms` + `/metrics/chains`);
 - a **job event loop** — subscribes to `/jobs/stream` and upserts each job the
   moment it changes, so live status lands without waiting for a poll;
 - an **audit event loop** — subscribes to `/audit/stream` for the same immediacy
@@ -43,6 +43,7 @@ _API = "/api/v1"
 _PAGE = 500  # /jobs max page size
 _RECENT_CAP = 2000  # incremental job pull ceiling per cycle (transitions + new)
 _EVENT_BACKOFF = 5.0  # seconds between SSE reconnect attempts
+_SCHED_MIN_REFRESH = 1.0  # coalesce event-driven schedules re-pulls per server
 
 
 def _norm_job(row: dict) -> dict:
@@ -97,6 +98,8 @@ class FleetIngest:
         self._backfill_limit = settings.backfill_limit
         self._retention_days = settings.retention_days
         self._tasks: list[asyncio.Task] = []
+        # Last event-driven schedules re-pull per server (loop-clock seconds).
+        self._schedules_refreshed: dict[str, float] = {}
         # Per-server liveness for the gateway's /fleet/servers freshness badge.
         # `reconcile_ok`/`reconcile_error` describe the last poll cycle; the
         # `*_stream` flags whether each SSE is currently connected.
@@ -205,6 +208,20 @@ class FleetIngest:
         newest = max((r["ts"] for r in rows if r.get("ts")), default=watermark)
         await asyncio.to_thread(self._cache.mark_reconciled, server_id, "audit", newest)
 
+    async def _reconcile_schedules(self, server_id: str) -> None:
+        """Snapshot pull of the schedules read-model (replaced whole per server)."""
+        data = await self._get(server_id, "/schedules")
+        await asyncio.to_thread(
+            self._cache.replace_schedules,
+            server_id,
+            data.get("recurring", []),
+            data.get("oneoff", []),
+        )
+        now = datetime.datetime.now(datetime.UTC).isoformat()
+        await asyncio.to_thread(
+            self._cache.mark_reconciled, server_id, "schedules", now
+        )
+
     async def _reconcile_snapshots(self, server_id: str) -> None:
         """Bulk current-state pull: vm_state + chain_stats (no incremental key).
 
@@ -241,6 +258,7 @@ class FleetIngest:
                 await self._reconcile_jobs(server_id, backfill=first)
                 await self._reconcile_backups(server_id)
                 await self._reconcile_audit(server_id)
+                await self._reconcile_schedules(server_id)
                 if first or (started - last_snapshot) >= self._snapshot_interval:
                     await self._reconcile_snapshots(server_id)
                     last_snapshot = started
@@ -302,15 +320,34 @@ class FleetIngest:
             await asyncio.sleep(_EVENT_BACKOFF)
 
     async def _consume_event(self, server_id: str, line: str) -> None:
-        """Parse one job-SSE `data:` line and upsert its job (ignore anything else)."""
+        """Parse one job-SSE `data:` line and upsert its job (ignore anything else).
+
+        A backup job event may be a schedule firing (one-off status flip,
+        recurring next_run advance), so the server's schedules are re-pulled
+        BEFORE the broker publish — a browser refresh triggered by this same
+        event then reads fresh cache rows. Coalesced per server; a failure only
+        costs freshness (the reconcile poll backfills)."""
         payload = _sse_data(line)
         job = payload.get("job") if payload else None
         if job and job.get("id"):
             await asyncio.to_thread(
                 self._cache.upsert_jobs, server_id, [_norm_job(job)]
             )
+            if job.get("kind") == "backup":
+                await self._refresh_schedules_soon(server_id)
             if self._broker is not None:
                 self._broker.publish("jobs", server_id, job)
+
+    async def _refresh_schedules_soon(self, server_id: str) -> None:
+        """Event-driven schedules re-pull, rate-limited per server."""
+        now = asyncio.get_event_loop().time()
+        if now - self._schedules_refreshed.get(server_id, 0.0) < _SCHED_MIN_REFRESH:
+            return
+        self._schedules_refreshed[server_id] = now
+        try:
+            await self._reconcile_schedules(server_id)
+        except Exception as exc:  # noqa: BLE001 — freshness only
+            logger.debug("ingest: schedules refresh for %s failed: %s", server_id, exc)
 
     async def _consume_audit_event(self, server_id: str, line: str) -> None:
         """Parse one audit-SSE `data:` line and upsert its row (idempotent)."""

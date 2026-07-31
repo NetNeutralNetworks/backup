@@ -626,6 +626,7 @@ timing) and accepts either a hash or plaintext.
 | `GET /fleet/servers` | per-server freshness + ingest liveness (drives the connected/cached badge) |
 | `GET /fleet/jobs` | jobs across all servers, keyset-paginated (`servers`,`kind`,`status`,`limit`,`cursor`); needs `all.read` |
 | `GET /fleet/vms` | per-VM protection state across all servers; needs `all.read` |
+| `GET /fleet/schedules` | recurring + one-off schedules across all servers (snapshot-mirrored; a server's job events trigger an immediate re-pull); needs `all.read` |
 | `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
 | `GET /fleet/metrics/backups` | backup-performance samples across servers (each carries `server_id`; duration/throughput/sizes); needs `metrics.read` |
 | `GET /fleet/metrics/success` | per-server backup success counts bucketed over time (`bucket`,`since`); needs `metrics.read` |
@@ -645,8 +646,10 @@ default}`); the failed-login source address is logged.
 **Fleet aggregation cache.** The `/fleet/*` views are served from a local,
 disposable SQLite mirror (`fleet-cache.db`, kept in its own file so wiping it
 never drops OAuth sessions). A background ingest task fills it per server —
-reconcile poll for jobs/backup-summaries/audit + a slower vm-state/chain
-snapshot, plus `/jobs/stream` and `/audit/stream` for live upserts — as the
+reconcile poll for jobs/backup-summaries/audit/schedules + a slower
+vm-state/chain snapshot, plus `/jobs/stream` and `/audit/stream` for live
+upserts (a backup job event also re-pulls that server's schedules, so a one-off
+firing is visible immediately) — as the
 least-privilege `cache` role. Those live upserts are also fanned out through an
 in-process broker to the aggregate SSE endpoints (`/fleet/{jobs,audit}/stream`),
 so a browser in "all servers" scope updates from every backend at once (a slow

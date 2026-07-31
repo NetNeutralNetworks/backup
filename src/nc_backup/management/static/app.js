@@ -4468,15 +4468,12 @@ async function renderSchedules() {
 
   async function load() {
     if (isAllScope()) {
-      // Schedules aren't in the fleet cache — poll each server live (fan-out).
-      const results = await fanout("/schedules");
-      const recurring = [], oneoff = [], errors = [];
-      for (const r of results) {
-        if (r.error) { errors.push(r); continue; }
-        const t = tagSchedules(r.server, r.data);
-        recurring.push(...t.recurring); oneoff.push(...t.oneoff);
-      }
-      return { recurring, oneoff, errors, showServer: true };
+      // One gateway-cache read; rows already carry server_id. The ingest loop
+      // re-pulls a server's schedules on its job events, so this stays fresh
+      // without fanning out to every backend.
+      const d = await fleet("/schedules");
+      return { recurring: d.recurring || [], oneoff: d.oneoff || [],
+               asOf: d.as_of, errors: [], showServer: true };
     }
     const t = tagSchedules(currentServer, await api("/schedules"));
     return { ...t, errors: [], showServer: false };
@@ -4488,7 +4485,7 @@ async function renderSchedules() {
     catch (err) { const b = $("#sched-body"); if (b) b.innerHTML = `<div class="empty">${esc(err.message)}</div>`; return; }
     const ctx = $("#sched-ctx");
     if (!ctx) return;  // navigated away mid-fetch
-    ctx.innerHTML = isAllScope() ? fanoutCtxHtml() : serverCtxHtml();
+    ctx.innerHTML = isAllScope() ? scopeContextHtml(d.asOf) : serverCtxHtml();
     const recurring = d.recurring.slice().sort((a, b) =>
       (a.next_run || "9999").localeCompare(b.next_run || "9999"));  // soonest first, nulls last
     const rank = (s) => (s === "pending" ? 0 : 1);  // pending one-offs first

@@ -35,7 +35,7 @@ def _settings(**over):
 # ---- fake backend --------------------------------------------------------
 
 
-def _backend(jobs, summaries, vm_states, chains, audit):
+def _backend(jobs, summaries, vm_states, chains, audit, schedules=None):
     """A MockTransport handler emulating the backend read endpoints."""
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -80,6 +80,10 @@ def _backend(jobs, summaries, vm_states, chains, audit):
             if since:
                 rows = [r for r in rows if r["ts"] > since]
             return httpx.Response(200, json=rows)
+        if path == "/api/v1/schedules":
+            return httpx.Response(
+                200, json=schedules or {"recurring": [], "oneoff": []}
+            )
         return httpx.Response(404, json={"detail": "not found"})
 
     return httpx.AsyncClient(
@@ -252,6 +256,80 @@ def test_reconcile_snapshots_bulk_pull(tmp_path):
     ]
     assert json.loads(rows[0]["disks"]) == ["vda", "vdb"]
     assert cache.get_cursor("s1", "vm_state") is not None
+    cache.close()
+
+
+def test_reconcile_schedules_replaces_whole(tmp_path):
+    schedules = {
+        "recurring": [
+            {
+                "uuid": "u1",
+                "cluster": "c1",
+                "name": "web",
+                "schedule": "0 1 * * *",
+                "type": "inc",
+                "next_run": "2026-08-01T01:00:00+00:00",
+            }
+        ],
+        "oneoff": [
+            {
+                "id": "o1",
+                "uuid": "u1",
+                "cluster": "c1",
+                "name": "web",
+                "level": None,
+                "run_at": "2026-08-02T00:00:00+00:00",
+                "status": "pending",
+                "requested_by": "admin",
+                "created_at": "2026-07-31T00:00:00+00:00",
+                "job_id": None,
+            }
+        ],
+    }
+    client = _backend([], [], {}, {}, [], schedules=schedules)
+    cache, ing = _ingest(tmp_path, client)
+    asyncio.run(ing._reconcile_schedules("s1"))
+    d = cache.schedules()
+    assert [(r["server_id"], r["uuid"]) for r in d["recurring"]] == [("s1", "u1")]
+    assert d["oneoff"][0]["status"] == "pending"
+    assert "schedules" in cache.stream_reconciled("s1")
+
+    # Origin dropped the recurring schedule and the one-off fired: the next
+    # snapshot replaces the server's rows whole — no stale leftovers.
+    schedules["recurring"].clear()
+    schedules["oneoff"][0] = {
+        **schedules["oneoff"][0],
+        "status": "started",
+        "job_id": "j1",
+    }
+    asyncio.run(ing._reconcile_schedules("s1"))
+    d = cache.schedules()
+    assert d["recurring"] == []
+    assert d["oneoff"][0]["status"] == "started"
+    assert d["oneoff"][0]["job_id"] == "j1"
+    cache.close()
+
+
+def test_job_event_refreshes_schedules(tmp_path):
+    # A backup job SSE event triggers an immediate schedules re-pull for that
+    # server (a one-off firing must be visible before the browser's refresh).
+    schedules = {
+        "recurring": [],
+        "oneoff": [
+            {
+                "id": "o1",
+                "uuid": "u1",
+                "run_at": "2026-07-31T00:00:00+00:00",
+                "status": "started",
+                "job_id": "j1",
+            }
+        ],
+    }
+    client = _backend([], [], {}, {}, [], schedules=schedules)
+    cache, ing = _ingest(tmp_path, client)
+    line = json.dumps({"job": {"id": "j1", "kind": "backup", "status": "running"}})
+    asyncio.run(ing._consume_event("s1", f"data: {line}"))
+    assert cache.schedules()["oneoff"][0]["status"] == "started"
     cache.close()
 
 

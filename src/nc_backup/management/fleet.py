@@ -195,6 +195,20 @@ def make_fleet_routes(
             {"vms": cache.vm_states(servers=scope), "as_of": _as_of(scope)}
         )
 
+    async def fleet_schedules(request: Request) -> Response:
+        """Recurring + one-off schedules across servers (cache-backed; the
+        ingest loop re-pulls a server's snapshot on its job events, so a one-off
+        firing lands here before the browser's event-driven refresh)."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.ALL_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        data = cache.schedules(servers=scope)
+        return JSONResponse({**data, "as_of": _as_of(scope)})
+
     async def fleet_audit(request: Request) -> Response:
         """Audit rows across servers, newest-first (audit.read only)."""
         if not await authed_ok(request):
@@ -425,6 +439,7 @@ def make_fleet_routes(
         Route("/fleet/jobs/stream", fleet_jobs_stream, methods=["GET"]),
         Route("/fleet/jobs", fleet_jobs, methods=["GET"]),
         Route("/fleet/vms", fleet_vms, methods=["GET"]),
+        Route("/fleet/schedules", fleet_schedules, methods=["GET"]),
         Route("/fleet/audit/stream", fleet_audit_stream, methods=["GET"]),
         Route("/fleet/audit", fleet_audit, methods=["GET"]),
         Route("/fleet/metrics/backups", fleet_metrics_backups, methods=["GET"]),
