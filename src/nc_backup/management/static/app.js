@@ -68,6 +68,12 @@ function scopeContextHtml(asOf) {
       : `<span class="cache-badge warn">◴ cache warming…</span>`;
     return `<div class="ctx-line">Showing <span class="srv-tag">all backup servers</span> ${badge}</div>`;
   }
+  return serverCtxHtml();
+}
+
+/* Per-server context line (the active server + a live indicator). Used where a
+ * view is inherently single-server even under all-scope (dashboard, config). */
+function serverCtxHtml() {
   return `<div class="ctx-line">Backup server: <span class="srv-tag">${esc(serverLabel(currentServer))}</span>
     <span class="cache-badge ok" title="Live via this server's event stream">● live</span></div>`;
 }
@@ -124,6 +130,27 @@ function fmtRate(bps) {
 }
 
 const _CHART_PALETTE = ["#4a90d9", "#e2725b", "#5cb85c", "#c9a227"];
+
+/* Hex (#rgb / #rrggbb) → rgba() string at alpha `a`. */
+function _alpha(hex, a) {
+  let h = String(hex).replace("#", "");
+  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+  const n = parseInt(h, 16);
+  if (!Number.isFinite(n) || h.length !== 6) return hex;
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+/* Vertical area gradient (strong at the line, fading to transparent) — the
+ * polished fill used under line charts, matching the design mockup. */
+function _areaGradient(color) {
+  return {
+    type: "linear", x: 0, y: 0, x2: 0, y2: 1,
+    colorStops: [
+      { offset: 0, color: _alpha(color, 0.28) },
+      { offset: 1, color: _alpha(color, 0.02) },
+    ],
+  };
+}
 
 /* For rate/throughput series a gap means "no activity", so fill it with zeros
  * instead of breaking or interpolating: drop to 0 right after the last sample,
@@ -326,7 +353,7 @@ function buildTimeOption(series, opts, domainMin, domainMax) {
       connectNulls: false,
       // No `sampling`: LTTB would drop the zero/null markers zeroFillGaps and
       // gapsToNulls insert, turning quiet gaps into long interpolated ramps.
-      lineStyle: { width: 1.5, color },
+      lineStyle: { width: 2, color },
       itemStyle: { color },
       emphasis: { focus: "series" },
       data: preparePoints(s.points, opts, domainMin, domainMax),
@@ -336,7 +363,8 @@ function buildTimeOption(series, opts, domainMin, domainMax) {
       base.areaStyle = { color, opacity: 0.55 };
       base.lineStyle = { width: 0.75, color };
     } else {
-      base.areaStyle = { color, opacity: 0.14 };
+      // Gradient fill fading to transparent (matches the mockup's sparklines).
+      base.areaStyle = { color: _areaGradient(color) };
     }
     if (s.key) base.id = s.key;
     return base;
@@ -385,7 +413,7 @@ function buildBarOption(data, opts) {
       name: s.label || `s${i}`,
       type: "bar",
       barMaxWidth: 26,
-      itemStyle: { color },
+      itemStyle: { color, borderRadius: [3, 3, 0, 0] },
       emphasis: { focus: "series" },
       data: s.data,
     };
@@ -1307,7 +1335,7 @@ async function renderDashboard() {
   const [status, repos, jobs] = await Promise.all([
     api("/status"),
     api("/repositories").catch(() => null),
-    api("/jobs?limit=8").catch(() => []),
+    api("/jobs?limit=10").catch(() => []),
     loadVmNames(),  // so the recent-jobs table can label VMs by name
   ]);
 
@@ -1326,7 +1354,8 @@ async function renderDashboard() {
   const barClass = usedPct > 90 ? "err" : usedPct > 75 ? "warn" : "";
 
   main.innerHTML = `
-    <h1>Dashboard</h1>
+    <div class="pagehead"><h1>Dashboard</h1><div class="sub">Health of the selected backup server</div></div>
+    ${serverCtxHtml()}
     <div class="cards">
       <div class="card">
         <div class="card-label">Service</div>
@@ -1370,28 +1399,31 @@ async function renderDashboard() {
       </div>
     </div>
 
-    <h2>Recent jobs</h2>
-    <div class="panel">${jobsTable(jobs)}</div>
+    <div class="panel">
+      <div class="metric-head"><h3 style="margin:0">Trends</h3></div>
+      <div class="chart-grid" id="dash-metrics"></div>
+    </div>
 
-    <h2>Trends</h2>
-    <div class="panel chart-grid" id="dash-metrics"></div>
-
-    <div style="display:flex; gap:16px; flex-wrap:wrap;">
-      <div class="panel" style="flex:1; min-width:320px;">
-        <h2 style="margin-top:0">Next scheduled runs</h2>
-        ${nextRuns.length ? `<table><thead><tr><th>VM</th><th>Next run</th></tr></thead><tbody>${nextRuns.map(([uuid, at]) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(uuid)}'">
-            <td>${vmCell(vmNames[uuid], uuid)}</td><td>${fmtTime(at)}</td></tr>`).join("")
-      }</tbody></table>` : `<div class="empty">no scheduled VMs</div>`}
+    <div class="dash-grid">
+      <div class="panel">
+        <h3 style="margin-top:0">Recent jobs</h3><div class="panel-sub">latest 10</div>
+        <div class="table-wrap" id="recent-jobs">${jobsTable(jobs.slice(0, 10))}</div>
       </div>
-      <div class="panel" style="flex:1; min-width:320px;">
-        <h2 style="margin-top:0">Live events</h2>
-        <div class="feed" id="event-feed">${recentEvents.map(feedItem).join("") || `<div class="empty">waiting for events…</div>`}</div>
+      <div class="panel">
+        <h3 style="margin-top:0">Next scheduled runs</h3><div class="panel-sub">top 10</div>
+        <div class="table-wrap">${nextRuns.length ? `<table><thead><tr><th>VM</th><th>Next run</th></tr></thead><tbody>${nextRuns.slice(0, 10).map(([uuid, at]) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(uuid)}'">
+            <td>${vmCell(vmNames[uuid], uuid)}</td><td class="small">${fmtTime(at)}</td></tr>`).join("")
+      }</tbody></table>` : `<div class="empty">no scheduled VMs</div>`}</div>
+      </div>
+      <div class="panel">
+        <h3 style="margin-top:0">Live events</h3>
+        <div class="feed" id="event-feed">${recentEvents.slice(0, 10).map(feedItem).join("") || `<div class="empty">waiting for events…</div>`}</div>
       </div>
     </div>`;
 
   const listener = () => {
     const feed = $("#event-feed");
-    if (feed) feed.innerHTML = recentEvents.map(feedItem).join("");
+    if (feed) feed.innerHTML = recentEvents.slice(0, 10).map(feedItem).join("");
     refreshRecentJobs();
   };
   liveListeners.add(listener);
@@ -1405,9 +1437,9 @@ async function renderDashboard() {
   loadDashboardHealth(repos);
 
   async function refreshRecentJobs() {
-    const fresh = await api("/jobs?limit=8").catch(() => null);
-    const panel = main.querySelectorAll(".panel")[0];
-    if (fresh && panel) panel.innerHTML = jobsTable(fresh);
+    const fresh = await api("/jobs?limit=10").catch(() => null);
+    const panel = $("#recent-jobs");
+    if (fresh && panel) panel.innerHTML = jobsTable(fresh.slice(0, 10));
     loadDashboardHealth(repos);  // a finished job moves the success tile
   }
 }
@@ -2219,21 +2251,25 @@ async function renderClusters() {
       <button class="slim" id="collapse-all">Collapse all</button>` : ""}
       <button class="primary" id="add-cluster">Add cluster…</button></div>
     ${serverContextLine()}
-    ${pendingKeysBanner(pendingKeys)}`
+    ${pendingKeysBanner(pendingKeys)}
+    ${clusters.length ? `<div class="note-line" style="margin-bottom:14px">VM lists are collapsed by default — expand a cluster's <b>VMs</b> section to work with its virtual machines.</div>` : ""}`
     + (clusters.length ? clusters.map((cluster) => `
     <details class="cluster panel" open>
       <summary>
         <span class="fold-caret">▸</span>
         <h2 style="margin:0">⬡ ${esc(cluster.name)}</h2>
+        <span class="muted small">· ${cluster.hypervisors?.length || 0} hypervisor${cluster.hypervisors?.length === 1 ? "" : "s"} · ${cluster.vms?.length || 0} VM${cluster.vms?.length === 1 ? "" : "s"}</span>
         <span class="spacer"></span>
         <button class="slim" data-add-hv="${esc(cluster.name)}">Add hypervisor…</button>
         <button class="slim" data-add-vm="${esc(cluster.name)}">Add VM…</button>
         <button class="slim danger" data-rm-cluster="${esc(cluster.name)}">Delete cluster…</button>
       </summary>
-      <h2 class="muted small">Hypervisors</h2>
+      <div class="section-head"><span class="sh-title">Hypervisors</span></div>
       ${cluster.hypervisors?.length ? hvTable(cluster) : `<div class="empty">no hypervisors</div>`}
-      <h2 class="muted small">VMs</h2>
-      ${vmTable(cluster.vms || [], cluster.name)}
+      <details class="subfold">
+        <summary><span class="fold-caret">▸</span> VMs (${cluster.vms?.length || 0})</summary>
+        <div class="subfold-body">${vmTable(cluster.vms || [], cluster.name)}</div>
+      </details>
     </details>`).join("") : `<div class="panel empty">no clusters configured</div>`);
 
   wireHostkeyButtons();
