@@ -6,8 +6,8 @@ Per backup server, up to three cooperating async tasks fill `FleetCache`:
   keyset `/jobs` cursor, `backup_summary` via `/metrics/backups?since=`, and
   `audit` via `/audit?since=`), plus a slower per-VM snapshot of
   `vm_state`/`chain_stats`;
-- a **job event loop** — subscribes to `/events` and upserts each job the moment
-  it changes, so live status lands without waiting for a poll;
+- a **job event loop** — subscribes to `/jobs/stream` and upserts each job the
+  moment it changes, so live status lands without waiting for a poll;
 - an **audit event loop** (when `audit` is enabled) — subscribes to
   `/audit/stream` for the same immediacy on the audit log.
 
@@ -239,7 +239,7 @@ class FleetIngest:
 
     async def _events_loop(self, server_id: str) -> None:
         """Follow the job lifecycle SSE, upserting each job as it changes."""
-        await self._stream_sse(server_id, "/events", self._consume_event)
+        await self._stream_sse(server_id, "/jobs/stream", self._consume_event)
 
     async def _audit_events_loop(self, server_id: str) -> None:
         """Follow the audit SSE, upserting each new audit row as it lands."""

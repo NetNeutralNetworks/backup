@@ -995,7 +995,7 @@ const liveCharts = [];
 
 function connectEvents() {
   disconnectEvents();
-  const source = new EventSource(`${serverBase()}/api/v1/events`);
+  const source = new EventSource(`${serverBase()}/api/v1/jobs/stream`);
   eventSource = source;
   source.onopen = () => setConn(true);
   source.onerror = () => setConn(false); // EventSource auto-reconnects

@@ -482,7 +482,8 @@ names the job's kind and VM. Jobs also carry the acting identity in their
 `requested_by` field; scheduled runs record `"scheduler"`. `GET /api/v1/audit`
 (needs `audit.read`) reads it back with
 `actor`/`action`/`category`/`since`/`limit` filters (`category` matches the
-action's dotted prefix: `config` → `config.*`). Surfaced in the web UI's Audit
+action's dotted prefix: `config` → `config.*`); `GET /api/v1/audit/stream` (same
+permission) is an SSE of rows as they are appended. Surfaced in the web UI's Audit
 page (per-category tabs + an All tab, same filters; nav shown only to
 `audit.read` holders) and via `nbctl audit`. Audit is operational history —
 losing `history.db` never affects backups (§14).
@@ -759,7 +760,7 @@ distinct `command` events on the stream; suppressed by
   by a compound `(created_at, id)` cursor. History is operational only; catalog,
   restore, delete, and storage never read the DB.
 - **SSE:** `GET /jobs/{id}/stream` replays buffered output then follows to
-  completion (or replays the stored log for a finished job); `GET /events`
+  completion (or replays the stored log for a finished job); `GET /jobs/stream`
   streams global lifecycle events (`job.queued`/`started`/`progress`/`finished`).
 - Memory is bounded: SSE subscriber/event queues drop oldest on overflow;
   finished jobs are evicted from the live registry beyond a cap (served from the
@@ -953,7 +954,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{name}`, `PUT /repositories/{name}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{name}` the default; writes are admin-only |
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
 | `GET /jobs`, `GET /vms/{uuid}/jobs`, `GET /jobs/{id}` | history + detail |
-| `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /events` | log / SSE |
+| `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /jobs/stream` | log / SSE |
 | `GET /metrics/{repository,throughput,host,backups,…}` | JSON trend series (see §Metrics) |
 | `GET /metrics/prometheus` | Prometheus/OpenMetrics text exposition |
 | `GET /metrics/stream` | SSE push of fresh host/resource samples |

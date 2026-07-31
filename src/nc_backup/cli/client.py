@@ -556,7 +556,7 @@ def _cmd_jobs_log(args: argparse.Namespace) -> int:
 
 
 def _cmd_events(args: argparse.Namespace) -> int:
-    return _stream_sse(args, "/api/v1/events")
+    return _stream_sse(args, "/api/v1/jobs/stream")
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:

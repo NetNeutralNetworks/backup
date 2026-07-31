@@ -401,8 +401,8 @@ async def stream_job(request: Request, job_id: str) -> Any:
         yield {"type": kind, "data": data}
 
 
-@router.get("/events", response_class=EventSourceResponse)
-async def stream_events(request: Request) -> Any:
+@router.get("/jobs/stream", response_class=EventSourceResponse)
+async def stream_jobs(request: Request) -> Any:
     """SSE of global job lifecycle events (queued/started/finished)."""
     async for event in request.app.state.jobs.events():
         yield event
