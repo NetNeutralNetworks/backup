@@ -4349,9 +4349,23 @@ async function renderJobs() {
     </div>
     <div class="panel" id="jobs-panel"></div>`;
 
+  // Last-fetched all-scope rows; live SSE deltas are applied in place so a job
+  // event re-renders from memory instead of re-fetching the whole collection.
+  let fleetRows = [];
+
+  function renderFleetRows(asOf) {
+    const sec = $("#mounts-section");
+    if (sec) sec.innerHTML = "";  // mounts are per-server; not shown here
+    if (asOf) $("#jobs-ctx").innerHTML = scopeContextHtml(asOf);
+    const panel = $("#jobs-panel");
+    if (panel) {
+      panel.innerHTML = jobsTable(fleetRows, { showServer: true });
+      $("#jobs-count").textContent = `${fleetRows.length} item${fleetRows.length === 1 ? "" : "s"}`;
+    }
+  }
+
   async function refreshAll() {
-    // Cross-server: read the gateway fleet cache. Mounts are per-server, so the
-    // active-mounts panel isn't shown here.
+    // Cross-server: read the gateway fleet cache.
     const params = new URLSearchParams({ limit: "100" });
     const status = $("#f-status").value;
     const type = $("#f-type").value;
@@ -4364,15 +4378,26 @@ async function renderJobs() {
       toast(err.message, "error");
       data = { jobs: [], as_of: {} };
     }
-    await loadFleetVmNames();  // resolve cross-server VM names
-    const sec = $("#mounts-section");
-    if (sec) sec.innerHTML = "";
-    $("#jobs-ctx").innerHTML = scopeContextHtml(data.as_of);
-    const panel = $("#jobs-panel");
-    if (panel) {
-      panel.innerHTML = jobsTable(data.jobs, { showServer: true });
-      $("#jobs-count").textContent = `${data.jobs.length} item${data.jobs.length === 1 ? "" : "s"}`;
+    fleetRows = data.jobs;
+    await loadFleetVmNames();  // resolve cross-server VM names (initial/manual)
+    renderFleetRows(data.as_of);
+  }
+
+  // Apply one fleet job event in place: upsert by (server, id), newest-first,
+  // trimmed to the page size. With a status/kind filter active the list is a
+  // server-side filtered query — fall back to a (debounced) refetch there.
+  const renderFleetSoon = debounce(() => renderFleetRows(), 250);
+  function applyFleetEvent(ev) {
+    if ($("#f-status").value || $("#f-type").value) { refreshSoon(); return; }
+    const j = { ...ev.job, server_id: ev.server_id };
+    const i = fleetRows.findIndex((r) => r.server_id === j.server_id && r.id === j.id);
+    if (i >= 0) fleetRows[i] = { ...fleetRows[i], ...j };
+    else {
+      fleetRows.unshift(j);
+      fleetRows.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+      if (fleetRows.length > 100) fleetRows.length = 100;
     }
+    renderFleetSoon();
   }
 
   async function refreshOne() {
@@ -4419,7 +4444,7 @@ async function renderJobs() {
     // one). Names arrive on the event, so keep the uuid→name hint current too.
     onCleanup(openFleetStream("/jobs/stream", (ev) => {
       if (ev.job?.uuid && ev.job.name) vmNames[ev.job.uuid] = ev.job.name;
-      refreshSoon();
+      if (ev.job?.id) applyFleetEvent(ev);
     }));
   } else {
     const listener = () => refresh();
@@ -4815,7 +4840,29 @@ async function renderAudit() {
   }
 
   // Cross-server: the fleet cache filters by exact `actions` + `limit`; the
-  // category (prefix), actor (substring) and since filters are applied here.
+  // category (prefix), actor (substring) and since filters are applied locally
+  // at render time — live SSE rows are upserted into `auditRaw` and re-rendered
+  // from memory, no whole-collection refetch per event.
+  let auditRaw = [];
+  let auditAsOf = null;
+
+  function localAuditFilter(rows) {
+    if (category) rows = rows.filter((r) => (r.action || "").startsWith(category + "."));
+    const actor = $("#f-actor").value.trim().toLowerCase();
+    if (actor) rows = rows.filter((r) => (r.actor || "").toLowerCase().includes(actor));
+    const since = $("#f-since").value;
+    if (since) {
+      const t = new Date(since).toISOString();
+      rows = rows.filter((r) => (r.ts || "") >= t);
+    }
+    return rows;
+  }
+
+  function renderAllRows() {
+    $("#audit-ctx").innerHTML = scopeContextHtml(auditAsOf);
+    renderRows(localAuditFilter(auditRaw), true);
+  }
+
   async function refreshAll() {
     const params = new URLSearchParams({ limit: $("#f-limit").value });
     const action = $("#f-action").value.trim();
@@ -4828,17 +4875,25 @@ async function renderAudit() {
       if (panel) panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
       return;
     }
-    let rows = data.audit || [];
-    if (category) rows = rows.filter((r) => (r.action || "").startsWith(category + "."));
-    const actor = $("#f-actor").value.trim().toLowerCase();
-    if (actor) rows = rows.filter((r) => (r.actor || "").toLowerCase().includes(actor));
-    const since = $("#f-since").value;
-    if (since) {
-      const t = new Date(since).toISOString();
-      rows = rows.filter((r) => (r.ts || "") >= t);
-    }
-    $("#audit-ctx").innerHTML = scopeContextHtml(data.as_of);
-    renderRows(rows, true);
+    auditRaw = data.audit || [];
+    auditAsOf = data.as_of;
+    renderAllRows();
+  }
+
+  // One live audit row: dedupe on (server, id), mirror the server-side exact
+  // `actions` filter, keep newest-first, trim to the page size.
+  const renderAllSoon = debounce(renderAllRows, 300);
+  function applyAuditEvent(ev) {
+    const row = ev.row;
+    if (!row || row.id == null) return;
+    const action = $("#f-action").value.trim();
+    if (action && row.action !== action) return;
+    if (auditRaw.some((r) => r.server_id === ev.server_id && r.id === row.id)) return;
+    auditRaw.unshift({ server_id: ev.server_id, ...row });
+    auditRaw.sort((a, b) => (b.ts || "").localeCompare(a.ts || ""));
+    const limit = Number($("#f-limit").value) || 100;
+    if (auditRaw.length > limit) auditRaw.length = limit;
+    renderAllSoon();
   }
 
   function refresh() {
@@ -4863,10 +4918,11 @@ async function renderAudit() {
   $("#f-action").oninput = debounced;
   $("#f-since").onchange = refresh;
   $("#f-limit").onchange = refresh;
-  // All-scope: live audit push from every server via the gateway broker.
+  // All-scope: live audit push from every server via the gateway broker,
+  // applied as in-place row upserts (no refetch per event).
   if (isAllScope() && (await hasPerm("audit.read").catch(() => false))) {
     onCleanup(openFleetStream("/audit/stream",
-      debounce(() => { if (category !== "signin") refreshAll(); }, 500)));
+      (ev) => { if (category !== "signin") applyAuditEvent(ev); }));
   }
   applyTabUi();
   await refresh();
