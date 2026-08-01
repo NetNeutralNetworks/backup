@@ -11,6 +11,7 @@ import datetime
 import logging
 from collections import Counter
 from dataclasses import asdict
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -78,7 +79,7 @@ def list_clusters(request: Request) -> dict[str, Any]:
     return {"clusters": [dump(c) for c in request.app.state.config.clusters]}
 
 
-@router.post("/clusters", status_code=201, dependencies=_INVENTORY)
+@router.post("/clusters", status_code=HTTPStatus.CREATED, dependencies=_INVENTORY)
 def add_cluster(
     request: Request,
     cluster: Cluster,
@@ -88,13 +89,17 @@ def add_cluster(
     state = request.app.state
     with state.config_lock:
         if index_by(state.config.clusters, "name", cluster.name) >= 0:
-            raise HTTPException(409, f"cluster '{cluster.name}' already exists")
+            raise HTTPException(
+                HTTPStatus.CONFLICT, f"cluster '{cluster.name}' already exists"
+            )
         save_clusters(state, [*state.config.clusters, cluster])
     audit(state, ident, "inventory.cluster.add", target=cluster.name)
     return dump(cluster)
 
 
-@router.delete("/clusters/{cluster}", status_code=204, dependencies=_INVENTORY)
+@router.delete(
+    "/clusters/{cluster}", status_code=HTTPStatus.NO_CONTENT, dependencies=_INVENTORY
+)
 def delete_cluster(
     request: Request,
     cluster: str,
@@ -107,7 +112,9 @@ def delete_cluster(
         idx, c = cluster_or_404(state, cluster)
         busy = [v.uuid for v in c.vms if state.jobs.is_active(v.uuid)]
         if busy:
-            raise HTTPException(409, f"jobs are running for VM(s): {', '.join(busy)}")
+            raise HTTPException(
+                HTTPStatus.CONFLICT, f"jobs are running for VM(s): {', '.join(busy)}"
+            )
         save_clusters(
             state, [cl for i, cl in enumerate(state.config.clusters) if i != idx]
         )
@@ -204,7 +211,9 @@ def list_hypervisors(request: Request, cluster: str) -> dict[str, Any]:
 
 
 @router.post(
-    "/clusters/{cluster}/hypervisors", status_code=201, dependencies=_INVENTORY
+    "/clusters/{cluster}/hypervisors",
+    status_code=HTTPStatus.CREATED,
+    dependencies=_INVENTORY,
 )
 def add_hypervisor(
     request: Request,
@@ -239,7 +248,7 @@ def add_hypervisor(
 
 @router.delete(
     "/clusters/{cluster}/hypervisors/{hypervisor}",
-    status_code=204,
+    status_code=HTTPStatus.NO_CONTENT,
     dependencies=_INVENTORY,
 )
 def delete_hypervisor(
@@ -310,7 +319,7 @@ async def list_hypervisor_pools(
     try:
         pools = await state.jobs.list_pools(hv)
     except discovery.PoolQueryError as exc:
-        raise HTTPException(502, str(exc))
+        raise HTTPException(HTTPStatus.BAD_GATEWAY, str(exc))
     return {"pools": [asdict(p) for p in pools]}
 
 
@@ -333,7 +342,9 @@ def list_vms(request: Request, cluster: str) -> dict[str, Any]:
     return {"vms": [dump(v) for v in cluster_or_404(request.app.state, cluster)[1].vms]}
 
 
-@router.post("/clusters/{cluster}/vms", status_code=201, dependencies=_INVENTORY)
+@router.post(
+    "/clusters/{cluster}/vms", status_code=HTTPStatus.CREATED, dependencies=_INVENTORY
+)
 def add_vm(
     request: Request,
     cluster: str,
@@ -348,7 +359,7 @@ def add_vm(
     """
     batch = vm if isinstance(vm, list) else [vm]
     if not batch:
-        raise HTTPException(422, "empty VM list")
+        raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, "empty VM list")
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
@@ -372,7 +383,9 @@ def add_vm(
 
 
 @router.delete(
-    "/clusters/{cluster}/vms/{uuid}", status_code=204, dependencies=_INVENTORY
+    "/clusters/{cluster}/vms/{uuid}",
+    status_code=HTTPStatus.NO_CONTENT,
+    dependencies=_INVENTORY,
 )
 def delete_vm(
     request: Request,
@@ -388,7 +401,9 @@ def delete_vm(
         idx, c = cluster_or_404(state, cluster)
         j, vm = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
         if state.jobs.is_active(uuid):
-            raise HTTPException(409, f"a job is running for VM '{uuid}'")
+            raise HTTPException(
+                HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'"
+            )
         vms = [v for k, v in enumerate(c.vms) if k != j]
         replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
     audit(state, ident, "inventory.vm.delete", target=f"{cluster}/{uuid}")

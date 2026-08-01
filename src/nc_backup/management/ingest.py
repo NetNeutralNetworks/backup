@@ -63,7 +63,7 @@ def _sse_data(line: str) -> dict | None:
     if not line.startswith("data:"):
         return None
     try:
-        return json.loads(line[5:].strip())
+        return json.loads(line.removeprefix("data:").strip())
     except json.JSONDecodeError:
         return None
 
@@ -260,7 +260,7 @@ class FleetIngest:
         first = True
         last_snapshot = 0.0
         while True:
-            started = asyncio.get_event_loop().time()
+            started = asyncio.get_running_loop().time()
             try:
                 await self._reconcile_jobs(server_id, backfill=first)
                 await self._reconcile_backups(server_id)
@@ -347,7 +347,7 @@ class FleetIngest:
 
     async def _refresh_schedules_soon(self, server_id: str) -> None:
         """Event-driven schedules re-pull, rate-limited per server."""
-        now = asyncio.get_event_loop().time()
+        now = asyncio.get_running_loop().time()
         if now - self._schedules_refreshed.get(server_id, 0.0) < _SCHED_MIN_REFRESH:
             return
         self._schedules_refreshed[server_id] = now

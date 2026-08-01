@@ -13,6 +13,7 @@ HTTPS binding:
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import logging
 import os
@@ -106,15 +107,13 @@ def _listen_sockets(host: str, port: int) -> list[socket.socket]:
     if _is_ipv6_wildcard(host):
         return [_bind(socket.AF_INET6, host, port, v6only=False)]
 
-    try:
+    with contextlib.suppress(ValueError):  # host is not an IP literal
         family = (
             socket.AF_INET6
             if ipaddress.ip_address(host).version == 6
             else socket.AF_INET
         )
         return [_bind(family, host, port)]
-    except ValueError:
-        pass
 
     sockets: list[socket.socket] = []
     seen: set[str] = set()

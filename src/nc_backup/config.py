@@ -15,6 +15,7 @@ plus top-level system / backup / runner / notifications / api / scheduler settin
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import ipaddress
 import logging
@@ -930,10 +931,8 @@ def _atomic_write(path: pathlib.Path, text: str) -> None:
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp)
-        except OSError:
-            pass
         raise
 
 

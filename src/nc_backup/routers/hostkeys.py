@@ -11,6 +11,7 @@ import asyncio
 import datetime
 import enum
 from dataclasses import asdict
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -95,7 +96,9 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     state = request.app.state
     body = body or ScanRequest()
     if body.hypervisor is not None and body.cluster is None:
-        raise HTTPException(422, "'hypervisor' requires 'cluster'")
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY, "'hypervisor' requires 'cluster'"
+        )
     hvs: list[Hypervisor] = []
     if body.cluster is not None:
         _, c = cluster_or_404(state, body.cluster)
@@ -141,14 +144,16 @@ def _resolve_pending(
     try:
         entries = op(ssh_dir, **_selection(body))
     except ValueError as exc:
-        raise HTTPException(404, str(exc))
+        raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))
     except OSError as exc:
         what = (
             "write known_hosts"
             if action is HostkeyAction.confirm
             else "update the pending store"
         )
-        raise HTTPException(500, f"could not {what}: {exc}")
+        raise HTTPException(
+            HTTPStatus.INTERNAL_SERVER_ERROR, f"could not {what}: {exc}"
+        )
     audit(
         request.app.state,
         ident,

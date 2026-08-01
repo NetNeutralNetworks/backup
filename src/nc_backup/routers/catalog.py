@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -55,7 +56,9 @@ def run_cleanup(
         ident.require(Permission.CATALOG_DELETE)
     cfg: AppConfig = state.config
     if not cfg.repositories.repositories:
-        raise HTTPException(400, "no backup repository is configured")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
+        )
     repos = [(r.name, r.dir) for r in cfg.repositories.repositories]
     now = datetime.datetime.now(datetime.UTC)
     report: list[dict[str, Any]] = []
@@ -114,7 +117,9 @@ def list_orphans(request: Request) -> dict[str, Any]:
     configured = all_vm_uuids(state.config.clusters)
     repos = state.config.repositories.repositories
     if not repos:
-        raise HTTPException(400, "no backup repository is configured")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
+        )
     orphans: list[Any] = []
     for r in repos:
         orphans.extend(catalog.list_orphans(r.dir, configured, repository=r.name))
@@ -122,7 +127,7 @@ def list_orphans(request: Request) -> dict[str, Any]:
     return {"orphans": orphans}
 
 
-@router.delete("/vms/{uuid}/backups", status_code=204)
+@router.delete("/vms/{uuid}/backups", status_code=HTTPStatus.NO_CONTENT)
 def prune_vm_backups(
     request: Request,
     uuid: VmUuid,
@@ -139,7 +144,9 @@ def prune_vm_backups(
     """
     state = request.app.state
     if not force:
-        raise HTTPException(400, "pruning a VM's backups requires ?force=true")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "pruning a VM's backups requires ?force=true"
+        )
     if find_vm(state.config, uuid) is not None:
         raise HTTPException(
             409,
@@ -147,19 +154,21 @@ def prune_vm_backups(
             "remove the VM first",
         )
     if state.jobs.is_active(uuid):
-        raise HTTPException(409, f"a job is running for VM '{uuid}'")
+        raise HTTPException(HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'")
     repos = state.config.repositories.repositories
     if not repos:
-        raise HTTPException(400, "no backup repository is configured")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
+        )
     if (
         repository is not None
         and state.config.repositories.repository_by_name(repository) is None
     ):
-        raise HTTPException(404, f"unknown repository '{repository}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'")
     targets = [r for r in repos if repository is None or r.name == repository]
     pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
     if not pruned:
-        raise HTTPException(404, f"no backups on disk for '{uuid}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"no backups on disk for '{uuid}'")
     logger.info(
         "pruned orphan %s in repositories %s (forced) by %s",
         uuid,
@@ -186,7 +195,9 @@ def list_backups(
         return {"backups": [{"uuid": uuid, **r} for r in rows]}
     repos = state.config.repositories.repositories
     if not repos:
-        raise HTTPException(400, "no backup repository is configured")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
+        )
     targets = [r for r in repos if repository is None or r.name == repository]
     backups: list[dict[str, Any]] = []
     for r in targets:
@@ -196,7 +207,9 @@ def list_backups(
     return {"backups": backups}
 
 
-@router.delete("/vms/{uuid}/backups/{rotation}/{chain}", status_code=204)
+@router.delete(
+    "/vms/{uuid}/backups/{rotation}/{chain}", status_code=HTTPStatus.NO_CONTENT
+)
 def delete_backup(
     request: Request,
     uuid: VmUuid,
@@ -210,9 +223,11 @@ def delete_backup(
     the VM. `?repository=` disambiguates a chain present in several repositories."""
     state = request.app.state
     if not force:
-        raise HTTPException(400, "deleting a backup requires ?force=true")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "deleting a backup requires ?force=true"
+        )
     if state.jobs.is_active(uuid):
-        raise HTTPException(409, f"a job is running for VM '{uuid}'")
+        raise HTTPException(HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'")
     repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
     # Deleting a VM's LAST remaining chain is a purge — counted across repos.
     if not ident.has(Permission.CATALOG_PURGE):
@@ -222,7 +237,9 @@ def delete_backup(
                 403, "catalog.purge required to delete a VM's last backup"
             )
     if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
-        raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+        )
     logger.info(
         "deleted backup chain %s/%s of VM %s in repository %s (forced) by %s",
         rotation,
@@ -258,7 +275,9 @@ def backup_detail(
         backup_dir, uuid, rotation, chain, state.config.config.runner.restore_command
     )
     if detail is None:  # resolve_chain_repo confirmed it exists; race → 404
-        raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+        )
     return {**detail, "repository": repo_name}
 
 
@@ -268,7 +287,9 @@ def vm_storage_usage(request: Request, uuid: VmUuid) -> Any:
     state = request.app.state
     repos = state.config.repositories.repositories
     if not repos:
-        raise HTTPException(400, "no backup repository is configured")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
+        )
     per_repo: list[dict[str, Any]] = []
     total = 0
     for r in repos:

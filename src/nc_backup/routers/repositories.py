@@ -10,6 +10,7 @@ rule, and VM references are all enforced before anything is persisted.
 from __future__ import annotations
 
 import asyncio
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -81,7 +82,7 @@ async def list_repositories(
     return {"repositories": await _usage_buckets(request, None, vms, refresh)}
 
 
-@router.post("/repositories", status_code=201, dependencies=_INVENTORY)
+@router.post("/repositories", status_code=HTTPStatus.CREATED, dependencies=_INVENTORY)
 def add_repository(
     request: Request,
     repository: BackupRepository,
@@ -92,7 +93,9 @@ def add_repository(
     with state.config_lock:
         current = state.config.repositories
         if index_by(current.repositories, "name", repository.name) >= 0:
-            raise HTTPException(409, f"repository '{repository.name}' already exists")
+            raise HTTPException(
+                HTTPStatus.CONFLICT, f"repository '{repository.name}' already exists"
+            )
         save_repositories(
             state,
             [*current.repositories, repository],
@@ -102,7 +105,11 @@ def add_repository(
     return dump(repository)
 
 
-@router.delete("/repositories/{repository}", status_code=204, dependencies=_INVENTORY)
+@router.delete(
+    "/repositories/{repository}",
+    status_code=HTTPStatus.NO_CONTENT,
+    dependencies=_INVENTORY,
+)
 def delete_repository(
     request: Request,
     repository: str,
@@ -120,7 +127,9 @@ def delete_repository(
         current = state.config.repositories
         idx = index_by(current.repositories, "name", repository)
         if idx < 0:
-            raise HTTPException(404, f"unknown repository '{repository}'")
+            raise HTTPException(
+                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
+            )
         using = [
             v.uuid
             for c in state.config.clusters
@@ -154,7 +163,7 @@ async def get_repository(
     """One repository with its usage (and per-VM breakdown with `?vms=true`)."""
     buckets = await _usage_buckets(request, repository, vms, refresh)
     if not buckets:
-        raise HTTPException(404, f"unknown repository '{repository}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'")
     return buckets[0]
 
 
@@ -173,7 +182,9 @@ def put_repository(
         current = state.config.repositories
         idx = index_by(current.repositories, "name", repository)
         if idx < 0:
-            raise HTTPException(404, f"unknown repository '{repository}'")
+            raise HTTPException(
+                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
+            )
         repos = list(current.repositories)
         repos[idx] = body
         save_repositories(state, repos, current.default_repository)
@@ -198,7 +209,9 @@ def set_default_repository(
     with state.config_lock:
         current = state.config.repositories
         if index_by(current.repositories, "name", repository) < 0:
-            raise HTTPException(404, f"unknown repository '{repository}'")
+            raise HTTPException(
+                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
+            )
         save_repositories(state, list(current.repositories), repository)
     audit(state, ident, "inventory.repository.set-default", target=repository)
     return {"default_repository": repository}

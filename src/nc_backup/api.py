@@ -17,6 +17,7 @@ import pathlib
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request
@@ -177,7 +178,7 @@ def create_api_app(
         # One place maps "a job is already running for this VM" to a 409 with
         # the running job's id, instead of a try/except per submit route.
         return JSONResponse(
-            status_code=409,
+            status_code=HTTPStatus.CONFLICT,
             content={"detail": {"message": str(exc), "running_job": exc.job_id}},
         )
 

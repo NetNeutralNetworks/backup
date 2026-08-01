@@ -20,7 +20,8 @@ import ssl
 import sys
 import time
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from urllib.parse import urlsplit
 
 import httpx2 as httpx
@@ -447,7 +448,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             user, role = "dev", dev_role
         if not user or not role:
             # Unreachable behind _authed (login always sets both); fail closed.
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         token = _mint_assertion(server_id, user, role)
         if token is not None:
             headers[ASSERTION_HEADER] = token
@@ -516,18 +520,22 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         )
         return Response(
             f"upstream backup API unreachable: {exc}",
-            status_code=502,
+            status_code=HTTPStatus.BAD_GATEWAY,
             media_type="text/plain",
         )
 
     async def proxy(request: Request) -> Response:
         if not await _authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         server = request.path_params["server"]
         client = clients.get(server)
         if client is None:
             return JSONResponse(
-                {"detail": f"unknown server '{server}'"}, status_code=404
+                {"detail": f"unknown server '{server}'"},
+                status_code=HTTPStatus.NOT_FOUND,
             )
         rest = request.path_params.get("path")
         upstream_path = "/health" if rest is None else f"/api/{rest}"
@@ -539,7 +547,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
 
     async def schema(request: Request) -> Response:
         if not await _authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         return JSONResponse(config_schema)
 
     # ---- /auth ----
@@ -549,7 +560,8 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             # Include mode so the logged-out SPA knows to show the SSO button
             # (oauth) vs. the username/password form (local).
             return JSONResponse(
-                {"detail": "not authenticated", "mode": mode.value}, status_code=401
+                {"detail": "not authenticated", "mode": mode.value},
+                status_code=HTTPStatus.UNAUTHORIZED,
             )
         return JSONResponse(
             {
@@ -581,7 +593,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                     mechanism="local",
                     detail=f"from {client_host}",
                 )
-                return JSONResponse({"detail": "invalid credentials"}, status_code=401)
+                return JSONResponse(
+                    {"detail": "invalid credentials"},
+                    status_code=HTTPStatus.UNAUTHORIZED,
+                )
             request.session["user"] = user.username
             request.session["role"] = user.role
             request.session["last_seen"] = int(time.time())  # start the idle clock
@@ -596,11 +611,15 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         if mode == AuthMode.OAUTH:
             redirect_uri = mgmt.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
             return await oauth_client.authorize_redirect(request, redirect_uri)
-        return JSONResponse({"detail": "auth disabled"}, status_code=400)
+        return JSONResponse(
+            {"detail": "auth disabled"}, status_code=HTTPStatus.BAD_REQUEST
+        )
 
     async def auth_callback(request: Request) -> Response:
         if mode != AuthMode.OAUTH:
-            return JSONResponse({"detail": "auth disabled"}, status_code=400)
+            return JSONResponse(
+                {"detail": "auth disabled"}, status_code=HTTPStatus.BAD_REQUEST
+            )
         token = await oauth_client.authorize_access_token(request)
         claims = token.get("userinfo") or {}
         role = _oidc_role(claims)
@@ -615,7 +634,10 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 mechanism="oidc",
                 detail="no group mapped to a role",
             )
-            return JSONResponse({"detail": "no role for your groups"}, status_code=401)
+            return JSONResponse(
+                {"detail": "no role for your groups"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         user = str(claims.get("email") or claims.get("sub") or "user")
         request.session["user"] = user
         request.session["role"] = role
@@ -638,9 +660,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             sid = secrets.token_urlsafe(32)
             request.session["sid"] = sid
             store.put_refresh_token(sid, refresh)
-            store.prune_before(
-                (datetime.now(timezone.utc) - _TOKEN_RETENTION).isoformat()
-            )
+            store.prune_before((datetime.now(UTC) - _TOKEN_RETENTION).isoformat())
         else:
             logger.warning(
                 "OIDC login for '%s' returned no refresh_token; the session will "
@@ -649,7 +669,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
                 user,
             )
         request.session["last_seen"] = int(time.time())  # start the idle clock too
-        return RedirectResponse("/", status_code=302)
+        return RedirectResponse("/", status_code=HTTPStatus.FOUND)
 
     async def auth_logout(request: Request) -> Response:
         sid = request.session.get("sid")
@@ -670,9 +690,14 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         """Gateway sign-in activity (login/logout), admin-only. Distinct from the
         per-backend audit log, since auth happens at the gateway."""
         if not await _authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if request.session.get("role") != "admin":
-            return JSONResponse({"detail": "admin role required"}, status_code=403)
+            return JSONResponse(
+                {"detail": "admin role required"}, status_code=HTTPStatus.FORBIDDEN
+            )
         limit = 200
         return JSONResponse(store.list_auth_audit(limit=limit))
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import uuid as uuidlib
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -51,7 +52,9 @@ def _parse_run_at(run_at: str) -> datetime.datetime:
     try:
         dt = datetime.datetime.fromisoformat(run_at)
     except ValueError:
-        raise HTTPException(400, f"invalid run_at (expected ISO 8601): {run_at!r}")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, f"invalid run_at (expected ISO 8601): {run_at!r}"
+        )
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.UTC)
     return dt.astimezone(datetime.UTC)
@@ -78,7 +81,7 @@ def list_schedules(request: Request) -> dict[str, Any]:
     return {"recurring": recurring, "oneoff": state.jobs.list_oneoff()}
 
 
-@router.post("/schedules/oneoff", status_code=202)
+@router.post("/schedules/oneoff", status_code=HTTPStatus.ACCEPTED)
 async def create_oneoff(
     request: Request,
     body: OneoffRequest,
@@ -91,7 +94,7 @@ async def create_oneoff(
     state = request.app.state
     found = find_vm(state.config, body.uuid)
     if found is None:
-        raise HTTPException(404, f"unknown VM '{body.uuid}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{body.uuid}'")
     cluster, vm = found
     level = body.level.value if body.level else None
 
@@ -103,11 +106,11 @@ async def create_oneoff(
                 cluster, vm, level, requested_by=ident.subject
             )
         except DomainNotFound as exc:
-            raise HTTPException(404, str(exc))
+            raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))
         except (DomainAmbiguous, HostKeyUnverified) as exc:
-            raise HTTPException(409, str(exc))
+            raise HTTPException(HTTPStatus.CONFLICT, str(exc))
         except ValueError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
         audit(
             state,
             ident,
@@ -134,7 +137,7 @@ async def create_oneoff(
     try:
         state.jobs.add_oneoff(row)
     except RuntimeError as exc:  # history store unavailable
-        raise HTTPException(503, str(exc))
+        raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
     if state.scheduler is not None:
         state.scheduler.schedule_oneoff(oneoff_id, row["run_at"])
     audit(
@@ -148,7 +151,7 @@ async def create_oneoff(
     return {"mode": "scheduled", "oneoff": row}
 
 
-@router.delete("/schedules/oneoff/{oneoff_id}", status_code=204)
+@router.delete("/schedules/oneoff/{oneoff_id}", status_code=HTTPStatus.NO_CONTENT)
 async def cancel_oneoff(
     request: Request,
     oneoff_id: str,
@@ -159,8 +162,10 @@ async def cancel_oneoff(
     if not state.jobs.cancel_oneoff(oneoff_id):
         existing = state.jobs.get_oneoff(oneoff_id)
         if existing is None:
-            raise HTTPException(404, f"unknown one-off '{oneoff_id}'")
-        raise HTTPException(409, f"one-off '{oneoff_id}' is {existing['status']}")
+            raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown one-off '{oneoff_id}'")
+        raise HTTPException(
+            HTTPStatus.CONFLICT, f"one-off '{oneoff_id}' is {existing['status']}"
+        )
     if state.scheduler is not None:
         state.scheduler.unschedule_oneoff(oneoff_id)
     audit(state, ident, "schedule.oneoff.cancel", target=oneoff_id)

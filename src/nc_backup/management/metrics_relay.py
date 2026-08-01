@@ -35,7 +35,7 @@ def _sse_data(line: str) -> dict | None:
     if not line.startswith("data:"):
         return None
     try:
-        return json.loads(line[5:].strip())
+        return json.loads(line.removeprefix("data:").strip())
     except json.JSONDecodeError:
         return None
 

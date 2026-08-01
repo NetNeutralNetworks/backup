@@ -592,7 +592,7 @@ class JobStore:
             if r["bucket_epoch"] is None:  # unparseable created_at
                 continue
             ts = datetime.datetime.fromtimestamp(
-                r["bucket_epoch"], tz=datetime.timezone.utc
+                r["bucket_epoch"], tz=datetime.UTC
             ).isoformat()
             out.append(
                 {"ts": ts, "total": r["total"], "succeeded": r["succeeded"] or 0}

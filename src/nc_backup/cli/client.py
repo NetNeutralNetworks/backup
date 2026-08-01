@@ -133,7 +133,7 @@ def _render_table(rows: list[dict], columns: list[str] | None = None) -> str:
         return "(no items)"
     if columns is None:
         # union of keys, preserving first-seen order
-        columns = list({k: None for row in rows for k in row})
+        columns = list(dict.fromkeys(k for row in rows for k in row))
     matrix = [[_format_cell(row.get(c)) for c in columns] for row in rows]
     widths = [
         max(len(columns[i]), max((len(r[i]) for r in matrix), default=0))
@@ -737,7 +737,7 @@ def _stream_sse(
             for line in response.iter_lines():
                 if not line.startswith("data:"):
                     continue
-                event = json.loads(line[len("data:") :].strip())
+                event = json.loads(line.removeprefix("data:").strip())
                 etype = event.get("type")
                 if etype == "progress":  # tqdm frame: {type, data: str}
                     if tty:

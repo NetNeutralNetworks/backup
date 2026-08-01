@@ -28,6 +28,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import pathlib
+from http import HTTPStatus
 from typing import Any
 
 from cryptography import x509
@@ -212,7 +213,9 @@ def verify_assertion(
     """
     if not peer_der:
         # No channel key to bind to (can't happen on the real listener).
-        raise HTTPException(status_code=403, detail="invalid user assertion")
+        raise HTTPException(
+            status_code=HTTPStatus.FORBIDDEN, detail="invalid user assertion"
+        )
     try:
         public_key = x509.load_der_x509_certificate(peer_der).public_key()
         pem = public_key.public_bytes(
@@ -224,11 +227,15 @@ def verify_assertion(
         server = str(decoded.claims["server"]).lower()
         if server not in allowed_servers:
             logger.warning("rejected user assertion for other server %r", server)
-            raise HTTPException(status_code=403, detail="invalid user assertion")
+            raise HTTPException(
+                status_code=HTTPStatus.FORBIDDEN, detail="invalid user assertion"
+            )
         return str(decoded.claims["sub"]), str(decoded.claims["role"])
     except (JoseError, ValueError, TypeError, KeyError) as exc:
         logger.warning("rejected user assertion: %s", type(exc).__name__)
-        raise HTTPException(status_code=403, detail="invalid user assertion") from exc
+        raise HTTPException(
+            status_code=HTTPStatus.FORBIDDEN, detail="invalid user assertion"
+        ) from exc
 
 
 @dataclasses.dataclass(frozen=True)
@@ -252,7 +259,8 @@ class CallerIdentity:
     def require(self, perm: Permission) -> None:
         if perm not in self.permissions:
             raise HTTPException(
-                status_code=403, detail=f"permission '{perm.value}' required"
+                status_code=HTTPStatus.FORBIDDEN,
+                detail=f"permission '{perm.value}' required",
             )
 
 
@@ -286,7 +294,9 @@ def resolve_identity(request: Request) -> CallerIdentity:
     identities = cert_identities(peer_cert_from_scope(request))
     if not identities:
         logger.warning("rejected mTLS request presenting no client-cert identity")
-        raise HTTPException(status_code=403, detail="client certificate required")
+        raise HTTPException(
+            status_code=HTTPStatus.FORBIDDEN, detail="client certificate required"
+        )
 
     if ADMIN_CN in identities:
         return CallerIdentity(
@@ -303,7 +313,9 @@ def resolve_identity(request: Request) -> CallerIdentity:
         token = request.headers.get(ASSERTION_HEADER)
         if not token:
             logger.warning("rejected ui cert presenting no user assertion")
-            raise HTTPException(status_code=403, detail="user assertion required")
+            raise HTTPException(
+                status_code=HTTPStatus.FORBIDDEN, detail="user assertion required"
+            )
         # This backend's own TLS cert names (set at serve start); empty set →
         # every assertion's `server` claim mismatches → fail closed.
         allowed = getattr(request.app.state, "assertion_servers", frozenset())
@@ -311,7 +323,7 @@ def resolve_identity(request: Request) -> CallerIdentity:
         perms = roles.get(role)
         if perms is None:
             logger.warning("user assertion names unknown role %r", role)
-            raise HTTPException(status_code=403, detail="unknown role")
+            raise HTTPException(status_code=HTTPStatus.FORBIDDEN, detail="unknown role")
         return CallerIdentity(
             subject=f"{user} (via {UI_CN})",
             user=user,
@@ -331,7 +343,7 @@ def resolve_identity(request: Request) -> CallerIdentity:
 
     logger.warning("rejected client cert %s: not a built-in identity", identities)
     raise HTTPException(
-        status_code=403,
+        status_code=HTTPStatus.FORBIDDEN,
         detail=f"client certificate {identities} is not authorized",
     )
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import calendar
+import contextlib
 import datetime
 import json
 import logging
@@ -102,17 +103,14 @@ def _scandir_files(path: str | os.PathLike[str]) -> list[tuple[str, int, float]]
     Non-recursive (chain files are flat) and single-stat per entry — the cheap
     path for a chain's size + file list on NFS (see storage.iter_files)."""
     files: list[tuple[str, int, float]] = []
-    try:
-        with os.scandir(os.fspath(path)) as it:
-            for entry in it:
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        st = entry.stat()
-                        files.append((entry.name, st.st_size, st.st_mtime))
-                except OSError:
-                    continue
-    except OSError:
-        pass
+    with contextlib.suppress(OSError), os.scandir(os.fspath(path)) as it:
+        for entry in it:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    st = entry.stat()
+                    files.append((entry.name, st.st_size, st.st_mtime))
+            except OSError:
+                continue
     return files
 
 
@@ -531,12 +529,10 @@ def _iter_dict_literals(text: str) -> Iterator[dict[str, Any]]:
                     break
         if end == -1:
             return
-        try:
+        with contextlib.suppress(ValueError, SyntaxError, MemoryError, RecursionError):
             rec = ast.literal_eval(text[start : end + 1])
             if isinstance(rec, dict):
                 yield rec
-        except (ValueError, SyntaxError, MemoryError, RecursionError):
-            pass
         i = end + 1
 
 

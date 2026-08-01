@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -39,7 +40,7 @@ _SUMMARY_KINDS = frozenset({"backup", "verify", "restore", "mount"})
 def _store(request: Request) -> Any:
     store = request.app.state.metrics()
     if store is None:
-        raise HTTPException(503, "metrics are disabled")
+        raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE, "metrics are disabled")
     return store
 
 
@@ -696,7 +697,10 @@ def _render_host(exp: "_Exposition", store: Any) -> None:
 
 def _check_kind(kind: str | None) -> None:
     if kind is not None and kind not in _SUMMARY_KINDS:
-        raise HTTPException(422, f"kind must be one of {sorted(_SUMMARY_KINDS)}")
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            f"kind must be one of {sorted(_SUMMARY_KINDS)}",
+        )
 
 
 @router.get("/metrics/backups")

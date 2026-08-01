@@ -419,11 +419,6 @@ class MountManager:
         finally:
             session.subscribers.discard(queue)
 
-    @staticmethod
-    def _contains(root: pathlib.Path, target: pathlib.Path) -> bool:
-        """True iff `target` is `root` or lies beneath it (both already resolved)."""
-        return target == root or root in target.parents
-
     def _resolve_within(self, session: MountSession, rel: str) -> pathlib.Path:
         """Resolve a user-supplied path against the mount root, refusing escapes.
 
@@ -436,7 +431,7 @@ class MountManager:
         """
         root = session.mount_root.resolve()
         target = (root / rel.lstrip("/")).resolve()
-        if not self._contains(root, target):
+        if not target.is_relative_to(root):
             raise MountError(f"path escapes the mount: {rel!r}")
         return target
 
@@ -474,7 +469,7 @@ class MountManager:
                 # only — never followed for metadata, so no host file's size/mtime
                 # can leak, and it's neither navigable nor downloadable (both re-run
                 # the guard). Broken links land here too.
-                if entry.is_symlink() and not self._contains(root, entry.resolve()):
+                if entry.is_symlink() and not entry.resolve().is_relative_to(root):
                     entries.append({"name": entry.name, "type": "other", "size": None})
                     continue
                 try:

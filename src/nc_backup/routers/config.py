@@ -7,6 +7,7 @@ are not part of `/config` and are never touched here.
 
 from __future__ import annotations
 
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
@@ -104,7 +105,7 @@ def put_config(
 def get_config_section(request: Request, section: str) -> Any:
     """Return one config section (redacted); 404 if unknown."""
     if section not in CONFIG_SECTIONS:
-        raise HTTPException(404, unknown_section(section))
+        raise HTTPException(HTTPStatus.NOT_FOUND, unknown_section(section))
     return redacted_dict(request.app.state.config)["config"][section]
 
 
@@ -117,7 +118,7 @@ def patch_config_section(
 ) -> Any:
     """Merge-patch (RFC 7386) one config section; omitted fields keep their value."""
     if section not in CONFIG_SECTIONS:
-        raise HTTPException(404, unknown_section(section))
+        raise HTTPException(HTTPStatus.NOT_FOUND, unknown_section(section))
     state = request.app.state
     with state.config_lock:
         old = state.config
@@ -145,7 +146,7 @@ def put_config_section(
 ) -> Any:
     """Replace one config section (full write); other sections preserved."""
     if section not in CONFIG_SECTIONS:
-        raise HTTPException(404, unknown_section(section))
+        raise HTTPException(HTTPStatus.NOT_FOUND, unknown_section(section))
     # Full write of the section: splice into the current config and
     # re-validate the whole thing (so cross-field rules still hold).
     state = request.app.state

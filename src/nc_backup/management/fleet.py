@@ -24,6 +24,7 @@ import asyncio
 import datetime
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+from http import HTTPStatus
 from typing import Any
 
 from starlette.requests import Request
@@ -50,7 +51,7 @@ def _bucket_ts(value: str) -> object:
     polls or viewers; bucketing lets near-identical windows share one fan-out.
     Unparseable values key as themselves (fail safe: no sharing)."""
     try:
-        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        dt = datetime.datetime.fromisoformat(str(value))
     except ValueError:
         return value
     if dt.tzinfo is None:
@@ -79,7 +80,7 @@ class SharedResults:
         self._inflight.clear()  # running fetches finish but won't be cached
 
     async def get(self, key: tuple, fetch: Callable[[], Awaitable[Any]]) -> Any:
-        now = asyncio.get_event_loop().time()
+        now = asyncio.get_running_loop().time()
         hit = self._cache.get(key)
         if hit is not None and now - hit[0] < self._ttl:
             return hit[1]
@@ -89,7 +90,7 @@ class SharedResults:
 
             async def run() -> Any:
                 res = await fetch()
-                done = asyncio.get_event_loop().time()
+                done = asyncio.get_running_loop().time()
                 if gen == self._gen:
                     self._cache[key] = (done, res)
                     for k in [  # sweep expired entries while we're here
@@ -152,13 +153,10 @@ def make_fleet_routes(
         unknown = sorted({s for s in raw if s not in known})
         if unknown:
             return None, JSONResponse(
-                {"detail": f"unknown server(s): {', '.join(unknown)}"}, status_code=400
+                {"detail": f"unknown server(s): {', '.join(unknown)}"},
+                status_code=HTTPStatus.BAD_REQUEST,
             )
-        scope: list[str] = []
-        for s in raw:  # dedup, preserve order
-            if s not in scope:
-                scope.append(s)
-        return scope, None
+        return list(dict.fromkeys(raw)), None  # dedup, preserve order
 
     def _as_of(scope: list[str] | None) -> dict[str, str | None]:
         ids = scope if scope is not None else server_ids
@@ -230,7 +228,10 @@ def make_fleet_routes(
     async def fleet_servers(request: Request) -> Response:
         """Per-server freshness + ingest liveness for the connected/cached badge."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         st = ingest.status() if ingest is not None else {}
         out = []
         for s in servers_meta:
@@ -252,9 +253,14 @@ def make_fleet_routes(
     async def fleet_jobs(request: Request) -> Response:
         """Newest-first jobs across servers, keyset-paginated."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.ALL_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -268,7 +274,9 @@ def make_fleet_routes(
                 cursor=request.query_params.get("cursor") or None,
             )
         except ValueError:
-            return JSONResponse({"detail": "bad cursor"}, status_code=400)
+            return JSONResponse(
+                {"detail": "bad cursor"}, status_code=HTTPStatus.BAD_REQUEST
+            )
         next_cursor = None
         if len(jobs) == limit:  # a full page — there may be more
             last = jobs[-1]
@@ -280,9 +288,14 @@ def make_fleet_routes(
     async def fleet_vms(request: Request) -> Response:
         """Current per-VM state across servers (protection status overview)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.ALL_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -318,9 +331,14 @@ def make_fleet_routes(
         not be stale); instead identical sweeps are shared briefly and the
         proxy invalidates on mutating requests."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.ALL_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -333,9 +351,14 @@ def make_fleet_routes(
         """Repository list + usage across servers — live shared fan-out (same
         freshness contract as `fleet_clusters`)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.ALL_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -352,9 +375,14 @@ def make_fleet_routes(
         """Orphaned backups across servers — live shared fan-out (same
         freshness contract as `fleet_clusters`)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.ALL_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -368,9 +396,14 @@ def make_fleet_routes(
         ingest loop re-pulls a server's snapshot on its job events, so a one-off
         firing lands here before the browser's event-driven refresh)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.ALL_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -380,9 +413,14 @@ def make_fleet_routes(
     async def fleet_audit(request: Request) -> Response:
         """Audit rows across servers, newest-first (audit.read only)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.AUDIT_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -401,9 +439,14 @@ def make_fleet_routes(
         those are fanned out live, shared briefly across viewers (see
         `fleet_metrics_host` / `fleet_metrics_repositories`)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.METRICS_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -418,9 +461,14 @@ def make_fleet_routes(
     async def fleet_metrics_success(request: Request) -> Response:
         """Per-server backup success counts bucketed over time (success-rate trend)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.METRICS_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -447,9 +495,14 @@ def make_fleet_routes(
         keeps them live. Each sample is tagged with `server_id` so the UI splits
         them into per-server overlays."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.METRICS_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -472,9 +525,14 @@ def make_fleet_routes(
         """Every repository's usage-over-time + latest + forecast across servers,
         fanned out live (one batched call per server). Tagged with `server_id`."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.METRICS_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         scope, err = _requested_servers(request)
         if err is not None:
             return err
@@ -536,12 +594,18 @@ def make_fleet_routes(
     async def fleet_jobs_stream(request: Request) -> Response:
         """Live SSE of job lifecycle events across servers (aggregate push)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.ALL_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         if broker is None:
             return JSONResponse(
-                {"detail": "live fleet stream unavailable"}, status_code=503
+                {"detail": "live fleet stream unavailable"},
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
         scope, err = _requested_servers(request)
         if err is not None:
@@ -551,12 +615,18 @@ def make_fleet_routes(
     async def fleet_audit_stream(request: Request) -> Response:
         """Live SSE of audit rows across servers (audit.read only)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.AUDIT_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         if broker is None:
             return JSONResponse(
-                {"detail": "live fleet stream unavailable"}, status_code=503
+                {"detail": "live fleet stream unavailable"},
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
         scope, err = _requested_servers(request)
         if err is not None:
@@ -587,12 +657,18 @@ def make_fleet_routes(
         """Live SSE of host/repository samples across servers, relayed on demand
         from each backend's /metrics/stream (metrics.read only)."""
         if not await authed_ok(request):
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
         if not _perm(request, Permission.METRICS_READ):
-            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
         if relay is None:
             return JSONResponse(
-                {"detail": "live metrics stream unavailable"}, status_code=503
+                {"detail": "live metrics stream unavailable"},
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
         scope, err = _requested_servers(request)
         if err is not None:

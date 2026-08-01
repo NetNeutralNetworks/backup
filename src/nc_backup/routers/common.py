@@ -17,6 +17,7 @@ import logging
 import pathlib
 import uuid as uuidlib
 
+from http import HTTPStatus
 from typing import Annotated, Any
 
 from fastapi import HTTPException, Path, Query
@@ -212,7 +213,9 @@ def find_vm(config: AppConfig, uuid: str) -> tuple[Cluster, Vm] | None:
 def _repositories_or_400(state: State) -> list:
     repos = state.config.repositories.repositories
     if not repos:
-        raise HTTPException(400, "no backup repository is configured")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
+        )
     return repos
 
 
@@ -221,7 +224,9 @@ def repository_dir_or_400(state: State, vm: Vm) -> pathlib.Path:
     _repositories_or_400(state)
     d = state.config.repository_dir(vm)
     if d is None:  # no default repository (shouldn't happen once configured)
-        raise HTTPException(400, "no default backup repository is configured")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "no default backup repository is configured"
+        )
     return d
 
 
@@ -253,11 +258,15 @@ def resolve_chain_repo(
     """
     repos = _repositories_or_400(state)
     if not catalog._components_safe(uuid, rotation, chain):
-        raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+        )
     if repository is not None:
         r = state.config.repositories.repository_by_name(repository)
         if r is None:
-            raise HTTPException(404, f"unknown repository '{repository}'")
+            raise HTTPException(
+                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
+            )
         if not catalog.chain_path(r.dir, uuid, rotation, chain).is_dir():
             raise HTTPException(
                 404,
@@ -270,7 +279,9 @@ def resolve_chain_repo(
         if catalog.chain_path(r.dir, uuid, rotation, chain).is_dir()
     ]
     if not matches:
-        raise HTTPException(404, f"no such backup chain {rotation}/{chain}")
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+        )
     if len(matches) > 1:
         names = ", ".join(n for n, _ in matches)
         raise HTTPException(
@@ -292,7 +303,7 @@ def validated_config(state: State, data: dict[str, Any]) -> AppConfig:
     try:
         validated = cls.model_validate(data)
     except ValidationError as exc:
-        raise HTTPException(422, json.loads(exc.json()))
+        raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, json.loads(exc.json()))
     # Never persist the redaction placeholder as a real secret. Clients keep a
     # stored secret by omitting it (PATCH merges over the current config); a
     # literal "***" is a client echoing a GET response back verbatim.
@@ -339,7 +350,9 @@ def persist_config(state: State, new_config: AppConfig) -> None:
         # in the API config file is preserved.
         save_service_section(path, "backup_server", new_config.model_dump(mode="json"))
     except OSError as exc:
-        raise HTTPException(500, f"Failed to write config to {path}: {exc}")
+        raise HTTPException(
+            HTTPStatus.INTERNAL_SERVER_ERROR, f"Failed to write config to {path}: {exc}"
+        )
     # Every config mutation over the API funnels through here — one audit line.
     logger.info("configuration updated via API; persisted to %s", path)
     state.config = new_config
@@ -372,7 +385,7 @@ def save_repositories(
 def cluster_or_404(state: State, name: str) -> tuple[int, Cluster]:
     idx = index_by(state.config.clusters, "name", name)
     if idx < 0:
-        raise HTTPException(404, f"unknown cluster '{name}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown cluster '{name}'")
     return idx, state.config.clusters[idx]
 
 
@@ -382,13 +395,17 @@ def child_or_404(
     """Find a hypervisor/VM in a cluster by name/uuid, or 404."""
     j = index_by(items, attr, value)
     if j < 0:
-        raise HTTPException(404, f"unknown {kind} '{value}' in '{cluster}'")
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"unknown {kind} '{value}' in '{cluster}'"
+        )
     return j, items[j]
 
 
 def require_body_matches(body_value: str, url_value: str, what: str) -> None:
     if body_value != url_value:
-        raise HTTPException(400, f"{what} in body must match the URL")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, f"{what} in body must match the URL"
+        )
 
 
 def replace_cluster(state: State, idx: int, cluster: Cluster) -> None:

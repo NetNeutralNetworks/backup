@@ -29,6 +29,7 @@ import json
 import logging
 import pathlib
 import sqlite3
+import statistics
 import threading
 from collections.abc import AsyncIterator
 from typing import Any
@@ -1231,13 +1232,12 @@ class MetricsStore:
                 points.append((t, r["used_bytes"]))
         if len(points) < 2 or (points[-1][0] - points[0][0]) < 3600:
             return None
-        n = len(points)
-        mean_t = sum(t for t, _ in points) / n
-        mean_u = sum(u for _, u in points) / n
-        var = sum((t - mean_t) ** 2 for t, _ in points)
-        if var <= 0:
+        try:
+            slope = statistics.linear_regression(
+                [t for t, _ in points], [u for _, u in points]
+            ).slope  # B/s
+        except statistics.StatisticsError:  # constant x
             return None
-        slope = sum((t - mean_t) * (u - mean_u) for t, u in points) / var  # B/s
         growth_per_day = slope * 86400.0
         last = rows[-1]
         days_until_full = None

@@ -268,7 +268,7 @@ def _iso_to_epoch(s: str | None) -> float | None:
     if not s:
         return None
     try:
-        dt = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        dt = datetime.datetime.fromisoformat(str(s))
     except ValueError:
         return None
     if dt.tzinfo is None:

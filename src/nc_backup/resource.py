@@ -369,7 +369,7 @@ def _socket_inodes(pid: int) -> set[int]:
             continue
         if target.startswith("socket:["):
             try:
-                inodes.add(int(target[8:-1]))
+                inodes.add(int(target.removeprefix("socket:[").removesuffix("]")))
             except ValueError:
                 continue
     return inodes

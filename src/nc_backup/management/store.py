@@ -15,7 +15,7 @@ from __future__ import annotations
 import pathlib
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from ..store import open_versioned
@@ -61,7 +61,7 @@ _MIGRATIONS: tuple[str, ...] = (
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 class GatewayStore:

@@ -17,6 +17,7 @@ event loop:
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import logging
 from collections.abc import Callable
@@ -111,10 +112,8 @@ class BackupScheduler:
 
     def unschedule_oneoff(self, oneoff_id: str) -> None:
         """Remove a one-off's trigger; a no-op if it already fired/never ran."""
-        try:
+        with contextlib.suppress(JobLookupError):
             self._scheduler.remove_job(f"{_ONEOFF_PREFIX}{oneoff_id}")
-        except JobLookupError:
-            pass
 
     async def _fire_oneoff(self, oneoff_id: str) -> None:
         # Claim atomically: a re-registered/duplicate trigger can't double-fire.

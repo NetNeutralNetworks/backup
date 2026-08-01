@@ -13,7 +13,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import posixpath
 import re
+from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -76,7 +78,7 @@ def list_mounts(request: Request, uuid: VmUuidFilter = None) -> dict[str, Any]:
     return {"mounts": mounts}
 
 
-@router.post("/mounts", status_code=201)
+@router.post("/mounts", status_code=HTTPStatus.CREATED)
 async def open_mount(
     request: Request,
     body: MountRequest,
@@ -108,7 +110,7 @@ async def open_mount(
     return result
 
 
-@router.delete("/mounts/{mount_id}", status_code=204)
+@router.delete("/mounts/{mount_id}", status_code=HTTPStatus.NO_CONTENT)
 async def close_mount(
     request: Request,
     mount_id: str,
@@ -165,7 +167,7 @@ def download_from_mount(
                 target, filename=target.name, media_type="application/octet-stream"
             )
     root, names = mounts.archive_targets(mount_id, path)
-    stem = names[0].rsplit("/", 1)[-1] if len(names) == 1 else "restore"
+    stem = posixpath.basename(names[0]) if len(names) == 1 else "restore"
     filename = _safe_filename(stem) + ".tar.gz"
     return StreamingResponse(
         tar_gz_stream(root, names),

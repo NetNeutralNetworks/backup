@@ -12,6 +12,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import datetime
+import itertools
 import json
 import logging
 import os
@@ -1811,23 +1812,20 @@ class JobManager:
             else:
                 disk_read = max(0, last.rchar - last.sock_rx)
                 disk_write = max(0, last.wchar - last.sock_tx)
-            prev: tuple[float, resource.Sample] | None = None
-            for cur in samples:
-                if prev is not None:
-                    dt = cur[0] - prev[0]
-                    if dt > 0:
-                        if fs.block_io:
-                            dw = cur[1].write_bytes - prev[1].write_bytes
-                        else:
-                            dw = (cur[1].wchar - cur[1].sock_tx) - (
-                                prev[1].wchar - prev[1].sock_tx
-                            )
-                        dn = (cur[1].sock_rx + cur[1].sock_tx) - (
-                            prev[1].sock_rx + prev[1].sock_tx
+            for prev, cur in itertools.pairwise(samples):
+                dt = cur[0] - prev[0]
+                if dt > 0:
+                    if fs.block_io:
+                        dw = cur[1].write_bytes - prev[1].write_bytes
+                    else:
+                        dw = (cur[1].wchar - cur[1].sock_tx) - (
+                            prev[1].wchar - prev[1].sock_tx
                         )
-                        peak_disk_write = max(peak_disk_write, max(0.0, dw) / dt)
-                        peak_net = max(peak_net, max(0.0, dn) / dt)
-                prev = cur
+                    dn = (cur[1].sock_rx + cur[1].sock_tx) - (
+                        prev[1].sock_rx + prev[1].sock_tx
+                    )
+                    peak_disk_write = max(peak_disk_write, max(0.0, dw) / dt)
+                    peak_net = max(peak_net, max(0.0, dn) / dt)
         sizes = chain_sizes or {}
         # A short job (<2 samples) records no rate and maybe no totals; fall back
         # to the chain dump's authoritative bytes so the summary tiles aren't 0.
@@ -2552,11 +2550,9 @@ class JobManager:
         proc = job.proc
         if proc is None:
             return
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(proc.wait(), _CANCEL_GRACE_SECONDS)
             return  # exited within the grace period — SIGTERM teardown worked
-        except TimeoutError:
-            pass
         logger.warning(
             "job %s: still running %.0fs after SIGTERM; escalating to SIGKILL "
             "+ hypervisor recovery",
@@ -2596,10 +2592,8 @@ class JobManager:
 
     @staticmethod
     def _signal(proc: asyncio.subprocess.Process, sig: int) -> None:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(os.getpgid(proc.pid), sig)
-        except ProcessLookupError:
-            pass
 
     # ---- pub/sub -----------------------------------------------------------
 

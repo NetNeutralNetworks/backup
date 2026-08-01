@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pathlib
 import re
@@ -140,15 +141,13 @@ def backing_device(
         if not _DEVICE_NAME.fullmatch(device):
             return DeviceInfo(fstype, block, source, None, ())
         slaves: tuple[str, ...] = ()
-        try:
+        with contextlib.suppress(OSError):
             names = sorted(
                 n
                 for n in os.listdir(os.path.join(sys_root, "block", device, "slaves"))
                 if _DEVICE_NAME.fullmatch(n)
             )
             slaves = tuple(names)
-        except OSError:
-            pass
         return DeviceInfo(fstype, block, source, device, slaves)
     except (OSError, ValueError):
         return DeviceInfo(fstype, block, source, None, ())

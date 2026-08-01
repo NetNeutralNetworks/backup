@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -56,7 +57,9 @@ def _orphan_vm(state: Any, uuid: str) -> Vm:
     config). Raises 404 if the uuid has no backups anywhere."""
     repos = repositories_for_uuid(state, uuid)  # every repo holding the orphan
     if not repos:
-        raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}' and no backups on disk"
+        )
     meta = catalog.read_meta(repos[0][1], uuid) or {}  # first repo's meta.json
     last_name = meta.get("name")
     return Vm(
@@ -88,7 +91,9 @@ def _restore_target_vm(
     if target_cluster is not None:
         idx = index_by(state.config.clusters, "name", target_cluster)
         if idx < 0:
-            raise HTTPException(400, f"unknown cluster '{target_cluster}'")
+            raise HTTPException(
+                HTTPStatus.BAD_REQUEST, f"unknown cluster '{target_cluster}'"
+            )
         return state.config.clusters[idx], vm
     if home is not None:
         return home, vm
@@ -106,7 +111,9 @@ def _restore_target_vm(
         if h.name == target_hypervisor
     ]
     if not matches:
-        raise HTTPException(400, f"unknown hypervisor '{target_hypervisor}'")
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, f"unknown hypervisor '{target_hypervisor}'"
+        )
     if len(matches) > 1:
         raise HTTPException(
             409,
@@ -127,7 +134,7 @@ def _require_job(request: Request, job_id: str) -> None:
     SSE stream starts) so the 404 is a real response, not an error mid-stream."""
     jobs = request.app.state.jobs
     if jobs.get(job_id) is None and jobs.record(job_id) is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown job '{job_id}'")
 
 
 @router.get("/jobs")
@@ -186,13 +193,13 @@ def get_job(request: Request, job_id: str) -> Any:
     state = request.app.state
     record = state.jobs.record(job_id)
     if record is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown job '{job_id}'")
     if not state.config.config.api.expose_commands:
         record.pop("commands", None)
     return record
 
 
-@router.post("/jobs/{job_id}/cancel", status_code=202)
+@router.post("/jobs/{job_id}/cancel", status_code=HTTPStatus.ACCEPTED)
 async def cancel_job(
     request: Request,
     job_id: str,
@@ -201,9 +208,9 @@ async def cancel_job(
     """Request cancellation of a running job; 404 unknown, 409 already finished."""
     result = await request.app.state.jobs.cancel(job_id)
     if result is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown job '{job_id}'")
     if result is False:
-        raise HTTPException(409, f"job '{job_id}' has already finished")
+        raise HTTPException(HTTPStatus.CONFLICT, f"job '{job_id}' has already finished")
     job = request.app.state.jobs.get(job_id)
     audit(
         request.app.state,
@@ -220,7 +227,7 @@ def get_job_log(request: Request, job_id: str, offset: int = Query(0, ge=0)) -> 
     """Stored log text for a job; `?offset=` returns from that char (poll fallback)."""
     text = request.app.state.jobs.read_log(job_id)
     if text is None:
-        raise HTTPException(404, f"unknown job '{job_id}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown job '{job_id}'")
     return text[offset:]
 
 
@@ -253,7 +260,7 @@ async def vm_location(request: Request, uuid: VmUuid) -> Any:
     state = request.app.state
     found = find_vm(state.config, uuid)
     if found is None:
-        raise HTTPException(404, f"unknown VM '{uuid}'")
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}'")
     cluster, _ = found
     runner_cfg = state.config.config.runner
     try:
@@ -267,9 +274,9 @@ async def vm_location(request: Request, uuid: VmUuid) -> Any:
             tls_dir=state.config.config.system.qemu_tls,
         )
     except DomainNotFound as exc:
-        raise HTTPException(404, str(exc))
+        raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))
     except (DomainAmbiguous, HostKeyUnverified) as exc:
-        raise HTTPException(409, str(exc))
+        raise HTTPException(HTTPStatus.CONFLICT, str(exc))
     return {
         "cluster": cluster.name,
         "hypervisor": loc.hypervisor.name,
@@ -278,7 +285,7 @@ async def vm_location(request: Request, uuid: VmUuid) -> Any:
     }
 
 
-@router.post("/vms/{uuid}/restore", status_code=202)
+@router.post("/vms/{uuid}/restore", status_code=HTTPStatus.ACCEPTED)
 async def trigger_restore(
     request: Request,
     uuid: VmUuid,
@@ -316,13 +323,13 @@ async def trigger_restore(
             requested_by=ident.subject,
         )
     except discovery.PoolNotFound as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     except discovery.PoolQueryError as exc:
-        raise HTTPException(502, str(exc))
+        raise HTTPException(HTTPStatus.BAD_GATEWAY, str(exc))
     except HostKeyUnverified as exc:
-        raise HTTPException(409, str(exc))
+        raise HTTPException(HTTPStatus.CONFLICT, str(exc))
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     audit(
         state,
         ident,
@@ -336,7 +343,7 @@ async def trigger_restore(
     return job.summary()
 
 
-@router.post("/vms/{uuid}/verify", status_code=202)
+@router.post("/vms/{uuid}/verify", status_code=HTTPStatus.ACCEPTED)
 async def trigger_verify(
     request: Request,
     uuid: VmUuid,
@@ -355,7 +362,9 @@ async def trigger_verify(
     else:
         repos = repositories_for_uuid(state, uuid)
         if not repos:
-            raise HTTPException(404, f"unknown VM '{uuid}' and no backups on disk")
+            raise HTTPException(
+                HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}' and no backups on disk"
+            )
         meta = catalog.read_meta(repos[0][1], uuid) or {}
         last_name = meta.get("name")
         cluster = Cluster(name="(orphan)")
@@ -370,6 +379,6 @@ async def trigger_verify(
             requested_by=ident.subject,
         )
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     audit(state, ident, "job.verify.start", target=uuid, detail=f"job={job.id}")
     return job.summary()
