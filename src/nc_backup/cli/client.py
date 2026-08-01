@@ -204,7 +204,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_pki_init(args: argparse.Namespace) -> int:
-    """Generate the CA + server + admin/gateway/metrics client certs (idempotent)."""
+    """Generate the CA + server + admin/gateway/metrics client certs (once)."""
     import socket
 
     from . import pki  # lazy: pulls in cryptography only for pki commands
@@ -215,12 +215,16 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
     system = service.backup_server.config.system
     # Server certs land beside the configured server cert (default DEFAULT_TLS_DIR);
     # the CA + client bundles live in system.pki. Both honor config overrides.
-    resolved = pki.bootstrap(
-        service.tls.cert.parent,
-        server_names=service.tls.server_names,
-        hostname=socket.gethostname(),
-        pki_dir=system.pki,
-    )
+    try:
+        resolved = pki.bootstrap(
+            service.tls.cert.parent,
+            server_names=service.tls.server_names,
+            hostname=socket.gethostname(),
+            pki_dir=system.pki,
+        )
+    except pki.PkiIncompleteError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     staged = pki.stage_gateway_bundle(
         system.pki, resolved.ca_cert, DEFAULT_GATEWAY_MTLS_DIR
     )
@@ -236,7 +240,11 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
     )
     if staged:
         print(f"staged gateway client bundle in {DEFAULT_GATEWAY_MTLS_DIR}")
-    print("(existing certificates were left untouched)")
+    print(
+        "(the CA key was not written to disk — nothing can issue further certs for "
+        "this host. To replace them, clear the PKI and server certs, re-run this "
+        "command, then re-enroll gateways.)"
+    )
     return 0
 
 

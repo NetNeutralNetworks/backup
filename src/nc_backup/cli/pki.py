@@ -1,18 +1,25 @@
-"""Local PKI bootstrap + client-cert issuance for the CLI.
+"""Local PKI bootstrap for the CLI.
 
-`nbctl pki init` ensures a CA, a server certificate, and the three fixed client
-certificates (admin, gateway, metrics) exist — generating any that are missing
-(idempotent; existing material is never overwritten) — and stages the gateway's client
-bundle. The backup **server** never generates anything; it only consumes the
-resulting files. This lets the service run with mandatory mTLS without hand-running
-``openssl``.
+`nbctl pki init` generates a CA, a server certificate, and the three fixed client
+certificates (admin, gateway, metrics), then stages the gateway's client bundle. The
+backup **server** never generates anything; it only consumes the resulting files. This
+lets the service run with mandatory mTLS without hand-running ``openssl``.
 
-The material is split across two directories so the issuance key and client
-bundles aren't distributed alongside the server-facing cert:
+**The CA key is never written to disk.** It exists only in memory for the single
+issuance pass, then is discarded. The host authorizes exactly three fixed CNs (see
+security.py) and never gains new identities, so nothing needs to issue again — and a
+key that is never persisted cannot be stolen to mint an admin cert. The cost is that
+the PKI is immutable: no renewal, no reissue, no per-leaf rotation.
+
+That makes bootstrap all-or-nothing rather than per-file idempotent. A complete PKI is
+a no-op; an absent one is generated whole; a **partial** one is refused, because
+without the key the missing pieces can't be recreated to match the surviving CA.
+
+The material is split across two directories so the client bundles aren't distributed
+alongside the server-facing cert:
 
   ``pki_dir`` (the API's private PKI — ``system.pki``):
     cacert.pem               the CA cert (verifies server + clients)
-    cacert.key               the CA private key (issuance; 0600)
     admin.pem / admin.key    the admin client cert (superuser; the only identity
                              allowed to run `pki init`, and only from localhost)
     gateway.pem / gateway.key  the gateway's client cert (carries per-user
@@ -26,6 +33,15 @@ bundles aren't distributed alongside the server-facing cert:
 
 The admin bundle to hand to the local operator is ``pki_dir/admin.pem`` +
 ``pki_dir/admin.key`` + ``pki_dir/cacert.pem``.
+
+Revoking a host's certificates means replacing its whole PKI — there is no CRL and no
+OCSP. Each host runs its own CA, so the blast radius is that one host:
+
+  1. clear ``pki_dir`` (and the server cert, to re-mint it) and re-run `nbctl pki init`
+  2. `nbctl gateway servers rm <id>` on each enrolled gateway — this must come first, since
+     `enroll.check_duplicate` rejects a host already configured by id, URL or CA
+     fingerprint
+  3. `nbctl pki export-gateway` on the host, then `nbctl gateway servers add <token>`
 """
 
 from __future__ import annotations
@@ -35,6 +51,7 @@ import logging
 import os
 import pathlib
 import shutil
+from collections.abc import Iterable
 
 from ..config import ADMIN_CN, GATEWAY_CN, METRICS_CN
 from . import ca
@@ -42,13 +59,20 @@ from . import ca
 logger = logging.getLogger(__name__)
 
 
+class PkiIncompleteError(Exception):
+    """Some PKI material is present and some is missing.
+
+    Unrecoverable: the CA key was discarded at bootstrap, so the missing pieces can't
+    be reissued to match the surviving CA. The only fix is to replace the whole PKI.
+    """
+
+
 @dataclasses.dataclass(frozen=True)
 class ResolvedTls:
     tls_dir: pathlib.Path
     pki_dir: pathlib.Path
     ca_cert: pathlib.Path  # server-facing copy of the CA cert (in tls_dir)
-    pki_ca_cert: pathlib.Path  # the CA cert alongside its key (in pki_dir)
-    ca_key: pathlib.Path
+    pki_ca_cert: pathlib.Path  # the CA cert in the private PKI (in pki_dir)
     server_cert: pathlib.Path
     server_key: pathlib.Path
     admin_cert: pathlib.Path
@@ -80,11 +104,14 @@ def bootstrap(
 ) -> ResolvedTls:
     """Ensure the CA, server cert and the three client certs exist; return paths.
 
-    The CA lives in `pki_dir` (cacert.pem + cacert.key) together with the admin,
-    gateway and metrics client bundles. Server-facing material (server.pem/key)
-    lands in `tls_dir`, and the CA cert is copied there as cacert.pem so the
-    listener can verify clients. `pki_dir` defaults to `tls_dir` when unset.
-    Idempotent — existing files are never overwritten.
+    The CA cert lives in `pki_dir` alongside the admin, gateway and metrics client
+    bundles; its key is never written (see the module docstring). Server-facing
+    material (server.pem/key) lands in `tls_dir`, and the CA cert is copied there as
+    cacert.pem so the listener can verify clients. `pki_dir` defaults to `tls_dir`.
+
+    All-or-nothing: a complete PKI is left untouched, an absent one is generated
+    whole. Anything in between raises PkiIncompleteError — without the CA key the
+    gaps can't be filled to match the CA that is still there.
     """
     tls_dir = pathlib.Path(tls_dir)
     pki_dir = pathlib.Path(pki_dir) if pki_dir is not None else tls_dir
@@ -97,7 +124,6 @@ def bootstrap(
         pki_dir=pki_dir,
         ca_cert=tls_dir / "cacert.pem",
         pki_ca_cert=pki_dir / "cacert.pem",
-        ca_key=pki_dir / "cacert.key",
         server_cert=tls_dir / "server.pem",
         server_key=tls_dir / "server.key",
         admin_cert=pki_dir / "admin.pem",
@@ -108,20 +134,42 @@ def bootstrap(
         metrics_key=pki_dir / "nc-backup-metrics.key",
     )
 
-    if not (r.pki_ca_cert.exists() and r.ca_key.exists()):
-        logger.info("bootstrap: generating CA in %s", pki_dir)
-        cert, key = ca.generate_ca()
-        write_private(r.pki_ca_cert, cert, 0o644)
-        write_private(r.ca_key, key, 0o600)
+    # The CA cert and the three client bundles are one unit: issued in a single pass
+    # and unrepairable apart. A set, because pki_ca_cert and ca_cert are the same
+    # file when pki_dir defaults to tls_dir.
+    group = {
+        r.pki_ca_cert,
+        r.ca_cert,
+        r.admin_cert,
+        r.admin_key,
+        r.gateway_cert,
+        r.gateway_key,
+        r.metrics_cert,
+        r.metrics_key,
+    }
+    have = {p for p in group if p.exists()}
 
-    ca_cert_pem = r.pki_ca_cert.read_bytes()
-    ca_key_pem = r.ca_key.read_bytes()
+    if have == group:
+        # The server cert is issued by the same discarded key, so a complete PKI
+        # missing its server cert is just as unrepairable.
+        if not (r.server_cert.exists() and r.server_key.exists()):
+            raise PkiIncompleteError(
+                _incomplete(pki_dir, [r.server_cert, r.server_key])
+            )
+        return r
+    if have:
+        raise PkiIncompleteError(_incomplete(pki_dir, group - have))
 
+    logger.info("bootstrap: generating CA in %s (key is not persisted)", pki_dir)
+    ca_cert, ca_key = ca.generate_ca()
+    ca_cert_pem, ca_key_pem = ca_cert.encode(), ca_key.encode()
+    write_private(r.pki_ca_cert, ca_cert, 0o644)
     # Place the CA cert alongside the server certs so the HTTPS listener's
     # ssl_ca_certs (and clients) can verify against it without reaching into pki.
-    if not r.ca_cert.exists():
-        write_private(r.ca_cert, ca_cert_pem.decode(), 0o644)
+    write_private(r.ca_cert, ca_cert, 0o644)
 
+    # Operator-supplied server TLS: an externally managed cert chains to its own CA
+    # and is not ours to replace.
     if not (r.server_cert.exists() and r.server_key.exists()):
         host = hostname or "localhost"
         sans: list[str] = []
@@ -133,25 +181,26 @@ def bootstrap(
         write_private(r.server_cert, cert, 0o644)
         write_private(r.server_key, key, 0o600)
 
-    if not (r.admin_cert.exists() and r.admin_key.exists()):
-        logger.info("bootstrap: generating admin client cert (CN=%s)", ADMIN_CN)
-        cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=ADMIN_CN)
-        write_private(r.admin_cert, cert, 0o644)
-        write_private(r.admin_key, key, 0o600)
-
-    if not (r.gateway_cert.exists() and r.gateway_key.exists()):
-        logger.info("bootstrap: generating gateway client cert (CN=%s)", GATEWAY_CN)
-        cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=GATEWAY_CN)
-        write_private(r.gateway_cert, cert, 0o644)
-        write_private(r.gateway_key, key, 0o600)
-
-    if not (r.metrics_cert.exists() and r.metrics_key.exists()):
-        logger.info("bootstrap: generating metrics client cert (CN=%s)", METRICS_CN)
-        cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=METRICS_CN)
-        write_private(r.metrics_cert, cert, 0o644)
-        write_private(r.metrics_key, key, 0o600)
+    for cn, cert_path, key_path in (
+        (ADMIN_CN, r.admin_cert, r.admin_key),
+        (GATEWAY_CN, r.gateway_cert, r.gateway_key),
+        (METRICS_CN, r.metrics_cert, r.metrics_key),
+    ):
+        logger.info("bootstrap: generating client cert (CN=%s)", cn)
+        cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=cn)
+        write_private(cert_path, cert, 0o644)
+        write_private(key_path, key, 0o600)
 
     return r
+
+
+def _incomplete(pki_dir: pathlib.Path, missing: Iterable[pathlib.Path]) -> str:
+    names = ", ".join(sorted(str(p) for p in missing))
+    return (
+        f"PKI in {pki_dir} is incomplete (missing {names}). The CA key is discarded "
+        "after bootstrap by design, so these cannot be reissued. Clear the PKI and "
+        "server certs, re-run `nbctl pki init`, and re-enroll any gateways."
+    )
 
 
 def stage_gateway_bundle(
@@ -162,7 +211,7 @@ def stage_gateway_bundle(
     """Copy the non-admin gateway bundle + CA cert into the gateway dir.
 
     The gateway authenticates to the API with the gateway client cert but
-    must never see the CA key or the admin cert, so only gateway.pem/.key +
+    must never see the admin cert, so only gateway.pem/.key +
     cacert.pem are copied into `gateway_dir` (keys 0600). These are managed
     mirrors of the PKI, so they are refreshed to match it. Returns False if any
     source is missing (e.g. operator-supplied server TLS with no minted gateway

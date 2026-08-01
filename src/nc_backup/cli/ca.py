@@ -5,6 +5,10 @@ Generates the CA itself (``generate_ca``), the server certificate
 by ``nbctl pki init`` bootstrap (see ``pki.py``). All functions return PEM
 strings and never touch the filesystem.
 
+Issuance happens exactly once, during that bootstrap: the CA key is never written
+to disk, so these functions cannot be called again for a host. Leaf expiry is
+therefore clamped to the CA's own — nothing can be reissued once the CA lapses.
+
 Key algorithms: the CA and the server cert use **ECDSA P-256** (secp256r1),
 because browsers do not accept Ed25519 for TLS server certificates and the
 server cert is browser-facing (the gateway's web UI). Client certs stay **Ed25519**
@@ -33,6 +37,15 @@ class CertIssueError(Exception):
     """The CA material is unusable or the request is invalid."""
 
 
+def _leaf_not_after(
+    now: datetime.datetime, days: int, ca_cert: x509.Certificate
+) -> datetime.datetime:
+    """Leaf expiry, clamped to the CA's own: the chain stops verifying when the CA
+    expires, so a leaf outliving it is never usable. The CA key is discarded after
+    bootstrap (see pki.py), so nothing can be reissued to bridge the gap."""
+    return min(now + datetime.timedelta(days=days), ca_cert.not_valid_after_utc)
+
+
 def _san_entry(value: str) -> x509.GeneralName:
     """A SAN as an IPAddress if it parses as an IP, else a DNSName."""
     try:
@@ -45,7 +58,7 @@ def issue_client_cert(
     ca_cert_pem: bytes,
     ca_key_pem: bytes,
     cn: str,
-    days: int = 365,
+    days: int = 3650,
     now: datetime.datetime | None = None,
 ) -> tuple[str, str]:
     """Return (cert_pem, key_pem) for a new CN-only client cert signed by the CA.
@@ -77,7 +90,7 @@ def issue_client_cert(
         .serial_number(x509.random_serial_number())
         # small backdate absorbs clock skew between issuer and verifier
         .not_valid_before(now - datetime.timedelta(minutes=5))
-        .not_valid_after(now + datetime.timedelta(days=days))
+        .not_valid_after(_leaf_not_after(now, days, ca_cert))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             # RFC 8410 §3: Ed25519 is signature-only — keyEncipherment forbidden.
@@ -185,7 +198,7 @@ def issue_server_cert(
         .public_key(server_pub)
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
-        .not_valid_after(now + datetime.timedelta(days=days))
+        .not_valid_after(_leaf_not_after(now, days, ca_cert))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False

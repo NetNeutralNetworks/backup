@@ -712,12 +712,12 @@ def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
     # CA + the three fixed client certs land in the private PKI dir.
     for f in (
         "cacert.pem",
-        "cacert.key",
         "admin.pem",
         "gateway.pem",
         "nc-backup-metrics.pem",
     ):
         assert (tmp_path / "pki" / f).is_file()
+    assert not (tmp_path / "pki" / "cacert.key").exists()  # issuance key is discarded
     for f in ("server.pem", "server.key", "cacert.pem"):
         assert (tmp_path / "tls" / f).is_file()
     assert (tmp_path / "gateway" / "gateway.pem").is_file()
@@ -725,6 +725,18 @@ def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
     ca_before = (tmp_path / "pki" / "cacert.pem").read_bytes()
     assert client._cmd_pki_init(_pki_args(cfg)) == 0  # re-run
     assert (tmp_path / "pki" / "cacert.pem").read_bytes() == ca_before  # no overwrite
+
+
+def test_pki_init_reports_a_partial_pki_without_clobbering_it(tmp_path, monkeypatch):
+    cfg = _pki_cfg(tmp_path)
+    monkeypatch.setattr(client, "DEFAULT_GATEWAY_MTLS_DIR", tmp_path / "gateway")
+    assert client._cmd_pki_init(_pki_args(cfg)) == 0
+
+    ca_before = (tmp_path / "pki" / "cacert.pem").read_bytes()
+    (tmp_path / "pki" / "admin.pem").unlink()
+
+    assert client._cmd_pki_init(_pki_args(cfg)) == 1
+    assert (tmp_path / "pki" / "cacert.pem").read_bytes() == ca_before
 
 
 def test_load_body_reports_malformed_input_cleanly():

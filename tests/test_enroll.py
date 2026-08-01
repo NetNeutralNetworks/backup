@@ -6,10 +6,12 @@ import stat
 
 import pytest
 import yaml
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from nc_backup.cli import ca, enroll
+from nc_backup.cli import enroll
 from nc_backup.cli.pki import bootstrap
-from nc_backup.config import GATEWAY_CN, load_gateway_config
+from nc_backup.config import load_gateway_config
 
 
 @pytest.fixture
@@ -158,12 +160,16 @@ def test_validate_rejects_a_cert_from_another_host(host):
 
 
 def test_validate_rejects_a_key_that_is_not_the_certs(host):
-    resolved = host()
-    payload = _payload(resolved)
-    _, other_key = ca.issue_client_cert(
-        resolved.pki_ca_cert.read_bytes(), resolved.ca_key.read_bytes(), cn=GATEWAY_CN
+    payload = _payload(host())
+    payload.key = (
+        ed25519.Ed25519PrivateKey.generate()
+        .private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode()
     )
-    payload.key = other_key
     with pytest.raises(enroll.EnrollmentError, match="does not match"):
         enroll.validate(payload)
 
