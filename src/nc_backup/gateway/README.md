@@ -74,8 +74,11 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
 
 ## Pages
 
-- **Dashboard** — service/scheduler status, storage gauge, recent jobs, next
-  scheduled runs, live event feed (SSE).
+- **Dashboard** — health KPIs (VM protection, storage, days-until-full, backup
+  success, scheduled runs; server liveness in all-servers scope, host CPU/memory
+  gauges per server), trend charts, live recent activity, next scheduled runs.
+  One code path for both scopes, fed by the gateway's `/fleet/*` endpoints
+  (`?servers=` scoping in per-server view).
 - **Servers** — every backend and its live status (version, scheduler,
   backup dir, mTLS listener, client identities, reachability); switch the active
   server from here or the sidebar picker.

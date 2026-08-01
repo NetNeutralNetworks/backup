@@ -391,13 +391,6 @@ label.check.admin-only::after { content: " (admin only)"; color: var(--text-dim)
 .tree-label.clickable { cursor: pointer; }
 .tree-label.clickable:hover { color: var(--accent); }
 
-/* events feed */
-
-.feed { max-height: 300px; overflow: auto; }
-.feed-item { padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12.5px; display: flex; gap: 10px; }
-.feed-item:last-child { border-bottom: none; }
-.feed-time { color: var(--text-dim); font-family: var(--mono); flex-shrink: 0; }
-
 /* toasts */
 
 .toasts { position: fixed; bottom: 20px; right: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
