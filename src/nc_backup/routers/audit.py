@@ -31,6 +31,7 @@ def list_audit(
 ) -> dict[str, Any]:
     """Audit rows newest-first, filtered by actor/action/category/since/until.
 
+    `actor` is a case-insensitive substring match; `action` is exact;
     `category` matches the action's dotted prefix (`config` → `config.*`).
     """
     rows = request.app.state.jobs.list_audit(

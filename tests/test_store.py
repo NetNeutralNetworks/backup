@@ -44,6 +44,23 @@ def test_audit_round_trip_and_filters(tmp_path):
     assert store.list_audit(category="hostkey") == []
 
 
+def test_audit_actor_filter_is_a_case_insensitive_substring(tmp_path):
+    # Actors read "alice (via nc-backup-gateway)", so an exact match would make
+    # the filter useless; the cross-server view filters the same way.
+    store = JobStore(tmp_path / "db.sqlite")
+    store.record_audit(
+        "alice (via nc-backup-gateway)", "gateway-assertion", "config.write"
+    )
+    store.record_audit("bob", "admin-cert", "catalog.purge")
+    assert len(store.list_audit(actor="alice")) == 1
+    assert len(store.list_audit(actor="ALICE")) == 1
+    assert len(store.list_audit(actor="gateway")) == 1
+    assert store.list_audit(actor="carol") == []
+    # LIKE wildcards in user input are literal, not globs
+    assert store.list_audit(actor="%") == []
+    assert store.list_audit(actor="_") == []
+
+
 def test_record_audit_returns_row(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     row = store.record_audit("alice", "gateway-assertion", "config.write", target="api")

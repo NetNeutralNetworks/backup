@@ -79,11 +79,16 @@ def _backend(jobs, summaries, vm_states, chains, audit, schedules=None):
                 200, json={"chains": [c for rows in chains.values() for c in rows]}
             )
         if path == "/api/v1/audit":
-            rows = audit
-            since = q.get("since")
+            # Mirrors the real endpoint: newest-first, inclusive since/until,
+            # capped by `limit` — and no keyset cursor (the ingest pages by
+            # walking `until` backwards).
+            rows = sorted(audit, key=lambda r: r["ts"], reverse=True)
+            since, until = q.get("since"), q.get("until")
             if since:
-                rows = [r for r in rows if r["ts"] > since]
-            return httpx.Response(200, json={"audit": rows})
+                rows = [r for r in rows if r["ts"] >= since]
+            if until:
+                rows = [r for r in rows if r["ts"] <= until]
+            return httpx.Response(200, json={"audit": rows[: int(q.get("limit", 100))]})
         if path == "/api/v1/schedules":
             return httpx.Response(
                 200, json=schedules or {"recurring": [], "oneoff": []}
@@ -354,6 +359,111 @@ def test_audit_always_syncs(tmp_path):
     asyncio.run(one_cycle(ing))
     assert len(cache.recent_audit()) == 1
     cache.close()
+
+
+def _audit_rows(n, start=1):
+    """`n` audit rows with strictly increasing timestamps (newest = highest)."""
+    return [
+        {
+            "id": i,
+            "ts": f"2026-07-01T{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d}",
+            "actor": "alice",
+            "action": "config.write",
+        }
+        for i in range(start, start + n)
+    ]
+
+
+def _audit_count(cache):
+    """Total mirrored audit rows (recent_audit caps its page at 1000)."""
+    return cache._conn.execute("SELECT count(*) FROM audit").fetchone()[0]
+
+
+def test_audit_backfills_past_one_page(tmp_path):
+    # The backend caps a page at 500 and has no cursor, so a first sync must
+    # page backwards with `until` — otherwise only the newest page is ever
+    # mirrored and older history can never reach the cross-server view.
+    audit = _audit_rows(1200)
+    cache, ing = _ingest(tmp_path, _backend([], [], {}, {}, audit))
+    asyncio.run(ing._reconcile_audit("s1"))
+    assert _audit_count(cache) == 1200
+    cache.close()
+
+
+def test_audit_burst_between_polls_is_not_skipped(tmp_path):
+    # More than one page of new rows since the watermark: the newest page must
+    # not advance the watermark past the rows below it (they'd never re-appear).
+    audit = _audit_rows(10)
+    cache, ing = _ingest(tmp_path, _backend([], [], {}, {}, audit))
+    asyncio.run(ing._reconcile_audit("s1"))
+    assert _audit_count(cache) == 10
+
+    audit.extend(_audit_rows(700, start=11))  # burst while we weren't looking
+    asyncio.run(ing._reconcile_audit("s1"))
+    assert _audit_count(cache) == 710
+    cache.close()
+
+
+def test_audit_backfill_stops_at_the_limit(tmp_path):
+    # The walk is bounded by the configured backfill limit (rounded up to the
+    # page it was reached on, as the jobs backfill is), not the whole history.
+    cache, ing = _ingest(
+        tmp_path, _backend([], [], {}, {}, _audit_rows(3000)), backfill_limit=600
+    )
+    asyncio.run(ing._reconcile_audit("s1"))
+    assert 600 <= _audit_count(cache) <= 600 + 500
+    cache.close()
+
+
+def test_snapshot_reports_whether_vm_state_was_mirrored(tmp_path):
+    # A backend whose discovery hasn't run yet returns no VM state. The snapshot
+    # must say so, so the loop retries next cycle instead of leaving the
+    # all-servers VM view empty for a whole snapshot interval.
+    cache, ing = _ingest(tmp_path, _backend([], [], {}, {}, []))
+    assert asyncio.run(ing._reconcile_snapshots("s1")) is False
+    assert cache.vm_states() == []
+    cache.close()
+
+    cache, ing = _ingest(tmp_path, _backend([], [], {"u1": {"uuid": "u1"}}, {}, []))
+    assert asyncio.run(ing._reconcile_snapshots("s1")) is True
+    assert len(cache.vm_states()) == 1
+    cache.close()
+
+
+def test_recent_audit_filters_match_the_backend(tmp_path):
+    # Same filter semantics as the backend's own /audit, so a filter typed in
+    # the UI gives the same answer in both scopes.
+    c = FleetCache(tmp_path / "c.db")
+    c.upsert_audit(
+        "a",
+        [
+            {
+                "id": 1,
+                "ts": "2026-07-01T00:00:00",
+                "actor": "alice (via gw)",
+                "action": "config.write",
+            },
+            {
+                "id": 2,
+                "ts": "2026-07-02T00:00:00",
+                "actor": "bob",
+                "action": "inventory.vm.add",
+            },
+            {
+                "id": 3,
+                "ts": "2026-07-03T00:00:00",
+                "actor": "ALICE",
+                "action": "catalog.purge",
+            },
+        ],
+    )
+    ids = lambda **kw: {r["remote_id"] for r in c.recent_audit(**kw)}  # noqa: E731
+    assert ids(actor="ali") == {1, 3}  # substring, case-insensitive
+    assert ids(category="inventory") == {2}
+    assert ids(since="2026-07-02T00:00:00") == {2, 3}
+    assert ids(actions=["catalog.purge"]) == {3}
+    assert c.recent_audit(actor="%") == []  # wildcards are literal, not globs
+    c.close()
 
 
 # ---- ingest: SSE ---------------------------------------------------------

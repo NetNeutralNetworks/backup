@@ -263,6 +263,11 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
+def _escape_like(value: str) -> str:
+    """Escape LIKE wildcards so user input matches literally (ESCAPE '\\')."""
+    return value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+
+
 def _iso_to_epoch(s: str | None) -> float | None:
     """Parse an ISO timestamp to a UTC epoch; naive values are treated as UTC."""
     if not s:
@@ -505,9 +510,16 @@ class FleetCache:
         *,
         servers: Sequence[str] | None = None,
         actions: Sequence[str] | None = None,
+        actor: str | None = None,
+        category: str | None = None,
+        since: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Audit rows newest-first, optionally filtered by server and action set."""
+        """Audit rows newest-first, filtered like the backend's own /audit.
+
+        `actor` is a case-insensitive substring, `actions` an exact set,
+        `category` the action's dotted prefix — so the same filters give the
+        same answer whichever scope the UI is in."""
         limit = max(1, min(limit, 1000))
         where = "WHERE 1=1"
         params: list[Any] = []
@@ -518,6 +530,15 @@ class FleetCache:
             marks = ", ".join("?" * len(actions))
             where += f" AND action IN ({marks})"
             params += list(actions)
+        if actor:
+            where += " AND actor LIKE ? ESCAPE '\\'"
+            params.append(f"%{_escape_like(actor)}%")
+        if category:
+            where += " AND action LIKE ? ESCAPE '\\'"
+            params.append(f"{_escape_like(category)}.%")
+        if since:
+            where += " AND ts >= ?"
+            params.append(since)
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(

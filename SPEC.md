@@ -495,7 +495,8 @@ field paths (names only, never values, so secrets can't leak); a job cancel's
 names the job's kind and VM. Jobs also carry the acting identity in their
 `requested_by` field; scheduled runs record `"scheduler"`. `GET /api/v1/audit`
 (needs `audit.read`) reads it back with
-`actor`/`action`/`category`/`since`/`limit` filters (`category` matches the
+`actor`/`action`/`category`/`since`/`limit` filters (`actor` is a
+case-insensitive substring match, `action` exact, `category` matches the
 action's dotted prefix: `config` → `config.*`); `GET /api/v1/audit/stream` (same
 permission) is an SSE of rows as they are appended. Surfaced in the web UI's Audit
 page (per-category tabs + an All tab, same filters; nav shown only to

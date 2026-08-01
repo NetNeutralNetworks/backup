@@ -505,6 +505,10 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
             return httpx.Response(
                 200, json={"orphans": [{"uuid": "u9", "name": "old-vm", "chains": 2}]}
             )
+        if request.url.path.endswith("/mounts"):
+            return httpx.Response(
+                200, json={"mounts": [{"id": "m1", "status": "ready", "uuid": "u1"}]}
+            )
         return httpx.Response(
             200, json={"repositories": [{"name": "primary", "dir": "/b"}]}
         )
@@ -533,6 +537,11 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
         orphans = c.get("/fleet/orphans").json()
         assert orphans["servers"][0]["orphans"][0]["uuid"] == "u9"
         assert "error" in orphans["servers"][1]
+        # Mounts are live devices on their own server — same fan-out contract,
+        # so the Jobs page can pin active mounts in both scopes.
+        mounts = c.get("/fleet/mounts").json()
+        assert mounts["servers"][0]["mounts"][0]["id"] == "m1"
+        assert "error" in mounts["servers"][1]
         # Scoping.
         scoped = c.get("/fleet/clusters?servers=a").json()
         assert [r["server_id"] for r in scoped["servers"]] == ["a"]

@@ -153,6 +153,11 @@ def _now() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
+def _escape_like(value: str) -> str:
+    """Escape LIKE wildcards so user input matches literally (ESCAPE '\\')."""
+    return value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+
+
 def open_versioned(
     conn: sqlite3.Connection,
     *,
@@ -300,20 +305,21 @@ class JobStore:
     ) -> list[dict[str, Any]]:
         """Audit rows newest-first, filtered by actor/action/category/since/until.
 
-        `category` matches the action's dotted prefix (`config` → `config.*`).
+        `actor` is a case-insensitive substring match (the UI's actor filter
+        semantics in both scopes); `action` is exact; `category` matches the
+        action's dotted prefix (`config` → `config.*`).
         """
         clauses: list[str] = []
         params: list[Any] = []
-        for col, val in (("actor", actor), ("action", action)):
-            if val is not None:
-                clauses.append(f"{col} = ?")
-                params.append(val)
+        if actor is not None:
+            clauses.append("actor LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(actor)}%")
+        if action is not None:
+            clauses.append("action = ?")
+            params.append(action)
         if category is not None:
             clauses.append("action LIKE ? ESCAPE '\\'")
-            escaped = (
-                category.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-            )
-            params.append(f"{escaped}.%")
+            params.append(f"{_escape_like(category)}.%")
         if since is not None:
             clauses.append("ts >= ?")
             params.append(since)

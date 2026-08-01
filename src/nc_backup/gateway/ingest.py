@@ -40,7 +40,7 @@ from .cache import FleetCache
 logger = logging.getLogger(__name__)
 
 _API = "/api/v1"
-_PAGE = 500  # /jobs max page size
+_PAGE = 500  # max page size of the backend's /jobs and /audit
 _RECENT_CAP = 2000  # incremental job pull ceiling per cycle (transitions + new)
 _EVENT_BACKOFF = 5.0  # seconds between SSE reconnect attempts
 _SCHED_MIN_REFRESH = 1.0  # coalesce event-driven schedules re-pulls per server
@@ -198,14 +198,36 @@ class FleetIngest:
         )
 
     async def _reconcile_audit(self, server_id: str) -> None:
+        """Mirror audit rows newer than the watermark, up to the backfill cap.
+
+        The backend's /audit has no keyset cursor (only since/until + a 500-row
+        page), so page backwards with `until` = the previous page's oldest ts.
+        `until` is inclusive, so the boundary row is re-fetched and deduped by
+        the (server_id, remote_id) upsert key.
+        """
         watermark = await asyncio.to_thread(self._cache.get_cursor, server_id, "audit")
-        params: dict = {"limit": _PAGE}
-        if watermark:
-            params["since"] = watermark
-        rows = (await self._get(server_id, "/audit", params)).get("audit", [])
-        if rows:
+        newest = watermark
+        until: str | None = None
+        seen = 0
+        while seen < self._backfill_limit:
+            params: dict = {"limit": _PAGE}
+            if watermark:
+                params["since"] = watermark
+            if until:
+                params["until"] = until
+            rows = (await self._get(server_id, "/audit", params)).get("audit", [])
+            if not rows:
+                break
             await asyncio.to_thread(self._cache.upsert_audit, server_id, rows)
-        newest = max((r["ts"] for r in rows if r.get("ts")), default=watermark)
+            if newest is None or rows[0]["ts"] > newest:
+                newest = rows[0]["ts"]  # pages are newest-first
+            seen += len(rows)
+            if len(rows) < _PAGE:
+                break  # short page — no more history in range
+            oldest = rows[-1]["ts"]
+            if until is not None and oldest >= until:
+                break  # a full page of identical timestamps — can't advance
+            until = oldest
         await asyncio.to_thread(self._cache.mark_reconciled, server_id, "audit", newest)
 
     async def _reconcile_schedules(self, server_id: str) -> None:
@@ -222,11 +244,14 @@ class FleetIngest:
             self._cache.mark_reconciled, server_id, "schedules", now
         )
 
-    async def _reconcile_snapshots(self, server_id: str) -> None:
+    async def _reconcile_snapshots(self, server_id: str) -> bool:
         """Bulk current-state pull: vm_state + chain_stats (no incremental key).
 
         Two requests per server regardless of VM count — the backend serves
-        both from its read model in one query each."""
+        both from its read model in one query each. Returns False when the
+        backend reported no VM state (typically its discovery is still running
+        right after start) so the caller retries next cycle instead of leaving
+        the fleet views empty for a whole snapshot interval."""
         vms = (await self._get(server_id, "/metrics/vms")).get("vms", [])
         states = [vm["state"] for vm in vms if vm.get("state")]
         if states:
@@ -244,6 +269,7 @@ class FleetIngest:
         now = datetime.datetime.now(datetime.UTC).isoformat()
         for stream in ("vm_state", "chain_stats"):
             await asyncio.to_thread(self._cache.mark_reconciled, server_id, stream, now)
+        return bool(states)
 
     async def _prune(self, server_id: str) -> None:
         if not self._retention_days:
@@ -267,8 +293,10 @@ class FleetIngest:
                 await self._reconcile_audit(server_id)
                 await self._reconcile_schedules(server_id)
                 if first or (started - last_snapshot) >= self._snapshot_interval:
-                    await self._reconcile_snapshots(server_id)
-                    last_snapshot = started
+                    # An empty snapshot keeps last_snapshot unset → retried
+                    # every poll until the backend has VM state to mirror.
+                    if await self._reconcile_snapshots(server_id):
+                        last_snapshot = started
                 await self._prune(server_id)
                 first = False
                 st = self._status[server_id]

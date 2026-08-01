@@ -393,6 +393,26 @@ def make_fleet_routes(
             {"servers": _per_server_fanout_payload(scope, results, errors, "orphans")}
         )
 
+    async def fleet_mounts(request: Request) -> Response:
+        """Open file-restore mounts across servers — live shared fan-out (a
+        mount is a live device on its own server, so it is never cached)."""
+        if not await authed_ok(request):
+            return JSONResponse(
+                {"detail": "authentication required"},
+                status_code=HTTPStatus.UNAUTHORIZED,
+            )
+        if not _perm(request, Permission.ALL_READ):
+            return JSONResponse(
+                {"detail": "insufficient permissions"}, status_code=HTTPStatus.FORBIDDEN
+            )
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        results, errors = await _shared_fanout(request, scope, "/mounts", {})
+        return JSONResponse(
+            {"servers": _per_server_fanout_payload(scope, results, errors, "mounts")}
+        )
+
     async def fleet_schedules(request: Request) -> Response:
         """Recurring + one-off schedules across servers (cache-backed; the
         ingest loop re-pulls a server's snapshot on its job events, so a one-off
@@ -429,8 +449,14 @@ def make_fleet_routes(
         actions: list[str] = []
         for v in request.query_params.getlist("actions"):
             actions += [p for p in v.split(",") if p]
+        q = request.query_params
         rows = cache.recent_audit(
-            servers=scope, actions=actions or None, limit=_limit(request)
+            servers=scope,
+            actions=actions or None,
+            actor=q.get("actor") or None,
+            category=q.get("category") or None,
+            since=q.get("since") or None,
+            limit=_limit(request),
         )
         return JSONResponse({"audit": rows, "as_of": _as_of(scope)})
 
@@ -689,6 +715,7 @@ def make_fleet_routes(
         Route("/fleet/clusters", fleet_clusters, methods=["GET"]),
         Route("/fleet/repositories", fleet_repositories, methods=["GET"]),
         Route("/fleet/orphans", fleet_orphans, methods=["GET"]),
+        Route("/fleet/mounts", fleet_mounts, methods=["GET"]),
         Route("/fleet/schedules", fleet_schedules, methods=["GET"]),
         Route("/fleet/audit/stream", fleet_audit_stream, methods=["GET"]),
         Route("/fleet/audit", fleet_audit, methods=["GET"]),

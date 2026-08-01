@@ -324,11 +324,13 @@ def test_apply_retention_mtime_fallback_for_odd_chain_names(tmp_path):
 # ---- orphans ----------------------------------------------------------------
 
 
-def test_vm_dirs_skips_state_and_files(tmp_path):
-    _seed(tmp_path, "u1", "r", "c")
-    (tmp_path / "state").mkdir()  # job DB dir — reserved
+def test_vm_dirs_skips_non_uuid_dirs_and_files(tmp_path):
+    vm = "11111111-1111-1111-1111-111111111111"
+    _seed(tmp_path, vm, "r", "c")
+    (tmp_path / "state").mkdir()  # job DB dir
+    (tmp_path / "logs").mkdir()  # job log dir (repo doubling as state dir)
     (tmp_path / "stray.txt").write_text("x")
-    assert catalog.vm_dirs(tmp_path) == ["u1"]
+    assert catalog.vm_dirs(tmp_path) == [vm]
     assert catalog.vm_dirs(tmp_path / "missing") == []
 
 
@@ -426,26 +428,30 @@ def test_delete_vm_dir(tmp_path):
 
 
 def test_list_orphans_excludes_configured_and_uses_meta(tmp_path):
-    _seed(tmp_path, "configured", "r", "c")
-    _seed(tmp_path, "orphan-1", "r", "c1")
-    _seed(tmp_path, "orphan-1", "r", "c2")
+    configured = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    orphan1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    orphan2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    _seed(tmp_path, configured, "r", "c")
+    _seed(tmp_path, orphan1, "r", "c1")
+    _seed(tmp_path, orphan1, "r", "c2")
     catalog.write_meta(
         tmp_path,
-        "orphan-1",
+        orphan1,
         name="oldvm",
         cluster="c1",
         raw=False,
         deleted_at="2024-01-01T00:00:00+00:00",
     )
-    _seed(tmp_path, "orphan-2", "r", "c")  # no meta — bare uuid
+    _seed(tmp_path, orphan2, "r", "c")  # no meta — bare uuid
     (tmp_path / "state").mkdir()
+    (tmp_path / "logs").mkdir()  # non-uuid dir — never an orphan
 
-    orphans = catalog.list_orphans(tmp_path, {"configured"})
-    assert {o["uuid"] for o in orphans} == {"orphan-1", "orphan-2"}
-    one = next(o for o in orphans if o["uuid"] == "orphan-1")
+    orphans = catalog.list_orphans(tmp_path, {configured})
+    assert {o["uuid"] for o in orphans} == {orphan1, orphan2}
+    one = next(o for o in orphans if o["uuid"] == orphan1)
     assert one["name"] == "oldvm" and one["cluster"] == "c1"
     assert one["chains"] == 2 and one["size_bytes"] > 0 and one["newest"]
-    two = next(o for o in orphans if o["uuid"] == "orphan-2")
+    two = next(o for o in orphans if o["uuid"] == orphan2)
     assert two["name"] is None and two["deleted_at"] is None
 
 

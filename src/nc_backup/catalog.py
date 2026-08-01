@@ -26,6 +26,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import uuid as uuidlib
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
@@ -764,14 +765,24 @@ def apply_retention_all(
 # ---- orphaned VMs (on disk but not in config) -------------------------------
 
 
+def _is_uuid(name: str) -> bool:
+    try:
+        uuidlib.UUID(name)
+    except ValueError:
+        return False
+    return True
+
+
 def vm_dirs(backup_dir: pathlib.Path) -> list[str]:
-    """Names of the per-uuid dirs under `backup_dir` (reserved dirs excluded)."""
+    """Names of the per-uuid dirs under `backup_dir`.
+
+    Only UUID-parseable names count — a repository dir may hold other
+    directories (`state/`, `logs/` when it doubles as the state dir, operator
+    files), and none of those are VM backups."""
     root = pathlib.Path(backup_dir)
     if not root.is_dir():
         return []
-    return sorted(
-        d.name for d in root.iterdir() if d.is_dir() and d.name not in _TOP_RESERVED
-    )
+    return sorted(d.name for d in root.iterdir() if d.is_dir() and _is_uuid(d.name))
 
 
 def _persist_meta(

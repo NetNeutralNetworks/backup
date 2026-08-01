@@ -9,7 +9,7 @@
     "/api/v1/audit": {
       "get": {
         "summary": "List Audit",
-        "description": "Audit rows newest-first, filtered by actor/action/category/since/until.\n\n`category` matches the action's dotted prefix (`config` \u2192 `config.*`).",
+        "description": "Audit rows newest-first, filtered by actor/action/category/since/until.\n\n`actor` is a case-insensitive substring match; `action` is exact; `category` matches the action's dotted prefix (`config` \u2192 `config.*`).",
         "operationId": "list_audit_api_v1_audit_get",
         "parameters": [
           {

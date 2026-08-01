@@ -57,6 +57,12 @@ function srvChip(id) {
   return `<span class="srv-chip"><span class="dot dot-ok"></span>${esc(serverLabel(id))}</span>`;
 }
 
+/* Find a row by uuid, disambiguated by its owning server when the caller is in
+ * all-scope — the same uuid can exist on several backup servers. */
+function findOn(rows, server, uuid) {
+  return rows.find((r) => r.uuid === uuid && (!server || !r.server || r.server === server));
+}
+
 /* The per-page scope/freshness line. In all-scope it reports the aggregation
  * cache freshness (from a payload's `as_of` map); otherwise the active server. */
 function scopeContextHtml(asOf) {
@@ -2659,27 +2665,6 @@ function wireHostkeyButtons() {
 
 /* Fill hypervisor reachability badges after the clusters page paints. Probing is
    solicited (this view) and TTL-cached server-side, so repeat views are free. */
-async function loadHvStatus(clusters) {
-  const byCluster = {};
-  await Promise.all(
-    clusters
-      .filter((c) => c.hypervisors?.length)
-      .map(async (c) => {
-        try {
-          const data = await api(`/clusters/${encodeURIComponent(c.name)}/status`);
-          byCluster[c.name] = data.hypervisors || {};
-        } catch {
-          byCluster[c.name] = {};
-        }
-      })
-  );
-  main.querySelectorAll(".hv-status").forEach((el) => {
-    const st = byCluster[el.dataset.hvCluster]?.[el.dataset.hvName];
-    el.innerHTML = hvStatusPill(st ? st.status : "unknown");
-    if (st?.error) el.title = st.error;
-  });
-}
-
 /* Simple/Advanced segmented toggle: markup + wiring (Clusters + VMs pages).
  * `apply` receives the new mode after it's persisted to `storageKey`. */
 function segmentedHtml(id, simple) {
@@ -2698,36 +2683,36 @@ function wireViewToggle(sel, current, storageKey, apply) {
   });
 }
 
-/* One cluster fold for the cross-server view. Every action button carries its
- * owning server; the handlers focus that server, then reuse the same dialogs
- * as the single-server page. */
-function clusterFoldAll(server, c, simple) {
-  const hvActions = (hv) => `<td class="row-actions"><div class="actions">
-    <button class="slim" data-perm="inventory.write" data-server="${esc(server)}" data-edit-hv="${esc(c.name)}|${esc(hv.name)}">Edit</button>
-    <button class="slim danger" data-perm="inventory.write" data-server="${esc(server)}" data-rm-hv="${esc(c.name)}|${esc(hv.name)}">Remove</button>
-  </div></td>`;
+/* One cluster fold, used by both scopes. `server` is null per-server; when set
+ * it adds the server chip and tags every action button, so the handlers focus
+ * the owning backend and then reuse the same dialogs. */
+function clusterFold(server, c, simple, open) {
+  const tag = server ? ` data-server="${esc(server)}"` : "";
   const hvRows = (c.hypervisors || []).map((hv) => `<tr>
-    <td><b>${esc(hv.name)}</b></td>
+    <td>${esc(hv.name)} <span class="hv-status" data-hv-server="${esc(server || "")}" data-hv-cluster="${esc(c.name)}" data-hv-name="${esc(hv.name)}">${hvStatusPill("checking")}</span></td>
     ${simple ? "" : hvCells(hv)}
-    ${hvActions(hv)}
+    <td class="row-actions"><div class="actions">
+      <button class="slim" data-perm="inventory.write"${tag} data-edit-hv="${esc(c.name)}|${esc(hv.name)}">Edit</button>
+      <button class="slim danger" data-perm="inventory.write"${tag} data-rm-hv="${esc(c.name)}|${esc(hv.name)}">Remove</button>
+    </div></td>
   </tr>`).join("");
-  const vmRows = (c.vms || []).map((vm) => `<tr class="clickable" onclick="openVm('${esc(server)}','${esc(vm.uuid)}')">
+  const vmRows = (c.vms || []).map((vm) => `<tr class="clickable" onclick="openVm('${esc(server || "")}','${esc(vm.uuid)}')">
     <td>${vmCell(vm.name, vm.uuid)}</td>
     <td>${esc(vm.type || "auto")}</td>
     <td class="mono small">${esc(vm.schedule || "manual")}</td>
     ${simple ? "" : `<td class="mono small">${esc(vm.rotation || "—")}</td>`}
     ${vmActionsCell(vm, server)}
   </tr>`).join("");
-  return `<details class="cluster panel">
+  return `<details class="cluster panel"${open ? " open" : ""}>
     <summary>
       <span class="fold-caret">▸</span>
       <h2>⬡ ${esc(c.name)}</h2>
-      ${srvChip(server)}
-      <span class="muted small">· ${(c.hypervisors || []).length} hypervisors · ${(c.vms || []).length} VMs</span>
+      ${server ? srvChip(server) : ""}
+      <span class="muted small">· ${(c.hypervisors || []).length} hypervisor${(c.hypervisors || []).length === 1 ? "" : "s"} · ${(c.vms || []).length} VM${(c.vms || []).length === 1 ? "" : "s"}</span>
       <span class="spacer"></span>
-      <button class="slim" data-perm="inventory.write" data-server="${esc(server)}" data-add-hv="${esc(c.name)}">Add hypervisor…</button>
-      <button class="slim" data-perm="inventory.write" data-server="${esc(server)}" data-add-vm="${esc(c.name)}">Add VM…</button>
-      <button class="slim danger" data-perm="inventory.write" data-server="${esc(server)}" data-rm-cluster="${esc(c.name)}">Delete cluster…</button>
+      <button class="slim" data-perm="inventory.write"${tag} data-add-hv="${esc(c.name)}">Add hypervisor…</button>
+      <button class="slim" data-perm="inventory.write"${tag} data-add-vm="${esc(c.name)}">Add VM…</button>
+      <button class="slim danger" data-perm="inventory.write"${tag} data-rm-cluster="${esc(c.name)}">Delete cluster…</button>
     </summary>
     <div class="section-head"><span class="sh-title">Hypervisors</span></div>
     ${(c.hypervisors || []).length
@@ -2739,27 +2724,96 @@ function clusterFoldAll(server, c, simple) {
   </details>`;
 }
 
-/* Cross-server clusters: one gateway call (shared live fan-out). Mutations
- * focus the owning server, then reuse the single-server dialogs. */
-async function renderClustersAll() {
-  const results = (await fleet("/clusters")).servers || [];
+/* Clusters for the current scope as `[{server, clusters, error}]` — per-server
+ * yields a single group with `server: null`, so both scopes render and wire
+ * through exactly the same code below. */
+async function loadClusters() {
+  if (!isAllScope()) {
+    return [{ server: null, clusters: (await api("/clusters")).clusters || [] }];
+  }
+  return (await fleet("/clusters").then((d) => d.servers || [])).map((r) => ({
+    server: r.server_id,
+    clusters: r.clusters || [],
+    error: r.error,
+  }));
+}
+
+/* Pending host keys across the scope's servers, tagged with their server. */
+async function loadPendingKeys(groups) {
+  const lists = await Promise.all(
+    groups.map((g) =>
+      apiServer(g.server || currentServer, "/hostkeys/pending")
+        .then((d) => (d.pending || []).map((k) => ({ server: g.server, ...k })))
+        .catch(() => [])
+    )
+  );
+  return lists.flat();
+}
+
+/* Fill hypervisor reachability badges after the page paints. Probing is
+   solicited (this view) and TTL-cached server-side, so repeat views are free. */
+async function loadHvStatus(groups) {
+  const byKey = {};
+  await Promise.all(
+    groups.flatMap((g) =>
+      g.clusters.filter((c) => c.hypervisors?.length).map(async (c) => {
+        const key = `${g.server || ""}|${c.name}`;
+        try {
+          const d = await apiServer(g.server || currentServer, `/clusters/${encodeURIComponent(c.name)}/status`);
+          byKey[key] = d.hypervisors || {};
+        } catch {
+          byKey[key] = {};
+        }
+      })
+    )
+  );
+  main.querySelectorAll(".hv-status").forEach((el) => {
+    const st = byKey[`${el.dataset.hvServer}|${el.dataset.hvCluster}`]?.[el.dataset.hvName];
+    el.innerHTML = hvStatusPill(st ? st.status : "unknown");
+    if (st?.error) el.title = st.error;
+  });
+}
+
+async function renderClusters() {
+  const allScope = isAllScope();
+  const groups = await loadClusters();
+  const pendingKeys = await loadPendingKeys(groups);
   const simple = clusterView === "simple";
-  const blocks = results.flatMap((r) => r.error
-    ? [`<div class="panel status-err small">${srvChip(r.server_id)} — ${esc(r.error)}</div>`]
-    : (r.clusters || []).map((c) => clusterFoldAll(r.server_id, c, simple)));
+  const total = groups.reduce((n, g) => n + g.clusters.length, 0);
+  // Expanded while the page stays readable; collapsed once it would be a wall.
+  const open = total <= 4;
+  const blocks = groups.flatMap((g) => g.error
+    ? [`<div class="panel status-err small">${srvChip(g.server)} — ${esc(g.error)}</div>`]
+    : g.clusters.map((c) => clusterFold(g.server, c, simple, open)));
+
   main.innerHTML = `
     <div class="toolbar"><h1>Clusters</h1><span class="spacer"></span>
       ${segmentedHtml("cluster-view", simple)}
+      ${total ? `<button class="slim" id="expand-all">Expand all</button>
+      <button class="slim" id="collapse-all">Collapse all</button>` : ""}
       <button class="primary" data-perm="inventory.write" id="add-cluster">Add cluster…</button></div>
-    ${fanoutCtxHtml()}
-    ${blocks.length ? blocks.join("") : `<div class="empty">no clusters</div>`}`;
-  wireViewToggle("#cluster-view", clusterView, "nc-cluster-view", (v) => { clusterView = v; renderClusters(); });
-  $("#add-cluster")?.addEventListener("click", () => clusterAddDialog({ pickServer: true }));
+    ${allScope ? fanoutCtxHtml() : serverCtxHtml()}
+    ${pendingKeysBanner(pendingKeys)}
+    ${total ? `<div class="note-line" style="margin-bottom:14px">VM lists are collapsed by default — expand a cluster's <b>VMs</b> section to work with its virtual machines.</div>` : ""}
+    ${blocks.length ? blocks.join("") : `<div class="panel empty">no clusters configured</div>`}`;
 
   const clustersOf = (server) =>
-    results.find((r) => r.server_id === server)?.clusters || [];
-  // Buttons inside a fold <summary>: focus the owning server and don't let the
-  // click toggle the fold.
+    groups.find((g) => (g.server || null) === (server || null))?.clusters || [];
+  wireHostkeyButtons();
+  wireBackupButtons();
+  loadHvStatus(groups);  // async: fill reachability badges after first paint
+  const allVms = groups.flatMap((g) => g.clusters.flatMap((c) =>
+    (c.vms || []).map((vm) => ({ cluster: c.name, server: g.server, ...vm }))));
+  wireVmEditButtons(allVms);
+  wireVmRemoveButtons(allVms);
+  $("#add-cluster")?.addEventListener("click", () => clusterAddDialog({ pickServer: allScope }));
+  wireViewToggle("#cluster-view", clusterView, "nc-cluster-view", (v) => { clusterView = v; renderClusters(); });
+  const setAllFolds = (o) =>
+    main.querySelectorAll("details.cluster").forEach((d) => { d.open = o; });
+  $("#expand-all")?.addEventListener("click", () => setAllFolds(true));
+  $("#collapse-all")?.addEventListener("click", () => setAllFolds(false));
+  // Buttons inside a fold <summary>: focus the owning server (no-op per-server)
+  // and don't let the click toggle the fold.
   const noFold = (btn, fn) => btn.addEventListener("click", (e) => {
     e.preventDefault(); e.stopPropagation(); focusServer(btn.dataset.server); fn(btn);
   });
@@ -2786,110 +2840,7 @@ async function renderClustersAll() {
       const [clusterName, hvName] = btn.dataset.rmHv.split("|");
       hypervisorRemoveDialog(clusterName, hvName);
     }));
-  // VM row actions (Schedule backup / Edit / Remove) — server-qualified.
-  const allVms = results.flatMap((r) => (r.clusters || []).flatMap((c) =>
-    (c.vms || []).map((vm) => ({ cluster: c.name, ...vm }))));
-  wireBackupButtons();
-  wireVmEditButtons(allVms);
-  wireVmRemoveButtons(allVms);
-}
-
-async function renderClusters() {
-  if (isAllScope()) return renderClustersAll();
-  const clusters = (await api("/clusters")).clusters || [];
-  const pendingKeys = await api("/hostkeys/pending").then((d) => d.pending || []).catch(() => []);
-  const simple = clusterView === "simple";
-  const hvTable = (cluster) => simple
-    ? `<table class="fixed-cols"><colgroup><col><col style="width:140px"></colgroup>
-        <thead><tr><th>Name</th><th></th></tr></thead>
-        <tbody>${cluster.hypervisors.map((hv) => `<tr>
-          <td>${esc(hv.name)} <span class="hv-status" data-hv-cluster="${esc(cluster.name)}" data-hv-name="${esc(hv.name)}">${hvStatusPill("checking")}</span></td>
-          <td class="row-actions"><div class="actions">
-            <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
-            <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
-          </div></td>
-        </tr>`).join("")}</tbody></table>`
-    : `<table class="fixed-cols">
-        <colgroup><col style="width:150px"><col style="width:190px"><col><col style="width:180px"><col style="width:140px"></colgroup>
-        <thead><tr><th>Name</th><th>FQDN</th><th>Connection URI</th><th>NBD</th><th></th></tr></thead>
-        <tbody>${cluster.hypervisors.map((hv) => `<tr>
-          <td>${esc(hv.name)} <span class="hv-status" data-hv-cluster="${esc(cluster.name)}" data-hv-name="${esc(hv.name)}">${hvStatusPill("checking")}</span></td>
-          ${hvCells(hv)}
-          <td class="row-actions">
-            <div class="actions">
-              <button class="slim" data-edit-hv="${esc(cluster.name)}|${esc(hv.name)}">Edit</button>
-              <button class="slim danger" data-rm-hv="${esc(cluster.name)}|${esc(hv.name)}">Remove</button>
-            </div>
-          </td>
-        </tr>`).join("")}</tbody></table>`;
-
-  main.innerHTML = `
-    <div class="toolbar"><h1>Clusters</h1><span class="spacer"></span>
-      ${segmentedHtml("cluster-view", simple)}
-      ${clusters.length ? `<button class="slim" id="expand-all">Expand all</button>
-      <button class="slim" id="collapse-all">Collapse all</button>` : ""}
-      <button class="primary" id="add-cluster">Add cluster…</button></div>
-    ${serverCtxHtml()}
-    ${pendingKeysBanner(pendingKeys)}
-    ${clusters.length ? `<div class="note-line" style="margin-bottom:14px">VM lists are collapsed by default — expand a cluster's <b>VMs</b> section to work with its virtual machines.</div>` : ""}`
-    + (clusters.length ? clusters.map((cluster) => `
-    <details class="cluster panel" open>
-      <summary>
-        <span class="fold-caret">▸</span>
-        <h2>⬡ ${esc(cluster.name)}</h2>
-        <span class="muted small">· ${cluster.hypervisors?.length || 0} hypervisor${cluster.hypervisors?.length === 1 ? "" : "s"} · ${cluster.vms?.length || 0} VM${cluster.vms?.length === 1 ? "" : "s"}</span>
-        <span class="spacer"></span>
-        <button class="slim" data-add-hv="${esc(cluster.name)}">Add hypervisor…</button>
-        <button class="slim" data-add-vm="${esc(cluster.name)}">Add VM…</button>
-        <button class="slim danger" data-rm-cluster="${esc(cluster.name)}">Delete cluster…</button>
-      </summary>
-      <div class="section-head"><span class="sh-title">Hypervisors</span></div>
-      ${cluster.hypervisors?.length ? hvTable(cluster) : `<div class="empty">no hypervisors</div>`}
-      <details class="subfold">
-        <summary><span class="fold-caret">▸</span> VMs (${cluster.vms?.length || 0})</summary>
-        <div class="subfold-body">${vmTable(cluster.vms || [], cluster.name)}</div>
-      </details>
-    </details>`).join("") : `<div class="panel empty">no clusters configured</div>`);
-
-  wireHostkeyButtons();
-  wireBackupButtons();
-  loadHvStatus(clusters);  // async: fill reachability badges after first paint
-  const allVms = clusters.flatMap((c) => (c.vms || []).map((vm) => ({ cluster: c.name, ...vm })));
-  wireVmEditButtons(allVms);
-  main.querySelectorAll("[data-edit-hv]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const [clusterName, hvName] = btn.dataset.editHv.split("|");
-      const cluster = clusters.find((c) => c.name === clusterName);
-      const hv = cluster?.hypervisors.find((h) => h.name === hvName);
-      if (hv) hypervisorEditDialog(clusterName, hv);
-    });
-  });
-  $("#add-cluster").addEventListener("click", clusterAddDialog);
-  wireViewToggle("#cluster-view", clusterView, "nc-cluster-view", (v) => { clusterView = v; renderClusters(); });
-  const setAllFolds = (open) =>
-    main.querySelectorAll("details.cluster").forEach((d) => { d.open = open; });
-  $("#expand-all")?.addEventListener("click", () => setAllFolds(true));
-  $("#collapse-all")?.addEventListener("click", () => setAllFolds(false));
-  // These buttons live inside the fold <summary>; don't let a click toggle it.
-  const noFold = (btn, fn) => btn.addEventListener("click", (e) => {
-    e.preventDefault(); e.stopPropagation(); fn();
-  });
-  main.querySelectorAll("[data-add-hv]").forEach((btn) =>
-    noFold(btn, () => hypervisorEditDialog(btn.dataset.addHv, { ...NEW_HYPERVISOR }, true)));
-  main.querySelectorAll("[data-add-vm]").forEach((btn) =>
-    noFold(btn, () => vmAddDialog(btn.dataset.addVm)));
-  main.querySelectorAll("[data-rm-cluster]").forEach((btn) =>
-    noFold(btn, () => {
-      const cluster = clusters.find((c) => c.name === btn.dataset.rmCluster);
-      if (cluster) clusterRemoveDialog(cluster);
-    }));
-  main.querySelectorAll("[data-rm-hv]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const [clusterName, hvName] = btn.dataset.rmHv.split("|");
-      hypervisorRemoveDialog(clusterName, hvName);
-    });
-  });
-  wireVmRemoveButtons(allVms);
+  gatePerms();
 }
 
 /* ---------------- VMs ---------------- */
@@ -2905,34 +2856,6 @@ function vmActionsCell(vm, server = null) {
       <button class="slim" data-perm="inventory.write"${srv} data-edit-vm="${esc(vm.uuid)}">Edit</button>
       <button class="slim danger" data-perm="inventory.write"${srv} data-rm-vm="${esc(vm.uuid)}">Remove</button>
     </div></td>`;
-}
-
-function vmTable(vms, clusterName) {
-  if (!vms.length) return `<div class="empty">no VMs</div>`;
-  if (clusterView === "simple") {
-    // Name (no uuid), type and a human-readable schedule; no uuid/rotation.
-    return `<table class="fixed-cols">
-      <colgroup><col><col style="width:80px"><col><col style="width:220px"></colgroup>
-      <thead><tr><th>VM</th><th>Type</th><th>Schedule</th><th></th></tr></thead>
-      <tbody>${vms.map((vm) => `
-        <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
-          <td>${esc(vm.name || vm.uuid)}</td>
-          <td>${esc(vm.type)}</td>
-          <td title="${esc(vm.schedule || "manual")}">${esc(cronShort(vm.schedule))}</td>
-          ${vmActionsCell(vm)}
-        </tr>`).join("")}</tbody></table>`;
-  }
-  return `<table class="fixed-cols">
-    <colgroup><col><col style="width:80px"><col style="width:150px"><col style="width:130px"><col style="width:220px"></colgroup>
-    <thead><tr><th>VM</th><th>Type</th><th>Schedule</th><th>Rotation</th><th></th></tr></thead>
-    <tbody>${vms.map((vm) => `
-      <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
-        <td>${vmCell(vm.name, vm.uuid)}</td>
-        <td>${esc(vm.type)}</td>
-        <td class="mono small">${esc(vm.schedule || "manual")}</td>
-        <td class="mono small">${esc(vm.rotation || "—")}</td>
-        ${vmActionsCell(vm)}
-      </tr>`).join("")}</tbody></table>`;
 }
 
 function wireBackupButtons(root = main) {
@@ -3034,7 +2957,7 @@ function wireVmEditButtons(vms, root = main) {
   root.querySelectorAll("[data-edit-vm]").forEach((btn) => {
     btn.addEventListener("click", () => {
       focusServer(btn.dataset.server);
-      const vm = vms.find((v) => v.uuid === btn.dataset.editVm);
+      const vm = findOn(vms, btn.dataset.server, btn.dataset.editVm);
       if (vm) vmEditDialog(vm);
     });
   });
@@ -3308,22 +3231,6 @@ function hypervisorRemoveDialog(clusterName, hvName) {
   });
 }
 
-/* uuid -> {status, ended_at} for the last backup, from the vm_state read-model
- * (per-cluster /domains). Correct regardless of history depth. */
-async function lastBackupByVm(clusterNames) {
-  const lists = await Promise.all(
-    clusterNames.map((n) =>
-      api(`/clusters/${encodeURIComponent(n)}/discover`).catch(() => ({ domains: [] }))
-    )
-  );
-  const map = {};
-  for (const dl of lists)
-    for (const d of dl.domains || [])
-      if (d.last_backup_status)
-        map[d.uuid] = { status: d.last_backup_status, ended_at: d.last_backup_at };
-  return map;
-}
-
 /* Last-backup status cell: outcome pill + when it ended, colored by age. */
 function lastBackupCell(job) {
   if (!job) return `<span class="muted">never</span>`;
@@ -3332,48 +3239,128 @@ function lastBackupCell(job) {
   return `${pill(job.status)} <span class="${cls} small">${fmtTime(at)}</span>`;
 }
 
-/* Cross-server VMs, from the fleet cache's vm_state (protection status), plus
- * each server's orphaned backups (live shared fan-out). Row actions focus the
- * owning server, then reuse the single-server dialogs. */
-async function renderVmsAll() {
-  let data;
-  try { data = await fleet("/vms"); }
-  catch (err) { toast(err.message, "error"); data = { vms: [], as_of: {} }; }
-  const orphanResults = await fleet("/orphans").then((d) => d.servers || []).catch(() => []);
-  const orphans = orphanResults.flatMap((r) =>
-    (r.orphans || []).map((o) => ({ server: r.server_id, ...o })));
-  const vms = (data.vms || []).slice().sort((a, b) =>
-    (a.server_id + a.name).localeCompare(b.server_id + b.name));
-  const lastCell = (vm) => vm.last_backup_at
-    ? `${pill(vm.last_backup_status || "—")} <span class="small muted">${fmtTime(vm.last_backup_at)}</span>`
-    : `<span class="muted">—</span>`;
-  main.innerHTML = `
-    <div class="toolbar"><h1>VMs</h1><span class="spacer"></span></div>
-    ${scopeContextHtml(data.as_of)}
-    <div class="panel table-wrap">
-      ${vms.length ? `<table>
-        <thead><tr><th>Server</th><th>VM</th><th>Cluster · hypervisor</th><th>State</th><th>Last backup</th><th></th></tr></thead>
-        <tbody>${vms.map((vm) => `
-          <tr class="clickable" onclick="openVm('${esc(vm.server_id)}','${esc(vm.uuid)}')">
-            <td class="small">${srvChip(vm.server_id)}</td>
-            <td>${vmCell(vm.name, vm.uuid)}</td>
-            <td class="small">${esc(vm.cluster || "—")}${vm.hypervisor ? ` · ${esc(vm.hypervisor)}` : ""}</td>
-            <td class="small">${esc(vm.state || "—")}</td>
-            <td>${lastCell(vm)}</td>
-            ${vmActionsCell(vm, vm.server_id)}
-          </tr>`).join("")}</tbody></table>`
-        : `<div class="empty">no VMs</div>`}
-    </div>
-    ${orphans.length ? `
+/* VM rows for the current scope, normalized to ONE shape so both scopes render
+ * through the same table: the config entry (type/schedule/rotation) plus
+ * `server`, live `state`, and the last/next backup hints. Per-server reads the
+ * active server; all-scope reads every server through the shared fan-out. The
+ * only rendered difference is the leading Server column. */
+async function loadVms() {
+  if (!isAllScope()) {
+    const [{ clusters, vms }, orphans, status] = await Promise.all([
+      fetchAllVms(),
+      api("/orphans").then((d) => d.orphans || []).catch(() => []),
+      api("/status").catch(() => null),
+    ]);
+    const discovered = await discoverByVm([...new Set(vms.map((v) => v.cluster))]);
+    const nextRuns = status?.scheduler?.next_runs || {};
+    return {
+      clusters,
+      asOf: null,
+      vms: vms.map((vm) => ({ ...vm, ...discovered[vm.uuid], next: nextRuns[vm.uuid] })),
+      orphans,
+    };
+  }
+  const [cfg, state, orphanResults, sched] = await Promise.all([
+    fleet("/clusters").then((d) => d.servers || []),
+    fleet("/vms").then((d) => d).catch(() => ({ vms: [], as_of: {} })),
+    fleet("/orphans").then((d) => d.servers || []).catch(() => []),
+    fleet("/schedules").catch(() => ({})),
+  ]);
+  const key = (server, uuid) => `${server} ${uuid}`;
+  const cached = new Map((state.vms || []).map((v) => [key(v.server_id, v.uuid), v]));
+  const nextRuns = new Map(
+    (sched.recurring || []).map((r) => [key(r.server_id, r.uuid), r.next_run])
+  );
+  const vms = cfg.flatMap((r) =>
+    (r.clusters || []).flatMap((c) =>
+      (c.vms || []).map((vm) => {
+        const live = cached.get(key(r.server_id, vm.uuid));
+        return {
+          ...vm,
+          cluster: c.name,
+          server: r.server_id,
+          hypervisor: live?.hypervisor,
+          state: live?.state,
+          last: live?.last_backup_at
+            ? { status: live.last_backup_status, ended_at: live.last_backup_at }
+            : null,
+          next: nextRuns.get(key(r.server_id, vm.uuid)),
+        };
+      })
+    )
+  );
+  return {
+    clusters: [],
+    asOf: state.as_of,
+    vms,
+    orphans: orphanResults.flatMap((r) =>
+      (r.orphans || []).map((o) => ({ server: r.server_id, ...o }))
+    ),
+  };
+}
+
+/* uuid -> {state, hypervisor, last} from each cluster's libvirt discovery. */
+async function discoverByVm(clusterNames) {
+  const lists = await Promise.all(
+    clusterNames.map((n) =>
+      api(`/clusters/${encodeURIComponent(n)}/discover`).catch(() => ({ domains: [] }))
+    )
+  );
+  const map = {};
+  for (const dl of lists)
+    for (const d of dl.domains || [])
+      map[d.uuid] = {
+        state: d.state,
+        hypervisor: d.hypervisor,
+        last: d.last_backup_status
+          ? { status: d.last_backup_status, ended_at: d.last_backup_at }
+          : null,
+      };
+  return map;
+}
+
+/* A leading Server cell, present only in all-scope. */
+function srvCell(server) {
+  return server ? `<td class="small">${srvChip(server)}</td>` : "";
+}
+function srvHead(allScope) {
+  return allScope ? "<th>Server</th>" : "";
+}
+
+/* The VMs table. Identical in both scopes bar the Server column; `simple`
+ * drops the columns only an operator editing schedules needs. */
+function vmsTableHtml(vms, simple, allScope) {
+  const cols = allScope ? `<col style="width:130px">` : "";
+  return `<table class="fixed-cols">
+    <colgroup>${cols}<col>${simple ? "" : `<col style="width:150px">`}<col style="width:80px"><col style="width:150px">${simple ? "" : `<col style="width:110px">`}<col style="width:180px">${simple ? "" : `<col style="width:150px">`}<col style="width:220px"></colgroup>
+    <thead><tr>${srvHead(allScope)}<th>VM</th>${simple ? "" : "<th>Cluster</th>"}<th>Type</th><th>Schedule</th>${simple ? "" : "<th>State</th>"}<th>Last backup</th>${simple ? "" : "<th>Next backup</th>"}<th></th></tr></thead>
+    <tbody>${vms.map((vm) => `
+      <tr class="clickable" onclick="openVm('${esc(vm.server || "")}','${esc(vm.uuid)}')">
+        ${srvCell(vm.server)}
+        <td>${simple ? esc(vm.name || vm.uuid) : vmCell(vm.name, vm.uuid)}</td>
+        ${simple ? "" : `<td class="small">${esc(vm.cluster || "—")}</td>`}
+        <td>${esc(vm.type)}</td>
+        <td class="mono small" title="${esc(vm.schedule || "manual")}">${simple ? esc(cronShort(vm.schedule)) : esc(vm.schedule || "manual")}</td>
+        ${simple ? "" : `<td class="small">${esc(vm.state || "—")}</td>`}
+        <td>${lastBackupCell(vm.last)}</td>
+        ${simple ? "" : `<td class="small">${vm.next ? fmtTime(vm.next) : "—"}</td>`}
+        ${vmActionsCell(vm, vm.server)}
+      </tr>`).join("")}</tbody></table>`;
+}
+
+/* Orphaned backups — same table in both scopes bar the Server column. */
+function orphansPanelHtml(orphans, allScope) {
+  if (!orphans.length) return "";
+  return `
     <h2>Orphaned backups (${orphans.length})</h2>
     <p class="muted small">Backups of VMs that were removed from a server's config — still
     restorable and prunable.</p>
     <div class="panel table-wrap">
       <table>
-        <thead><tr><th>Server</th><th>VM</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
+        <thead><tr>${srvHead(allScope)}<th>VM</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
         <tbody>${orphans.map((o) => `
-          <tr class="clickable" onclick="openVm('${esc(o.server)}','${esc(o.uuid)}')">
-            <td class="small">${srvChip(o.server)}</td>
+          <tr class="clickable" onclick="openVm('${esc(o.server || "")}','${esc(o.uuid)}')">
+            ${srvCell(o.server)}
             <td>${vmCell(o.name, o.uuid)}</td>
             <td>${esc(o.cluster || "—")}</td>
             <td class="small">${fmtTime(o.deleted_at)}</td>
@@ -3381,135 +3368,58 @@ async function renderVmsAll() {
             <td>${fmtBytes(o.size_bytes)}</td>
             <td class="row-actions" onclick="event.stopPropagation()">
               <div class="actions">
-                <button class="slim" data-perm="restore.run" data-server="${esc(o.server)}" data-restore-orphan="${esc(o.uuid)}">Restore</button>
-                <button class="slim danger" data-perm="catalog.purge" data-server="${esc(o.server)}" data-prune="${esc(o.uuid)}">Prune…</button>
+                <button class="slim" data-perm="restore.run" data-server="${esc(o.server || "")}" data-restore-orphan="${esc(o.uuid)}">Restore</button>
+                <button class="slim danger" data-perm="catalog.purge" data-server="${esc(o.server || "")}" data-prune="${esc(o.uuid)}">Prune…</button>
               </div>
             </td>
           </tr>`).join("")}</tbody></table>
-    </div>` : ""}`;
-  wireBackupButtons();
-  // Edit/Remove need the VM's config entry — fetched from the owning server on
-  // click (the fleet cache's vm_state rows don't carry schedule/rotation).
-  const withConfigVm = (btn, uuid, fn) => btn.addEventListener("click", async () => {
-    focusServer(btn.dataset.server);
-    const vm = (await fetchAllVms()).vms.find((v) => v.uuid === uuid);
-    if (vm) fn(vm);
-    else toast("VM not found in the server's config", "error");
-  });
-  main.querySelectorAll("[data-edit-vm]").forEach((btn) =>
-    withConfigVm(btn, btn.dataset.editVm, vmEditDialog));
-  main.querySelectorAll("[data-rm-vm]").forEach((btn) =>
-    withConfigVm(btn, btn.dataset.rmVm, vmRemoveDialog));
-  main.querySelectorAll("[data-restore-orphan]").forEach((btn) =>
-    btn.addEventListener("click", async () => {
-      focusServer(btn.dataset.server);
-      const uuid = btn.dataset.restoreOrphan;
-      const [{ clusters }, chains] = await Promise.all([
-        fetchAllVms(),
-        api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
-      ]);
-      restoreDialog(uuid, chains, { orphan: true, clusters });
-    }));
-  main.querySelectorAll("[data-prune]").forEach((btn) =>
-    btn.addEventListener("click", () => {
-      focusServer(btn.dataset.server);
-      const orphan = orphans.find((o) =>
-        o.server === btn.dataset.server && o.uuid === btn.dataset.prune);
-      pruneOrphanDialog(btn.dataset.prune, orphan?.name);
-    }));
-  gatePerms();
+    </div>`;
 }
 
-/* Open a VM's detail on its owning server (from the cross-server list). */
+/* Open a VM's detail, focusing its owning server first (no-op per-server). */
 window.openVm = (server, uuid) => {
   focusServer(server);
   location.hash = `#/vms/${encodeURIComponent(uuid)}`;
 };
 
 async function renderVms() {
-  if (isAllScope()) return renderVmsAll();
-  const [{ clusters, vms }, orphans, status] = await Promise.all([
-    fetchAllVms(),
-    api("/orphans").then((d) => d.orphans || []).catch(() => []),
-    api("/status").catch(() => null),
-  ]);
-  const nextRuns = status?.scheduler?.next_runs || {};
-  const clusterNames = [...new Set(vms.map((v) => v.cluster))];
-  const lastBackup = await lastBackupByVm(clusterNames);
+  const allScope = isAllScope();
+  const { vms, orphans, asOf } = await loadVms();
   const simple = vmView === "simple";
-  const vmsTable = simple
-    ? `<table class="fixed-cols">
-        <colgroup><col><col><col style="width:200px"><col style="width:200px"></colgroup>
-        <thead><tr><th>VM</th><th>Schedule</th><th>Last backup</th><th></th></tr></thead>
-        <tbody>${vms.map((vm) => `
-          <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
-            <td>${esc(vm.name || vm.uuid)}</td>
-            <td title="${esc(vm.schedule || "manual")}">${esc(cronShort(vm.schedule))}</td>
-            <td>${lastBackupCell(lastBackup[vm.uuid])}</td>
-            ${vmActionsCell(vm)}
-          </tr>`).join("")}</tbody></table>`
-    : `<table class="fixed-cols">
-        <colgroup><col><col style="width:130px"><col style="width:80px"><col style="width:150px"><col style="width:200px"><col style="width:150px"><col style="width:200px"></colgroup>
-        <thead><tr><th>VM</th><th>Cluster</th><th>Type</th><th>Schedule</th><th>Last backup</th><th>Next backup</th><th></th></tr></thead>
-        <tbody>${vms.map((vm) => `
-          <tr class="clickable" onclick="location.hash='#/vms/${esc(vm.uuid)}'">
-            <td>${vmCell(vm.name, vm.uuid)}</td>
-            <td>${esc(vm.cluster)}</td>
-            <td>${esc(vm.type)}</td>
-            <td class="mono small">${esc(vm.schedule || "manual")}</td>
-            <td>${lastBackupCell(lastBackup[vm.uuid])}</td>
-            <td class="small">${nextRuns[vm.uuid] ? fmtTime(nextRuns[vm.uuid]) : "—"}</td>
-            ${vmActionsCell(vm)}
-          </tr>`).join("")}</tbody></table>`;
   main.innerHTML = `
     <div class="toolbar"><h1>VMs</h1><span class="spacer"></span>
       ${segmentedHtml("vm-view", simple)}
     </div>
-    ${serverCtxHtml()}
-    <div class="panel">
-      ${vms.length ? vmsTable : `<div class="empty">no VMs configured</div>`}
+    ${scopeContextHtml(asOf)}
+    <div class="panel table-wrap">
+      ${vms.length ? vmsTableHtml(vms, simple, allScope) : `<div class="empty">no VMs configured</div>`}
     </div>
-    ${orphans.length ? `
-    <h2>Orphaned backups (${orphans.length})</h2>
-    <p class="muted small">Backups of VMs that were removed from the config — still restorable
-    and prunable.</p>
-    <div class="panel">
-      <table>
-        <thead><tr><th>VM</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
-        <tbody>${orphans.map((o) => `
-          <tr class="clickable" onclick="location.hash='#/vms/${esc(o.uuid)}'">
-            <td>${vmCell(o.name, o.uuid)}</td>
-            <td>${esc(o.cluster || "—")}</td>
-            <td class="small">${fmtTime(o.deleted_at)}</td>
-            <td>${o.chains}</td>
-            <td>${fmtBytes(o.size_bytes)}</td>
-            <td class="row-actions" onclick="event.stopPropagation()">
-              <div class="actions">
-                <button class="slim" data-perm="restore.run" data-restore-orphan="${esc(o.uuid)}">Restore</button>
-                <button class="slim danger" data-perm="catalog.purge" data-prune="${esc(o.uuid)}">Prune…</button>
-              </div>
-            </td>
-          </tr>`).join("")}</tbody></table>
-    </div>` : ""}`;
+    ${orphansPanelHtml(orphans, allScope)}`;
   wireBackupButtons();
   wireVmEditButtons(vms);
   wireVmRemoveButtons(vms);
-  wireOrphanButtons(orphans, clusters);
+  wireOrphanButtons(orphans);
   wireViewToggle("#vm-view", vmView, "nc-vm-view", (v) => { vmView = v; renderVms(); });
 }
 
-/* Restore/Prune buttons on orphan rows (VMs + Storage pages). */
-function wireOrphanButtons(orphans, clusters, root = main) {
+/* Restore/Prune buttons on orphan rows. A `data-server` tag (all-scope rows)
+ * focuses the owning server first, so the dialogs' own api() calls land on it. */
+function wireOrphanButtons(orphans, root = main) {
   root.querySelectorAll("[data-restore-orphan]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      focusServer(btn.dataset.server);
       const uuid = btn.dataset.restoreOrphan;
-      const chains = await api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []);
+      const [chains, { clusters }] = await Promise.all([
+        api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
+        fetchAllVms(),  // restore targets come from the owning server's config
+      ]);
       restoreDialog(uuid, chains, { orphan: true, clusters });
     });
   });
   root.querySelectorAll("[data-prune]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const orphan = orphans.find((o) => o.uuid === btn.dataset.prune);
+      focusServer(btn.dataset.server);
+      const orphan = findOn(orphans, btn.dataset.server, btn.dataset.prune);
       pruneOrphanDialog(btn.dataset.prune, orphan?.name);
     });
   });
@@ -4068,7 +3978,7 @@ function wireVmRemoveButtons(vms, root = main) {
   root.querySelectorAll("[data-rm-vm]").forEach((btn) => {
     btn.addEventListener("click", () => {
       focusServer(btn.dataset.server);
-      const vm = vms.find((v) => v.uuid === btn.dataset.rmVm);
+      const vm = findOn(vms, btn.dataset.server, btn.dataset.rmVm);
       if (vm) vmRemoveDialog(vm);
     });
   });
@@ -4340,44 +4250,43 @@ function repoVmTable(r) {
       </tr>`).join("")}</tbody></table>` : `<div class="empty">no backups in this repository</div>`}</div>`;
 }
 
-/* Cross-server repositories: polled live from each server (repository config +
- * usage isn't in the fleet cache). Read only — a card drills into its server. */
-async function renderReposAll() {
-  const results = (await fleet("/repositories")).servers || [];
-  const cards = results.flatMap((r) => r.error
-    ? [`<div class="card"><div class="card-label">${srvChip(r.server_id)}</div>
-        <div class="status-err small">${esc(r.error)}</div></div>`]
-    : (r.repositories || []).map((repo) => `
-      <div class="card clickable" onclick="openRepo('${esc(r.server_id)}','${esc(repo.name)}')">
-        <div class="card-label">${srvChip(r.server_id)}</div>
-        <div class="card-value" style="font-size:15px">${repo.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(repo.name)}</div>
-        ${repoUsage(repo)}
-        <div class="card-sub mono small">${esc(repo.dir)}</div>
-      </div>`));
-  main.innerHTML = `
-    <div class="toolbar"><h1>Repositories</h1><span class="spacer"></span></div>
-    ${fanoutCtxHtml()}
-    <div class="note-line" style="margin-bottom:12px">Read-only across all servers — open a repository to manage it on its server.</div>
-    ${cards.length ? `<div class="cards">${cards.join("")}</div>` : `<div class="empty">no repositories</div>`}`;
-}
-
-/* Open a repository's detail on its owning server (from the cross-server list). */
+/* Open a repository's detail on its owning server (no-op per-server). */
 window.openRepo = (server, name) => {
   focusServer(server);
   location.hash = `#/repositories/${encodeURIComponent(name)}`;
 };
 
-async function renderRepositories(opts = {}) {
-  if (isAllScope()) return renderReposAll();
-  const repos = await api(
-    `/repositories${opts.refresh ? "?refresh=true" : ""}`
-  ).catch(() => []);
+/* Repository cards for the current scope, normalized to one shape: the repo
+ * config + usage tagged with its owning server. Repositories aren't in the
+ * fleet cache, so all-scope is a live shared fan-out; per-server is one call.
+ * Errors come back as `{server, error}` rows and render as an error card. */
+async function loadRepositories(refresh) {
+  const q = refresh ? "?refresh=true" : "";
+  if (!isAllScope()) {
+    const repos = await api(`/repositories${q}`)
+      .then((d) => d.repositories || [])
+      .catch(() => []);
+    return repos;
+  }
+  const results = await fleet(`/repositories${q}`).then((d) => d.servers || []);
+  return results.flatMap((r) =>
+    r.error
+      ? [{ server: r.server_id, error: r.error }]
+      : (r.repositories || []).map((repo) => ({ server: r.server_id, ...repo }))
+  );
+}
 
-  // Per-repo Edit/Remove and the Add button are available to any logged-in
-  // user; the default is marked with a checkmark. Clicking a block opens its
-  // detail page.
-  const repoCard = (r) => `<div class="card clickable repo-card" data-repo="${esc(r.name)}">
-    <div class="card-label">${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</div>
+async function renderRepositories(opts = {}) {
+  const allScope = isAllScope();
+  const repos = await loadRepositories(opts.refresh);
+
+  // Mutations always target the repository's own server, so the action buttons
+  // carry it; per-server rows have no `server` and focusServer() no-ops.
+  const repoCard = (r) => r.error
+    ? `<div class="card">${srvChip(r.server)}
+        <div class="status-err small">${esc(r.error)}</div></div>`
+    : `<div class="card clickable repo-card" data-repo="${esc(r.name)}" data-server="${esc(r.server || "")}">
+    <div class="card-label">${r.server ? srvChip(r.server) + " " : ""}${r.default ? '<span class="repo-default" title="default">✓</span> ' : ""}${esc(r.name)}</div>
     ${repoUsage(r)}
     <div class="card-sub mono small">${esc(r.dir)}</div>
     <div class="card-actions">
@@ -4390,8 +4299,8 @@ async function renderRepositories(opts = {}) {
     <div class="toolbar"><h1>Repositories</h1><span class="spacer"></span>
       <button id="repo-refresh-btn">Refresh</button>
       <button id="cleanup-btn">Retention cleanup…</button>
-      <button class="primary" id="repo-add-btn">Add repository</button></div>
-    ${serverCtxHtml()}
+      <button class="primary" data-perm="inventory.write" id="repo-add-btn">Add repository</button></div>
+    ${allScope ? fanoutCtxHtml() : serverCtxHtml()}
     ${repos.length ? `<div class="cards">${repos.map(repoCard).join("")}</div>`
       : `<div class="empty">no backup repository configured</div>`}`;
 
@@ -4404,17 +4313,21 @@ async function renderRepositories(opts = {}) {
   $("#repo-add-btn")?.addEventListener("click", () => repositoryEditDialog(null));
   main.querySelectorAll(".repo-card").forEach((card) => {
     card.addEventListener("click", (e) => {
+      const server = card.dataset.server;
       const btn = e.target.closest("[data-action]");
       if (btn) {  // Edit/Remove — don't navigate
         e.stopPropagation();
-        const r = repos.find((x) => x.name === btn.dataset.repo);
+        focusServer(server);
+        const r = repos.find((x) => x.name === btn.dataset.repo
+          && (!server || !x.server || x.server === server));
         if (btn.dataset.action === "edit") repositoryEditDialog(r);
         else repositoryRemoveDialog(r);
         return;
       }
-      location.hash = `#/repositories/${encodeURIComponent(card.dataset.repo)}`;
+      openRepo(server, card.dataset.repo);
     });
   });
+  gatePerms();  // hide Add for callers without inventory.write (UX only)
 }
 
 async function renderRepositoryDetail(name) {
@@ -4590,11 +4503,12 @@ function jobsTable(jobs, opts = {}) {
 /* Active (mapping/ready) mounts, pinned up top in their own panel so a live
  * browse session is obvious; each row opens the same job-detail page. They're
  * de-duplicated out of the jobs table below (a mount is one job row now). */
-function mountsTable(mounts) {
+function mountsTable(mounts, showServer = false) {
   return `<table>
-    <thead><tr><th>Mount</th><th>Status</th><th>VM</th><th>Chain</th><th>Disk / point</th><th>Device</th><th>Opened</th></tr></thead>
+    <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Mount</th><th>Status</th><th>VM</th><th>Chain</th><th>Disk / point</th><th>Device</th><th>Opened</th></tr></thead>
     <tbody>${mounts.map((m) => `
-      <tr class="clickable" onclick="location.hash='#/jobs/${esc(m.id)}'">
+      <tr class="clickable" onclick="openJob('${esc(m.server_id || "")}','${esc(m.id)}')">
+        ${showServer ? `<td class="small">${srvChip(m.server_id)}</td>` : ""}
         <td class="mono small">${esc(m.id.slice(0, 8))}</td>
         <td>${esc(m.status)}</td>
         <td>${vmCell(vmNames[m.uuid], m.uuid)}</td>
@@ -4622,93 +4536,87 @@ async function renderJobs() {
     </div>
     <div class="panel" id="jobs-panel"></div>`;
 
-  // Last-fetched all-scope rows; live SSE deltas are applied in place so a job
+  // One state for both scopes; live SSE deltas are applied in place so a job
   // event re-renders from memory instead of re-fetching the whole collection.
-  let fleetRows = [];
+  let jobRows = [];
+  let mountRows = [];
+  let jobsAsOf = null;
 
-  function renderFleetRows(asOf) {
+  function renderJobsBody() {
+    const showServer = isAllScope();
+    // Active (mapping/ready) mounts stay pinned up top in their own panel;
+    // since a mount is a persisted job row now, it also comes back in `jobs`, so
+    // drop the active ones from the table below to avoid listing them twice.
+    const active = mountRows.filter((m) => m.status === "mapping" || m.status === "ready");
+    const activeIds = new Set(active.map((m) => `${m.server_id || ""} ${m.id}`));
+    const tableJobs = jobRows.filter(
+      (j) => !activeIds.has(`${j.server_id || ""} ${j.id}`)
+    );
+    $("#jobs-ctx").innerHTML = scopeContextHtml(jobsAsOf);
     const sec = $("#mounts-section");
-    if (sec) sec.innerHTML = "";  // mounts are per-server; not shown here
-    if (asOf) $("#jobs-ctx").innerHTML = scopeContextHtml(asOf);
+    if (sec) {
+      sec.innerHTML = active.length
+        ? `<h2 style="margin-top:0">Active mounts <span class="muted small">— file-restore browse sessions</span></h2>
+           <div class="panel">${mountsTable(active, showServer)}</div>`
+        : "";
+    }
     const panel = $("#jobs-panel");
     if (panel) {
-      panel.innerHTML = jobsTable(fleetRows, { showServer: true });
-      $("#jobs-count").textContent = `${fleetRows.length} item${fleetRows.length === 1 ? "" : "s"}`;
+      panel.innerHTML = jobsTable(tableJobs, { showServer });
+      $("#jobs-count").textContent = `${tableJobs.length} item${tableJobs.length === 1 ? "" : "s"}`;
     }
   }
 
-  async function refreshAll() {
-    // Cross-server: read the gateway fleet cache.
+  async function refresh() {
     const params = new URLSearchParams({ limit: "100" });
     const status = $("#f-status").value;
     const type = $("#f-type").value;
     if (status) params.set("status", status);
     if (type) params.set("kind", type);
-    let data;
-    try {
-      data = await fleet(`/jobs?${params}`);
-    } catch (err) {
-      toast(err.message, "error");
-      data = { jobs: [], as_of: {} };
+    if (isAllScope()) {
+      let data;
+      try {
+        data = await fleet(`/jobs?${params}`);
+      } catch (err) {
+        toast(err.message, "error");
+        data = { jobs: [], as_of: {} };
+      }
+      jobRows = data.jobs || [];
+      jobsAsOf = data.as_of;
+      mountRows = await fleet("/mounts")
+        .then((d) => (d.servers || []).flatMap((r) =>
+          (r.mounts || []).map((m) => ({ server_id: r.server_id, ...m }))))
+        .catch(() => []);
+      await loadFleetVmNames();  // resolve cross-server VM names
+    } else {
+      // The job history (server-side filtered) already includes finished mounts,
+      // persisted as kind "mount"; only currently-active mounts need the live feed.
+      [jobRows, mountRows] = await Promise.all([
+        api(`/jobs?${params}`).then((d) => d.jobs || []).catch((err) => { toast(err.message, "error"); return []; }),
+        api("/mounts").then((d) => d.mounts || []).catch(() => []),
+      ]);
+      jobsAsOf = null;
     }
-    fleetRows = data.jobs;
-    await loadFleetVmNames();  // resolve cross-server VM names (initial/manual)
-    renderFleetRows(data.as_of);
+    renderJobsBody();
   }
 
   // Apply one fleet job event in place: upsert by (server, id), newest-first,
   // trimmed to the page size. With a status/kind filter active the list is a
   // server-side filtered query — fall back to a (debounced) refetch there.
-  const renderFleetSoon = debounce(() => renderFleetRows(), 250);
+  const renderSoon = debounce(renderJobsBody, 250);
   function applyFleetEvent(ev) {
     if ($("#f-status").value || $("#f-type").value) { refreshSoon(); return; }
     const j = { ...ev.job, server_id: ev.server_id };
-    const i = fleetRows.findIndex((r) => r.server_id === j.server_id && r.id === j.id);
-    if (i >= 0) fleetRows[i] = { ...fleetRows[i], ...j };
+    const i = jobRows.findIndex((r) => r.server_id === j.server_id && r.id === j.id);
+    if (i >= 0) jobRows[i] = { ...jobRows[i], ...j };
     else {
-      fleetRows.unshift(j);
-      fleetRows.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-      if (fleetRows.length > 100) fleetRows.length = 100;
+      jobRows.unshift(j);
+      jobRows.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+      if (jobRows.length > 100) jobRows.length = 100;
     }
-    renderFleetSoon();
+    renderSoon();
   }
 
-  async function refreshOne() {
-    const params = new URLSearchParams({ limit: "100" });
-    const status = $("#f-status").value;
-    const type = $("#f-type").value;
-    if (status) params.set("status", status);
-    if (type) params.set("kind", type);
-    // The job history (server-side filtered) already includes finished mounts,
-    // persisted as kind "mount"; only currently-active mounts need the live feed.
-    const [jobs, mounts] = await Promise.all([
-      api(`/jobs?${params}`).then((d) => d.jobs || []).catch((err) => { toast(err.message, "error"); return []; }),
-      api("/mounts").then((d) => d.mounts || []).catch(() => []),
-    ]);
-
-    // Active (mapping/ready) mounts stay pinned up top in their own panel;
-    // since a mount is a persisted job row now, it also comes back in `jobs`, so
-    // drop the active ones from the table below to avoid listing them twice.
-    const active = mounts.filter((m) => m.status === "mapping" || m.status === "ready");
-    const activeIds = new Set(active.map((m) => m.id));
-    const tableJobs = jobs.filter((j) => !activeIds.has(j.id));
-    $("#jobs-ctx").innerHTML = scopeContextHtml();
-    const sec = $("#mounts-section");
-    if (sec) {
-      sec.innerHTML = active.length
-        ? `<h2 style="margin-top:0">Active mounts <span class="muted small">— file-restore browse sessions</span></h2>
-           <div class="panel">${mountsTable(active)}</div>`
-        : "";
-    }
-
-    const panel = $("#jobs-panel");
-    if (panel) {
-      panel.innerHTML = jobsTable(tableJobs);
-      $("#jobs-count").textContent = `${tableJobs.length} item${tableJobs.length === 1 ? "" : "s"}`;
-    }
-  }
-
-  const refresh = () => (isAllScope() ? refreshAll() : refreshOne());
   const refreshSoon = debounce(refresh, 400);  // coalesce bursts from many servers
   $("#f-status").onchange = refresh;
   $("#f-type").onchange = refresh;
@@ -5091,82 +4999,60 @@ async function renderAudit() {
     });
   }
 
-  async function refreshOne() {
+  // The filters are applied server-side in BOTH scopes (the fleet cache takes
+  // the same actor/category/since/limit as a backend's own /audit), so one
+  // query builder and one fetch serve them; only the action key differs — the
+  // fleet endpoint takes a comma-separated `actions` set.
+  let auditRows = [];
+  let auditAsOf = null;
+
+  function auditParams() {
     const params = new URLSearchParams({ limit: $("#f-limit").value });
     if (category) params.set("category", category);
     const actor = $("#f-actor").value.trim();
     const action = $("#f-action").value.trim();
     const since = $("#f-since").value;
     if (actor) params.set("actor", actor);
-    if (action) params.set("action", action);
+    if (action) params.set(isAllScope() ? "actions" : "action", action);
     if (since) params.set("since", new Date(since).toISOString());
-    let rows;
-    try {
-      rows = (await api(`/audit?${params}`)).audit || [];
-    } catch (err) {
-      const panel = $("#audit-panel");
-      if (panel) panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
-      return;
-    }
-    $("#audit-ctx").innerHTML = scopeContextHtml();
-    renderRows(rows, false);
+    return params;
   }
 
-  // Cross-server: the fleet cache filters by exact `actions` + `limit`; the
-  // category (prefix), actor (substring) and since filters are applied locally
-  // at render time — live SSE rows are upserted into `auditRaw` and re-rendered
-  // from memory, no whole-collection refetch per event.
-  let auditRaw = [];
-  let auditAsOf = null;
-
-  function localAuditFilter(rows) {
-    if (category) rows = rows.filter((r) => (r.action || "").startsWith(category + "."));
-    const actor = $("#f-actor").value.trim().toLowerCase();
-    if (actor) rows = rows.filter((r) => (r.actor || "").toLowerCase().includes(actor));
-    const since = $("#f-since").value;
-    if (since) {
-      const t = new Date(since).toISOString();
-      rows = rows.filter((r) => (r.ts || "") >= t);
-    }
-    return rows;
-  }
-
-  function renderAllRows() {
-    $("#audit-ctx").innerHTML = scopeContextHtml(auditAsOf);
-    renderRows(localAuditFilter(auditRaw), true);
-  }
-
-  async function refreshAll() {
-    const params = new URLSearchParams({ limit: $("#f-limit").value });
-    const action = $("#f-action").value.trim();
-    if (action) params.set("actions", action);
+  async function refreshAudit() {
+    const params = auditParams();
     let data;
     try {
-      data = await fleet(`/audit?${params}`);
+      data = isAllScope() ? await fleet(`/audit?${params}`) : await api(`/audit?${params}`);
     } catch (err) {
       const panel = $("#audit-panel");
       if (panel) panel.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
       return;
     }
-    auditRaw = data.audit || [];
-    auditAsOf = data.as_of;
-    renderAllRows();
+    auditRows = data.audit || [];
+    auditAsOf = data.as_of || null;
+    $("#audit-ctx").innerHTML = scopeContextHtml(auditAsOf);
+    renderRows(auditRows, isAllScope());
   }
 
-  // One live audit row: dedupe on (server, id), mirror the server-side exact
-  // `actions` filter, keep newest-first, trim to the page size.
-  const renderAllSoon = debounce(renderAllRows, 300);
+  // One live audit row (all-scope SSE): keep it only if it passes the same
+  // filters the query applied, dedupe on (server, id), newest-first, trim.
+  const renderSoon = debounce(() => renderRows(auditRows, true), 300);
   function applyAuditEvent(ev) {
     const row = ev.row;
     if (!row || row.id == null) return;
     const action = $("#f-action").value.trim();
+    const actor = $("#f-actor").value.trim().toLowerCase();
+    const since = $("#f-since").value;
     if (action && row.action !== action) return;
-    if (auditRaw.some((r) => r.server_id === ev.server_id && r.id === row.id)) return;
-    auditRaw.unshift({ server_id: ev.server_id, ...row });
-    auditRaw.sort((a, b) => (b.ts || "").localeCompare(a.ts || ""));
+    if (category && !(row.action || "").startsWith(category + ".")) return;
+    if (actor && !(row.actor || "").toLowerCase().includes(actor)) return;
+    if (since && (row.ts || "") < new Date(since).toISOString()) return;
+    if (auditRows.some((r) => r.server_id === ev.server_id && r.id === row.id)) return;
+    auditRows.unshift({ server_id: ev.server_id, ...row });
+    auditRows.sort((a, b) => (b.ts || "").localeCompare(a.ts || ""));
     const limit = Number($("#f-limit").value) || 100;
-    if (auditRaw.length > limit) auditRaw.length = limit;
-    renderAllSoon();
+    if (auditRows.length > limit) auditRows.length = limit;
+    renderSoon();
   }
 
   function refresh() {
@@ -5174,7 +5060,7 @@ async function renderAudit() {
       $("#audit-ctx").innerHTML = "";  // gateway-global; not server-scoped
       return refreshSignin();
     }
-    return isAllScope() ? refreshAll() : refreshOne();
+    return refreshAudit();
   }
 
   main.querySelectorAll("#audit-tabs [data-tab]").forEach((tab) => {
