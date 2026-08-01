@@ -31,7 +31,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from ..config import ManagementConfig
+from ..config import GatewayConfig
 from ..rbac import BUILTIN_ROLES, Permission
 from ..security import ASSERTION_HEADER
 
@@ -116,7 +116,7 @@ class SharedResults:
 def make_fleet_routes(
     *,
     cache,
-    mgmt: ManagementConfig,
+    gateway: GatewayConfig,
     authed_ok: Callable[[Request], Awaitable[bool]],
     session_role: Callable[[Request], str | None],
     ingest,
@@ -128,8 +128,10 @@ def make_fleet_routes(
     shared: SharedResults | None = None,
 ) -> list[Route]:
     shared = shared or SharedResults()
-    server_ids = [s.id for s in mgmt.servers]
-    servers_meta = [{"id": s.id, "label": s.label, "url": s.url} for s in mgmt.servers]
+    server_ids = [s.id for s in gateway.servers]
+    servers_meta = [
+        {"id": s.id, "label": s.label, "url": s.url} for s in gateway.servers
+    ]
     known = set(server_ids)
 
     def _perm(request: Request, perm: Permission) -> bool:

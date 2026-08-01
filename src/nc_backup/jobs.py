@@ -256,7 +256,7 @@ class Job:
     level: str
     name: str | None = None  # last-known VM display name (informational)
     hypervisor: str | None = None
-    # The identity that requested this job (RBAC audit): a user "via nc-backup-ui",
+    # The identity that requested this job (RBAC audit): a user "via nc-backup-gateway",
     # a client cert CN, or "scheduler" for a scheduled run. None if unknown.
     requested_by: str | None = None
     # The backup repository this job reads from / writes to (name + resolved

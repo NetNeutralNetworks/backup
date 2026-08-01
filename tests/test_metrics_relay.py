@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from nc_backup.management.metrics_relay import MetricsRelay
+from nc_backup.gateway.metrics_relay import MetricsRelay
 
 
 def _relay(monkeypatch):

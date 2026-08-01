@@ -45,24 +45,19 @@ truth for configuration.
 3. Copy the example configs into place — one per service:
 
    ```bash
-   cp api.config.example.yaml        /etc/ncubed/nc-backup/api/config.yaml
-   cp management.config.example.yaml /etc/ncubed/nc-backup/management/config.yaml
+   cp api.config.example.yaml     /etc/ncubed/nc-backup/api/config.yaml
+   cp gateway.config.example.yaml /etc/ncubed/nc-backup/gateway/config.yaml
    ```
 
    Fill in at least one `backup_server.repositories.repositories` entry and one
    cluster in the API file.
 
-4. Run the service — directly, or via the systemd units in `deploy/`:
+4. Run the services (or use `compose.yaml`):
 
    ```bash
    nc-backup serve-api --config-file /etc/ncubed/nc-backup/api/config.yaml
-   # optional web UI (separate process, its own config file):
-   nc-backup serve-ui  --config-file /etc/ncubed/nc-backup/management/config.yaml
-   ```
-
-   ```bash
-   cp deploy/nc-backup.service deploy/nc-backup-ui.service /etc/systemd/system/
-   systemctl enable --now nc-backup.service
+   # optional gateway (web UI + API proxy; separate process, its own config file):
+   nc-backup serve-gateway --config-file /etc/ncubed/nc-backup/gateway/config.yaml
    ```
 
 ## Transport: HTTPS with mandatory mTLS
@@ -76,9 +71,9 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
   ```
 
   It creates a CA, a server certificate, and **exactly three client certs** with
-  fixed common names — **admin** (`nc-backup-admin`), **ui** (`nc-backup-ui`, for
-  the web UI), and **metrics** (`nc-backup-metrics`, the Prometheus scrape
-  identity) — and stages the `ui` bundle for the web UI. The CA (`cacert.pem` +
+  fixed common names — **admin** (`nc-backup-admin`), **gateway**
+  (`nc-backup-gateway`), and **metrics** (`nc-backup-metrics`, the Prometheus
+  scrape identity) — and stages the `gateway` bundle for the gateway. The CA (`cacert.pem` +
   `cacert.key`) and the three client bundles go under `system.pki` (default
   `/etc/ncubed/nc-backup/api/pki`); the server cert (`server.pem`/`server.key`) plus
   a copy of `cacert.pem` go under `/etc/ncubed/nc-backup/tls`. Keep the admin bundle
@@ -89,7 +84,7 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 - **The API accepts only those three certs**, matched by fixed common name; a
   connection without a CA-signed cert is rejected at the TLS handshake, and a
   recognised cert's role is fixed by its identity (admin → superuser, metrics →
-  the `metrics` role, ui → a per-user role carried in a signed assertion). There
+  the `metrics` role, gateway → a per-user role carried in a signed assertion). There
   is no configurable client allow-list.
 - **The local CLI just works** on the server host: `nbctl status`
   auto-loads the admin bundle from the default PKI dir and connects to
@@ -97,31 +92,33 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 - **Remote clients** connect with
   `nbctl --url https://host:8443 --cert client.pem --key client.key --cacert cacert.pem`.
 
-### Remote deployment (UI and API on separate hosts)
+### Remote deployment (gateway and API on separate hosts)
 
-The web UI verifies the API's certificate **fully** — CA chain *and* hostname —
-with no opt-out. A UI reaching the API over a name or address other than the API
-host's own hostname needs that name provisioned deliberately, or the mTLS
-connection fails. Three requirements:
+The gateway verifies the API's certificate **fully** — CA chain *and* hostname —
+with no opt-out. A gateway reaching the API over a name or address other than
+the API host's own hostname needs that name provisioned deliberately, or the
+mTLS connection fails. Three requirements:
 
-1. **Add the UI-facing address to the API's cert SANs before generating the
-   PKI.** By default `pki init` only covers the API host's `hostname` plus
-   loopback (`localhost`/`127.0.0.1`/`::1`). List the exact host or IP the UI's
-   `servers[].url` uses under `tls.server_names` in the API config, then run
-   `nbctl pki init`. This SAN is required twice over: the UI's TLS hostname check
+1. **Add the gateway-facing address to the API's cert SANs before generating
+   the PKI.** By default `pki init` only covers the API host's `hostname` plus
+   loopback (`localhost`/`127.0.0.1`/`::1`). List the exact host or IP the
+   gateway's `servers[].url` uses under `tls.server_names` in the API config,
+   then run
+   `nbctl pki init`. This SAN is required twice over: the gateway's TLS hostname check
    *and* the per-request assertion binding (the API rejects a `server` claim that
    isn't one of its own cert names).
-2. **Share one CA and copy the ui bundle to the UI host.** `pki init` mints a
-   single CA that signs both the server cert and the client certs — there is no
-   support for two independent CAs. Copy `ui-user.pem`, `ui-user.key` and
-   `cacert.pem` from the API host's PKI dir (`system.pki`, default
-   `/etc/ncubed/nc-backup/api/pki`) to where the UI's `servers[].cert`/`key`/`cacert`
-   point (default `/etc/ncubed/nc-backup/management/mtls`; keys stay `0600`).
+2. **Share one CA and copy the gateway bundle to the gateway host.** `pki init`
+   mints a single CA that signs both the server cert and the client certs —
+   there is no support for two independent CAs. Copy `gateway.pem`, `gateway.key`
+   and `cacert.pem` from the API host's PKI dir (`system.pki`, default
+   `/etc/ncubed/nc-backup/api/pki`) to where the gateway's
+   `servers[].cert`/`key`/`cacert` point (default
+   `/etc/ncubed/nc-backup/gateway/mtls`; keys stay `0600`).
 3. **Point `servers[].url` at that exact SAN.** Use the hostname/IP added in
    step 1 — a bare IP works only if it is itself a SAN.
 
-The API in turn authenticates the UI by its `ui-user` client cert, which the
-shared CA (step 2) signed — so the same CA anchors both directions.
+The API in turn authenticates the gateway by its `gateway` client cert, which
+the shared CA (step 2) signed — so the same CA anchors both directions.
 
 ## SSH host keys
 
@@ -200,8 +197,8 @@ Two files, one per service, each with a shared `tls` section:
   (a `config` block of system/backup/runner/notifications/api, plus the
   `repositories` and `clusters` data resources). Read by `serve-api` and
   `nbctl pki`; the API writes config changes back to it atomically.
-- [management.config.example.yaml](management.config.example.yaml) — `tls` +
-  `management` (the web UI). Read by `serve-ui`.
+- [gateway.config.example.yaml](gateway.config.example.yaml) — `tls` +
+  `gateway` (the gateway: web UI + API proxy). Read by `serve-gateway`.
 
 Comments in each example describe every field.
 
@@ -223,12 +220,12 @@ runner:
     ghcr.io/abbbi/virtnbdbackup virtnbdrestore
 ```
 
-## Web UI
+## Gateway (web UI)
 
-`nc-backup serve-ui` serves a dashboard (clusters/VMs, jobs with live log
+`nc-backup serve-gateway` serves the web UI (clusters/VMs, jobs with live log
 streams, storage, orphans, retention cleanup, config editor) and reverse-
 proxies to one or more backup servers over mTLS — the browser never holds a
-client certificate. See [nc_backup/management/README.md](nc_backup/management/README.md).
+client certificate. See [src/nc_backup/gateway/README.md](src/nc_backup/gateway/README.md).
 
 ## Manual restore / inspection (without the service)
 

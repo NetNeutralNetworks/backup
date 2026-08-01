@@ -34,7 +34,7 @@ def test_status_defaults():
     # client identities are reported.
     assert data["listeners"]["client_identities"] == {
         "admin": "nc-backup-admin",
-        "ui": "nc-backup-ui",
+        "gateway": "nc-backup-gateway",
         "metrics": "nc-backup-metrics",
     }
 

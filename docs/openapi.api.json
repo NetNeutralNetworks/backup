@@ -3,7 +3,7 @@
   "info": {
     "title": "nc-backup control-plane API",
     "version": "0.1.0",
-    "description": "Backup control-plane API (FastAPI). Served **HTTPS-only with mandatory mTLS** (client cert required). Caller identity is derived from the client-cert CN:\n\n- CN `nc-backup-admin` -> superuser (all permissions).\n- CN `nc-backup-ui` -> role carried by a signed Ed25519 user-assertion JWT in the `x-ncb-user-assertion` header (aud `nc-backup-api`, channel-bound to the peer cert). 403 if the header is absent.\n- CN `nc-backup-metrics` -> `metrics` role.\n\nRBAC permissions gate each route (enforced server-side; this document lists transport/identity schemes only). Error bodies follow FastAPI convention `{\"detail\": ...}`. Job conflicts return 409 with `{\"detail\":{\"message\":str,\"running_job\":id}}`."
+    "description": "Backup control-plane API (FastAPI). Served **HTTPS-only with mandatory mTLS** (client cert required). Caller identity is derived from the client-cert CN:\n\n- CN `nc-backup-admin` -> superuser (all permissions).\n- CN `nc-backup-gateway` -> role carried by a signed Ed25519 user-assertion JWT in the `x-ncb-user-assertion` header (aud `nc-backup-api`, channel-bound to the peer cert). 403 if the header is absent.\n- CN `nc-backup-metrics` -> `metrics` role.\n\nRBAC permissions gate each route (enforced server-side; this document lists transport/identity schemes only). Error bodies follow FastAPI convention `{\"detail\": ...}`. Job conflicts return 409 with `{\"detail\":{\"message\":str,\"running_job\":id}}`."
   },
   "paths": {
     "/api/v1/audit": {
@@ -4787,13 +4787,13 @@
     "securitySchemes": {
       "mutualTLS": {
         "type": "mutualTLS",
-        "description": "Mandatory client-certificate (mTLS). CN selects identity: nc-backup-admin / nc-backup-ui / nc-backup-metrics."
+        "description": "Mandatory client-certificate (mTLS). CN selects identity: nc-backup-admin / nc-backup-gateway / nc-backup-metrics."
       },
       "userAssertion": {
         "type": "apiKey",
         "in": "header",
         "name": "x-ncb-user-assertion",
-        "description": "Signed Ed25519 JWT (aud nc-backup-api) minted by the gateway for CN=nc-backup-ui connections. Required when the client cert is the UI identity."
+        "description": "Signed Ed25519 JWT (aud nc-backup-api) minted by the gateway for CN=nc-backup-gateway connections. Required when the client cert is the gateway identity."
       }
     }
   },

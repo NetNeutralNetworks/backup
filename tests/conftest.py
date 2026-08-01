@@ -14,7 +14,7 @@ import pytest
 
 from nc_backup import discovery, hostkeys
 from nc_backup.cli.ca import generate_ca, issue_client_cert, issue_server_cert
-from nc_backup.config import ADMIN_CN, METRICS_CN, UI_CN
+from nc_backup.config import ADMIN_CN, METRICS_CN, GATEWAY_CN
 from nc_backup.discovery import DomainLocation
 
 
@@ -92,7 +92,7 @@ def certs(tmp_path_factory) -> dict[str, str]:
         ca_cert.encode(), ca_key.encode(), ADMIN_CN, days=2
     )
     ui_cert, ui_key = issue_client_cert(
-        ca_cert.encode(), ca_key.encode(), UI_CN, days=2
+        ca_cert.encode(), ca_key.encode(), GATEWAY_CN, days=2
     )
     metrics_cert, metrics_key = issue_client_cert(
         ca_cert.encode(), ca_key.encode(), METRICS_CN, days=2
@@ -111,10 +111,10 @@ def certs(tmp_path_factory) -> dict[str, str]:
         "client.key": client_key,
         "admin.crt": admin_cert,
         "admin.key": admin_key,
-        # The management gateway's ui-user bundle: it signs user assertions with
+        # The gateway's client bundle: it signs user assertions with
         # this key, which the backend verifies against the peer cert.
-        "ui-user.crt": ui_cert,
-        "ui-user.key": ui_key,
+        "gateway.crt": ui_cert,
+        "gateway.key": ui_key,
         # The Prometheus scrape identity (metrics role → /metrics/* only).
         "metrics.crt": metrics_cert,
         "metrics.key": metrics_key,

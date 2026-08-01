@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Scheduling service and control-plane API for virtnbdbackup."
 requires-python = ">=3.12"
 # One install pulls everything: the CLI, the backup API service, and the
-# management web UI.
+# gateway (which serves the web UI).
 dependencies = [
     "pydantic>=2",
     "PyYAML>=6.0.3",
@@ -41,7 +41,7 @@ dev = [
 ]
 
 [project.scripts]
-nc-backup = "nc_backup.__main__:main"        # the server (serve-api / serve-ui)
+nc-backup = "nc_backup.__main__:main"        # the server (serve-api / serve-gateway)
 nbctl = "nc_backup.cli:main"                 # the standalone API client + PKI CLI
 
 [tool.setuptools.packages.find]
@@ -49,7 +49,7 @@ where = ["src"]
 include = ["nc_backup*"]
 
 [tool.setuptools.package-data]
-"nc_backup.management" = ["static/*", "static/vendor/*"]
+"nc_backup.gateway" = ["static/*", "static/vendor/*"]
 
 [tool.pytest.ini_options]
 # Make src/ importable so `nc_backup` resolves when running pytest.

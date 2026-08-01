@@ -7,7 +7,7 @@ module adds *identity* and *authorization*:
 
 * ``resolve_identity`` — every route: authenticates the caller and resolves the
   permissions it holds (see :class:`CallerIdentity`). Exactly three client certs
-  are accepted: the ``admin`` cert is a superuser; the ``ui`` cert carries a
+  are accepted: the ``admin`` cert is a superuser; the ``gateway`` cert carries a
   per-user role via a signed assertion (and is rejected without one); the
   ``metrics`` cert holds the ``metrics`` role (the /metrics/* router only). An
   in-process caller (Starlette ``TestClient``) is trusted. Any other cert → 403.
@@ -39,7 +39,7 @@ from joserfc.errors import JoseError
 from joserfc.jwk import OKPKey
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from .config import ADMIN_CN, METRICS_CN, UI_CN
+from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN
 from .rbac import ALL_PERMISSIONS, Permission, effective_roles
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ _TLS_CERT_EXT = "nc_backup.tls"
 # under _TLS_CERT_EXT carries CN/SANs but not the key).
 _TLS_DER_EXT = "nc_backup.tls_der"
 
-# Request header carrying the management gateway's signed user assertion.
+# Request header carrying the gateway's signed user assertion.
 ASSERTION_HEADER = "x-ncb-user-assertion"
 # Audience the assertion must name (defence-in-depth against cross-JWT confusion).
 ASSERTION_AUD = "nc-backup-api"
@@ -205,7 +205,7 @@ def verify_assertion(
 
     Returns ``(user, role)``. The signature is checked against the public key of
     the *TLS peer certificate this request arrived on* (channel binding): a
-    stolen assertion is useless without the ui-user private key at the TLS layer.
+    stolen assertion is useless without the gateway private key at the TLS layer.
     The algorithm is pinned to Ed25519 and the claims (sub/role/aud/server/exp)
     are validated; `server` must name one of this backend's own TLS cert names
     (`allowed_servers`), so an assertion minted for another backend is rejected.
@@ -276,7 +276,7 @@ def resolve_identity(request: Request) -> CallerIdentity:
       2. No cert identity → 403.
       3. `admin` cert → superuser; the assertion header is never read for it
          (break-glass).
-      4. `ui` cert → the role named in a valid signed assertion; **rejected (403)
+      4. `gateway` cert → the role named in a valid signed assertion; **rejected (403)
          when no assertion is presented**.
       5. `metrics` cert → the `metrics` role (the /metrics/* router only); no
          assertion header is read.
@@ -309,10 +309,10 @@ def resolve_identity(request: Request) -> CallerIdentity:
 
     roles = effective_roles(request.app.state.config.config.api.rbac.roles)
 
-    if UI_CN in identities:
+    if GATEWAY_CN in identities:
         token = request.headers.get(ASSERTION_HEADER)
         if not token:
-            logger.warning("rejected ui cert presenting no user assertion")
+            logger.warning("rejected gateway cert presenting no user assertion")
             raise HTTPException(
                 status_code=HTTPStatus.FORBIDDEN, detail="user assertion required"
             )
@@ -325,11 +325,11 @@ def resolve_identity(request: Request) -> CallerIdentity:
             logger.warning("user assertion names unknown role %r", role)
             raise HTTPException(status_code=HTTPStatus.FORBIDDEN, detail="unknown role")
         return CallerIdentity(
-            subject=f"{user} (via {UI_CN})",
+            subject=f"{user} (via {GATEWAY_CN})",
             user=user,
             role=role,
             permissions=perms,
-            mechanism="ui-assertion",
+            mechanism="gateway-assertion",
         )
 
     if METRICS_CN in identities:

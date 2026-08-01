@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: nc-backup management gateway
+  title: nc-backup gateway
   version: 0.1.0
   description: |
-    Browser-facing management gateway (Starlette). HTTPS-only. Authentication is a
+    Browser-facing gateway (Starlette). HTTPS-only. Authentication is a
     signed session cookie established via `/auth/login` (mode `local`, `oauth`, or
     `none`). The gateway holds the mTLS client bundles and per-backend user-assertion
     signing keys; the browser never sees certificates or assertions.
@@ -43,7 +43,7 @@ paths:
   /:
     get:
       tags: [ui]
-      summary: Single-page management UI (static assets)
+      summary: Single-page web UI (static assets)
       security: []
       responses:
         "200":

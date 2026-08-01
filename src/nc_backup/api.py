@@ -24,7 +24,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .config import ADMIN_CN, METRICS_CN, UI_CN, AppConfig
+from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig
 from .jobs import JobConflict, JobManager
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
@@ -118,8 +118,9 @@ def create_api_app(
     )
     app.state.config = config if config is not None else AppConfig()
     app.state.config_path = pathlib.Path(config_path) if config_path else None
-    # Names this backend's TLS cert carries (serve.py); a ui assertion's `server`
-    # claim must name one of them. Empty → every ui assertion rejected (fail closed).
+    # Names this backend's TLS cert carries (serve.py); a gateway assertion's
+    # `server` claim must name one of them. Empty → every gateway assertion is
+    # rejected (fail closed).
     app.state.assertion_servers = frozenset(assertion_servers or ())
     # Serializes every config mutation (read → splice → validate → persist →
     # swap). Mutating endpoints are sync `def`s running in the threadpool, so
@@ -208,7 +209,7 @@ def create_api_app(
 
         Also tells the caller who it is (user/role/permissions) so the UI can
         gate controls. Requires `all.read` (so the metrics scrape identity can't
-        read service internals). The fixed client identities (admin/ui/metrics
+        read service internals). The fixed client identities (admin/gateway/metrics
         CNs) are included only for a `config.admin` caller — they shouldn't be
         broadcast to every client.
         """
@@ -260,7 +261,7 @@ def create_api_app(
         if identity.has(Permission.CONFIG_ADMIN):
             data["listeners"]["client_identities"] = {
                 "admin": ADMIN_CN,
-                "ui": UI_CN,
+                "gateway": GATEWAY_CN,
                 "metrics": METRICS_CN,
             }
         return data

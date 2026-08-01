@@ -1,4 +1,4 @@
-"""Tests for the management gateway: multi-server routing + auth gate.
+"""Tests for the gateway: multi-server routing + auth gate.
 
 Each per-server httpx client's `send` is monkeypatched, so no live backend is
 needed — the tests observe which client handled a request and the upstream path
@@ -16,8 +16,8 @@ from joserfc import jwt
 from joserfc.jwk import OKPKey
 from starlette.testclient import TestClient
 
-from nc_backup.config import ManagementConfig
-from nc_backup.management import app as mgmt
+from nc_backup.config import GatewayConfig
+from nc_backup.gateway import app as gateway_app
 from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
 
@@ -28,7 +28,7 @@ def _tmp_state(tmp_path, monkeypatch):
 
 
 def _cfg(mode="local"):
-    return ManagementConfig.model_validate(
+    return GatewayConfig.model_validate(
         {
             "session_secret": "test-secret",
             "auth": {
@@ -62,8 +62,8 @@ def _cfg(mode="local"):
 @pytest.fixture
 def app(monkeypatch):
     # Don't build real SSL contexts from fake cert paths.
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    return mgmt.create_app(_cfg())
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    return gateway_app.create_app(_cfg())
 
 
 class _ByteStream(httpx.AsyncByteStream):
@@ -241,10 +241,12 @@ def test_proxy_does_not_retry_request_with_body(app):
 
 
 def test_session_cookie_is_secure(monkeypatch):
-    """Management is HTTPS-only, so the session cookie must be marked Secure —
+    """The gateway is HTTPS-only, so the session cookie must be marked Secure —
     the browser never sends it over a plaintext channel."""
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    with TestClient(mgmt.create_app(_cfg()), base_url="https://testserver") as client:
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    with TestClient(
+        gateway_app.create_app(_cfg()), base_url="https://testserver"
+    ) as client:
         resp = _login(client)
         assert resp.status_code == 200
         set_cookie = resp.headers.get("set-cookie", "").lower()
@@ -255,8 +257,8 @@ def test_session_cookie_is_secure(monkeypatch):
 def test_mode_none_authes_loopback_but_rejects_remote(monkeypatch):
     # `none` (dev only) grants access without a session, but only when the
     # connection peer is loopback — a wide bind must not expose it to the network.
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    app = mgmt.create_app(_cfg(mode="none"))
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg(mode="none"))
     with TestClient(
         app, base_url="https://testserver", client=("127.0.0.1", 40000)
     ) as local:
@@ -272,8 +274,8 @@ def test_mode_none_authes_loopback_but_rejects_remote(monkeypatch):
 
 def test_mode_none_accepts_ipv4_mapped_ipv6_loopback(monkeypatch):
     # A dual-stack `::` bind reports v4 loopback clients as ::ffff:127.0.0.1.
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    app = mgmt.create_app(_cfg(mode="none"))
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg(mode="none"))
     with TestClient(
         app, base_url="https://testserver", client=("::ffff:127.0.0.1", 40000)
     ) as client:
@@ -283,12 +285,14 @@ def test_mode_none_accepts_ipv4_mapped_ipv6_loopback(monkeypatch):
 def test_local_mode_with_no_users_rejects_every_login(monkeypatch):
     # Fail closed: mode=local (the default) with no configured users must not
     # authenticate anyone, and must not crash on a missing local block.
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    cfg = ManagementConfig.model_validate(
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = GatewayConfig.model_validate(
         {"session_secret": "s", "auth": {"mode": "local"}, "servers": []}
     )
     assert cfg.auth.local is None
-    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
         assert _login(client).status_code == 401
         assert client.get("/auth/me").status_code == 401
 
@@ -296,12 +300,14 @@ def test_local_mode_with_no_users_rejects_every_login(monkeypatch):
 def test_local_session_expires_after_idle_timeout(monkeypatch):
     """A local session times out after `session_idle_timeout_minutes` of
     inactivity, but activity slides the clock forward."""
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg()
     cfg.session_idle_timeout_minutes = 30
     clock = {"now": 1_000_000}
-    monkeypatch.setattr(mgmt.time, "time", lambda: clock["now"])
-    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
+    monkeypatch.setattr(gateway_app.time, "time", lambda: clock["now"])
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
         assert _login(client).status_code == 200
         clock["now"] += 20 * 60  # active before the window closes
         assert client.get("/auth/me").status_code == 200  # slides last_seen forward
@@ -312,12 +318,14 @@ def test_local_session_expires_after_idle_timeout(monkeypatch):
 
 
 def test_local_timeout_zero_disables_expiry(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg()
     cfg.session_idle_timeout_minutes = 0  # disabled
     clock = {"now": 1_000_000}
-    monkeypatch.setattr(mgmt.time, "time", lambda: clock["now"])
-    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as client:
+    monkeypatch.setattr(gateway_app.time, "time", lambda: clock["now"])
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
         assert _login(client).status_code == 200
         clock["now"] += 100 * 3600  # days later
         assert client.get("/auth/me").status_code == 200
@@ -346,10 +354,10 @@ def test_security_headers_present_on_every_response(app):
 def test_login_works_against_a_hashed_stored_password(monkeypatch):
     from nc_backup.passwords import hash_password
 
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg()
     cfg.auth.local.users[0].password = hash_password("pw")
-    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
+    with TestClient(gateway_app.create_app(cfg), base_url="https://testserver") as c:
         assert (
             c.post(
                 "/auth/login", json={"username": "admin", "password": "pw"}
@@ -374,8 +382,8 @@ def test_login_works_against_a_hashed_stored_password(monkeypatch):
 
 
 def _cfg_signed(certs, role="operator"):
-    """A gateway config with one server whose ui-user key really signs tokens."""
-    return ManagementConfig.model_validate(
+    """A gateway config with one server whose gateway key really signs tokens."""
+    return GatewayConfig.model_validate(
         {
             "session_secret": "test-secret",
             # This key really signs, so leaving the background ingest on would fire
@@ -391,8 +399,8 @@ def _cfg_signed(certs, role="operator"):
                     "id": "a",
                     "label": "A",
                     "url": "https://a.example:8443",
-                    "cert": certs["ui-user.crt"],
-                    "key": certs["ui-user.key"],
+                    "cert": certs["gateway.crt"],
+                    "key": certs["gateway.key"],
                     "cacert": certs["cacert.pem"],
                 }
             ],
@@ -423,13 +431,13 @@ def _capture_headers(app):
 
 
 def _decode(certs, token):
-    key = OKPKey.import_key(pathlib.Path(certs["ui-user.key"]).read_bytes())
+    key = OKPKey.import_key(pathlib.Path(certs["gateway.key"]).read_bytes())
     return jwt.decode(token, key, algorithms=[ASSERTION_ALG]).claims
 
 
 def test_proxy_mints_signed_user_assertion(certs, monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    app = mgmt.create_app(_cfg_signed(certs, role="operator"))
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg_signed(certs, role="operator"))
     seen = _capture_headers(app)
     with TestClient(app, base_url="https://testserver") as tc:
         tc.post("/auth/login", json={"username": "u", "password": "pw"})
@@ -443,8 +451,8 @@ def test_proxy_mints_signed_user_assertion(certs, monkeypatch):
 
 
 def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    app = mgmt.create_app(_cfg_signed(certs, role="viewer"))
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg_signed(certs, role="viewer"))
     seen = _capture_headers(app)
     with TestClient(app, base_url="https://testserver") as tc:
         tc.post("/auth/login", json={"username": "u", "password": "pw"})
@@ -455,8 +463,8 @@ def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):
 
 
 def test_local_users_each_get_their_role(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    cfg = ManagementConfig.model_validate(
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = GatewayConfig.model_validate(
         {
             "session_secret": "s",
             "auth": {
@@ -471,7 +479,7 @@ def test_local_users_each_get_their_role(monkeypatch):
             "servers": [],
         }
     )
-    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
+    with TestClient(gateway_app.create_app(cfg), base_url="https://testserver") as c:
         body = c.post("/auth/login", json={"username": "o", "password": "pw"}).json()
         assert body["role"] == "operator"
         assert c.get("/auth/me").json()["role"] == "operator"
@@ -496,8 +504,8 @@ def test_gateway_auth_events_are_audited(app):
 
 
 def test_auth_audit_is_admin_only(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    cfg = ManagementConfig.model_validate(
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = GatewayConfig.model_validate(
         {
             "session_secret": "s",
             "auth": {
@@ -509,7 +517,7 @@ def test_auth_audit_is_admin_only(monkeypatch):
             "servers": [],
         }
     )
-    with TestClient(mgmt.create_app(cfg), base_url="https://testserver") as c:
+    with TestClient(gateway_app.create_app(cfg), base_url="https://testserver") as c:
         assert (
             c.post("/auth/login", json={"username": "op", "password": "pw"}).status_code
             == 200
@@ -518,7 +526,7 @@ def test_auth_audit_is_admin_only(monkeypatch):
 
 
 def _oauth_cfg(default_role=None):
-    return ManagementConfig.model_validate(
+    return GatewayConfig.model_validate(
         {
             "session_secret": "s",
             "auth": {
@@ -578,37 +586,37 @@ def _stub_oauth(monkeypatch, token):
 
 
 def test_oidc_group_maps_to_role(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(
         monkeypatch,
         {"userinfo": {"email": "x@e", "groups": ["backup-operators"]}},
     )
-    app = mgmt.create_app(_oauth_cfg())
+    app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").json()["role"] == "operator"
 
 
 def test_oidc_no_group_match_denies_when_no_default(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
-    app = mgmt.create_app(_oauth_cfg(default_role=None))
+    app = gateway_app.create_app(_oauth_cfg(default_role=None))
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 401
         assert c.get("/auth/me").status_code == 401  # no session established
 
 
 def test_oidc_no_group_match_uses_default_role(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
-    app = mgmt.create_app(_oauth_cfg(default_role="viewer"))
+    app = gateway_app.create_app(_oauth_cfg(default_role="viewer"))
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").json()["role"] == "viewer"
 
 
 def test_oauth_refresh_token_never_in_cookie(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(
         monkeypatch,
         {
@@ -617,7 +625,7 @@ def test_oauth_refresh_token_never_in_cookie(monkeypatch):
             "refresh_token": "rt-secret-abc",
         },
     )
-    app = mgmt.create_app(_oauth_cfg())
+    app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         # The signed session cookie is readable by the client — the refresh
@@ -626,7 +634,7 @@ def test_oauth_refresh_token_never_in_cookie(monkeypatch):
 
 
 def test_oauth_refresh_renews_near_expiry(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     client = _stub_oauth(
         monkeypatch,
         {
@@ -639,7 +647,7 @@ def test_oauth_refresh_renews_near_expiry(monkeypatch):
         "expires_at": int(time.time()) + 3600,
         "refresh_token": "rt-2",
     }
-    app = mgmt.create_app(_oauth_cfg())
+    app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         # A near-expiry token is silently refreshed on the next request.
@@ -648,7 +656,7 @@ def test_oauth_refresh_renews_near_expiry(monkeypatch):
 
 
 def test_oauth_refresh_failure_forces_relogin(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     client = _stub_oauth(
         monkeypatch,
         {
@@ -658,7 +666,7 @@ def test_oauth_refresh_failure_forces_relogin(monkeypatch):
         },
     )
     client.refresh_result = None  # refresh raises → fail closed
-    app = mgmt.create_app(_oauth_cfg())
+    app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").status_code == 401

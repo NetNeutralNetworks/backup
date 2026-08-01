@@ -226,7 +226,7 @@ def test_mutations_allowed_for_non_admin_operator(tmp_path):
     from joserfc import jwt
     from joserfc.jwk import OKPKey
 
-    from nc_backup.config import UI_CN
+    from nc_backup.config import GATEWAY_CN
     from nc_backup.security import (
         _TLS_DER_EXT,
         ASSERTION_ALG,
@@ -239,7 +239,7 @@ def test_mutations_allowed_for_non_admin_operator(tmp_path):
     now = datetime.datetime.now(datetime.UTC)
     cert = (
         x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, UI_CN)]))
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, GATEWAY_CN)]))
         .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ca")]))
         .public_key(priv.public_key())
         .serial_number(1)
@@ -281,7 +281,7 @@ def test_mutations_allowed_for_non_admin_operator(tmp_path):
         "app": app,
         "client": ("10.0.0.9", 1),
         "extensions": {
-            _TLS_CERT_EXT: {"subject": ((("commonName", UI_CN),),)},
+            _TLS_CERT_EXT: {"subject": ((("commonName", GATEWAY_CN),),)},
             _TLS_DER_EXT: der,
         },
     }

@@ -19,7 +19,7 @@ from starlette.requests import Request
 from nc_backup.config import (
     ADMIN_CN,
     METRICS_CN,
-    UI_CN,
+    GATEWAY_CN,
     ApiConfig,
     AppConfig,
     CoreConfig,
@@ -41,7 +41,7 @@ from nc_backup.security import (
 
 _ADMIN_IDENT = CallerIdentity("admin", None, None, ALL_PERMISSIONS, "admin-cert")
 _OPERATOR_IDENT = CallerIdentity(
-    "op", "op", "operator", BUILTIN_ROLES["operator"], "ui-assertion"
+    "op", "op", "operator", BUILTIN_ROLES["operator"], "gateway-assertion"
 )
 
 ADMIN = ADMIN_CN
@@ -95,8 +95,8 @@ def _req(
 # ---- assertion minting helpers (mirror what the gateway does) ----------------
 
 
-def _ui_keypair(cn=UI_CN):
-    """(private-key PEM, cert DER) for a fake ui-user peer."""
+def _ui_keypair(cn=GATEWAY_CN):
+    """(private-key PEM, cert DER) for a fake gateway peer."""
     priv = ed25519.Ed25519PrivateKey.generate()
     priv_pem = priv.private_bytes(
         serialization.Encoding.PEM,
@@ -240,23 +240,23 @@ def test_resolve_no_cert_identity_is_403():
     assert e.value.status_code == 403
 
 
-def test_resolve_ui_user_with_valid_assertion_gets_role_perms():
+def test_resolve_gateway_user_with_valid_assertion_gets_role_perms():
     priv, der = _ui_keypair()
     token = _mint(priv, sub="alice", role="operator")
     ident = resolve_identity(
-        _req(peer_cn=UI_CN, der=der, headers={ASSERTION_HEADER: token})
+        _req(peer_cn=GATEWAY_CN, der=der, headers={ASSERTION_HEADER: token})
     )
-    assert ident.mechanism == "ui-assertion"
+    assert ident.mechanism == "gateway-assertion"
     assert ident.user == "alice"
     assert ident.role == "operator"
     assert ident.has(Permission.BACKUP_RUN)
     assert not ident.has(Permission.CONFIG_ADMIN)
 
 
-def test_resolve_ui_user_without_assertion_is_403():
+def test_resolve_gateway_user_without_assertion_is_403():
     # A ui cert must carry an assertion — no read-only fallback (fail closed).
     with pytest.raises(HTTPException) as e:
-        resolve_identity(_req(peer_cn=UI_CN))
+        resolve_identity(_req(peer_cn=GATEWAY_CN))
     assert e.value.status_code == 403
 
 
@@ -277,7 +277,7 @@ def test_resolve_unauthorized_cert_is_403():
 def test_require_perm_enforces_and_returns_identity():
     priv, der = _ui_keypair()
     token = _mint(priv, role="operator")
-    req = _req(peer_cn=UI_CN, der=der, headers={ASSERTION_HEADER: token})
+    req = _req(peer_cn=GATEWAY_CN, der=der, headers={ASSERTION_HEADER: token})
     dep = require_perm(Permission.BACKUP_RUN)
     # the FastAPI dependency injects the resolved identity; call it directly here
     ident = resolve_identity(req)
@@ -371,11 +371,11 @@ def test_verify_assertion_rejects_garbage():
         verify_assertion("not.a.jwt", der, _SERVERS)
 
 
-def test_resolve_ui_user_unknown_role_is_403():
+def test_resolve_gateway_user_unknown_role_is_403():
     priv, der = _ui_keypair()
     token = _mint(priv, role="ghost")
     with pytest.raises(HTTPException) as e:
         resolve_identity(
-            _req(peer_cn=UI_CN, der=der, headers={ASSERTION_HEADER: token})
+            _req(peer_cn=GATEWAY_CN, der=der, headers={ASSERTION_HEADER: token})
         )
     assert e.value.status_code == 403

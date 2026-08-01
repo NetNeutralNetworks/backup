@@ -7,8 +7,8 @@ strings and never touch the filesystem.
 
 Key algorithms: the CA and the server cert use **ECDSA P-256** (secp256r1),
 because browsers do not accept Ed25519 for TLS server certificates and the
-server cert is browser-facing (the management UI). Client certs stay **Ed25519**
-— they authenticate only to the Python API, and the ui-user client key doubles
+server cert is browser-facing (the gateway's web UI). Client certs stay **Ed25519**
+— they authenticate only to the Python API, and the gateway client key doubles
 as the Ed25519 user-assertion signing key (see security.py).
 """
 

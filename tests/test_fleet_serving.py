@@ -11,8 +11,8 @@ from __future__ import annotations
 import pytest
 from starlette.testclient import TestClient
 
-from nc_backup.config import ManagementConfig
-from nc_backup.management import app as mgmt
+from nc_backup.config import GatewayConfig
+from nc_backup.gateway import app as gateway_app
 
 
 @pytest.fixture(autouse=True)
@@ -21,7 +21,7 @@ def _tmp_state(tmp_path, monkeypatch):
 
 
 def _cfg():
-    return ManagementConfig.model_validate(
+    return GatewayConfig.model_validate(
         {
             "session_secret": "test-secret",
             # No live backends here — seed the cache directly and keep the tests
@@ -60,8 +60,8 @@ def _cfg():
 
 @pytest.fixture
 def app(monkeypatch):
-    monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
-    return mgmt.create_app(_cfg())
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    return gateway_app.create_app(_cfg())
 
 
 def _login(client, user="admin"):
@@ -357,14 +357,14 @@ def _metrics_app(*, authed=True, role="admin", clients=None, shared=None):
     import httpx2 as httpx
     from starlette.applications import Starlette
 
-    from nc_backup.management.fleet import make_fleet_routes
+    from nc_backup.gateway.fleet import make_fleet_routes
 
     async def _authed_ok(_request):
         return authed
 
     routes = make_fleet_routes(
         cache=MagicMock(),
-        mgmt=_cfg(),
+        gateway=_cfg(),
         authed_ok=_authed_ok,
         session_role=lambda _r: role,
         ingest=None,
@@ -541,7 +541,7 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
 def test_fleet_inventory_shared_until_invalidated():
     import httpx2 as httpx
 
-    from nc_backup.management.fleet import SharedResults
+    from nc_backup.gateway.fleet import SharedResults
 
     calls = {"n": 0}
 

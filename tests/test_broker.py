@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from nc_backup.management.broker import AUDIT, JOBS, EventBroker
+from nc_backup.gateway.broker import AUDIT, JOBS, EventBroker
 
 
 def test_publish_delivers_to_subscriber():

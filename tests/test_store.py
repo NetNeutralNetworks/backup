@@ -27,7 +27,7 @@ def _row(
 
 def test_audit_round_trip_and_filters(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
-    store.record_audit("alice", "ui-assertion", "config.write", target="api")
+    store.record_audit("alice", "gateway-assertion", "config.write", target="api")
     store.record_audit("bob", "admin-cert", "catalog.purge", target="u1", detail="x")
     rows = store.list_audit()
     assert [r["actor"] for r in rows] == ["bob", "alice"]  # newest first
@@ -36,7 +36,7 @@ def test_audit_round_trip_and_filters(tmp_path):
     assert len(store.list_audit(actor="alice")) == 1
     assert store.list_audit(action="config.write")[0]["actor"] == "alice"
     # category = dotted action prefix; "config" must not match "configx.*"
-    store.record_audit("eve", "ui-assertion", "configx.write", target="x")
+    store.record_audit("eve", "gateway-assertion", "configx.write", target="x")
     assert [r["action"] for r in store.list_audit(category="config")] == [
         "config.write"
     ]
@@ -46,7 +46,7 @@ def test_audit_round_trip_and_filters(tmp_path):
 
 def test_record_audit_returns_row(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
-    row = store.record_audit("alice", "ui-assertion", "config.write", target="api")
+    row = store.record_audit("alice", "gateway-assertion", "config.write", target="api")
     assert row["id"] is not None
     assert row["ts"]
     assert (row["actor"], row["action"], row["target"]) == (
@@ -61,9 +61,9 @@ def test_record_audit_returns_row(tmp_path):
 def test_requested_by_persists(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     row = _row("j1", "u1")
-    row["requested_by"] = "alice (via nc-backup-ui)"
+    row["requested_by"] = "alice (via nc-backup-gateway)"
     store.upsert(row)
-    assert store.get("j1")["requested_by"] == "alice (via nc-backup-ui)"
+    assert store.get("j1")["requested_by"] == "alice (via nc-backup-gateway)"
 
 
 def test_upsert_and_update(tmp_path):

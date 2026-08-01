@@ -36,7 +36,7 @@ def test_record_audit_broadcasts_to_subscriber(tmp_path):
         await asyncio.sleep(0)  # let the subscriber register its queue + loop
 
         jm.record_audit(
-            "alice", "ui-assertion", "config.write", target="api", detail="x"
+            "alice", "gateway-assertion", "config.write", target="api", detail="x"
         )
         await asyncio.wait_for(task, timeout=2.0)
 

@@ -1,4 +1,4 @@
-"""Fleet aggregation cache for the management gateway (SQLite).
+"""Fleet aggregation cache for the gateway (SQLite).
 
 A read-through mirror of each backup server's disposable read-models
 (`history.db` jobs + audit, `metrics.db` rollups), keyed by `server_id`, so the
@@ -8,7 +8,7 @@ correctly paginated, and still renderable when a backend is unreachable.
 Not a source of truth: every row is copied from a server whose own DB is itself
 a read-model (SPEC §14). Losing this DB costs only history/aggregate speed until
 the next reconcile — nothing here is authoritative. Kept in its own file (not
-`management.db`) so it can be wiped and rebuilt without dropping OAuth sessions,
+`gateway.db`) so it can be wiped and rebuilt without dropping OAuth sessions,
 and so its high-churn ingest never contends with the auth write path.
 
 Raw per-job `resource_samples` are deliberately NOT mirrored (bulky, only viewed

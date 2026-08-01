@@ -1,15 +1,15 @@
 # nc-backup — the backup control-plane API config (YAML is the source of truth).
 #
-# Read by `nc-backup serve-api` (and by `nbctl pki ...`). The management UI has
-# its own file (management.config.example.yaml). Default location:
+# Read by `nc-backup serve-api` (and by `nbctl pki ...`). The gateway has
+# its own file (gateway.config.example.yaml). Default location:
 #   /etc/ncubed/nc-backup/api/config.yaml
 
 # ---- shared server TLS ------------------------------------------------------
 # The server cert both listeners present (the API adds mandatory mTLS). The same
-# `tls` section appears in the management file; with these defaults both point at
+# `tls` section appears in the gateway file; with these defaults both point at
 # the shared /etc/ncubed/nc-backup/tls dir, so there is nothing to duplicate.
 # `nbctl pki init` generates the material (server.pem/server.key/cacert.pem under
-# /etc/ncubed/nc-backup/tls, and the CA + admin/ui/metrics client certs under
+# /etc/ncubed/nc-backup/tls, and the CA + admin/gateway/metrics client certs under
 # backup_server.system.pki); serve-api only consumes it and refuses to start if
 # it's missing. Point cert/key/cacert at existing files to supply your own.
 tls:
@@ -79,9 +79,9 @@ backup_server:
       host: localhost             # loopback only (safe default); "::" = all interfaces (remote access)
       port: 8443
       # Role→permission definitions. Built-in roles: viewer, operator, admin,
-      # metrics, and cache (the management UI's read-only fleet-mirror identity:
+      # metrics, and cache (the gateway's read-only fleet-mirror identity:
       # all.read + metrics.read + audit.read, nothing mutating). Each cert's role
-      # is fixed (admin → superuser, metrics → the `metrics` role) or, for the UI,
+      # is fixed (admin → superuser, metrics → the `metrics` role) or, for the gateway,
       # carried in a signed assertion. Override or add roles here (an entry
       # replaces that role's permission set):
       rbac:

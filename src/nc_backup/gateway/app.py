@@ -1,11 +1,11 @@
-"""The management gateway ASGI app.
+"""The gateway ASGI app.
 
 Serves the static SPA and reverse-proxies ``/s/{server}/*`` to the matching
 backup server over HTTPS with that server's client certificate, behind an auth
 gate (local fixed user or OIDC). Certs and secrets come from the unified config
-(``ManagementConfig``) and never touch the browser.
+(``GatewayConfig``) and never touch the browser.
 
-Built by ``nc-backup serve-ui`` (see ``serve.py``). The backup API's config
+Built by ``nc-backup serve-gateway`` (see ``serve.py``). The backup API's config
 schema is served at ``/ui/schema`` for the SPA's typed forms.
 """
 
@@ -42,7 +42,7 @@ from starlette.staticfiles import StaticFiles
 from joserfc import jwt
 from joserfc.jwk import OKPKey
 
-from ..config import AuthMode, CoreConfig, ManagementConfig
+from ..config import AuthMode, CoreConfig, GatewayConfig
 from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from .broker import EventBroker
@@ -183,24 +183,26 @@ def _client_is_loopback(request: Request) -> bool:
     return ip.is_loopback
 
 
-def create_app(mgmt: ManagementConfig) -> Starlette:
-    mode = mgmt.auth.mode
-    if mode == AuthMode.LOCAL and not (mgmt.auth.local and mgmt.auth.local.users):
+def create_app(gateway: GatewayConfig) -> Starlette:
+    mode = gateway.auth.mode
+    if mode == AuthMode.LOCAL and not (gateway.auth.local and gateway.auth.local.users):
         logger.warning(
             "auth.mode=local with no users configured — every login is rejected; "
-            "add auth.local.users to the management config"
+            "add auth.local.users to the gateway config"
         )
-    servers_meta = [{"id": s.id, "label": s.label, "url": s.url} for s in mgmt.servers]
+    servers_meta = [
+        {"id": s.id, "label": s.label, "url": s.url} for s in gateway.servers
+    ]
 
     # Server-side session state: OAuth refresh tokens live here, keyed by an
     # opaque sid the cookie carries, so the token is never sent to the browser.
-    store = GatewayStore(mgmt.state_dir / "management.db")
+    store = GatewayStore(gateway.state_dir / "gateway.db")
 
     # Cross-server aggregation cache: a separate, disposable SQLite file mirroring
     # each backend's read-models (jobs/metrics rollups/audit), keyed by server_id.
     # Own file so wiping it never drops OAuth sessions and its churn doesn't
     # contend with the auth write path.
-    cache = FleetCache(mgmt.state_dir / "fleet-cache.db")
+    cache = FleetCache(gateway.state_dir / "fleet-cache.db")
 
     # One mTLS client per configured backend, keyed by id.
     clients: dict[str, httpx.AsyncClient] = {
@@ -209,20 +211,20 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             verify=_ssl_context(str(s.cert), str(s.key), str(s.cacert)),
             timeout=httpx.Timeout(30.0, read=None),
         )
-        for s in mgmt.servers
+        for s in gateway.servers
     }
 
-    # The ui-user private key each backend authenticates us with is also the key
+    # The gateway private key each backend authenticates us with is also the key
     # we sign that backend's user assertions with (channel binding). A server
     # whose key can't be loaded proxies without an assertion — the backend then
     # rejects those requests (403), since a ui cert must carry an assertion.
     signing_keys: dict[str, OKPKey] = {}
-    for s in mgmt.servers:
+    for s in gateway.servers:
         try:
             signing_keys[s.id] = OKPKey.import_key(pathlib.Path(s.key).read_bytes())
         except (OSError, ValueError) as exc:
             logger.error(
-                "management: no signing key for server '%s' (%s); its requests "
+                "gateway: no signing key for server '%s' (%s); its requests "
                 "will carry no user assertion",
                 s.id,
                 exc,
@@ -233,7 +235,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     # for one backend is rejected by every other. An unparseable URL yields ""
     # which matches no backend (fail closed).
     server_hosts: dict[str, str] = {
-        s.id: (urlsplit(s.url).hostname or "").lower() for s in mgmt.servers
+        s.id: (urlsplit(s.url).hostname or "").lower() for s in gateway.servers
     }
 
     # One cached token per (server, user, role); re-minted when near expiry.
@@ -280,11 +282,11 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         MetricsRelay(
             clients=clients,
             mint_assertion=_mint_assertion,
-            servers=[s.id for s in mgmt.servers],
+            servers=[s.id for s in gateway.servers],
             user="gateway-metrics",
             role="metrics",
         )
-        if mgmt.servers
+        if gateway.servers
         else None
     )
     # Shared fan-out results for the /fleet/* live sweeps (clusters,
@@ -294,17 +296,17 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     shared_results = SharedResults()
 
     ingest: FleetIngest | None = None
-    if mgmt.cache.enabled and mgmt.servers:
+    if gateway.cache.enabled and gateway.servers:
         ingest = FleetIngest(
             cache=cache,
             clients=clients,
             mint_assertion=_mint_assertion,
-            servers=[s.id for s in mgmt.servers],
-            settings=mgmt.cache,
+            servers=[s.id for s in gateway.servers],
+            settings=gateway.cache,
             broker=broker,
         )
 
-    dev_role = mgmt.auth.dev_role
+    dev_role = gateway.auth.dev_role
 
     # OIDC client (prod). Registered lazily so `local`/`none` need no authlib.
     oauth_client = None
@@ -316,7 +318,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         sys.modules.setdefault("httpx", httpx)
         from authlib.integrations.starlette_client import OAuth
 
-        oa = mgmt.auth.oauth
+        oa = gateway.auth.oauth
         oauth = OAuth()
         oauth.register(
             name="oidc",
@@ -332,7 +334,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
 
         No match → `default_role`, or None to deny login (fail closed).
         """
-        oa = mgmt.auth.oauth
+        oa = gateway.auth.oauth
         groups = claims.get(oa.groups_claim) or []
         if isinstance(groups, str):
             groups = [groups]
@@ -343,7 +345,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         return oa.default_role
 
     # Idle-session timeout (seconds) for local auth; 0 disables it.
-    idle_timeout = mgmt.session_idle_timeout_minutes * 60
+    idle_timeout = gateway.session_idle_timeout_minutes * 60
 
     def _authed(request: Request) -> bool:
         """Whether the request carries a still-valid session.
@@ -440,7 +442,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         }
         # Convey this session's user + role to the backend as a signed assertion
         # (mode=none has no session → the dev user/role). The backend honors it
-        # only over our ui-user channel, and any inbound header was stripped above.
+        # only over our gateway channel, and any inbound header was stripped above.
         server_id = request.path_params["server"]
         user = request.session.get("user")
         role = request.session.get("role")
@@ -576,7 +578,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         if mode == AuthMode.LOCAL:
             body = await request.json()
             username = str(body.get("username", ""))
-            users = mgmt.auth.local.users if mgmt.auth.local else []
+            users = gateway.auth.local.users if gateway.auth.local else []
             user = next((u for u in users if u.username == username), None)
             # Verify against the user's hash, or a fixed dummy when the username
             # is unknown, so a bad username and a bad password cost the same time.
@@ -609,7 +611,9 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
             )
             return JSONResponse({"user": user.username, "role": user.role})
         if mode == AuthMode.OAUTH:
-            redirect_uri = mgmt.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
+            redirect_uri = (
+                gateway.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
+            )
             return await oauth_client.authorize_redirect(request, redirect_uri)
         return JSONResponse(
             {"detail": "auth disabled"}, status_code=HTTPStatus.BAD_REQUEST
@@ -726,7 +730,7 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
         # Cross-server views served from the local aggregation cache.
         *make_fleet_routes(
             cache=cache,
-            mgmt=mgmt,
+            gateway=gateway,
             authed_ok=_authed_ok,
             session_role=_session_role,
             ingest=ingest,
@@ -743,14 +747,14 @@ def create_app(mgmt: ManagementConfig) -> Starlette:
     ]
     # SessionMiddleware needs itsdangerous. A random secret means sessions drop
     # on restart — warn so operators set a stable one in prod.
-    secret = mgmt.session_secret
+    secret = gateway.session_secret
     if not secret:
         secret = secrets.token_hex(32)
         logger.warning(
-            "management.session_secret unset — using a random secret; "
+            "gateway.session_secret unset — using a random secret; "
             "logins will not survive a restart"
         )
-    # Management is HTTPS-only, so the session cookie is always Secure — the
+    # The gateway is HTTPS-only, so the session cookie is always Secure — the
     # browser never sends it in cleartext.
     # Security headers outermost so they cover every response (static, auth,
     # proxied). Session cookie handling stays inside it.

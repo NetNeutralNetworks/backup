@@ -1,8 +1,8 @@
 """Local PKI bootstrap + client-cert issuance for the CLI.
 
 `nbctl pki init` ensures a CA, a server certificate, and the three fixed client
-certificates (admin, ui, metrics) exist — generating any that are missing
-(idempotent; existing material is never overwritten) — and stages the UI's client
+certificates (admin, gateway, metrics) exist — generating any that are missing
+(idempotent; existing material is never overwritten) — and stages the gateway's client
 bundle. The backup **server** never generates anything; it only consumes the
 resulting files. This lets the service run with mandatory mTLS without hand-running
 ``openssl``.
@@ -15,7 +15,7 @@ bundles aren't distributed alongside the server-facing cert:
     cacert.key               the CA private key (issuance; 0600)
     admin.pem / admin.key    the admin client cert (superuser; the only identity
                              allowed to run `pki init`, and only from localhost)
-    ui-user.pem / ui-user.key  the management UI's client cert (carries per-user
+    gateway.pem / gateway.key  the gateway's client cert (carries per-user
                              roles via a signed assertion)
     nc-backup-metrics.pem / .key  a scrape identity limited to the /metrics/*
                              router
@@ -36,7 +36,7 @@ import os
 import pathlib
 import shutil
 
-from ..config import ADMIN_CN, METRICS_CN, UI_CN
+from ..config import ADMIN_CN, GATEWAY_CN, METRICS_CN
 from . import ca
 
 logger = logging.getLogger(__name__)
@@ -53,8 +53,8 @@ class ResolvedTls:
     server_key: pathlib.Path
     admin_cert: pathlib.Path
     admin_key: pathlib.Path
-    ui_user_cert: pathlib.Path
-    ui_user_key: pathlib.Path
+    gateway_cert: pathlib.Path
+    gateway_key: pathlib.Path
     metrics_cert: pathlib.Path
     metrics_key: pathlib.Path
 
@@ -81,7 +81,7 @@ def bootstrap(
     """Ensure the CA, server cert and the three client certs exist; return paths.
 
     The CA lives in `pki_dir` (cacert.pem + cacert.key) together with the admin,
-    ui-user and metrics client bundles. Server-facing material (server.pem/key)
+    gateway and metrics client bundles. Server-facing material (server.pem/key)
     lands in `tls_dir`, and the CA cert is copied there as cacert.pem so the
     listener can verify clients. `pki_dir` defaults to `tls_dir` when unset.
     Idempotent — existing files are never overwritten.
@@ -102,8 +102,8 @@ def bootstrap(
         server_key=tls_dir / "server.key",
         admin_cert=pki_dir / "admin.pem",
         admin_key=pki_dir / "admin.key",
-        ui_user_cert=pki_dir / "ui-user.pem",
-        ui_user_key=pki_dir / "ui-user.key",
+        gateway_cert=pki_dir / "gateway.pem",
+        gateway_key=pki_dir / "gateway.key",
         metrics_cert=pki_dir / "nc-backup-metrics.pem",
         metrics_key=pki_dir / "nc-backup-metrics.key",
     )
@@ -139,11 +139,11 @@ def bootstrap(
         _write(r.admin_cert, cert, 0o644)
         _write(r.admin_key, key, 0o600)
 
-    if not (r.ui_user_cert.exists() and r.ui_user_key.exists()):
-        logger.info("bootstrap: generating UI client cert (CN=%s)", UI_CN)
-        cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=UI_CN)
-        _write(r.ui_user_cert, cert, 0o644)
-        _write(r.ui_user_key, key, 0o600)
+    if not (r.gateway_cert.exists() and r.gateway_key.exists()):
+        logger.info("bootstrap: generating gateway client cert (CN=%s)", GATEWAY_CN)
+        cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=GATEWAY_CN)
+        _write(r.gateway_cert, cert, 0o644)
+        _write(r.gateway_key, key, 0o600)
 
     if not (r.metrics_cert.exists() and r.metrics_key.exists()):
         logger.info("bootstrap: generating metrics client cert (CN=%s)", METRICS_CN)
@@ -154,37 +154,38 @@ def bootstrap(
     return r
 
 
-def stage_management_bundle(
+def stage_gateway_bundle(
     pki_dir: pathlib.Path | str,
     cacert: pathlib.Path | str,
-    mgmt_dir: pathlib.Path | str,
+    gateway_dir: pathlib.Path | str,
 ) -> bool:
-    """Copy the non-admin ui-user bundle + CA cert into the management dir.
+    """Copy the non-admin gateway bundle + CA cert into the gateway dir.
 
-    The management UI authenticates to the API with the ui-user client cert but
-    must never see the CA key or the admin cert, so only ui-user.pem/.key +
-    cacert.pem are copied into `mgmt_dir` (keys 0600). These are managed mirrors
-    of the PKI, so they are refreshed to match it. Returns False if any source is
-    missing (e.g. operator-supplied server TLS with no minted ui-user).
+    The gateway authenticates to the API with the gateway client cert but
+    must never see the CA key or the admin cert, so only gateway.pem/.key +
+    cacert.pem are copied into `gateway_dir` (keys 0600). These are managed
+    mirrors of the PKI, so they are refreshed to match it. Returns False if any
+    source is missing (e.g. operator-supplied server TLS with no minted gateway
+    cert).
     """
     pki_dir = pathlib.Path(pki_dir)
-    mgmt_dir = pathlib.Path(mgmt_dir)
+    gateway_dir = pathlib.Path(gateway_dir)
     sources = {
-        "ui-user.pem": pki_dir / "ui-user.pem",
-        "ui-user.key": pki_dir / "ui-user.key",
+        "gateway.pem": pki_dir / "gateway.pem",
+        "gateway.key": pki_dir / "gateway.key",
         "cacert.pem": pathlib.Path(cacert),
     }
     if not all(src.exists() for src in sources.values()):
         return False
-    mgmt_dir.mkdir(parents=True, exist_ok=True)
-    mgmt_dir.chmod(0o700)  # holds a private key — not world-traversable
+    gateway_dir.mkdir(parents=True, exist_ok=True)
+    gateway_dir.chmod(0o700)  # holds a private key — not world-traversable
     for name, src in sources.items():
-        dst = mgmt_dir / name
+        dst = gateway_dir / name
         if name.endswith(".key"):
             # Recreate the key at 0600 (never a world-readable copy window).
             _write(dst, src.read_text(encoding="utf-8"), 0o600)
         else:
             shutil.copyfile(src, dst)
             dst.chmod(0o644)
-    logger.info("staged management mTLS bundle (ui-user) in %s", mgmt_dir)
+    logger.info("staged gateway mTLS bundle in %s", gateway_dir)
     return True

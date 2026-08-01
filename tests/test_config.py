@@ -7,10 +7,10 @@ from nc_backup.config import (
     AuthMode,
     BackupRepository,
     Hypervisor,
-    ManagementServiceConfig,
+    GatewayServiceConfig,
     Vm,
     load_api_config,
-    load_management_config,
+    load_gateway_config,
     redacted_dict,
     save_service_config,
 )
@@ -583,7 +583,7 @@ def test_redaction_without_provider_is_noop():
     assert data["config"]["notifications"]["provider"] is None
 
 
-# ---- service config files (api + management) --------------------------------
+# ---- service config files (api + gateway) -----------------------------------
 
 
 def test_api_config_roundtrip(tmp_path):
@@ -605,14 +605,14 @@ def test_api_config_roundtrip(tmp_path):
     assert got.tls.server_names == ["s.example"]
 
 
-def test_management_config_roundtrip(tmp_path):
+def test_gateway_config_roundtrip(tmp_path):
     import yaml
 
-    p = tmp_path / "management.yaml"
-    service = ManagementServiceConfig.model_validate(
+    p = tmp_path / "gateway.yaml"
+    service = GatewayServiceConfig.model_validate(
         {
             "tls": {"server_names": ["s.example"]},
-            "management": {
+            "gateway": {
                 "auth": {
                     "mode": "local",
                     "local": {"users": [{"username": "a", "password": "p"}]},
@@ -632,17 +632,17 @@ def test_management_config_roundtrip(tmp_path):
         }
     )
     p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
-    got = load_management_config(p)
+    got = load_gateway_config(p)
     assert got.tls.server_names == ["s.example"]
-    assert got.management.servers[0].id == "local"
+    assert got.gateway.servers[0].id == "local"
 
 
-def test_api_config_rejects_management_section(tmp_path):
+def test_api_config_rejects_gateway_section(tmp_path):
     # Each file holds only its own service section (extra="forbid").
     import yaml
 
     p = tmp_path / "api.yaml"
-    p.write_text(yaml.safe_dump({"management": {}}))
+    p.write_text(yaml.safe_dump({"gateway": {}}))
     with pytest.raises(ValidationError):
         load_api_config(p)
 
@@ -692,16 +692,16 @@ def test_load_api_config_initialize_writes_default(tmp_path):
     assert svc.backup_server.config.api.port == 8443  # defaults populated
 
 
-def test_load_management_config_initialize_hardens_management(tmp_path):
+def test_load_gateway_config_initialize_hardens_gateway(tmp_path):
     import yaml
     from nc_backup import passwords
 
-    p = tmp_path / "management.yaml"
+    p = tmp_path / "gateway.yaml"
     p.write_text(
         yaml.safe_dump(
-            ManagementServiceConfig.model_validate(
+            GatewayServiceConfig.model_validate(
                 {
-                    "management": {
+                    "gateway": {
                         "auth": {
                             "mode": "local",
                             "local": {
@@ -713,21 +713,21 @@ def test_load_management_config_initialize_hardens_management(tmp_path):
             ).model_dump(mode="json")
         )
     )
-    svc = load_management_config(
+    svc = load_gateway_config(
         p, initialize=True
     )  # hashes pw + generates secret, persists
-    assert passwords.is_hashed(svc.management.auth.local.users[0].password)
-    assert svc.management.session_secret
+    assert passwords.is_hashed(svc.gateway.auth.local.users[0].password)
+    assert svc.gateway.session_secret
     # persisted to disk (a plain reload sees the hashed password)
     assert passwords.is_hashed(
-        load_management_config(p).management.auth.local.users[0].password
+        load_gateway_config(p).gateway.auth.local.users[0].password
     )
 
 
-def test_redaction_covers_management_secrets():
+def test_redaction_covers_gateway_secrets():
     # Generic: every model's secret_fields is honored, wherever it nests.
-    service = ManagementServiceConfig(
-        management={
+    service = GatewayServiceConfig(
+        gateway={
             "session_secret": "top-secret",
             "auth": {
                 "mode": "local",
@@ -736,23 +736,23 @@ def test_redaction_covers_management_secrets():
         }
     )
     data = redacted_dict(service)
-    assert data["management"]["session_secret"] == "***"
-    user = data["management"]["auth"]["local"]["users"][0]
+    assert data["gateway"]["session_secret"] == "***"
+    user = data["gateway"]["auth"]["local"]["users"][0]
     assert user["password"] == "***"
     assert user["username"] == "admin"
 
 
 def test_local_auth_requires_at_least_one_user():
     with pytest.raises(ValidationError, match="at least one user"):
-        ManagementServiceConfig(
-            management={"auth": {"mode": "local", "local": {"users": []}}}
+        GatewayServiceConfig(
+            gateway={"auth": {"mode": "local", "local": {"users": []}}}
         )
 
 
 def test_local_auth_rejects_duplicate_usernames():
     with pytest.raises(ValidationError, match="duplicate username"):
-        ManagementServiceConfig(
-            management={
+        GatewayServiceConfig(
+            gateway={
                 "auth": {
                     "mode": "local",
                     "local": {
@@ -767,19 +767,19 @@ def test_local_auth_rejects_duplicate_usernames():
 
 
 def test_local_user_role_defaults_to_viewer():
-    svc = ManagementServiceConfig(
-        management={
+    svc = GatewayServiceConfig(
+        gateway={
             "auth": {
                 "mode": "local",
                 "local": {"users": [{"username": "a", "password": "x"}]},
             }
         }
     )
-    assert svc.management.auth.local.users[0].role == "viewer"
+    assert svc.gateway.auth.local.users[0].role == "viewer"
 
 
 def test_auth_mode_defaults_to_local():
     # An absent auth block must not fall back to no-auth (fail closed).
-    svc = ManagementServiceConfig(management={})
-    assert svc.management.auth.mode is AuthMode.LOCAL
-    assert svc.management.auth.local is None  # no users → every login rejected
+    svc = GatewayServiceConfig(gateway={})
+    assert svc.gateway.auth.mode is AuthMode.LOCAL
+    assert svc.gateway.auth.local is None  # no users → every login rejected

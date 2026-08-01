@@ -1,10 +1,10 @@
-# nc-backup service image: the control-plane API + management UI, with
+# nc-backup service image: the control-plane API + gateway, with
 # virtnbdbackup/virtnbdrestore baked in so no separate runner image is needed.
 #
 #   docker build -t nc-backup .
-#   docker run ... nc-backup           # API + UI
+#   docker run ... nc-backup           # API + gateway
 #   docker run ... nc-backup api       # API only
-#   docker run ... nc-backup ui        # UI only
+#   docker run ... nc-backup gateway   # gateway only
 #
 # virtnbdbackup is installed from the project's own pinned .deb release (the
 # Ubuntu archive lags and misses --ssh-private-key, added in 2.47 — which
@@ -31,7 +31,7 @@ ARG VIRTNBDBACKUP_VERSION=2.47
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /build/virtnbdbackup.deb
 
 
-# The service, API client CLI and web UI (pure-wheel install, no toolchain).
+# The service, API client CLI and gateway (pure-wheel install, no toolchain).
 COPY pyproject.toml README.md /build/
 COPY src /build/src
 RUN pip install --no-cache-dir /build
@@ -84,9 +84,9 @@ ENV PATH="/opt/venv/bin:$PATH" \
 # qemu+ssh://root@{fqdn}/system URIs.
 VOLUME ["/etc/ncubed/nc-backup", "/var/lib/nc-backup", "/mnt/backup"]
 
-# API (mTLS HTTPS) and web UI. NOTE: both bind localhost by default — set
-# `backup_server.api.host: "::"` in the API config and `management.host: "::"` in
-# the management config (or run with --network host) to reach them from outside.
+# API (mTLS HTTPS) and gateway. NOTE: both bind localhost by default — set
+# `backup_server.api.host: "::"` in the API config and `gateway.host: "::"` in
+# the gateway config (or run with --network host) to reach them from outside.
 EXPOSE 8443 9443
 
 ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]

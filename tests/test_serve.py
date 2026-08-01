@@ -8,7 +8,7 @@ from nc_backup.serve import _require_config_dir, serve_api
 
 
 def _stub_ui_server(monkeypatch):
-    """Stop serve_management from actually binding/serving.
+    """Stop serve_gateway from actually binding/serving.
 
     It now runs `uvicorn.Server(config).run(sockets=_listen_sockets(...))`
     (like serve_api, for dual-stack IPv6/IPv4). Replace the server with a
@@ -81,15 +81,15 @@ def test_serve_api_exits_when_tls_material_missing(tmp_path):
     assert excinfo.value.code == 1
 
 
-# ---- management (serve-ui) selection ----------------------------------------
+# ---- gateway (serve-gateway) selection --------------------------------------
 
 
-def _service_file(tmp_path, mgmt):
+def _service_file(tmp_path, gateway):
     import yaml
-    from nc_backup.config import ManagementServiceConfig
+    from nc_backup.config import GatewayServiceConfig
 
     p = tmp_path / "config.yaml"
-    svc = ManagementServiceConfig.model_validate({"management": mgmt})
+    svc = GatewayServiceConfig.model_validate({"gateway": gateway})
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     return p
 
@@ -111,28 +111,28 @@ def test_listen_sockets_ipv6_wildcard_is_dual_stack():
             s.close()
 
 
-def test_serve_ui_without_cert_exits(tmp_path):
-    from nc_backup.serve import serve_management
+def test_serve_gateway_without_cert_exits(tmp_path):
+    from nc_backup.serve import serve_gateway
 
     p = _service_file(tmp_path, {})  # HTTPS-only, but no tls cert
     with pytest.raises(SystemExit):
-        serve_management(p)
+        serve_gateway(p)
 
 
-def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch, certs):
+def test_serve_gateway_https_uses_shared_cert(tmp_path, monkeypatch, certs):
     import yaml
-    from nc_backup.config import ManagementServiceConfig
-    from nc_backup.serve import serve_management
+    from nc_backup.config import GatewayServiceConfig
+    from nc_backup.serve import serve_gateway
 
     # a service with the shared tls cert set — real PEM (serve validates it loads)
     cert = certs["server.crt"]
     key = certs["server.key"]
     cacert = certs["cacert.pem"]
     p = tmp_path / "config.yaml"
-    svc = ManagementServiceConfig.model_validate(
+    svc = GatewayServiceConfig.model_validate(
         {
             "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
-            "management": {
+            "gateway": {
                 "servers": [
                     {
                         "id": "s",
@@ -149,31 +149,31 @@ def test_serve_ui_https_uses_shared_cert(tmp_path, monkeypatch, certs):
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     captured = _stub_ui_server(monkeypatch)
     # avoid building real ssl contexts from fake server-side cert paths
-    from nc_backup.management import app as mgmtapp
+    from nc_backup.gateway import app as gateway_app
 
-    monkeypatch.setattr(mgmtapp, "_ssl_context", lambda *a, **k: None)
-    serve_management(p)
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    serve_gateway(p)
     assert captured["config"].ssl_certfile == str(cert)
     assert captured["config"].ssl_keyfile == str(key)
     assert captured["sockets"] == []  # bound via _listen_sockets, not host
 
 
-def test_serve_ui_hashes_password_and_generates_session_secret(
+def test_serve_gateway_hashes_password_and_generates_session_secret(
     tmp_path, monkeypatch, certs
 ):
     import yaml
     from nc_backup import passwords
-    from nc_backup.config import ManagementServiceConfig, load_management_config
-    from nc_backup.serve import serve_management
+    from nc_backup.config import GatewayServiceConfig, load_gateway_config
+    from nc_backup.serve import serve_gateway
 
     cert = certs["server.crt"]
     key = certs["server.key"]
     cacert = certs["cacert.pem"]
     p = tmp_path / "config.yaml"
-    svc = ManagementServiceConfig.model_validate(
+    svc = GatewayServiceConfig.model_validate(
         {
             "tls": {"cert": str(cert), "key": str(key), "cacert": str(cacert)},
-            "management": {  # plaintext pw, no session_secret
+            "gateway": {  # plaintext pw, no session_secret
                 "auth": {
                     "mode": "local",
                     "local": {"users": [{"username": "admin", "password": "changeme"}]},
@@ -183,34 +183,34 @@ def test_serve_ui_hashes_password_and_generates_session_secret(
     )
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     _stub_ui_server(monkeypatch)
-    serve_management(p)
+    serve_gateway(p)
 
-    reloaded = load_management_config(p)
-    stored = reloaded.management.auth.local.users[0].password
+    reloaded = load_gateway_config(p)
+    stored = reloaded.gateway.auth.local.users[0].password
     assert passwords.is_hashed(stored)  # plaintext hashed + written back
     assert passwords.verify_password("changeme", stored)  # still verifies
-    assert reloaded.management.session_secret  # generated + persisted
-    secret1 = reloaded.management.session_secret
+    assert reloaded.gateway.session_secret  # generated + persisted
+    secret1 = reloaded.gateway.session_secret
 
     # Idempotent: a second start doesn't re-hash or regenerate.
-    serve_management(p)
-    reloaded2 = load_management_config(p)
-    assert reloaded2.management.auth.local.users[0].password == stored
-    assert reloaded2.management.session_secret == secret1
+    serve_gateway(p)
+    reloaded2 = load_gateway_config(p)
+    assert reloaded2.gateway.auth.local.users[0].password == stored
+    assert reloaded2.gateway.session_secret == secret1
 
 
-def test_serve_ui_hardening_preserves_tls(tmp_path, monkeypatch, certs):
-    # serve-ui hardens (writes) only the `management` section; the co-resident
-    # `tls` section in the management file is preserved.
+def test_serve_gateway_hardening_preserves_tls(tmp_path, monkeypatch, certs):
+    # serve-gateway hardens (writes) only the `gateway` section; the co-resident
+    # `tls` section in the gateway file is preserved.
     import yaml
-    from nc_backup.config import ManagementServiceConfig, load_management_config
-    from nc_backup.serve import serve_management
+    from nc_backup.config import GatewayServiceConfig, load_gateway_config
+    from nc_backup.serve import serve_gateway
 
     cert = certs["server.crt"]
     key = certs["server.key"]
     cacert = certs["cacert.pem"]
     p = tmp_path / "config.yaml"
-    svc = ManagementServiceConfig.model_validate(
+    svc = GatewayServiceConfig.model_validate(
         {
             "tls": {
                 "cert": str(cert),
@@ -218,7 +218,7 @@ def test_serve_ui_hardening_preserves_tls(tmp_path, monkeypatch, certs):
                 "cacert": str(cacert),
                 "server_names": ["keep.example"],
             },
-            "management": {
+            "gateway": {
                 "auth": {
                     "mode": "local",
                     "local": {"users": [{"username": "a", "password": "p"}]},
@@ -228,10 +228,10 @@ def test_serve_ui_hardening_preserves_tls(tmp_path, monkeypatch, certs):
     )
     p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     _stub_ui_server(monkeypatch)
-    serve_management(p)
-    got = load_management_config(p)
+    serve_gateway(p)
+    got = load_gateway_config(p)
     assert got.tls.server_names == ["keep.example"]  # tls preserved across harden
-    assert got.management.session_secret  # management section was written
+    assert got.gateway.session_secret  # gateway section was written
 
 
 def test_shutdown_cancelled_filter_drops_only_shutdown_noise():

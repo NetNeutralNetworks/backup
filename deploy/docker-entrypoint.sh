@@ -1,21 +1,21 @@
 #!/bin/bash
-# Container entrypoint: run the API, the UI, or both (the default).
+# Container entrypoint: run the API, the gateway, or both (the default).
 #
-#   docker run <image>                          → API + UI
+#   docker run <image>                          → API + gateway
 #   docker run <image> api                      → API only
-#   docker run <image> ui                       → UI only
+#   docker run <image> gateway                  → gateway only
 #   docker run <image> api --log-level debug    → extra args pass through
 #   docker run <image> nbctl status   → anything else is exec'd as-is
 #
 # Each service reads its own config file: the API from
-# /etc/ncubed/nc-backup/api/config.yaml (override with NC_BACKUP_API_CONFIG), the UI
-# from /etc/ncubed/nc-backup/management/config.yaml (override with
-# NC_BACKUP_MGMT_CONFIG). Set NC_BACKUP_INIT_CERTS=1 to generate the PKI (via
+# /etc/ncubed/nc-backup/api/config.yaml (override with NC_BACKUP_API_CONFIG), the
+# gateway from /etc/ncubed/nc-backup/gateway/config.yaml (override with
+# NC_BACKUP_GATEWAY_CONFIG). Set NC_BACKUP_INIT_CERTS=1 to generate the PKI (via
 # `nbctl pki init`, which reads the API file) before serving (api/both modes).
 set -euo pipefail
 
 api_config="${NC_BACKUP_API_CONFIG:-/etc/ncubed/nc-backup/api/config.yaml}"
-mgmt_config="${NC_BACKUP_MGMT_CONFIG:-/etc/ncubed/nc-backup/management/config.yaml}"
+gateway_config="${NC_BACKUP_GATEWAY_CONFIG:-/etc/ncubed/nc-backup/gateway/config.yaml}"
 
 # Point ~/.ssh/known_hosts at nc-backup's managed host-key store.
 #
@@ -48,9 +48,10 @@ PY
 link_known_hosts
 
 # The server no longer generates any PKI — it only consumes it. When
-# NC_BACKUP_INIT_CERTS is set (1/true), generate the CA + server + admin/ui/metrics
-# certs via the client CLI (reading the API config) before serving. Idempotent:
-# existing certs are never overwritten, and it also stages the UI's client bundle.
+# NC_BACKUP_INIT_CERTS is set (1/true), generate the CA + server +
+# admin/gateway/metrics certs via the client CLI (reading the API config) before
+# serving. Idempotent: existing certs are never overwritten, and it also stages
+# the gateway's client bundle.
 # Leave it unset to supply your own PKI (or run `nbctl pki init` yourself).
 init_certs() {
     case "${NC_BACKUP_INIT_CERTS:-}" in
@@ -71,8 +72,8 @@ api)
     init_certs
     exec nc-backup serve-api --config-file "$api_config" "$@"
     ;;
-ui)
-    exec nc-backup serve-ui --config-file "$mgmt_config" "$@"
+gateway)
+    exec nc-backup serve-gateway --config-file "$gateway_config" "$@"
     ;;
 both)
     init_certs
@@ -82,17 +83,17 @@ both)
     # so the container never limps along half-up.
     nc-backup serve-api --config-file "$api_config" "$@" &
     api_pid=$!
-    nc-backup serve-ui --config-file "$mgmt_config" "$@" &
-    ui_pid=$!
+    nc-backup serve-gateway --config-file "$gateway_config" "$@" &
+    gateway_pid=$!
 
-    forward() { kill -TERM "$api_pid" "$ui_pid" 2>/dev/null || true; }
+    forward() { kill -TERM "$api_pid" "$gateway_pid" 2>/dev/null || true; }
     trap forward TERM INT
 
     rc=0
-    wait -n "$api_pid" "$ui_pid" || rc=$?
+    wait -n "$api_pid" "$gateway_pid" || rc=$?
     trap - TERM INT
     forward
-    wait "$api_pid" "$ui_pid" 2>/dev/null || true
+    wait "$api_pid" "$gateway_pid" 2>/dev/null || true
     exit "$rc"
     ;;
 *)

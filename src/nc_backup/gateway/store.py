@@ -1,4 +1,4 @@
-"""Server-side state for the management gateway (SQLite).
+"""Server-side state for the gateway (SQLite).
 
 Holds only what must not live in the browser. The signed session cookie is
 readable by the client (Starlette signs, it does not encrypt), so the OAuth
@@ -82,7 +82,7 @@ class GatewayStore:
                 version=_VERSION,
                 migrations=_MIGRATIONS,
                 floor=_BASELINE,
-                name="management.db",
+                name="gateway.db",
             )
 
     def put_refresh_token(self, sid: str, refresh_token: str) -> None:

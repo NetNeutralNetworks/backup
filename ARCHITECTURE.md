@@ -56,8 +56,8 @@ one is a large change, not a tweak.
   aggregated.** A single server already spans multiple clusters and hypervisors
   (the schema below), so one deployment covers a whole site. Multiple
   sites/datacenters run one server each — each with its own config, PKI, and local
-  storage — and the management UI gateway reaches any of them over per-server
-  mTLS (`management.servers`). Federation is at the access layer only:
+  storage — and the gateway reaches any of them over per-server
+  mTLS (`gateway.servers`). Federation is at the access layer only:
   there is no cross-server backend clustering or rollup (see §7).
 
 - **Internal scheduler.** The service runs its own cron triggers (APScheduler)
@@ -100,7 +100,7 @@ one is a large change, not a tweak.
 - **Authentication is by certificate identity; authorization is permission-based
   and enforced at the backend.** The API accepts exactly three client
   certificates, with fixed common names, all minted by `nbctl pki init`:
-  `admin` (`nc-backup-admin`), `ui` (`nc-backup-ui`), and `metrics`
+  `admin` (`nc-backup-admin`), `gateway` (`nc-backup-gateway`), and `metrics`
   (`nc-backup-metrics`). Each identity resolves to a *role* → a set of
   *permissions*, and every route requires a specific permission. The `admin` cert
   is a break-glass superuser; the `metrics` cert holds only `metrics.read` (the
@@ -170,8 +170,8 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
 
 - `config.py` — Pydantic v2 models, YAML load + **atomic write** (`tempfile` +
   `os.replace`), secret redaction. Two per-service files, each with a shared
-  `tls` section: the API file (`tls` + `backup_server`) and the management file
-  (`tls` + `management`).
+  `tls` section: the API file (`tls` + `backup_server`) and the gateway file
+  (`tls` + `gateway`).
 - `engine.py` — pure backup/restore/cleanup logic: builds the command from the
   configurable `runner` templates, UUID-keyed paths, explicit `--level`,
   injected `now`. Runs each job in its own process group (`start_new_session`)
@@ -205,9 +205,9 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
 - `cli/` — the standalone client + local PKI tooling (`nbctl`):
   `cli/client.py` (the API client CLI + `pki init`), `cli/ca.py`
   (in-process CA/leaf primitives), `cli/pki.py` (idempotent bootstrap of the
-  CA + server cert + the three client certs, plus management staging). This is
+  CA + server cert + the three client certs, plus gateway staging). This is
   the **only** place that generates certificates.
-- `management/` — the Starlette web UI gateway: serves the static SPA and
+- `gateway/` — the Starlette gateway: serves the static web UI and
   reverse-proxies to backup servers over mTLS behind its own auth. See
   [SPEC §5 “Web UI authentication”](SPEC.md).
 
@@ -252,16 +252,16 @@ behind non-obvious code):
 
 **User assertions instead of a shared secret.** The web UI conveys each browser
 user's role to the backend as a JWS in `x-ncb-user-assertion`, signed with the
-gateway's `ui` Ed25519 key and verified against *this connection's* peer
+gateway's `gateway` Ed25519 key and verified against *this connection's* peer
 cert (channel binding). This reuses the PKI already in place — no shared HMAC
 secret to distribute — and is spoof-proof: forging an assertion needs the
-`ui` private key, which is exactly what authenticates the gateway's mTLS
-channel. The backend honors it only over the `ui` peer, and a `ui` peer
-presenting no valid assertion is rejected (403 — no read-only fallback); the
+`gateway` private key, which is exactly what authenticates the gateway's mTLS
+channel. The backend honors it only over the `gateway` peer, and a `gateway`
+peer presenting no valid assertion is rejected (403 — no read-only fallback); the
 gateway always strips any browser-supplied header and re-mints. A stolen token
 is useless off that channel, so no revocation machinery is needed for its 120 s
 life. Keeping the same key for both TLS identity and assertion signing means one
-`ui` key across `management.servers`; per-server `ui` keys are the documented
+`gateway` key across `gateway.servers`; per-server `gateway` keys are the documented
 hardening if per-server assertion `aud` isolation is ever wanted.
 
 The resulting permissions/roles and the CLI PKI commands are specified in

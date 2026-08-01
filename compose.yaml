@@ -1,55 +1,55 @@
 # nc-backup — split into two containers from one image:
 #   nc-backup-api : control-plane API + scheduler (does the backups)   :8443
-#   nc-backup-ui  : management web UI (reverse-proxies to the API)      :9443
+#   nc-backup-gateway : gateway — web UI + reverse proxy to the API     :9443
 #
-#   mkdir -p ../volumes/{tls,api,management,state-api,state-ui} /mnt/NFS/Backup/nc-backup
+#   mkdir -p ../volumes/{tls,api,gateway,state-api,state-gateway} /mnt/NFS/Backup/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
-#   cp management.config.example.yaml ../volumes/management/config.yaml
+#   cp gateway.config.example.yaml ../volumes/gateway/config.yaml
 #   docker compose up -d --build
 #   docker compose logs -f
 #   docker compose down                                    # volume dirs stay
 #
 # Layout under /etc/ncubed/nc-backup is split into three volumes:
 #   tls         server cert/key + cacert.pem        (both containers)
-#   api         config.yaml, private PKI (CA + admin/ui/metrics certs),
+#   api         config.yaml, private PKI (CA + admin/gateway/metrics certs),
 #               qemu-ssh, qemu-tls                   (API only)
-#   management  config.yaml + the UI's mTLS client bundle  (API writes the bundle,
-#               UI reads both)
+#   gateway     config.yaml + the gateway's mTLS client bundle  (API writes the
+#               bundle, gateway reads both)
 # Each service reads its own config.yaml from its own volume; only `tls` is shared.
 # The API also gets a `state-api` volume at /var/lib/nc-backup for its SQLite
 # job/audit history + metrics DBs (disposable read-models, but worth persisting
-# so history/charts survive a container recreate). The UI gets its own `state-ui`
-# volume at the same path for its SQLite store (OAuth refresh tokens + the gateway
-# sign-in audit log) — separate DB, separate volume, so it also persists across
-# a container recreate (else logins/sign-in history reset).
+# so history/charts survive a container recreate). The gateway gets its own
+# `state-gateway` volume at the same path for its SQLite store (OAuth refresh
+# tokens + the gateway sign-in audit log) — separate DB, separate volume, so it
+# also persists across a container recreate (else logins/sign-in history reset).
 #
-# The UI talks to the API over mTLS with the non-admin `ui-user` client cert.
-# The API owns the CA, so on start it copies JUST the ui-user bundle + cacert.pem
-# into the `management` volume (/etc/ncubed/nc-backup/management/mtls) — the UI reads
-# only that and never sees the API's private PKI (admin cert, CA key). The API
-# therefore mounts `management` (to write the bundle); the UI mounts it (to read
-# the bundle + its own config).
+# The gateway talks to the API over mTLS with the non-admin `gateway` client cert.
+# The API owns the CA, so on start it copies JUST the gateway bundle + cacert.pem
+# into the `gateway` volume (/etc/ncubed/nc-backup/gateway/mtls) — the gateway
+# reads only that and never sees the API's private PKI (admin cert, CA key). The
+# API therefore mounts `gateway` (to write the bundle); the gateway mounts it (to
+# read the bundle + its own config).
 #
 # Before the first start, in ../volumes/api/config.yaml:
 #   - repositories: dir /mnt/backup
 #   - api.host: "::"                                       # bind all interfaces
 #   - tls.server_names: ["nc-backup-api"]                 # add the API's service
-#         name to the server cert's SANs, or the UI's hostname check fails
-# and in ../volumes/management/config.yaml:
-#   - management.host: "::"                                # bind all interfaces
-#   - management.servers[].url: "https://nc-backup-api:8443"   # reach the API by
-#         its compose service name (cert/key/cacert default to management/mtls)
+#         name to the server cert's SANs, or the gateway's hostname check fails
+# and in ../volumes/gateway/config.yaml:
+#   - gateway.host: "::"                                   # bind all interfaces
+#   - gateway.servers[].url: "https://nc-backup-api:8443"  # reach the API by
+#         its compose service name (cert/key/cacert default to gateway/mtls)
 # The API entrypoint generates the PKI on first start (NC_BACKUP_INIT_CERTS, via
-# `nbctl pki init`) and the UI hashes its password / writes a session
-# secret. The UI `depends_on` the API's healthcheck, so it won't start until the
-# API is up, serving mTLS, and the PKI exists.
+# `nbctl pki init`) and the gateway hashes its password / writes a session
+# secret. The gateway `depends_on` the API's healthcheck, so it won't start until
+# the API is up, serving mTLS, and the PKI exists.
 
 name: nc-backup
 
 services:
   nc-backup-api:
     build: .
-    image: nc-backup:latest # built here; the UI reuses this tag
+    image: nc-backup:latest # built here; the gateway reuses this tag
     profiles: ["api"]
     container_name: nc-backup-api
     command: api
@@ -58,8 +58,9 @@ services:
     environment:
       # The server no longer self-bootstraps its PKI. This tells the entrypoint
       # to run `nbctl pki init` (idempotent — never overwrites) before serving,
-      # so the container generates its CA + server + admin/ui/metrics certs and
-      # stages the UI bundle on first boot. Unset it to supply your own PKI.
+      # so the container generates its CA + server + admin/gateway/metrics certs
+      # and stages the gateway bundle on first boot. Unset it to supply your own
+      # PKI.
       NC_BACKUP_INIT_CERTS: "1"
     ports:
       - "8443:8443" # control-plane API (mTLS HTTPS)
@@ -87,15 +88,15 @@ services:
       - /dev:/dev # nbd device + partition nodes (see note above)
       - tls:/etc/ncubed/nc-backup/tls # server cert/key + cacert.pem
       - api:/etc/ncubed/nc-backup/api # config.yaml + private PKI + qemu-ssh/qemu-tls
-      - management:/etc/ncubed/nc-backup/management # API stages the UI's ui-user bundle here
+      - gateway:/etc/ncubed/nc-backup/gateway # API stages the gateway's client bundle here
       - state-api:/var/lib/nc-backup # SQLite job/audit history + metrics DBs
       - backup:/mnt/backup # backup storage (match backup.dir)
     healthcheck:
       # mTLS liveness probe. The API is mandatory-mTLS, so the probe must present
       # a CA-signed client cert — the client CLI does that itself with the
       # bootstrapped admin bundle (no curl/openssl needed). A pass means the API
-      # is up AND serving mTLS; the UI's `depends_on` waits for it. Explicit
-      # --url/--cert/--cacert keep it independent of config's management.servers.
+      # is up AND serving mTLS; the gateway's `depends_on` waits for it. Explicit
+      # --url/--cert/--cacert keep it independent of config's gateway.servers.
       test:
         [
           "CMD",
@@ -122,20 +123,20 @@ services:
     #   volumes:
     #     - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock
 
-  nc-backup-ui:
+  nc-backup-gateway:
     build: .
     image: nc-backup:latest # same image as the API (no separate build)
-    profiles: ["ui"]
-    container_name: nc-backup-ui
-    command: ui
+    profiles: ["gateway"]
+    container_name: nc-backup-gateway
+    command: gateway
     restart: unless-stopped
     stop_grace_period: 30s
     ports:
-      - "9443:9443" # management web UI (HTTPS)
+      - "9443:9443" # gateway: web UI + API proxy (HTTPS)
     volumes:
       - tls:/etc/ncubed/nc-backup/tls # server cert (https) + cacert.pem
-      - management:/etc/ncubed/nc-backup/management # config.yaml (writes pw hash / session_secret) + mTLS bundle
-      - state-ui:/var/lib/nc-backup # SQLite: OAuth refresh tokens + gateway sign-in audit
+      - gateway:/etc/ncubed/nc-backup/gateway # config.yaml (writes pw hash / session_secret) + mTLS bundle
+      - state-gateway:/var/lib/nc-backup # SQLite: OAuth refresh tokens + gateway sign-in audit
     networks:
       - backup
 
@@ -154,24 +155,24 @@ volumes:
       type: none
       o: bind
       device: ../volumes/api
-  management:
+  gateway:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: ../volumes/management
+      device: ../volumes/gateway
   state-api:
     driver: local
     driver_opts:
       type: none
       o: bind
       device: ../volumes/state-api
-  state-ui:
+  state-gateway:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: ../volumes/state-ui
+      device: ../volumes/state-gateway
   backup:
     driver: local
     driver_opts:

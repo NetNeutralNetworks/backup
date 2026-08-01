@@ -8,8 +8,8 @@
 #   sudo ./scripts/setup-hypervisor.sh --key "ssh-ed25519 AAAA... backup"   # + authorize a remote key
 #   sudo ./scripts/setup-hypervisor.sh --key-file /path/to/id.pub
 #   sudo ./scripts/setup-hypervisor.sh --no-sudoers        # skip the passwordless-sudo drop-in
-#   sudo ./scripts/setup-hypervisor.sh --recreate          # full teardown, then rebuild from scratch
-#   sudo ./scripts/setup-hypervisor.sh teardown            # destroy guests + disks + wipe backup dir
+#   sudo ./scripts/setup-hypervisor.sh recreate            # full teardown, then rebuild from scratch
+#   sudo ./scripts/setup-hypervisor.sh teardown            # destroy guests + disks + wipe backup dir + TLS/PKI certs
 #
 # Guests defined:
 #   * guest-off       — shut off, single disk        (offline 'copy' backups)
@@ -24,16 +24,16 @@
 #   * boots the running guests from a tiny CirrOS image (full/incremental backups
 #     need a *running* domain with qcow2 dirty bitmaps); the disk contents don't
 #     matter — the guests exist only to be backed up
-#   * is idempotent: existing guests are left as-is unless --recreate is given,
-#     which runs a full teardown (guests, disks, backup storage, host changes)
-#     and then rebuilds everything from scratch
+#   * is idempotent: existing guests are left as-is unless `recreate` is given,
+#     which runs a full teardown (guests, disks, backup storage, TLS/PKI certs,
+#     host changes) and then rebuilds everything from scratch
 #   * sets up ssh-to-localhost for nc-backup: reuses the SSH key of the current
 #     login session if you have one on disk (ssh-to-localhost authenticates
 #     through the same sshd/authorized_keys as your session — the same thing
 #     under the hood), else generates a dedicated key; authorizes it for root
 #     and seeds known_hosts. The generated config targets
 #     qemu+ssh://root@localhost/system, exercising the same ssh/host-key path a
-#     remote hypervisor would use
+#     remote hypervisor would use — and verifies that key auth actually works
 #   * optionally authorizes an extra SSH public key for root (a SEPARATE
 #     nc-backup server; trust its host keys there via 'hostkeys scan/confirm')
 #   * grants the invoking (non-root) user passwordless sudo for virsh/virtnbdbackup/
@@ -43,8 +43,8 @@
 #   * loads the nbd kernel module (max_part) so nc-backup can map a backup chain
 #     to /dev/nbdN and mount it read-only for file-level restores (Browse files)
 #   * copies the example configs (scripts/hypervisor-api-config.yaml naming the
-#     cluster + all four guests, and hypervisor-management-config.yaml) to the
-#     nc-backup api/ and management/ config paths
+#     cluster + all four guests, and hypervisor-gateway-config.yaml) to the
+#     nc-backup api/ and gateway/ config paths
 set -euo pipefail
 
 # Directory this script lives in — used to find the config template alongside it
@@ -69,17 +69,17 @@ DATA_FILL="${DATA_FILL:-}"
 CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
 API_CONFIG_OUT="${API_CONFIG_OUT:-/etc/ncubed/nc-backup/api/config.yaml}"           # serve-api's default config path
-MGMT_CONFIG_OUT="${MGMT_CONFIG_OUT:-/etc/ncubed/nc-backup/management/config.yaml}"  # serve-ui's default config path
+GATEWAY_CONFIG_OUT="${GATEWAY_CONFIG_OUT:-/etc/ncubed/nc-backup/gateway/config.yaml}"  # serve-gateway's default config path
 API_CONFIG_SRC="${API_CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-api-config.yaml}"          # copied → API_CONFIG_OUT
-MGMT_CONFIG_SRC="${MGMT_CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-management-config.yaml}" # copied → MGMT_CONFIG_OUT
+GATEWAY_CONFIG_SRC="${GATEWAY_CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-gateway-config.yaml}" # copied → GATEWAY_CONFIG_OUT
 # Backup storage (matches the default repository's dir in hypervisor-api-config.yaml). Wiped by teardown.
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
 URI="qemu:///system"              # this script's own virsh calls (local root)
 SSH_DIR="${SSH_DIR:-/etc/ncubed/nc-backup/api/qemu-ssh}"   # nc-backup's client key / known_hosts / authorized_keys (system.qemu_ssh)
-PKI_DIR="${PKI_DIR:-/etc/ncubed/nc-backup/api/pki}"        # CA key + admin/ui-user client certs (system.pki)
+PKI_DIR="${PKI_DIR:-/etc/ncubed/nc-backup/api/pki}"        # CA key + admin/gateway client certs (system.pki)
 QEMU_TLS_DIR="${QEMU_TLS_DIR:-/etc/ncubed/nc-backup/api/qemu-tls}"   # client certs for qemu+tls:// (system.qemu_tls)
 TLS_DIR="${TLS_DIR:-/etc/ncubed/nc-backup/tls}"            # server cert/key + CA copy (shared tls)
-MGMT_MTLS_DIR="${MGMT_MTLS_DIR:-/etc/ncubed/nc-backup/management/mtls}"   # UI's staged mTLS bundle
+GATEWAY_MTLS_DIR="${GATEWAY_MTLS_DIR:-/etc/ncubed/nc-backup/gateway/mtls}"   # gateway's staged mTLS bundle
 SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/10-nc-backup.conf}"
 IMAGES_DIR="/var/lib/libvirt/images"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
@@ -100,9 +100,8 @@ PKGS=(libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit op
 ALL_NAMES=("$OFF_NAME" "$TWO_NAME" "$RAW_NAME" "$MAN_NAME")
 AUTHORIZED_KEY=""
 AUTHORIZED_KEY_FILE=""
-ACTION="setup"
 SETUP_SUDOERS=1
-RECREATE=0
+ACTION="setup"
 
 log()  { echo "==> $*"; }
 warn() { echo "WARN: $*" >&2; }
@@ -112,7 +111,7 @@ die()  { echo "ERROR: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
   case "$1" in
     teardown)          ACTION="teardown"; shift ;;
-    --recreate)        RECREATE=1; shift ;;
+    recreate)          ACTION="recreate"; shift ;;
     --key)             AUTHORIZED_KEY="${2:-}"; shift 2 ;;
     --key-file)        AUTHORIZED_KEY_FILE="${2:-}"; shift 2 ;;
     --no-sudoers)      SETUP_SUDOERS=0; shift ;;
@@ -139,11 +138,12 @@ teardown_guests() {
   done
 }
 
-# The full teardown: guests + disks, backup storage, and every host-level change
-# the setup makes (sudoers, sshd drop-in, AppArmor). Shared by the `teardown`
-# action and by --recreate (which tears everything down, then rebuilds), so both
-# take the exact same path. Leaves libvirtd/sshd, the SSH keys in ${SSH_DIR},
-# the config file and the TLS PKI in place.
+# The full teardown: guests + disks, backup storage, the TLS/PKI certificates,
+# and every host-level change the setup makes (sudoers, sshd drop-in, AppArmor).
+# Shared by the `teardown` and `recreate` subcommands (recreate tears everything
+# down, then rebuilds — pki init then mints a fresh PKI), so both take the exact
+# same path. Leaves libvirtd/sshd, the SSH keys in ${SSH_DIR} and the config
+# files in place.
 teardown_all() {
   teardown_guests
   # Wipe the backup storage (all backups + the job DB). Guarded against an
@@ -157,6 +157,23 @@ teardown_all() {
       fi
       ;;
   esac
+  # Remove the TLS/PKI material `pki init` generated — the CA (incl. its key),
+  # the server cert and the admin/gateway/metrics client bundles, plus the
+  # staged gateway bundle. All hold private keys, so a torn-down lab shouldn't
+  # leave them behind. ${QEMU_TLS_DIR} is kept: the script never generates
+  # certs there (operator-supplied qemu+tls material). Guarded like BACKUP_DIR
+  # so an empty/root override can never nuke the filesystem.
+  for dir in "$PKI_DIR" "$TLS_DIR" "$GATEWAY_MTLS_DIR"; do
+    case "$dir" in
+      ""|/) warn "refusing to remove cert dir '${dir}' — skipping." ;;
+      *)
+        if [ -d "$dir" ]; then
+          log "Removing certificates in ${dir}…"
+          rm -rf "${dir:?}"
+        fi
+        ;;
+    esac
+  done
   if [ -f "$SUDOERS_FILE" ]; then
     log "Removing passwordless-sudo drop-in ${SUDOERS_FILE}…"
     rm -f "$SUDOERS_FILE"
@@ -465,12 +482,12 @@ XML
   fi
 }
 
-# --recreate: run the SAME full teardown as the `teardown` action (guests +
-# disks, backup storage, sudoers/sshd/AppArmor), then let the rest of this
-# script rebuild everything from scratch. libvirt is already up by here, so the
-# guest destroy works; the base CirrOS image is kept, so the rebuild is fast.
-if [ "$RECREATE" = "1" ]; then
-  log "Recreating from scratch (--recreate): full teardown first…"
+# recreate: run the SAME full teardown as the `teardown` subcommand (guests +
+# disks, backup storage, certs, sudoers/sshd/AppArmor), then let the rest of
+# this script rebuild everything from scratch. libvirt is already up by here, so
+# the guest destroy works; the base CirrOS image is kept, so the rebuild is fast.
+if [ "$ACTION" = "recreate" ]; then
+  log "Recreating from scratch: full teardown first…"
   teardown_all
 fi
 
@@ -593,7 +610,36 @@ CONF
   fi
 }
 
+# Prove the qemu+ssh auth path end-to-end: key-only auth as root@localhost
+# against the pre-trusted known_hosts — exactly the credentials nc-backup's
+# runner uses. BatchMode forbids prompts, so a broken drop-in/key/permission
+# fails here instead of at the first backup. One retry covers sshd still
+# reloading the drop-in.
+verify_ssh_localhost() {
+  if [ ! -s "${SSH_DIR}/known_hosts" ]; then
+    warn "skipping SSH auth check — no trusted host keys (see the keyscan warning above)."
+    return 0
+  fi
+  local attempt
+  for attempt in 1 2; do
+    if ssh -i "$NCB_KEY" \
+        -o BatchMode=yes -o IdentitiesOnly=yes \
+        -o UserKnownHostsFile="${SSH_DIR}/known_hosts" \
+        -o StrictHostKeyChecking=yes \
+        -o ConnectTimeout=10 \
+        root@localhost true 2>/dev/null; then
+      log "SSH auth verified (root@localhost, key ${NCB_KEY})."
+      return 0
+    fi
+    [ "$attempt" = 1 ] && sleep 2
+  done
+  die "SSH key auth to root@localhost failed — qemu+ssh backups would fail the same way.
+Check the sshd drop-in (${SSHD_DROPIN}) and ${SSH_DIR}/authorized_keys, then debug with:
+  ssh -v -i ${NCB_KEY} -o IdentitiesOnly=yes -o UserKnownHostsFile=${SSH_DIR}/known_hosts root@localhost true"
+}
+
 setup_ssh_localhost
+verify_ssh_localhost
 
 # ---- passwordless sudo + AppArmor exception for the nc-backup runner ---------
 if [ "$SETUP_SUDOERS" = "1" ]; then
@@ -614,13 +660,13 @@ HOST_IP="${HOST_IP:-<this-host-ip>}"
 # to. The dirs that hold private keys are 0700 (root-only); `nbctl pki init`
 # re-asserts 0700 on tls/pki when it runs. qemu-ssh is created by the SSH step
 # above; re-created here idempotently in case that was skipped.
-install -d -m 700 "$(dirname "$API_CONFIG_OUT")" "$(dirname "$MGMT_CONFIG_OUT")" \
-  "$SSH_DIR" "$PKI_DIR" "$QEMU_TLS_DIR" "$TLS_DIR" "$MGMT_MTLS_DIR"
+install -d -m 700 "$(dirname "$API_CONFIG_OUT")" "$(dirname "$GATEWAY_CONFIG_OUT")" \
+  "$SSH_DIR" "$PKI_DIR" "$QEMU_TLS_DIR" "$TLS_DIR" "$GATEWAY_MTLS_DIR"
 
 # ---- example nc-backup config ------------------------------------------------
 # Each service reads its own file. Always overwrite: the configs are copies of
 # the in-repo examples, so a re-run picks up their latest form (edit the source,
-# not the installed copy). 0600: the management file carries the UI's session
+# not the installed copy). 0600: the gateway file carries the gateway's session
 # secret + local password (hashed on first serve).
 install_config() {  # <src> <dst>
   if [ ! -f "$1" ]; then
@@ -631,14 +677,14 @@ install_config() {  # <src> <dst>
   fi
 }
 install_config "$API_CONFIG_SRC" "$API_CONFIG_OUT"
-install_config "$MGMT_CONFIG_SRC" "$MGMT_CONFIG_OUT"
+install_config "$GATEWAY_CONFIG_SRC" "$GATEWAY_CONFIG_OUT"
 
 # ---- TLS/PKI bootstrap -------------------------------------------------------
-# The API + UI require mTLS material: a CA and server + admin/ui/metrics certs.
+# The API + gateway require mTLS material: a CA and server + admin/gateway/metrics certs.
 # serve-api never generates PKI — `nbctl pki init` does (reading the API config;
-# idempotent, existing certs are left untouched). It also stages the UI's mTLS
-# bundle (management/mtls/{ui-user.pem,ui-user.key,cacert.pem}) by copying the
-# ui-user cert/key + CA cert out of the API's private PKI so the UI never reads
+# idempotent, existing certs are left untouched). It also stages the gateway's
+# mTLS bundle (gateway/mtls/{gateway.pem,gateway.key,cacert.pem}) by copying the
+# gateway cert/key + CA cert out of the API's private PKI so the gateway never reads
 # the PKI itself. Run it here when nc-backup is importable; otherwise generate the
 # certs manually before starting serve-api (it refuses to start without them).
 if python -c 'import nc_backup' >/dev/null 2>&1; then
@@ -658,7 +704,7 @@ cat <<EOF
     ${MAN_NAME}  (${MAN_UUID})  $(virsh -c "$URI" domstate "$MAN_NAME" 2>/dev/null)   vda qcow2 + vdb ${MAN_DISK_SIZE} (manual)
     accel:       ${DOMTYPE}
     api config:  ${API_CONFIG_OUT}
-    ui config:   ${MGMT_CONFIG_OUT}
+    gateway config: ${GATEWAY_CONFIG_OUT}
     sudoers:     $( [ "$SETUP_SUDOERS" = "1" ] && { [ -f "$SUDOERS_FILE" ] && echo "${SUDOERS_FILE} (${SUDO_USER:-?} → NOPASSWD virsh/virtnbdbackup/virtnbdrestore)" || echo "not written (see warnings above)"; } || echo "skipped (--no-sudoers)" )
     local URI:   qemu+ssh://root@localhost/system  (key ${NCB_KEY}, host keys pre-trusted)
     remote URI:  qemu+ssh://root@${HOST_IP}/system  $( [ -n "$AUTHORIZED_KEY" ] && echo "(key authorized)" || echo "(pass --key to enable)" )
@@ -667,12 +713,12 @@ Back them up with nc-backup (sudo: the ssh client key in ${SSH_DIR} is root-only
 
   # TLS certs were bootstrapped above (nbctl pki init); serve-api can start.
   sudo python -m nc_backup serve-api --config-file ${API_CONFIG_OUT} &   # API on https://localhost:8443
-  # Optional web UI: https://localhost:9443
-  # sudo python -m nc_backup serve-ui --config-file ${MGMT_CONFIG_OUT} &
+  # Optional web UI (via the gateway): https://localhost:9443
+  # sudo python -m nc_backup serve-gateway --config-file ${GATEWAY_CONFIG_OUT} &
   sudo python -m nc_backup.cli backup ${OFF_UUID} --level copy    # offline copy
   sudo python -m nc_backup.cli backup ${TWO_UUID} --level full    # then --level inc
   sudo python -m nc_backup.cli backup ${RAW_UUID} --level full    # raw disk full-copied
   sudo python -m nc_backup.cli backup ${MAN_UUID} --level full    # manual (no schedule)
 
-Tear down with:  sudo $0 teardown   # destroys guests + disks and wipes ${BACKUP_DIR}
+Tear down with:  sudo $0 teardown   # destroys guests + disks, wipes ${BACKUP_DIR} + the TLS/PKI certs
 EOF

@@ -13,8 +13,8 @@ import types
 
 import httpx2 as httpx
 
-from nc_backup.management.cache import FleetCache
-from nc_backup.management.ingest import FleetIngest
+from nc_backup.gateway.cache import FleetCache
+from nc_backup.gateway.ingest import FleetIngest
 from nc_backup.security import ASSERTION_HEADER
 
 
@@ -22,7 +22,7 @@ def _settings(**over):
     # Mirrors FleetCacheConfig defaults (read-only `cache` identity).
     base = dict(
         ingest_role="cache",
-        ingest_user="nc-backup-ui (cache)",
+        ingest_user="nc-backup-gateway (cache)",
         poll_interval_seconds=60,
         snapshot_interval_seconds=300,
         backfill_limit=5000,
@@ -116,10 +116,10 @@ def _ingest(tmp_path, client, **over):
 
 
 def test_fleetcache_config_defaults():
-    from nc_backup.config import ManagementConfig
+    from nc_backup.config import GatewayConfig
     from nc_backup.rbac import BUILTIN_ROLES, Permission
 
-    c = ManagementConfig().cache
+    c = GatewayConfig().cache
     assert c.enabled is True
     assert c.ingest_role == "cache"
     # audit is mirrored unconditionally, so the default identity must carry
@@ -426,7 +426,7 @@ def test_sse_audit_event_upserts_row(tmp_path):
 
 def test_sse_events_publish_to_broker(tmp_path):
     """Live job/audit SSE events are also fanned out to the broker (aggregate SSE)."""
-    from nc_backup.management.broker import EventBroker
+    from nc_backup.gateway.broker import EventBroker
 
     client = _backend([], [], {}, {}, [])
     cache = FleetCache(tmp_path / "fleet-broker.db")

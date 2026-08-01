@@ -1,8 +1,8 @@
-"""Password hashing + verification for the management UI's local auth.
+"""Password hashing + verification for the gateway's local (browser) auth.
 
 Pure stdlib, with no config/framework dependencies, so both the config layer
-(which hashes a plaintext password when preparing the config) and the UI (which
-verifies logins) can use it without an import cycle.
+(which hashes a plaintext password when preparing the config) and the gateway
+(which verifies logins) can use it without an import cycle.
 """
 
 from __future__ import annotations

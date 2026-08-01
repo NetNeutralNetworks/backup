@@ -1,18 +1,18 @@
-# nc-backup management web UI
+# nc-backup gateway
 
-The web UI is part of the `nc_backup` package (module `nc_backup.management`).
-It runs as a **separate process** from the backup API and reads its **own
-config file** (`/etc/ncubed/nc-backup/management/config.yaml`) — a shared `tls`
-section plus the `management:` section.
+The gateway (module `nc_backup.gateway`) serves the web UI and is part of the
+`nc_backup` package. It runs as a **separate process** from the backup API and
+reads its **own config file** (`/etc/ncubed/nc-backup/gateway/config.yaml`) —
+a shared `tls` section plus the `gateway:` section.
 
 ## How it works
 
 The backup API only speaks HTTPS with **mandatory mTLS**, and a browser can't
 present a client certificate — so this is a reverse proxy that:
 
-- serves the static frontend (`static/`), and
+- serves the static web UI (`static/`), and
 - can front **several** backup servers: it holds each server's client cert + CA
-  (from `management.servers`) and forwards `/s/{server}/api/*` and
+  (from `gateway.servers`) and forwards `/s/{server}/api/*` and
   `/s/{server}/health` to that backend, streaming SSE through. The UI shows a
   read-only **server picker**.
 - sits behind **authentication** — a fixed local user (dev) or OIDC/OAuth
@@ -24,21 +24,21 @@ Installed with the package (`pip install -e .`) — no separate extra.
 ## Run
 
 ```sh
-nc-backup serve-ui --config-file /etc/ncubed/nc-backup/management/config.yaml
+nc-backup serve-gateway --config-file /etc/ncubed/nc-backup/gateway/config.yaml
 ```
 
-Started separately from `nc-backup serve-api` (the backup API). The UI always
-serves HTTPS using the **shared `tls` certificate** — the same cert the backup
-API presents. That PKI is created by `nbctl pki init`; if the UI is on a host
-without it, point `tls.cert/key` at existing certs. `--host`/`--port` override
+Started separately from `nc-backup serve-api` (the backup API). The gateway
+always serves HTTPS using the **shared `tls` certificate** — the same cert the
+backup API presents. That PKI is created by `nbctl pki init`; if the gateway is
+on a host without it, point `tls.cert/key` at existing certs. `--host`/`--port` override
 the listener.
 
-### Config (the `management:` section)
+### Config (the `gateway:` section)
 
 ```yaml
 tls:                                  # shared server cert (same as the API presents)
   server_names: []
-management:
+gateway:
   host: "::"
   port: 9443                          # always HTTPS over the shared tls cert
   session_secret: "<random hex>"      # signs the session cookie
@@ -50,8 +50,8 @@ management:
         - { username: admin, password: "changeme", role: admin }   # plaintext or a pbkdf2_sha256$… hash
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role }
   servers:
-    # cert/key/cacert default to the ui client bundle (ui-user.pem/.key) under
-    # /etc/ncubed/nc-backup/management/mtls — set them only to override.
+    # cert/key/cacert default to the gateway client bundle (gateway.pem/.key)
+    # under /etc/ncubed/nc-backup/gateway/mtls — set them only to override.
     - { id: local, label: "Local", url: "https://localhost:8443", default: true }
 ```
 
@@ -65,8 +65,8 @@ management:
   `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`.
 - **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
   at your provider); `group_roles` maps the user's groups to a backend role.
-- Every backend is reached with the single `ui` client bundle staged under
-  `/etc/ncubed/nc-backup/management/mtls` by `nbctl pki init`; point a server
+- Every backend is reached with the single `gateway` client bundle staged under
+  `/etc/ncubed/nc-backup/gateway/mtls` by `nbctl pki init`; point a server
   entry's `cert`/`key`/`cacert` elsewhere only to use a different bundle.
 
 Light/dark theme toggle in the sidebar footer (first visit follows the OS
@@ -76,7 +76,7 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
 
 - **Dashboard** — service/scheduler status, storage gauge, recent jobs, next
   scheduled runs, live event feed (SSE).
-- **Servers** — every managed backend and its live status (version, scheduler,
+- **Servers** — every backend and its live status (version, scheduler,
   backup dir, mTLS listener, client identities, reachability); switch the active
   server from here or the sidebar picker.
 - **Clusters** — hypervisors + VMs per cluster (labelled with the active backup
@@ -119,7 +119,3 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
   full entry in a modal. The nav item appears only for callers holding
   `audit.read` (the backend enforces regardless).
 
-## Not yet
-
-Multi-server aggregation (the picker switches between servers; there is no
-cross-server rollup view).

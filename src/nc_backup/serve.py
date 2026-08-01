@@ -29,7 +29,7 @@ from .api import create_api_app
 from .config import (
     TlsConfig,
     load_api_config,
-    load_management_config,
+    load_gateway_config,
 )
 from .security import ClientCertProtocol, server_cert_names
 
@@ -162,9 +162,9 @@ def _require_tls_present(tls: TlsConfig) -> None:
     """Fail fast unless the server's TLS material is present AND loadable.
 
     The server only consumes TLS material; it never generates PKI. The CA +
-    server + admin/ui/metrics certs are generated (idempotently) by the CLI:
+    server + admin/gateway/metrics certs are generated (idempotently) by the CLI:
     `nbctl pki init` (or set NC_BACKUP_INIT_CERTS=1 in the container),
-    which also stages the UI's client bundle. Refuse to start otherwise.
+    which also stages the gateway's client bundle. Refuse to start otherwise.
 
     Existence alone is not enough: an empty, truncated, or mismatched file
     passes a bare exists() check and then blows up deep inside uvicorn with an
@@ -240,7 +240,7 @@ def serve_api(
     port: int | None = None,
     log_level: str = "info",
 ) -> None:
-    """Run the backup control-plane API (a separate process from the web UI)."""
+    """Run the backup control-plane API (a separate process from the gateway)."""
     path = pathlib.Path(config_path)
     _require_config_dir(path)  # API persists config here; must be writable
     try:
@@ -255,7 +255,7 @@ def serve_api(
     app = create_api_app(
         config=config,
         config_path=path,
-        # Audience binding for ui assertions: the names our own TLS cert carries.
+        # Audience binding for gateway assertions: the names our own TLS cert carries.
         assertion_servers=server_cert_names(service.tls.cert),
     )
 
@@ -281,27 +281,27 @@ def serve_api(
         logger.info("shutting down")
 
 
-def serve_management(
+def serve_gateway(
     config_path: pathlib.Path | str,
     host: str | None = None,
     port: int | None = None,
     log_level: str = "info",
 ) -> None:
-    """Run the management web UI (a separate process from the backup API)."""
-    from .management.app import create_app as create_ui_app
+    """Run the gateway (a separate process from the backup API)."""
+    from .gateway.app import create_app
 
     path = pathlib.Path(config_path)
     _require_config_dir(path)  # generates + hardens the config here
     try:
-        service = load_management_config(path, initialize=True)
+        service = load_gateway_config(path, initialize=True)
     except ValidationError as exc:
         logger.error("Invalid configuration in '%s':\n%s", path, exc)
         raise SystemExit(1)
 
-    config = service.management
+    config = service.gateway
     _require_tls_present(service.tls)
 
-    app = create_ui_app(config)
+    app = create_app(config)
 
     bind_host = host or config.host
     bind_port = port or config.port
@@ -315,7 +315,7 @@ def serve_management(
     # Bind through _listen_sockets (as serve_api does), not uvicorn's own
     # host binding: an IPv6 wildcard ("::") is then created with IPV6_V6ONLY=0
     # so it also accepts IPv4. uvicorn.run(host="::") binds IPv6-only, which
-    # silently refuses (RSTs) IPv4 clients reaching the UI remotely.
+    # silently refuses (RSTs) IPv4 clients reaching the gateway remotely.
     server = uvicorn.Server(
         uvicorn.Config(
             app,

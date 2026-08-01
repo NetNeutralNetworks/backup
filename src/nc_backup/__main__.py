@@ -1,4 +1,4 @@
-"""Package entrypoint for the server: `python -m nc_backup <serve-api|serve-ui> ...`.
+"""Package entrypoint for the server: `python -m nc_backup <serve-api|serve-gateway> ...`.
 
 The client CLI is a standalone tool — `nbctl` (or `python -m
 nc_backup.cli`) — and is deliberately not dispatched from here, so the server
@@ -41,11 +41,11 @@ def cmd_serve_api(args: argparse.Namespace) -> None:
     )
 
 
-def cmd_serve_ui(args: argparse.Namespace) -> None:
-    """Run the management web UI (separate process from the backup API)."""
-    from .serve import serve_management
+def cmd_serve_gateway(args: argparse.Namespace) -> None:
+    """Run the gateway (separate process from the backup API)."""
+    from .serve import serve_gateway
 
-    serve_management(
+    serve_gateway(
         args.config_file, host=args.host, port=args.port, log_level=args.log_level
     )
 
@@ -82,11 +82,11 @@ def main(argv: list[str] | None = None) -> int:
     _add_serve_args(parser_serve, config_mod.DEFAULT_API_CONFIG_PATH)
     parser_serve.set_defaults(func=cmd_serve_api)
 
-    parser_ui = subparsers.add_parser(
-        "serve-ui", help="Run the management web UI service."
+    parser_gateway = subparsers.add_parser(
+        "serve-gateway", help="Run the gateway (web UI + API proxy)."
     )
-    _add_serve_args(parser_ui, config_mod.DEFAULT_MGMT_CONFIG_PATH)
-    parser_ui.set_defaults(func=cmd_serve_ui)
+    _add_serve_args(parser_gateway, config_mod.DEFAULT_GATEWAY_CONFIG_PATH)
+    parser_gateway.set_defaults(func=cmd_serve_gateway)
 
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

@@ -706,7 +706,7 @@ def _pki_args(cfg, **kw):
 
 def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
     cfg = _pki_cfg(tmp_path)
-    monkeypatch.setattr(client, "DEFAULT_MGMT_MTLS_DIR", tmp_path / "mgmt")
+    monkeypatch.setattr(client, "DEFAULT_GATEWAY_MTLS_DIR", tmp_path / "gateway")
 
     assert client._cmd_pki_init(_pki_args(cfg)) == 0
     # CA + the three fixed client certs land in the private PKI dir.
@@ -714,13 +714,13 @@ def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
         "cacert.pem",
         "cacert.key",
         "admin.pem",
-        "ui-user.pem",
+        "gateway.pem",
         "nc-backup-metrics.pem",
     ):
         assert (tmp_path / "pki" / f).is_file()
     for f in ("server.pem", "server.key", "cacert.pem"):
         assert (tmp_path / "tls" / f).is_file()
-    assert (tmp_path / "mgmt" / "ui-user.pem").is_file()
+    assert (tmp_path / "gateway" / "gateway.pem").is_file()
 
     ca_before = (tmp_path / "pki" / "cacert.pem").read_bytes()
     assert client._cmd_pki_init(_pki_args(cfg)) == 0  # re-run

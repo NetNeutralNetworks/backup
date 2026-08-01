@@ -37,7 +37,7 @@ import yaml
 
 from ..config import (  # from config (not pki) → no cryptography import
     DEFAULT_API_CONFIG_PATH,
-    DEFAULT_MGMT_MTLS_DIR,
+    DEFAULT_GATEWAY_MTLS_DIR,
     DEFAULT_PKI_DIR,
     DEFAULT_TLS_DIR,
 )
@@ -203,7 +203,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_pki_init(args: argparse.Namespace) -> int:
-    """Generate the CA + server + admin/ui/metrics client certs (idempotent)."""
+    """Generate the CA + server + admin/gateway/metrics client certs (idempotent)."""
     import socket
 
     from . import pki  # lazy: pulls in cryptography only for pki commands
@@ -220,10 +220,10 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
         hostname=socket.gethostname(),
         pki_dir=system.pki,
     )
-    staged = pki.stage_management_bundle(
-        system.pki, resolved.ca_cert, DEFAULT_MGMT_MTLS_DIR
+    staged = pki.stage_gateway_bundle(
+        system.pki, resolved.ca_cert, DEFAULT_GATEWAY_MTLS_DIR
     )
-    print(f"CA + admin + ui + metrics certs under {resolved.pki_dir}")
+    print(f"CA + admin + gateway + metrics certs under {resolved.pki_dir}")
     print(f"server cert + CA copy under {resolved.tls_dir}")
     print(
         f"admin bundle: {resolved.admin_cert} , {resolved.admin_key} , "
@@ -234,7 +234,7 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
         f"{resolved.pki_ca_cert}"
     )
     if staged:
-        print(f"staged UI client bundle in {DEFAULT_MGMT_MTLS_DIR}")
+        print(f"staged gateway client bundle in {DEFAULT_GATEWAY_MTLS_DIR}")
     print("(existing certificates were left untouched)")
     return 0
 
@@ -847,7 +847,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     pki_sub = pki_p.add_subparsers(dest="pki_command", required=True)
     pki_init = pki_sub.add_parser(
         "init",
-        help="generate the CA + server + admin/ui/metrics client certs into the "
+        help="generate the CA + server + admin/gateway/metrics client certs into the "
         "default locations (idempotent; never overwrites existing certs)",
     )
     pki_init.set_defaults(func=_cmd_pki_init)
