@@ -79,7 +79,7 @@ function fanoutCtxHtml() {
 }
 
 /* Per-server context line (the active server + a live indicator). Used where a
- * view is inherently single-server even under all-scope (dashboard, config). */
+ * view is inherently single-server even under all-scope (e.g. config). */
 function serverCtxHtml() {
   return `<div class="ctx-line">Backup server: <span class="srv-tag">${esc(serverLabel(currentServer))}</span>
     <span class="cache-badge ok" title="Live via this server's event stream">● live</span></div>`;
@@ -1474,6 +1474,7 @@ function vmCell(name, uuid) {
 /* ---------------- dashboard ---------------- */
 
 async function renderDashboard() {
+  if (isAllScope()) return renderDashboardAll();
   const [status, repos, jobs] = await Promise.all([
     api("/status"),
     api("/repositories").then((d) => d.repositories || []).catch(() => null),
@@ -1576,6 +1577,165 @@ async function renderDashboard() {
     if (fresh && panel) panel.innerHTML = jobsTable(fresh.slice(0, 10));
     loadDashboardHealth(repos);  // a finished job moves the success tile
   }
+}
+
+/* Soonest upcoming run across a schedules payload: min of recurring `next_run`
+ * and pending one-off `run_at`. Returns an ISO string or null. */
+function soonestScheduledRun(sched) {
+  const times = [
+    ...(sched.recurring || []).map((r) => r.next_run),
+    ...(sched.oneoff || []).filter((o) => o.status !== "cancelled").map((o) => o.run_at),
+  ].filter(Boolean).filter((t) => Date.parse(t) >= Date.now());
+  return times.length ? times.sort()[0] : null;
+}
+
+/* All-servers Dashboard: a fleet-wide health overview from the gateway's
+ * /fleet/* cache. Per-server host gauges / service / notifications cards have no
+ * meaningful fleet scalar, so they're replaced by fleet KPIs (server liveness,
+ * VM protection). Recent jobs + live events collapse into one live-updating
+ * activity list. */
+async function renderDashboardAll() {
+  const RECENT = 12;
+  const monthAgo = new Date(Date.now() - 2592000 * 1000).toISOString();
+  const [servers, vms, sched, jobsData, success, fleetRepos] = await Promise.all([
+    fleet("/servers").then((d) => d.servers || []).catch(() => []),
+    fleet("/vms").catch(() => ({ vms: [], as_of: {} })),
+    fleet("/schedules").catch(() => ({ recurring: [], oneoff: [], as_of: {} })),
+    fleet(`/jobs?limit=${RECENT}`).catch(() => ({ jobs: [], as_of: {} })),
+    fleet(`/metrics/success?since=${encodeURIComponent(monthAgo)}`).then((d) => d.samples || []).catch(() => []),
+    fleet(`/metrics/repositories?since=${encodeURIComponent(monthAgo)}`).then((d) => d.repos || []).catch(() => []),
+    loadFleetVmNames(),  // resolve cross-server VM names for job/schedule rows
+  ]);
+
+  // --- Servers card: reachable vs stale/unreachable ---
+  const total = servers.length;
+  // A server is "stale" if ingest never reconciled it, or its last reconcile
+  // errored — the same signal the connected/cached badge uses.
+  const stale = servers.filter((s) => !s.reconciled_at || s.reconcile_ok === false).length;
+  const up = total - stale;
+  const srvClass = stale ? (up === 0 ? "status-err" : "status-warn") : "";
+
+  // --- VMs protected vs at-risk ---
+  const vmRows = vms.vms || [];
+  const atRisk = vmRows.filter((v) =>
+    !v.last_backup_at || v.last_backup_status === "failed" || v.last_backup_status === "interrupted").length;
+  const protectedN = vmRows.length - atRisk;
+  const riskClass = atRisk ? "status-warn" : "";
+
+  // --- Fleet storage + days-until-full (from the per-server repo snapshots) ---
+  const stor = sumRepoBytes(fleetRepos, (r) => r.latest);
+  const storPct = stor.total ? Math.round((100 * stor.used) / stor.total) : null;
+  const daysList = fleetRepos.map((r) => r.days_until_full).filter((d) => d != null);
+  const soonestFull = daysList.length ? Math.round(Math.min(...daysList)) : null;
+  const fullClass = soonestFull != null ? (soonestFull < 30 ? "status-err" : soonestFull < 90 ? "status-warn" : "") : "";
+
+  // --- Fleet backup success over the recent window ---
+  const okSum = success.reduce((a, s) => a + (s.succeeded || 0), 0);
+  const totSum = success.reduce((a, s) => a + (s.total || 0), 0);
+  const successPct = totSum ? Math.round((100 * okSum) / totSum) : null;
+  const successClass = totSum && okSum < totSum ? (okSum / totSum < 0.9 ? "status-err" : "status-warn") : "";
+
+  // --- Scheduled VMs + soonest run ---
+  const scheduledN = (sched.recurring || []).length;
+  const soonestRun = soonestScheduledRun(sched);
+
+  main.innerHTML = `
+    <div class="pagehead"><h1>Dashboard</h1><div class="sub">Health across all backup servers</div></div>
+    ${scopeContextHtml(jobsData.as_of || vms.as_of)}
+    <div class="cards">
+      <div class="card">
+        <div class="card-label">Servers</div>
+        <div class="card-value ${srvClass}">${up}<span class="muted small"> / ${total}</span></div>
+        <div class="card-sub">${stale ? `${stale} stale or unreachable` : "all reconciling"}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">VMs protected</div>
+        <div class="card-value ${riskClass}">${protectedN}<span class="muted small"> / ${vmRows.length}</span></div>
+        <div class="card-sub">${atRisk ? `${atRisk} at risk` : "all have a recent backup"}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Fleet storage</div>
+        <div class="card-value">${storPct != null ? `${storPct}% used` : "—"}</div>
+        <div class="bar" style="width:180px"><div class="bar-fill ${usageClass(storPct)}" style="width:${storPct || 0}%"></div></div>
+        <div class="card-sub">${stor.total ? `${fmtBytes(stor.free)} free of ${fmtBytes(stor.total)}` : "no repositories reporting"}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Days until full</div>
+        <div class="card-value ${fullClass}">${soonestFull != null ? soonestFull : "∞"}</div>
+        <div class="card-sub">soonest across the fleet</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Backup success</div>
+        <div class="card-value ${successClass}">${successPct != null ? `${successPct}%` : "—"}</div>
+        <div class="card-sub">${totSum ? `${okSum}/${totSum} recent backups` : "no backups recorded yet"}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Scheduled</div>
+        <div class="card-value">${scheduledN}<span class="muted small"> VM${scheduledN === 1 ? "" : "s"}</span></div>
+        <div class="card-sub">${soonestRun ? `next run ${fmtTime(soonestRun)}` : "no upcoming runs"}</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="metric-head"><h3>Trends</h3></div>
+      <div class="chart-grid" id="dash-metrics"></div>
+    </div>
+
+    <div class="dash-grid">
+      <div class="panel">
+        <h3>Recent activity</h3><div class="panel-sub">latest ${RECENT} jobs across all servers · live</div>
+        <div class="table-wrap" id="recent-jobs"></div>
+      </div>
+      <div class="panel">
+        <h3>Next scheduled runs</h3><div class="panel-sub">soonest 10 across all servers</div>
+        <div class="table-wrap" id="next-runs"></div>
+      </div>
+    </div>`;
+
+  // Trends: per-server success-rate + backup-duration overlays (all-scope
+  // branch of the shared loader), kept live by the fleet metrics relay.
+  loadDashboardTrends();
+  onCleanup(connectFleetMetricsStream());
+
+  // Next scheduled runs: recurring next_run + pending one-off run_at, soonest 10.
+  const upcoming = [
+    ...(sched.recurring || []).map((r) => ({ server_id: r.server_id, uuid: r.uuid, at: r.next_run })),
+    ...(sched.oneoff || []).filter((o) => o.status !== "cancelled")
+      .map((o) => ({ server_id: o.server_id, uuid: o.uuid, at: o.run_at })),
+  ].filter((r) => r.at && Date.parse(r.at) >= Date.now()).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 10);
+  const nextEl = $("#next-runs");
+  if (nextEl) {
+    nextEl.innerHTML = upcoming.length
+      ? `<table><thead><tr><th>Server</th><th>VM</th><th>Next run</th></tr></thead><tbody>${upcoming.map((r) => `
+          <tr class="clickable" onclick="openVm('${esc(r.server_id)}','${esc(r.uuid)}')">
+            <td class="small">${srvChip(r.server_id)}</td>
+            <td>${vmCell(vmNames[r.uuid], r.uuid)}</td>
+            <td class="small">${fmtTime(r.at)}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="empty">no upcoming runs</div>`;
+  }
+
+  // Recent activity: one live-updating list fed by the fleet job stream —
+  // deltas upsert in place by (server, id), newest-first, trimmed to RECENT.
+  let rows = jobsData.jobs || [];
+  const paintRows = () => {
+    const panel = $("#recent-jobs");
+    if (panel) panel.innerHTML = jobsTable(rows, { showServer: true });
+  };
+  const drawRows = debounce(paintRows, 200);
+  paintRows();
+  onCleanup(openFleetStream("/jobs/stream", (ev) => {
+    if (!ev.job?.id) return;
+    if (ev.job.uuid && ev.job.name) vmNames[ev.job.uuid] = ev.job.name;
+    const j = { ...ev.job, server_id: ev.server_id };
+    const i = rows.findIndex((r) => r.server_id === j.server_id && r.id === j.id);
+    if (i >= 0) rows[i] = { ...rows[i], ...j };
+    else {
+      rows.unshift(j);
+      rows.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+      if (rows.length > RECENT) rows.length = RECENT;
+    }
+    drawRows();
+  }));
 }
 
 /* Backup-success + capacity-forecast tiles (silent when metrics are off). */
