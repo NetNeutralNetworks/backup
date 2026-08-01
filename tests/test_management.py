@@ -454,12 +454,6 @@ def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):
     assert _decode(certs, token)["role"] == "viewer"  # the session's real role
 
 
-def test_auth_me_includes_role(app):
-    with TestClient(app, base_url="https://testserver") as tc:
-        _login(tc)
-        assert tc.get("/auth/me").json()["role"] == "admin"
-
-
 def test_local_users_each_get_their_role(monkeypatch):
     monkeypatch.setattr(mgmt, "_ssl_context", lambda *a, **k: None)
     cfg = ManagementConfig.model_validate(

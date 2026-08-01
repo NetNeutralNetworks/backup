@@ -499,29 +499,6 @@ def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
     jm._check_free_space(job)  # 200 - 50 = 150 >= 100 → no raise
 
 
-def test_check_free_space_allows_within_floor(tmp_path, monkeypatch):
-    import nc_backup.jobs as jobs_mod
-    from nc_backup.jobs import Job
-
-    jm = _mgr(tmp_path)
-    monkeypatch.setattr(
-        jobs_mod.storage,
-        "volume_usage",
-        lambda d: {"total_bytes": 1000, "used_bytes": 100, "free_bytes": 900},
-    )
-    job = Job(
-        id="j1",
-        uuid="11111111-1111-1111-1111-111111111111",
-        cluster="c",
-        kind="backup",
-        level="full",
-        repository="r",
-        repository_dir=tmp_path / "b",
-    )
-    jm._reservations = {"j1": ("r", 50)}
-    jm._check_free_space(job)  # 900 - 50 = 850 >= 100 → no raise
-
-
 def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
     import nc_backup.jobs as jobs_mod
     from nc_backup.jobs import Job

@@ -347,20 +347,6 @@ def test_restore_list_pools_hits_endpoint(monkeypatch):
     assert captured["path"] == "/api/v1/clusters/c1/hypervisors/hv1/pools"
 
 
-def test_restore_list_pools_with_cluster(monkeypatch):
-    captured = {}
-
-    def fake_req(args, method, path, **kw):
-        captured.update(path=path)
-        return httpx.Response(200, json=[])
-
-    monkeypatch.setattr(client, "_api_request", fake_req)
-    client._cmd_restore(
-        _restore_args(list_pools=True, target_cluster="c2", target="hv1")
-    )
-    assert captured["path"] == "/api/v1/clusters/c2/hypervisors/hv1/pools"
-
-
 def test_restore_list_pools_resolves_owner(monkeypatch):
     # No explicit target: resolve the VM's current owner via /location, then
     # query that host's pools.

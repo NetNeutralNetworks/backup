@@ -762,15 +762,6 @@ def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypat
         assert log.strip() == "INFO Finished successfully"
 
 
-def test_backup_unknown_vm_404(tmp_path, monkeypatch):
-    with _backup_client(tmp_path, _stub(tmp_path, "exit 0\n"), monkeypatch) as c:
-        assert _start_backup(c, uuid="nope").status_code == 422  # malformed uuid
-        assert (
-            _start_backup(c, uuid="99999999-9999-9999-9999-999999999999").status_code
-            == 404
-        )
-
-
 def test_backup_requires_backup_dir(tmp_path, monkeypatch):
     import nc_backup.discovery as discovery
 

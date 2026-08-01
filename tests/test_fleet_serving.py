@@ -315,12 +315,12 @@ def test_fleet_metrics_success_series_buckets_per_server(app):
     assert per["b"] == {"total": 1, "succeeded": 1}
 
 
-def test_fleet_metrics_requires_metrics_read(app):
-    # A role without metrics.read is denied; the metrics identity is allowed.
+def test_fleet_metrics_requires_metrics_read():
+    # A role without metrics.read is denied the cache-backed aggregates.
+    app, _ = _metrics_app(role="nobody")
     with TestClient(app, base_url="https://testserver") as client:
-        _login(client)  # admin
-        assert client.get("/fleet/metrics/backups").status_code == 200
-        assert client.get("/fleet/metrics/success").status_code == 200
+        assert client.get("/fleet/metrics/backups").status_code == 403
+        assert client.get("/fleet/metrics/success").status_code == 403
 
 
 # ---- aggregate SSE streams --------------------------------------------------
