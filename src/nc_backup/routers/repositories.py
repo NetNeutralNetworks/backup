@@ -14,6 +14,7 @@ from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 
 from .. import storage
 from ..config import BackupRepository
@@ -34,6 +35,43 @@ router = APIRouter(
 )
 
 _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
+
+
+class RepoVmUsage(BaseModel):
+    """Per-VM slice of a repository's usage (from the storage snapshot)."""
+
+    uuid: str
+    name: str | None = None
+    cluster: str | None = None
+    repository: str
+    used_bytes: int
+    chains: int | None = None
+    points: int | None = None
+    newest: str | None = None
+    oldest: str | None = None
+    orphan: bool = False  # backups on disk whose VM is in no cluster
+
+
+class RepositoryBucket(BaseModel):
+    """Repository + volume usage; `vms`/`vms_as_of` only with `?vms=true`."""
+
+    name: str
+    dir: str
+    default: bool
+    max_concurrent: int
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    vms: list[RepoVmUsage] | None = None
+    vms_as_of: str | None = None
+
+
+class RepositoryList(BaseModel):
+    repositories: list[RepositoryBucket]
+
+
+class DefaultRepository(BaseModel):
+    default_repository: str
 
 
 async def _usage_buckets(
@@ -70,7 +108,10 @@ async def _usage_buckets(
     return buckets
 
 
-@router.get("/repositories")
+# exclude_unset on the usage reads: `vms`/`vms_as_of` appear only when asked for.
+@router.get(
+    "/repositories", response_model=RepositoryList, response_model_exclude_unset=True
+)
 async def list_repositories(
     request: Request, vms: bool = False, refresh: bool = False
 ) -> dict[str, Any]:
@@ -84,7 +125,12 @@ async def list_repositories(
     return {"repositories": await _usage_buckets(request, None, vms, refresh)}
 
 
-@router.post("/repositories", status_code=HTTPStatus.CREATED, dependencies=_INVENTORY)
+@router.post(
+    "/repositories",
+    response_model=BackupRepository,
+    status_code=HTTPStatus.CREATED,
+    dependencies=_INVENTORY,
+)
 def add_repository(
     request: Request,
     repository: BackupRepository,
@@ -158,7 +204,11 @@ def delete_repository(
     audit(state, ident, "inventory.repository.delete", target=repository)
 
 
-@router.get("/repositories/{repository}")
+@router.get(
+    "/repositories/{repository}",
+    response_model=RepositoryBucket,
+    response_model_exclude_unset=True,
+)
 async def get_repository(
     request: Request, repository: str, vms: bool = False, refresh: bool = False
 ) -> dict[str, Any]:
@@ -169,7 +219,11 @@ async def get_repository(
     return buckets[0]
 
 
-@router.put("/repositories/{repository}", dependencies=_INVENTORY)
+@router.put(
+    "/repositories/{repository}",
+    response_model=BackupRepository,
+    dependencies=_INVENTORY,
+)
 def put_repository(
     request: Request,
     repository: str,
@@ -194,7 +248,11 @@ def put_repository(
     return dump(body)
 
 
-@router.put("/repositories/{repository}/default", dependencies=_INVENTORY)
+@router.put(
+    "/repositories/{repository}/default",
+    response_model=DefaultRepository,
+    dependencies=_INVENTORY,
+)
 def set_default_repository(
     request: Request,
     repository: str,

@@ -23,7 +23,9 @@ from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import PlainTextResponse
 from fastapi.sse import EventSourceResponse
+from pydantic import BaseModel, ConfigDict
 
 from .. import storage
 from ..rbac import Permission
@@ -37,6 +39,308 @@ router = APIRouter(
 )
 
 _SUMMARY_KINDS = frozenset({"backup", "verify", "restore", "mount"})
+
+
+class _Row(BaseModel):
+    """Store-row mirror: known columns typed; a column added to the store later
+    still passes through (these payloads feed gateway snapshot ingest)."""
+
+    model_config = ConfigDict(extra="allow")
+
+
+class BackupSummaryRow(_Row):
+    """One `backup_summary` row (a finished job's coarse aggregate)."""
+
+    job_id: str
+    uuid: str | None
+    repository: str | None
+    level: str | None
+    ts: str
+    duration_seconds: float | None
+    fstype: str | None
+    block_io: int | None
+    net_in_bytes: int | None
+    net_out_bytes: int | None
+    disk_read_bytes: int | None
+    disk_write_bytes: int | None
+    avg_disk_write_bps: float | None
+    peak_disk_write_bps: float | None
+    avg_net_bps: float | None
+    peak_net_bps: float | None
+    kind: str | None
+    logical_bytes: int | None
+    stored_bytes: int | None
+    compression_ratio: float | None
+    verify_seconds: float | None
+
+
+class BackupSamples(BaseModel):
+    samples: list[BackupSummaryRow]
+
+
+class ChainStatsRow(_Row):
+    repository: str
+    uuid: str
+    rotation: str
+    chain: str
+    mtime: float | None
+    size_bytes: int | None
+    points: int | None
+    restore_points: list[str] | None
+    disks: list[str] | None
+    modified: str | None
+    logical_bytes: int | None
+    stored_bytes: int | None
+    compression_ratio: float | None
+    computed_at: str | None
+
+
+class ChainStats(BaseModel):
+    chains: list[ChainStatsRow]
+    truncated: bool  # the row cap dropped the oldest chains
+
+
+class HostSampleRow(_Row):
+    ts: str
+    cpu_percent: float | None
+    mem_used_bytes: int | None
+    mem_total_bytes: int | None
+    mem_cached_bytes: int | None
+    swap_total_bytes: int | None
+    swap_used_bytes: int | None
+    load1: float | None
+    load5: float | None
+    load15: float | None
+    iowait_percent: float | None
+    procs_running: int | None
+    procs_blocked: int | None
+    ctxt_per_second: float | None
+    service_cpu_percent: float | None
+    service_rss_bytes: int | None
+    service_fds: int | None
+    core_percents: list[float] | None = None  # only with ?cores=true
+
+
+class HostSamples(BaseModel):
+    samples: list[HostSampleRow]
+
+
+class HostDiskRow(_Row):
+    ts: str
+    device: str
+    read_bytes: int | None
+    write_bytes: int | None
+    reads: int | None
+    writes: int | None
+    read_time_ms: int | None
+    write_time_ms: int | None
+    io_time_ms: int | None
+    weighted_io_time_ms: int | None
+    in_flight: int | None
+
+
+class HostDiskSamples(BaseModel):
+    samples: list[HostDiskRow]
+
+
+class HostNetRow(_Row):
+    ts: str
+    iface: str
+    rx_bytes: int | None
+    tx_bytes: int | None
+    rx_packets: int | None
+    tx_packets: int | None
+    rx_errs: int | None
+    tx_errs: int | None
+    rx_drop: int | None
+    tx_drop: int | None
+
+
+class HostNetSamples(BaseModel):
+    samples: list[HostNetRow]
+
+
+class HostFsRow(_Row):
+    ts: str
+    mount: str
+    total_bytes: int | None
+    used_bytes: int | None
+    free_bytes: int | None
+    inodes_total: int | None
+    inodes_free: int | None
+
+
+class HostFsSamples(BaseModel):
+    samples: list[HostFsRow]
+
+
+class ResourceRow(_Row):
+    """A running job's per-process counters (cumulative from process start)."""
+
+    ts: str
+    uuid: str | None
+    rchar: int | None
+    wchar: int | None
+    read_bytes: int | None
+    write_bytes: int | None
+    sock_rx: int | None
+    sock_tx: int | None
+    cpu_seconds: float | None
+    rss_bytes: int | None
+
+
+class JobMetrics(BaseModel):
+    job_id: str
+    samples: list[ResourceRow]
+    summary: BackupSummaryRow | None
+    block_io: bool | None  # which disk stream is meaningful (see docstring)
+    fstype: str | None
+
+
+class ThroughputSamples(BaseModel):
+    samples: list[ResourceRow]
+
+
+class RepoSeriesPoint(BaseModel):
+    ts: str
+    used_bytes: int
+
+
+class RepoLatest(BaseModel):
+    ts: str
+    used_bytes: int
+    total_bytes: int | None
+    free_bytes: int | None
+
+
+class RepoSeries(BaseModel):
+    repository: str
+    latest: RepoLatest
+    days_until_full: float | None
+    samples: list[RepoSeriesPoint]
+
+
+class RepoSeriesList(BaseModel):
+    repositories: list[RepoSeries]
+
+
+class RepoForecast(BaseModel):
+    repository: str
+    growth_bytes_per_day: float | None
+    days_until_full: float | None
+    as_of: str | None = None  # absent when there is too little data
+    window_days: int | None = None
+
+
+class RepoForecastList(BaseModel):
+    forecasts: list[RepoForecast]
+
+
+class RepoIo(BaseModel):
+    repository: str
+    device: str | None  # None: network-backed / unresolvable / unknown name
+    source: str | None
+    fstype: str | None
+    block_io: bool | None
+    slaves: list[str]
+    samples: list[HostDiskRow]
+
+
+class SuccessRate(BaseModel):
+    uuid: str | None
+    total: int
+    succeeded: int
+    success_ratio: float | None
+
+
+class JobCount(BaseModel):
+    kind: str | None
+    status: str | None
+    count: int
+
+
+class QueueWait(BaseModel):
+    avg_seconds: float
+    max_seconds: float
+
+
+class SuccessMetrics(BaseModel):
+    window: int
+    rates: list[SuccessRate]
+    counts: list[JobCount]
+    queue_wait: QueueWait | None
+
+
+class SuccessBucket(BaseModel):
+    ts: str  # bucket start
+    total: int
+    succeeded: int
+
+
+class SuccessSeries(BaseModel):
+    bucket: int  # bucket width, seconds
+    samples: list[SuccessBucket]
+
+
+class VmStateRow(_Row):
+    uuid: str
+    cluster: str | None
+    name: str | None
+    hypervisor: str | None
+    state: str | None
+    discovered_at: str | None
+    last_backup_at: str | None
+    last_backup_status: str | None
+    last_backup_level: str | None
+    last_backup_job_id: str | None
+    last_verify_at: str | None
+    last_verify_status: str | None
+    last_verify_job_id: str | None
+    last_restore_at: str | None
+    last_restore_status: str | None
+    last_restore_level: str | None
+    last_restore_job_id: str | None
+    last_mount_at: str | None
+    last_mount_status: str | None
+    last_mount_job_id: str | None
+
+
+class ChainRollupRow(_Row):
+    repository: str
+    uuid: str
+    chains: int
+    points: int | None
+    size_bytes: int | None
+    logical_bytes: int | None
+    stored_bytes: int | None
+    oldest_chain: str | None
+    newest_chain: str | None
+    newest_modified: str | None
+    compression_ratio: float | None
+
+
+class VmMetrics(BaseModel):
+    uuid: str
+    state: VmStateRow | None
+    chains: list[ChainRollupRow]
+    success: SuccessRate | None
+
+
+class VmMetricsList(BaseModel):
+    vms: list[VmMetrics]
+
+
+class VmRepoPoint(_Row):
+    ts: str
+    uuid: str
+    repository: str
+    used_bytes: int | None
+    chains: int | None
+    points: int | None
+
+
+class VmRepoSamples(BaseModel):
+    samples: list[VmRepoPoint]
 
 
 def _store(request: Request) -> Any:
@@ -705,7 +1009,7 @@ def _check_kind(kind: str | None) -> None:
         )
 
 
-@router.get("/metrics/backups")
+@router.get("/metrics/backups", response_model=BackupSamples)
 async def backup_metrics(
     request: Request,
     uuid: VmUuidFilter = None,
@@ -730,7 +1034,7 @@ async def backup_metrics(
     return {"samples": samples}
 
 
-@router.get("/metrics/chains")
+@router.get("/metrics/chains", response_model=ChainStats)
 async def chains_metrics(
     request: Request, uuid: VmUuidFilter = None, repository: str | None = None
 ) -> dict[str, Any]:
@@ -745,7 +1049,10 @@ async def chains_metrics(
     return {"chains": chains, "truncated": truncated}
 
 
-@router.get("/metrics/host")
+# exclude_unset: `core_percents` is present only with ?cores=true.
+@router.get(
+    "/metrics/host", response_model=HostSamples, response_model_exclude_unset=True
+)
 async def host_metrics(
     request: Request,
     since: str | None = None,
@@ -763,7 +1070,7 @@ async def host_metrics(
     return {"samples": samples}
 
 
-@router.get("/metrics/host/disks")
+@router.get("/metrics/host/disks", response_model=HostDiskSamples)
 async def host_disk_metrics(
     request: Request,
     device: str | None = None,
@@ -778,7 +1085,7 @@ async def host_disk_metrics(
     return {"samples": samples}
 
 
-@router.get("/metrics/host/fs")
+@router.get("/metrics/host/fs", response_model=HostFsSamples)
 async def host_fs_metrics(
     request: Request,
     mount: str | None = None,
@@ -793,7 +1100,7 @@ async def host_fs_metrics(
     return {"samples": samples}
 
 
-@router.get("/metrics/host/nets")
+@router.get("/metrics/host/nets", response_model=HostNetSamples)
 async def host_net_metrics(
     request: Request,
     iface: str | None = None,
@@ -808,7 +1115,7 @@ async def host_net_metrics(
     return {"samples": samples}
 
 
-@router.get("/metrics/jobs")
+@router.get("/metrics/jobs", response_model=JobMetrics)
 async def job_metrics(request: Request, job_id: str) -> dict[str, Any]:
     """A job's fine resource series (within 6 mo) plus its coarse summary.
 
@@ -831,7 +1138,17 @@ async def job_metrics(request: Request, job_id: str) -> dict[str, Any]:
     }
 
 
-@router.get("/metrics/prometheus")
+@router.get(
+    "/metrics/prometheus",
+    response_class=PlainTextResponse,
+    response_model=None,
+    responses={
+        200: {
+            "description": "Prometheus/OpenMetrics text exposition.",
+            "content": {"text/plain": {"schema": {"type": "string"}}},
+        }
+    },
+)
 async def prometheus_metrics(request: Request) -> Response:
     """Current state in Prometheus/OpenMetrics text exposition."""
     store = _store(request)
@@ -858,7 +1175,7 @@ async def prometheus_metrics(request: Request) -> Response:
     return Response(text, media_type=_PROM_CONTENT_TYPE)
 
 
-@router.get("/metrics/repositories/series")
+@router.get("/metrics/repositories/series", response_model=RepoSeriesList)
 async def repositories_series(
     request: Request,
     repository: str | None = None,
@@ -879,7 +1196,7 @@ async def repositories_series(
     return {"repositories": repositories}
 
 
-@router.get("/metrics/repositories/forecast")
+@router.get("/metrics/repositories/forecast", response_model=RepoForecastList)
 async def repositories_forecast(
     request: Request, repository: str | None = None
 ) -> dict[str, Any]:
@@ -899,7 +1216,7 @@ async def repositories_forecast(
     return {"forecasts": forecasts}
 
 
-@router.get("/metrics/repositories/io")
+@router.get("/metrics/repositories/io", response_model=RepoIo)
 async def repositories_io(
     request: Request,
     repository: str,
@@ -959,7 +1276,7 @@ async def metrics_stream(request: Request) -> Any:
         yield event
 
 
-@router.get("/metrics/success")
+@router.get("/metrics/success", response_model=SuccessMetrics)
 async def success_metrics(request: Request, window: int = 20) -> dict[str, Any]:
     """Success-rate aggregates: per-VM recent ratio, kind/status counts, and
     recent queue wait. Served from history.db aggregates (no history pull)."""
@@ -974,7 +1291,7 @@ async def success_metrics(request: Request, window: int = 20) -> dict[str, Any]:
     return {"window": window, "rates": rates, "counts": counts, "queue_wait": wait}
 
 
-@router.get("/metrics/success/series")
+@router.get("/metrics/success/series", response_model=SuccessSeries)
 async def success_series(
     request: Request,
     since: str | None = None,
@@ -992,7 +1309,7 @@ async def success_series(
     return {"bucket": bucket, "samples": samples}
 
 
-@router.get("/metrics/throughput")
+@router.get("/metrics/throughput", response_model=ThroughputSamples)
 async def throughput_window(
     request: Request, since: str | None = None, until: str | None = None
 ) -> dict[str, Any]:
@@ -1005,7 +1322,7 @@ async def throughput_window(
     return {"samples": samples}
 
 
-@router.get("/metrics/vms")
+@router.get("/metrics/vms", response_model=VmMetricsList)
 async def vms_metrics(request: Request, uuid: VmUuidFilter = None) -> dict[str, Any]:
     """VM read-model headers: state (last backup/verify) + chain rollup +
     success rate per uuid, no filesystem walk. All VMs in one payload (three
@@ -1036,7 +1353,7 @@ async def vms_metrics(request: Request, uuid: VmUuidFilter = None) -> dict[str, 
     }
 
 
-@router.get("/metrics/repositories/vms")
+@router.get("/metrics/repositories/vms", response_model=VmRepoSamples)
 async def repositories_vm_series(
     request: Request,
     uuid: VmUuidFilter = None,

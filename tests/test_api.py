@@ -1970,7 +1970,15 @@ def _app_with_fake_mount(tmp_path, expose):
             return {
                 "id": mount_id,
                 "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                "rotation": "2026-08",
+                "chain": "chain-1",
+                "disk": "vda",
+                "point": None,
+                "device": "/dev/nbd8",
                 "status": "ready",
+                "error": None,
+                "created_at": "2026-08-01T00:00:00+00:00",
+                "roots": [{"name": "nbd8p1", "fstype": "ext4"}],
                 "commands": ["virtnbdmap -f … -d /dev/nbd8"],
                 "log": ["nbdkit ready"],
             }

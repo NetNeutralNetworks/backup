@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.sse import EventSourceResponse
+from pydantic import BaseModel
 
 from ..rbac import Permission
 from ..security import require_perm
@@ -19,7 +20,25 @@ from ..security import require_perm
 router = APIRouter(prefix="/api/v1", tags=["audit"])
 
 
-@router.get("/audit", dependencies=[Depends(require_perm(Permission.AUDIT_READ))])
+class AuditRow(BaseModel):
+    id: int
+    ts: str
+    actor: str
+    mechanism: str  # how the actor authenticated (cert CN / assertion / local)
+    action: str  # dotted verb, e.g. config.update, job.restore.start
+    target: str | None
+    detail: str | None
+
+
+class AuditList(BaseModel):
+    audit: list[AuditRow]
+
+
+@router.get(
+    "/audit",
+    response_model=AuditList,
+    dependencies=[Depends(require_perm(Permission.AUDIT_READ))],
+)
 def list_audit(
     request: Request,
     actor: str | None = None,

@@ -25,7 +25,7 @@ from .common import audit, child_or_404, cluster_or_404
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["hostkeys"],
+    tags=["clusters"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
@@ -48,6 +48,38 @@ class HostkeyAction(str, enum.Enum):
     reject = "reject"  # drop the selected pending keys without trusting them
 
 
+class TrustedKey(BaseModel):
+    """known_hosts entry, key blob omitted."""
+
+    host: str
+    key_type: str
+    fingerprint: str
+
+
+class TrustedList(BaseModel):
+    hostkeys: list[TrustedKey]
+
+
+class PendingList(BaseModel):
+    pending: list[hostkeys.PendingEntry]
+
+
+class ScanReport(BaseModel):
+    results: list[hostkeys.ScanResult]
+    pending_total: int
+    changed_total: int  # `status: changed` entries staged by this sweep
+
+
+class ConfirmResult(BaseModel):
+    confirmed: list[hostkeys.PendingEntry]
+    remaining_pending: int
+
+
+class RejectResult(BaseModel):
+    rejected: list[hostkeys.PendingEntry]
+    remaining_pending: int
+
+
 def _selection(body: SelectRequest) -> dict[str, Any]:
     given = [
         body.fingerprints is not None,
@@ -65,7 +97,7 @@ def _selection(body: SelectRequest) -> dict[str, Any]:
     }
 
 
-@router.get("/hostkeys")
+@router.get("/hostkeys", response_model=TrustedList)
 def list_trusted(request: Request) -> Any:
     """Host keys currently trusted (known_hosts), without the key blobs."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
@@ -77,7 +109,7 @@ def list_trusted(request: Request) -> Any:
     }
 
 
-@router.get("/hostkeys/pending")
+@router.get("/hostkeys/pending", response_model=PendingList)
 def list_pending(request: Request) -> Any:
     """Scanned keys awaiting review; `status: changed` = possible MITM."""
     ssh_dir = request.app.state.config.config.system.qemu_ssh
@@ -86,6 +118,7 @@ def list_pending(request: Request) -> Any:
 
 @router.post(
     "/hostkeys/scan",
+    response_model=ScanReport,
     dependencies=[Depends(require_perm(Permission.HOSTKEY_SCAN))],
 )
 async def scan(request: Request, body: ScanRequest | None = None) -> Any:
@@ -169,7 +202,7 @@ def _resolve_pending(
     }
 
 
-@router.post("/hostkeys/confirm")
+@router.post("/hostkeys/confirm", response_model=ConfirmResult)
 def confirm_pending(
     request: Request,
     body: SelectRequest,
@@ -181,7 +214,7 @@ def confirm_pending(
     return _resolve_pending(request, HostkeyAction.confirm, body, ident)
 
 
-@router.post("/hostkeys/reject")
+@router.post("/hostkeys/reject", response_model=RejectResult)
 def reject_pending(
     request: Request,
     body: SelectRequest,

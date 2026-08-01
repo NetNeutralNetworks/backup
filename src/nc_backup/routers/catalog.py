@@ -12,9 +12,10 @@ from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 
 from .. import catalog, storage
-from ..config import AppConfig
+from ..config import AppConfig, RetentionPolicy
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
@@ -37,7 +38,90 @@ router = APIRouter(
 )
 
 
-@router.post("/cleanup")
+class ChainRow(BaseModel):
+    """One backup chain on disk (catalog.list_chains, repository-tagged)."""
+
+    rotation: str
+    chain: str
+    repository: str
+    size_bytes: int
+    points: int
+    restore_points: list[str]  # `--until` checkpoint tokens, oldest → newest
+    restore_point_times: dict[str, str]
+    disks: list[str]
+    modified: str
+    mtime: float
+
+
+class BackupRow(ChainRow):
+    uuid: str
+
+
+class BackupList(BaseModel):
+    backups: list[BackupRow]
+
+
+class CleanupVictim(BaseModel):
+    uuid: str
+    name: str | None
+    cluster: str
+    policy: RetentionPolicy
+    chains: list[ChainRow]
+
+
+class CleanupReport(BaseModel):
+    deleted: bool  # false = dry run
+    vms: list[CleanupVictim]
+    skipped_busy: list[str]
+
+
+class OrphanRow(BaseModel):
+    uuid: str
+    repository: str | None
+    name: str | None
+    cluster: str | None
+    deleted_at: str | None
+    raw: bool
+    chains: int
+    points: int
+    size_bytes: int
+    newest: str | None
+    oldest: str | None
+
+
+class OrphanList(BaseModel):
+    orphans: list[OrphanRow]
+
+
+class ChainFile(BaseModel):
+    name: str
+    size_bytes: int
+
+
+class ChainDetail(BaseModel):
+    rotation: str
+    chain: str
+    repository: str
+    files: list[ChainFile]
+    restore_points: list[str]
+    restore_point_times: dict[str, str]
+    disks: list[str]
+    dump: str | None  # raw `virtnbdrestore -o dump`; None if the tool failed
+
+
+class RepositoryUsage(BaseModel):
+    repository: str
+    used_bytes: int
+
+
+class VmStorage(BaseModel):
+    uuid: str
+    repository: str | None  # where new backups go (None for an orphan)
+    total_used_bytes: int
+    per_repository: list[RepositoryUsage]
+
+
+@router.post("/cleanup", response_model=CleanupReport)
 def run_cleanup(
     request: Request,
     force: bool = False,
@@ -109,7 +193,7 @@ def run_cleanup(
     return {"deleted": delete, "vms": report, "skipped_busy": skipped}
 
 
-@router.get("/orphans")
+@router.get("/orphans", response_model=OrphanList)
 def list_orphans(request: Request) -> dict[str, Any]:
     """On-disk backups whose VM is in no cluster (deleted VMs/clusters), across
     all repositories. Each row is tagged with its `repository`; the same uuid
@@ -180,7 +264,7 @@ def prune_vm_backups(
     audit(state, ident, "catalog.purge", target=uuid, detail=", ".join(pruned))
 
 
-@router.get("/backups")
+@router.get("/backups", response_model=BackupList)
 def list_backups(
     request: Request, uuid: VmUuidFilter = None, repository: str | None = None
 ) -> dict[str, Any]:
@@ -259,7 +343,7 @@ def delete_backup(
     )
 
 
-@router.get("/vms/{uuid}/backups/{rotation}/{chain}")
+@router.get("/vms/{uuid}/backups/{rotation}/{chain}", response_model=ChainDetail)
 def backup_detail(
     request: Request,
     uuid: VmUuid,
@@ -283,7 +367,7 @@ def backup_detail(
     return {**detail, "repository": repo_name}
 
 
-@router.get("/vms/{uuid}/storage")
+@router.get("/vms/{uuid}/storage", response_model=VmStorage)
 def vm_storage_usage(request: Request, uuid: VmUuid) -> Any:
     """A VM's backup usage: total across repositories + a per-repository breakdown."""
     state = request.app.state

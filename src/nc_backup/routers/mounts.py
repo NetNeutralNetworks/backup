@@ -54,6 +54,49 @@ class MountRequest(BaseModel):
     repository: str | None = None  # disambiguates a chain present in several repos
 
 
+class MountRoot(BaseModel):
+    """A mounted filesystem under the mount root (one dir per partition)."""
+
+    name: str
+    fstype: str
+
+
+class MountSummary(BaseModel):
+    id: str
+    uuid: str
+    rotation: str
+    chain: str
+    disk: str
+    point: str | None
+    device: str
+    status: str  # mapping | ready | failed | closed
+    error: str | None
+    created_at: str
+    roots: list[MountRoot]
+
+
+class MountList(BaseModel):
+    mounts: list[MountSummary]
+
+
+class MountDetail(MountSummary):
+    commands: list[str] | None = None  # only when api.expose_commands allows
+    log: list[str]
+
+
+class LsEntry(BaseModel):
+    name: str
+    type: str  # dir | file | other (other = unreadable / out-of-root symlink)
+    size: int | None
+    modified: str | None = None
+    fstype: str | None = None  # only on the mount-root listing
+
+
+class LsResult(BaseModel):
+    path: str
+    entries: list[LsEntry]
+
+
 def _vm_or_404(request: Request, uuid: str) -> None:
     if find_vm(request.app.state.config, uuid) is None:
         raise MountNotFound(f"unknown VM '{uuid}'")
@@ -70,7 +113,7 @@ def _safe_filename(name: str, fallback: str = "restore") -> str:
     return (base or fallback)[:100]
 
 
-@router.get("/mounts")
+@router.get("/mounts", response_model=MountList)
 def list_mounts(request: Request, uuid: VmUuidFilter = None) -> dict[str, Any]:
     """Open mounts (so a forgotten session is discoverable); `?uuid=` narrows
     to one VM's."""
@@ -80,7 +123,7 @@ def list_mounts(request: Request, uuid: VmUuidFilter = None) -> dict[str, Any]:
     return {"mounts": mounts}
 
 
-@router.post("/mounts", status_code=HTTPStatus.CREATED)
+@router.post("/mounts", response_model=MountSummary, status_code=HTTPStatus.CREATED)
 async def open_mount(
     request: Request,
     body: MountRequest,
@@ -130,7 +173,11 @@ async def close_mount(
     )
 
 
-@router.get("/mounts/{mount_id}")
+# exclude_unset: `commands` is stripped when `api.expose_commands` is off —
+# the key must stay absent, not become null.
+@router.get(
+    "/mounts/{mount_id}", response_model=MountDetail, response_model_exclude_unset=True
+)
 def mount_detail(request: Request, mount_id: str) -> Any:
     """Full record for the mount page: status/error + captured output, plus the
     executed commands when `api.expose_commands` is set."""
@@ -142,13 +189,23 @@ def mount_detail(request: Request, mount_id: str) -> Any:
     return record
 
 
-@router.get("/mounts/{mount_id}/download")
+@router.get(
+    "/mounts/{mount_id}/download",
+    response_class=StreamingResponse,
+    response_model=None,
+    responses={
+        200: {
+            "description": "A single file as-is, or a .tar.gz of the selection.",
+            "content": {"application/octet-stream": {}, "application/gzip": {}},
+        }
+    },
+)
 def download_from_mount(
     request: Request,
     mount_id: str,
     path: list[str] = Query(default=[]),
     ident: CallerIdentity = Depends(require_perm(Permission.MOUNT_RUN)),
-) -> Any:
+) -> FileResponse | StreamingResponse:
     """Download from the mount. A single regular file streams as-is; anything
     else — one directory, or several selected files/folders — streams as one
     .tar.gz attachment (each item kept at its path relative to the mount root)."""
@@ -178,7 +235,7 @@ def download_from_mount(
     )
 
 
-@router.get("/mounts/{mount_id}/ls", dependencies=_MOUNT_RUN)
+@router.get("/mounts/{mount_id}/ls", response_model=LsResult, dependencies=_MOUNT_RUN)
 def ls_mount(request: Request, mount_id: str, path: str = "") -> Any:
     """List a directory within the mount (`path` relative to the mount root)."""
     _mount_or_404(request, mount_id)

@@ -7,6 +7,7 @@ Every mutation splices into the current config, re-validates the whole
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 from collections import Counter
@@ -15,6 +16,7 @@ from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 
 from .. import discovery, hostkeys
 from ..config import Cluster, Hypervisor, Vm
@@ -27,6 +29,7 @@ from .common import (
     child_or_404,
     cluster_or_404,
     dump,
+    find_vm,
     index_by,
     orphan_vm_backups,
     replace_cluster,
@@ -44,6 +47,73 @@ router = APIRouter(
 
 # Cluster/hypervisor/VM mutations all edit the inventory.
 _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
+
+
+# Response models. Cluster/Hypervisor/Vm are the config models; the wrappers
+# name the envelope fields so the OpenAPI schema carries real shapes.
+class ClusterList(BaseModel):
+    clusters: list[Cluster]
+
+
+class HypervisorList(BaseModel):
+    hypervisors: list[Hypervisor]
+
+
+class VmList(BaseModel):
+    vms: list[Vm]
+
+
+class HostkeyScan(BaseModel):
+    """Host-key scan triggered by adding/re-pointing an ssh hypervisor."""
+
+    trusted: list[hostkeys.HostKey]
+    pending: list[hostkeys.PendingEntry]
+    error: str | None = None
+
+
+class HypervisorHostkeys(Hypervisor):
+    """Hypervisor plus its scan summary (null for non-ssh URIs / no rescan)."""
+
+    hostkeys: HostkeyScan | None = None
+
+
+class PoolList(BaseModel):
+    pools: list[discovery.StoragePool]
+
+
+class DiscoveredDomain(BaseModel):
+    uuid: str
+    name: str | None
+    state: str | None
+    hypervisor: str | None
+    configured: bool
+    last_backup_at: str | None
+    last_backup_status: str | None
+    last_backup_level: str | None
+    last_backup_job_id: str | None
+
+
+class DiscoverList(BaseModel):
+    domains: list[DiscoveredDomain]
+    as_of: str | None
+    errors: list[str]
+
+
+class VmLocation(BaseModel):
+    cluster: str
+    hypervisor: str
+    name: str  # current libvirt domain name on that host
+    state: str  # e.g. "running", "shut off"
+
+
+class HypervisorReachability(BaseModel):
+    status: str  # up | down | unverified
+    error: str | None = None
+
+
+class ClusterStatus(BaseModel):
+    as_of: str
+    hypervisors: dict[str, HypervisorReachability]
 
 
 def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
@@ -75,13 +145,18 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     }
 
 
-@router.get("/clusters")
+@router.get("/clusters", response_model=ClusterList)
 def list_clusters(request: Request) -> dict[str, Any]:
     """List all clusters."""
     return {"clusters": [dump(c) for c in request.app.state.config.clusters]}
 
 
-@router.post("/clusters", status_code=HTTPStatus.CREATED, dependencies=_INVENTORY)
+@router.post(
+    "/clusters",
+    response_model=Cluster,
+    status_code=HTTPStatus.CREATED,
+    dependencies=_INVENTORY,
+)
 def add_cluster(
     request: Request,
     cluster: Cluster,
@@ -144,13 +219,13 @@ def delete_cluster(
         )
 
 
-@router.get("/clusters/{cluster}")
+@router.get("/clusters/{cluster}", response_model=Cluster)
 def get_cluster(request: Request, cluster: str) -> Any:
     """Get one cluster; 404 if unknown."""
     return dump(cluster_or_404(request.app.state, cluster)[1])
 
 
-@router.put("/clusters/{cluster}", dependencies=_INVENTORY)
+@router.put("/clusters/{cluster}", response_model=Cluster, dependencies=_INVENTORY)
 def put_cluster(
     request: Request,
     cluster: str,
@@ -167,7 +242,7 @@ def put_cluster(
     return dump(body)
 
 
-@router.get("/clusters/{cluster}/discover")
+@router.get("/clusters/{cluster}/discover", response_model=DiscoverList)
 async def list_cluster_discovered_vms(
     request: Request, cluster: str, refresh: bool = False
 ) -> Any:
@@ -205,7 +280,7 @@ async def list_cluster_discovered_vms(
     }
 
 
-@router.get("/clusters/{cluster}/hypervisors")
+@router.get("/clusters/{cluster}/hypervisors", response_model=HypervisorList)
 def list_hypervisors(request: Request, cluster: str) -> dict[str, Any]:
     """List a cluster's hypervisors."""
     hvs = cluster_or_404(request.app.state, cluster)[1].hypervisors
@@ -214,6 +289,7 @@ def list_hypervisors(request: Request, cluster: str) -> dict[str, Any]:
 
 @router.post(
     "/clusters/{cluster}/hypervisors",
+    response_model=HypervisorHostkeys,
     status_code=HTTPStatus.CREATED,
     dependencies=_INVENTORY,
 )
@@ -269,8 +345,8 @@ def delete_hypervisor(
     audit(state, ident, "inventory.hypervisor.delete", target=f"{cluster}/{hypervisor}")
 
 
-@router.get("/clusters/{cluster}/hypervisors/{hypervisor}")
-def get_hypervisor(request: Request, cluster: str, hypervisor: str) -> Any:
+@router.get("/clusters/{cluster}/hypervisors/{hypervisor}", response_model=Hypervisor)
+def get_hypervisor(request: Request, cluster: str, hypervisor: str) -> Hypervisor:
     """Get one hypervisor in a cluster; 404 if unknown."""
     _, c = cluster_or_404(request.app.state, cluster)
     return dump(
@@ -278,7 +354,11 @@ def get_hypervisor(request: Request, cluster: str, hypervisor: str) -> Any:
     )
 
 
-@router.put("/clusters/{cluster}/hypervisors/{hypervisor}", dependencies=_INVENTORY)
+@router.put(
+    "/clusters/{cluster}/hypervisors/{hypervisor}",
+    response_model=HypervisorHostkeys,
+    dependencies=_INVENTORY,
+)
 def put_hypervisor(
     request: Request,
     cluster: str,
@@ -306,6 +386,7 @@ def put_hypervisor(
 
 @router.get(
     "/clusters/{cluster}/hypervisors/{hypervisor}/pools",
+    response_model=PoolList,
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
 )
 async def list_hypervisor_pools(
@@ -325,7 +406,7 @@ async def list_hypervisor_pools(
     return {"pools": [asdict(p) for p in pools]}
 
 
-@router.get("/clusters/{cluster}/status")
+@router.get("/clusters/{cluster}/status", response_model=ClusterStatus)
 async def cluster_status(request: Request, cluster: str) -> Any:
     """Cluster status: per-hypervisor libvirt reachability (up/down/unverified).
 
@@ -338,14 +419,17 @@ async def cluster_status(request: Request, cluster: str) -> Any:
     return await request.app.state.discovery_cache.cluster_reachability(cluster)
 
 
-@router.get("/clusters/{cluster}/vms")
-def list_vms(request: Request, cluster: str) -> dict[str, Any]:
+@router.get("/clusters/{cluster}/vms", response_model=VmList)
+def list_vms(request: Request, cluster: str) -> Any:
     """List a cluster's VMs."""
     return {"vms": [dump(v) for v in cluster_or_404(request.app.state, cluster)[1].vms]}
 
 
 @router.post(
-    "/clusters/{cluster}/vms", status_code=HTTPStatus.CREATED, dependencies=_INVENTORY
+    "/clusters/{cluster}/vms",
+    response_model=VmList,
+    status_code=HTTPStatus.CREATED,
+    dependencies=_INVENTORY,
 )
 def add_vm(
     request: Request,
@@ -418,14 +502,16 @@ def delete_vm(
         )
 
 
-@router.get("/clusters/{cluster}/vms/{uuid}")
+@router.get("/clusters/{cluster}/vms/{uuid}", response_model=Vm)
 def get_vm(request: Request, cluster: str, uuid: VmUuid) -> Any:
     """Get one VM in a cluster; 404 if unknown."""
     _, c = cluster_or_404(request.app.state, cluster)
     return dump(child_or_404(c.vms, "uuid", uuid, "VM", cluster)[1])
 
 
-@router.put("/clusters/{cluster}/vms/{uuid}", dependencies=_INVENTORY)
+@router.put(
+    "/clusters/{cluster}/vms/{uuid}", response_model=Vm, dependencies=_INVENTORY
+)
 def put_vm(
     request: Request,
     cluster: str,
@@ -444,3 +530,34 @@ def put_vm(
         replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
     audit(state, ident, "inventory.vm.update", target=f"{cluster}/{uuid}")
     return dump(body)
+
+
+@router.get("/vms/{uuid}/location", response_model=VmLocation)
+async def vm_location(request: Request, uuid: VmUuid) -> Any:
+    """Find which hypervisor currently defines the VM (via virsh discovery)."""
+    state = request.app.state
+    found = find_vm(state.config, uuid)
+    if found is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}'")
+    cluster, _ = found
+    runner_cfg = state.config.config.runner
+    try:
+        loc = await asyncio.to_thread(
+            discovery.locate,
+            cluster.hypervisors,
+            uuid,
+            runner_cfg.virsh_command,
+            timeout=runner_cfg.discovery_timeout,
+            ssh_dir=state.config.config.system.qemu_ssh,
+            tls_dir=state.config.config.system.qemu_tls,
+        )
+    except discovery.DomainNotFound as exc:
+        raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))
+    except (discovery.DomainAmbiguous, discovery.HostKeyUnverified) as exc:
+        raise HTTPException(HTTPStatus.CONFLICT, str(exc))
+    return {
+        "cluster": cluster.name,
+        "hypervisor": loc.hypervisor.name,
+        "name": loc.name,
+        "state": loc.state,
+    }

@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from ..config import redacted_dict
+from ..config import CoreConfig, redacted_dict
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
 from .common import (
@@ -36,14 +36,34 @@ router = APIRouter(
 # decided per-field by authorize_config_change (config.admin bypasses the limit).
 _config_writer = Depends(require_perm(Permission.CONFIG_WRITE))
 
+# Docs-only response schemas: payloads are built by redacted_dict (secrets
+# masked), so they are documented as CoreConfig rather than validated against
+# it — a masked secret must never fail a field validator on the way out.
+_CONFIG_RESPONSE: dict[int | str, dict[str, Any]] = {
+    200: {"model": CoreConfig, "description": "The config block, secrets redacted."}
+}
+_SECTION_RESPONSE: dict[int | str, dict[str, Any]] = {
+    200: {
+        "description": "One config section, secrets redacted.",
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "description": "The CoreConfig subschema named by `section`.",
+                }
+            }
+        },
+    }
+}
 
-@router.get("/config")
+
+@router.get("/config", responses=_CONFIG_RESPONSE)
 def get_config(request: Request) -> dict[str, Any]:
     """Return the config block (system/backup/runner/…), secrets redacted."""
     return redacted_dict(request.app.state.config)["config"]
 
 
-@router.patch("/config")
+@router.patch("/config", responses=_CONFIG_RESPONSE)
 def patch_config(
     request: Request,
     body: dict[str, Any] = Body(...),
@@ -73,7 +93,7 @@ def patch_config(
     return redacted_dict(new_config)["config"]
 
 
-@router.put("/config")
+@router.put("/config", responses=_CONFIG_RESPONSE)
 def put_config(
     request: Request,
     body: dict[str, Any] = Body(...),
@@ -103,7 +123,7 @@ def put_config(
     return redacted_dict(new_config)["config"]
 
 
-@router.get("/config/{section}")
+@router.get("/config/{section}", responses=_SECTION_RESPONSE)
 def get_config_section(request: Request, section: str) -> Any:
     """Return one config section (redacted); 404 if unknown."""
     if section not in CONFIG_SECTIONS:
@@ -111,7 +131,7 @@ def get_config_section(request: Request, section: str) -> Any:
     return redacted_dict(request.app.state.config)["config"][section]
 
 
-@router.patch("/config/{section}")
+@router.patch("/config/{section}", responses=_SECTION_RESPONSE)
 def patch_config_section(
     request: Request,
     section: str,
@@ -139,7 +159,7 @@ def patch_config_section(
     return redacted_dict(new_config)["config"][section]
 
 
-@router.put("/config/{section}")
+@router.put("/config/{section}", responses=_SECTION_RESPONSE)
 def put_config_section(
     request: Request,
     section: str,

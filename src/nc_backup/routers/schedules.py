@@ -26,6 +26,7 @@ from ..engine import BackupLevel
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
 from .common import VmUuidField, audit, find_vm
+from .jobs import JobRecord
 
 router = APIRouter(
     prefix="/api/v1",
@@ -45,6 +46,41 @@ class OneoffRequest(BaseModel):
     )
 
 
+class RecurringSchedule(BaseModel):
+    cluster: str
+    uuid: str
+    name: str | None
+    schedule: str  # cron expression
+    type: str  # the VM's configured backup type
+    next_run: str | None  # None while the scheduler hasn't started the job yet
+
+
+class Oneoff(BaseModel):
+    id: str
+    uuid: str
+    cluster: str
+    name: str | None
+    level: str | None
+    run_at: str
+    status: str  # pending | fired | missed | skipped | cancelled
+    requested_by: str | None
+    created_at: str
+    job_id: str | None  # set once the backup job was submitted
+
+
+class ScheduleList(BaseModel):
+    recurring: list[RecurringSchedule]
+    oneoff: list[Oneoff]
+
+
+class OneoffOutcome(BaseModel):
+    """Immediate runs carry the started job; future ones the persisted one-off."""
+
+    mode: str  # started | scheduled
+    job: JobRecord | None = None
+    oneoff: Oneoff | None = None
+
+
 def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
 
@@ -62,7 +98,7 @@ def _parse_run_at(run_at: str) -> datetime.datetime:
     return dt.astimezone(datetime.UTC)
 
 
-@router.get("/schedules")
+@router.get("/schedules", response_model=ScheduleList)
 def list_schedules(request: Request) -> dict[str, Any]:
     """Recurring cron schedules (with next-run times) + one-off requests."""
     state = request.app.state
@@ -83,7 +119,13 @@ def list_schedules(request: Request) -> dict[str, Any]:
     return {"recurring": recurring, "oneoff": state.jobs.list_oneoff()}
 
 
-@router.post("/schedules/oneoff", status_code=HTTPStatus.ACCEPTED)
+# exclude_unset: the outcome carries `job` or `oneoff`, never a null other half.
+@router.post(
+    "/schedules/oneoff",
+    response_model=OneoffOutcome,
+    status_code=HTTPStatus.ACCEPTED,
+    response_model_exclude_unset=True,
+)
 async def create_oneoff(
     request: Request,
     body: OneoffRequest,

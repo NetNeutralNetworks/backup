@@ -87,9 +87,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Audit Api V1 Audit Get
+                $ref: '#/components/schemas/AuditList'
         '422':
           description: Validation Error
           content:
@@ -159,9 +157,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Backups Api V1 Backups Get
+                $ref: '#/components/schemas/BackupList'
         '422':
           description: Validation Error
           content:
@@ -202,7 +198,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Run Cleanup Api V1 Cleanup Post
+                $ref: '#/components/schemas/CleanupReport'
         '422':
           description: Validation Error
           content:
@@ -222,9 +218,7 @@ paths:
           content:
             application/json:
               schema:
-                additionalProperties: true
-                type: object
-                title: Response List Clusters Api V1 Clusters Get
+                $ref: '#/components/schemas/ClusterList'
     post:
       tags:
       - clusters
@@ -235,7 +229,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/Cluster'
+              $ref: '#/components/schemas/Cluster-Input'
         required: true
       responses:
         '201':
@@ -243,7 +237,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Add Cluster Api V1 Clusters Post
+                $ref: '#/components/schemas/Cluster-Output'
         '422':
           description: Validation Error
           content:
@@ -294,7 +288,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Get Cluster Api V1 Clusters  Cluster  Get
+                $ref: '#/components/schemas/Cluster-Output'
         '422':
           description: Validation Error
           content:
@@ -319,14 +313,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/Cluster'
+              $ref: '#/components/schemas/Cluster-Input'
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                title: Response Put Cluster Api V1 Clusters  Cluster  Put
+                $ref: '#/components/schemas/Cluster-Output'
         '422':
           description: Validation Error
           content:
@@ -369,7 +363,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response List Cluster Discovered Vms Api V1 Clusters  Cluster  Discover Get
+                $ref: '#/components/schemas/DiscoverList'
         '422':
           description: Validation Error
           content:
@@ -396,9 +390,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Hypervisors Api V1 Clusters  Cluster  Hypervisors Get
+                $ref: '#/components/schemas/HypervisorList'
         '422':
           description: Validation Error
           content:
@@ -437,7 +429,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Add Hypervisor Api V1 Clusters  Cluster  Hypervisors Post
+                $ref: '#/components/schemas/HypervisorHostkeys'
         '422':
           description: Validation Error
           content:
@@ -498,7 +490,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Get Hypervisor Api V1 Clusters  Cluster  Hypervisors  Hypervisor  Get
+                $ref: '#/components/schemas/Hypervisor'
         '422':
           description: Validation Error
           content:
@@ -541,7 +533,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Put Hypervisor Api V1 Clusters  Cluster  Hypervisors  Hypervisor  Put
+                $ref: '#/components/schemas/HypervisorHostkeys'
         '422':
           description: Validation Error
           content:
@@ -577,10 +569,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Hypervisor Pools Api V1 Clusters  Cluster  Hypervisors  Hypervisor  Pools
-                  Get
+                $ref: '#/components/schemas/PoolList'
         '422':
           description: Validation Error
           content:
@@ -616,7 +605,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Cluster Status Api V1 Clusters  Cluster  Status Get
+                $ref: '#/components/schemas/ClusterStatus'
         '422':
           description: Validation Error
           content:
@@ -643,9 +632,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Vms Api V1 Clusters  Cluster  Vms Get
+                $ref: '#/components/schemas/VmList'
         '422':
           description: Validation Error
           content:
@@ -678,10 +665,10 @@ paths:
           application/json:
             schema:
               anyOf:
-              - $ref: '#/components/schemas/Vm'
+              - $ref: '#/components/schemas/Vm-Input'
               - type: array
                 items:
-                  $ref: '#/components/schemas/Vm'
+                  $ref: '#/components/schemas/Vm-Input'
               title: Vm
       responses:
         '201':
@@ -689,7 +676,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Add Vm Api V1 Clusters  Cluster  Vms Post
+                $ref: '#/components/schemas/VmList'
         '422':
           description: Validation Error
           content:
@@ -760,7 +747,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Get Vm Api V1 Clusters  Cluster  Vms  Uuid  Get
+                $ref: '#/components/schemas/Vm-Output'
         '422':
           description: Validation Error
           content:
@@ -794,14 +781,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/Vm'
+              $ref: '#/components/schemas/Vm-Input'
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                title: Response Put Vm Api V1 Clusters  Cluster  Vms  Uuid  Put
+                $ref: '#/components/schemas/Vm-Output'
         '422':
           description: Validation Error
           content:
@@ -817,10 +804,11 @@ paths:
       operationId: get_config_api_v1_config_get
       responses:
         '200':
-          description: Successful Response
+          description: The config block, secrets redacted.
           content:
             application/json:
               schema:
+                $ref: '#/components/schemas/CoreConfig'
                 additionalProperties: true
                 type: object
                 title: Response Get Config Api V1 Config Get
@@ -847,10 +835,11 @@ paths:
         required: true
       responses:
         '200':
-          description: Successful Response
+          description: The config block, secrets redacted.
           content:
             application/json:
               schema:
+                $ref: '#/components/schemas/CoreConfig'
                 additionalProperties: true
                 type: object
                 title: Response Put Config Api V1 Config Put
@@ -883,10 +872,11 @@ paths:
         required: true
       responses:
         '200':
-          description: Successful Response
+          description: The config block, secrets redacted.
           content:
             application/json:
               schema:
+                $ref: '#/components/schemas/CoreConfig'
                 additionalProperties: true
                 type: object
                 title: Response Patch Config Api V1 Config Patch
@@ -912,11 +902,13 @@ paths:
           title: Section
       responses:
         '200':
-          description: Successful Response
+          description: One config section, secrets redacted.
           content:
             application/json:
               schema:
                 title: Response Get Config Section Api V1 Config  Section  Get
+                type: object
+                description: The CoreConfig subschema named by `section`.
         '422':
           description: Validation Error
           content:
@@ -944,11 +936,13 @@ paths:
               title: Body
       responses:
         '200':
-          description: Successful Response
+          description: One config section, secrets redacted.
           content:
             application/json:
               schema:
                 title: Response Patch Config Section Api V1 Config  Section  Patch
+                type: object
+                description: The CoreConfig subschema named by `section`.
         '422':
           description: Validation Error
           content:
@@ -976,11 +970,13 @@ paths:
               title: Value
       responses:
         '200':
-          description: Successful Response
+          description: One config section, secrets redacted.
           content:
             application/json:
               schema:
                 title: Response Put Config Section Api V1 Config  Section  Put
+                type: object
+                description: The CoreConfig subschema named by `section`.
         '422':
           description: Validation Error
           content:
@@ -990,7 +986,7 @@ paths:
   /api/v1/hostkeys:
     get:
       tags:
-      - hostkeys
+      - clusters
       summary: List Trusted
       description: Host keys currently trusted (known_hosts), without the key blobs.
       operationId: list_trusted_api_v1_hostkeys_get
@@ -1000,11 +996,11 @@ paths:
           content:
             application/json:
               schema:
-                title: Response List Trusted Api V1 Hostkeys Get
+                $ref: '#/components/schemas/TrustedList'
   /api/v1/hostkeys/confirm:
     post:
       tags:
-      - hostkeys
+      - clusters
       summary: Confirm Pending
       description: 'Trust selected pending host keys (writes known_hosts).
 
@@ -1023,7 +1019,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Confirm Pending Api V1 Hostkeys Confirm Post
+                $ref: '#/components/schemas/ConfirmResult'
         '422':
           description: Validation Error
           content:
@@ -1033,7 +1029,7 @@ paths:
   /api/v1/hostkeys/pending:
     get:
       tags:
-      - hostkeys
+      - clusters
       summary: List Pending
       description: 'Scanned keys awaiting review; `status: changed` = possible MITM.'
       operationId: list_pending_api_v1_hostkeys_pending_get
@@ -1043,11 +1039,11 @@ paths:
           content:
             application/json:
               schema:
-                title: Response List Pending Api V1 Hostkeys Pending Get
+                $ref: '#/components/schemas/PendingList'
   /api/v1/hostkeys/reject:
     post:
       tags:
-      - hostkeys
+      - clusters
       summary: Reject Pending
       description: 'Drop selected pending host keys without trusting them.
 
@@ -1066,7 +1062,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Reject Pending Api V1 Hostkeys Reject Post
+                $ref: '#/components/schemas/RejectResult'
         '422':
           description: Validation Error
           content:
@@ -1076,7 +1072,7 @@ paths:
   /api/v1/hostkeys/scan:
     post:
       tags:
-      - hostkeys
+      - clusters
       summary: Scan
       description: 'Scan hypervisors'' SSH host keys and stage unknown ones for review.
 
@@ -1101,7 +1097,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Scan Api V1 Hostkeys Scan Post
+                $ref: '#/components/schemas/ScanReport'
         '422':
           description: Validation Error
           content:
@@ -1199,9 +1195,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Jobs Api V1 Jobs Get
+                $ref: '#/components/schemas/JobPage'
         '422':
           description: Validation Error
           content:
@@ -1257,7 +1251,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Get Job Api V1 Jobs  Job Id  Get
+                $ref: '#/components/schemas/JobRecord'
         '422':
           description: Validation Error
           content:
@@ -1284,7 +1278,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Cancel Job Api V1 Jobs  Job Id  Cancel Post
+                $ref: '#/components/schemas/CancelAck'
         '422':
           description: Validation Error
           content:
@@ -1432,9 +1426,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Backup Metrics Api V1 Metrics Backups Get
+                $ref: '#/components/schemas/BackupSamples'
         '422':
           description: Validation Error
           content:
@@ -1480,9 +1472,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Chains Metrics Api V1 Metrics Chains Get
+                $ref: '#/components/schemas/ChainStats'
         '422':
           description: Validation Error
           content:
@@ -1529,9 +1519,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Host Metrics Api V1 Metrics Host Get
+                $ref: '#/components/schemas/HostSamples'
         '422':
           description: Validation Error
           content:
@@ -1576,9 +1564,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Host Disk Metrics Api V1 Metrics Host Disks Get
+                $ref: '#/components/schemas/HostDiskSamples'
         '422':
           description: Validation Error
           content:
@@ -1623,9 +1609,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Host Fs Metrics Api V1 Metrics Host Fs Get
+                $ref: '#/components/schemas/HostFsSamples'
         '422':
           description: Validation Error
           content:
@@ -1670,9 +1654,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Host Net Metrics Api V1 Metrics Host Nets Get
+                $ref: '#/components/schemas/HostNetSamples'
         '422':
           description: Validation Error
           content:
@@ -1708,9 +1690,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Job Metrics Api V1 Metrics Jobs Get
+                $ref: '#/components/schemas/JobMetrics'
         '422':
           description: Validation Error
           content:
@@ -1726,10 +1706,11 @@ paths:
       operationId: prometheus_metrics_api_v1_metrics_prometheus_get
       responses:
         '200':
-          description: Successful Response
+          description: Prometheus/OpenMetrics text exposition.
           content:
-            application/json:
-              schema: {}
+            text/plain:
+              schema:
+                type: string
   /api/v1/metrics/repositories/forecast:
     get:
       tags:
@@ -1757,9 +1738,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Repositories Forecast Api V1 Metrics Repositories Forecast Get
+                $ref: '#/components/schemas/RepoForecastList'
         '422':
           description: Validation Error
           content:
@@ -1813,9 +1792,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Repositories Io Api V1 Metrics Repositories Io Get
+                $ref: '#/components/schemas/RepoIo'
         '422':
           description: Validation Error
           content:
@@ -1867,9 +1844,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Repositories Series Api V1 Metrics Repositories Series Get
+                $ref: '#/components/schemas/RepoSeriesList'
         '422':
           description: Validation Error
           content:
@@ -1929,9 +1904,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Repositories Vm Series Api V1 Metrics Repositories Vms Get
+                $ref: '#/components/schemas/VmRepoSamples'
         '422':
           description: Validation Error
           content:
@@ -1996,9 +1969,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Success Metrics Api V1 Metrics Success Get
+                $ref: '#/components/schemas/SuccessMetrics'
         '422':
           description: Validation Error
           content:
@@ -2037,9 +2008,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Success Series Api V1 Metrics Success Series Get
+                $ref: '#/components/schemas/SuccessSeries'
         '422':
           description: Validation Error
           content:
@@ -2078,9 +2047,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Throughput Window Api V1 Metrics Throughput Get
+                $ref: '#/components/schemas/ThroughputSamples'
         '422':
           description: Validation Error
           content:
@@ -2118,9 +2085,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Vms Metrics Api V1 Metrics Vms Get
+                $ref: '#/components/schemas/VmMetricsList'
         '422':
           description: Validation Error
           content:
@@ -2154,9 +2119,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Mounts Api V1 Mounts Get
+                $ref: '#/components/schemas/MountList'
         '422':
           description: Validation Error
           content:
@@ -2181,7 +2144,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Open Mount Api V1 Mounts Post
+                $ref: '#/components/schemas/MountSummary'
         '422':
           description: Validation Error
           content:
@@ -2232,7 +2195,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Mount Detail Api V1 Mounts  Mount Id  Get
+                $ref: '#/components/schemas/MountDetail'
         '422':
           description: Validation Error
           content:
@@ -2268,11 +2231,10 @@ paths:
           title: Path
       responses:
         '200':
-          description: Successful Response
+          description: A single file as-is, or a .tar.gz of the selection.
           content:
-            application/json:
-              schema:
-                title: Response Download From Mount Api V1 Mounts  Mount Id  Download Get
+            application/octet-stream: {}
+            application/gzip: {}
         '422':
           description: Validation Error
           content:
@@ -2306,7 +2268,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Ls Mount Api V1 Mounts  Mount Id  Ls Get
+                $ref: '#/components/schemas/LsResult'
         '422':
           description: Validation Error
           content:
@@ -2374,9 +2336,7 @@ paths:
           content:
             application/json:
               schema:
-                additionalProperties: true
-                type: object
-                title: Response List Orphans Api V1 Orphans Get
+                $ref: '#/components/schemas/OrphanList'
   /api/v1/repositories:
     get:
       tags:
@@ -2414,9 +2374,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response List Repositories Api V1 Repositories Get
+                $ref: '#/components/schemas/RepositoryList'
         '422':
           description: Validation Error
           content:
@@ -2441,7 +2399,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Add Repository Api V1 Repositories Post
+                $ref: '#/components/schemas/BackupRepository'
         '422':
           description: Validation Error
           content:
@@ -2513,9 +2471,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Get Repository Api V1 Repositories  Repository  Get
+                $ref: '#/components/schemas/RepositoryBucket'
         '422':
           description: Validation Error
           content:
@@ -2549,7 +2505,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Put Repository Api V1 Repositories  Repository  Put
+                $ref: '#/components/schemas/BackupRepository'
         '422':
           description: Validation Error
           content:
@@ -2585,7 +2541,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Set Default Repository Api V1 Repositories  Repository  Default Put
+                $ref: '#/components/schemas/DefaultRepository'
         '422':
           description: Validation Error
           content:
@@ -2605,9 +2561,7 @@ paths:
           content:
             application/json:
               schema:
-                additionalProperties: true
-                type: object
-                title: Response List Schedules Api V1 Schedules Get
+                $ref: '#/components/schemas/ScheduleList'
   /api/v1/schedules/oneoff:
     post:
       tags:
@@ -2632,7 +2586,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Create Oneoff Api V1 Schedules Oneoff Post
+                $ref: '#/components/schemas/OneoffOutcome'
         '422':
           description: Validation Error
           content:
@@ -2686,9 +2640,7 @@ paths:
           content:
             application/json:
               schema:
-                additionalProperties: true
-                type: object
-                title: Response Status Api V1 Status Get
+                $ref: '#/components/schemas/ServiceStatus'
   /api/v1/vms/{uuid}/backups:
     delete:
       tags:
@@ -2841,7 +2793,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Backup Detail Api V1 Vms  Uuid  Backups  Rotation   Chain  Get
+                $ref: '#/components/schemas/ChainDetail'
         '422':
           description: Validation Error
           content:
@@ -2851,7 +2803,7 @@ paths:
   /api/v1/vms/{uuid}/location:
     get:
       tags:
-      - jobs
+      - clusters
       summary: Vm Location
       description: Find which hypervisor currently defines the VM (via virsh discovery).
       operationId: vm_location_api_v1_vms__uuid__location_get
@@ -2871,7 +2823,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Vm Location Api V1 Vms  Uuid  Location Get
+                $ref: '#/components/schemas/VmLocation'
         '422':
           description: Validation Error
           content:
@@ -2924,7 +2876,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Trigger Restore Api V1 Vms  Uuid  Restore Post
+                $ref: '#/components/schemas/JobRecord'
         '422':
           description: Validation Error
           content:
@@ -2954,7 +2906,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Vm Storage Usage Api V1 Vms  Uuid  Storage Get
+                $ref: '#/components/schemas/VmStorage'
         '422':
           description: Validation Error
           content:
@@ -2996,7 +2948,7 @@ paths:
           content:
             application/json:
               schema:
-                title: Response Trigger Verify Api V1 Vms  Uuid  Verify Post
+                $ref: '#/components/schemas/JobRecord'
         '422':
           description: Validation Error
           content:
@@ -3016,12 +2968,99 @@ paths:
           content:
             application/json:
               schema:
-                additionalProperties:
-                  type: string
-                type: object
-                title: Response Health Health Get
+                $ref: '#/components/schemas/HealthStatus'
 components:
   schemas:
+    ApiConfig:
+      properties:
+        host:
+          type: string
+          title: Host
+          default: localhost
+        port:
+          type: integer
+          maximum: 65535.0
+          minimum: 1.0
+          title: Port
+          default: 8443
+        expose_commands:
+          type: boolean
+          title: Expose Commands
+          default: true
+        rbac:
+          $ref: '#/components/schemas/RbacConfig'
+      additionalProperties: false
+      type: object
+      title: ApiConfig
+    AuditList:
+      properties:
+        audit:
+          items:
+            $ref: '#/components/schemas/AuditRow'
+          type: array
+          title: Audit
+      type: object
+      required:
+      - audit
+      title: AuditList
+    AuditRow:
+      properties:
+        id:
+          type: integer
+          title: Id
+        ts:
+          type: string
+          title: Ts
+        actor:
+          type: string
+          title: Actor
+        mechanism:
+          type: string
+          title: Mechanism
+        action:
+          type: string
+          title: Action
+        target:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target
+        detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Detail
+      type: object
+      required:
+      - id
+      - ts
+      - actor
+      - mechanism
+      - action
+      - target
+      - detail
+      title: AuditRow
+    BackupConfig:
+      properties:
+        retention:
+          anyOf:
+          - $ref: '#/components/schemas/RetentionPolicy'
+          - type: 'null'
+        min_free_percent:
+          type: number
+          maximum: 100.0
+          minimum: 0.0
+          title: Min Free Percent
+          default: 10
+        misfire_grace_time:
+          type: integer
+          minimum: 0.0
+          title: Misfire Grace Time
+          default: 3600
+      additionalProperties: false
+      type: object
+      title: BackupConfig
+      description: How backups behave (destinations live under `repositories`).
     BackupLevel:
       type: string
       enum:
@@ -3031,6 +3070,17 @@ components:
       - diff
       - copy
       title: BackupLevel
+    BackupList:
+      properties:
+        backups:
+          items:
+            $ref: '#/components/schemas/BackupRow'
+          type: array
+          title: Backups
+      type: object
+      required:
+      - backups
+      title: BackupList
     BackupRepository:
       properties:
         name:
@@ -3059,13 +3109,576 @@ components:
         A VM''s backups may span repositories over time (browse/restore/retention
 
         aggregate across them); this only picks where NEW backups land.'
+    BackupRow:
+      properties:
+        rotation:
+          type: string
+          title: Rotation
+        chain:
+          type: string
+          title: Chain
+        repository:
+          type: string
+          title: Repository
+        size_bytes:
+          type: integer
+          title: Size Bytes
+        points:
+          type: integer
+          title: Points
+        restore_points:
+          items:
+            type: string
+          type: array
+          title: Restore Points
+        restore_point_times:
+          additionalProperties:
+            type: string
+          type: object
+          title: Restore Point Times
+        disks:
+          items:
+            type: string
+          type: array
+          title: Disks
+        modified:
+          type: string
+          title: Modified
+        mtime:
+          type: number
+          title: Mtime
+        uuid:
+          type: string
+          title: Uuid
+      type: object
+      required:
+      - rotation
+      - chain
+      - repository
+      - size_bytes
+      - points
+      - restore_points
+      - restore_point_times
+      - disks
+      - modified
+      - mtime
+      - uuid
+      title: BackupRow
+    BackupSamples:
+      properties:
+        samples:
+          items:
+            $ref: '#/components/schemas/BackupSummaryRow'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - samples
+      title: BackupSamples
+    BackupSummaryRow:
+      properties:
+        job_id:
+          type: string
+          title: Job Id
+        uuid:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Uuid
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+        level:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Level
+        ts:
+          type: string
+          title: Ts
+        duration_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Duration Seconds
+        fstype:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fstype
+        block_io:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Block Io
+        net_in_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Net In Bytes
+        net_out_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Net Out Bytes
+        disk_read_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Disk Read Bytes
+        disk_write_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Disk Write Bytes
+        avg_disk_write_bps:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Avg Disk Write Bps
+        peak_disk_write_bps:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Peak Disk Write Bps
+        avg_net_bps:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Avg Net Bps
+        peak_net_bps:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Peak Net Bps
+        kind:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Kind
+        logical_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Logical Bytes
+        stored_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Stored Bytes
+        compression_ratio:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Compression Ratio
+        verify_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Verify Seconds
+      additionalProperties: true
+      type: object
+      required:
+      - job_id
+      - uuid
+      - repository
+      - level
+      - ts
+      - duration_seconds
+      - fstype
+      - block_io
+      - net_in_bytes
+      - net_out_bytes
+      - disk_read_bytes
+      - disk_write_bytes
+      - avg_disk_write_bps
+      - peak_disk_write_bps
+      - avg_net_bps
+      - peak_net_bps
+      - kind
+      - logical_bytes
+      - stored_bytes
+      - compression_ratio
+      - verify_seconds
+      title: BackupSummaryRow
+      description: One `backup_summary` row (a finished job's coarse aggregate).
     BackupType:
       type: string
       enum:
       - auto
       - copy
       title: BackupType
-    Cluster:
+    Caller:
+      properties:
+        user:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: User
+        role:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Role
+        permissions:
+          items:
+            type: string
+          type: array
+          title: Permissions
+        mechanism:
+          type: string
+          title: Mechanism
+      type: object
+      required:
+      - user
+      - role
+      - permissions
+      - mechanism
+      title: Caller
+    CancelAck:
+      properties:
+        status:
+          type: string
+          title: Status
+        id:
+          type: string
+          title: Id
+      type: object
+      required:
+      - status
+      - id
+      title: CancelAck
+    ChainDetail:
+      properties:
+        rotation:
+          type: string
+          title: Rotation
+        chain:
+          type: string
+          title: Chain
+        repository:
+          type: string
+          title: Repository
+        files:
+          items:
+            $ref: '#/components/schemas/ChainFile'
+          type: array
+          title: Files
+        restore_points:
+          items:
+            type: string
+          type: array
+          title: Restore Points
+        restore_point_times:
+          additionalProperties:
+            type: string
+          type: object
+          title: Restore Point Times
+        disks:
+          items:
+            type: string
+          type: array
+          title: Disks
+        dump:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Dump
+      type: object
+      required:
+      - rotation
+      - chain
+      - repository
+      - files
+      - restore_points
+      - restore_point_times
+      - disks
+      - dump
+      title: ChainDetail
+    ChainFile:
+      properties:
+        name:
+          type: string
+          title: Name
+        size_bytes:
+          type: integer
+          title: Size Bytes
+      type: object
+      required:
+      - name
+      - size_bytes
+      title: ChainFile
+    ChainRollupRow:
+      properties:
+        repository:
+          type: string
+          title: Repository
+        uuid:
+          type: string
+          title: Uuid
+        chains:
+          type: integer
+          title: Chains
+        points:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Points
+        size_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Size Bytes
+        logical_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Logical Bytes
+        stored_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Stored Bytes
+        oldest_chain:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Oldest Chain
+        newest_chain:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Newest Chain
+        newest_modified:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Newest Modified
+        compression_ratio:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Compression Ratio
+      additionalProperties: true
+      type: object
+      required:
+      - repository
+      - uuid
+      - chains
+      - points
+      - size_bytes
+      - logical_bytes
+      - stored_bytes
+      - oldest_chain
+      - newest_chain
+      - newest_modified
+      - compression_ratio
+      title: ChainRollupRow
+    ChainRow:
+      properties:
+        rotation:
+          type: string
+          title: Rotation
+        chain:
+          type: string
+          title: Chain
+        repository:
+          type: string
+          title: Repository
+        size_bytes:
+          type: integer
+          title: Size Bytes
+        points:
+          type: integer
+          title: Points
+        restore_points:
+          items:
+            type: string
+          type: array
+          title: Restore Points
+        restore_point_times:
+          additionalProperties:
+            type: string
+          type: object
+          title: Restore Point Times
+        disks:
+          items:
+            type: string
+          type: array
+          title: Disks
+        modified:
+          type: string
+          title: Modified
+        mtime:
+          type: number
+          title: Mtime
+      type: object
+      required:
+      - rotation
+      - chain
+      - repository
+      - size_bytes
+      - points
+      - restore_points
+      - restore_point_times
+      - disks
+      - modified
+      - mtime
+      title: ChainRow
+      description: One backup chain on disk (catalog.list_chains, repository-tagged).
+    ChainStats:
+      properties:
+        chains:
+          items:
+            $ref: '#/components/schemas/ChainStatsRow'
+          type: array
+          title: Chains
+        truncated:
+          type: boolean
+          title: Truncated
+      type: object
+      required:
+      - chains
+      - truncated
+      title: ChainStats
+    ChainStatsRow:
+      properties:
+        repository:
+          type: string
+          title: Repository
+        uuid:
+          type: string
+          title: Uuid
+        rotation:
+          type: string
+          title: Rotation
+        chain:
+          type: string
+          title: Chain
+        mtime:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Mtime
+        size_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Size Bytes
+        points:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Points
+        restore_points:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Restore Points
+        disks:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Disks
+        modified:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Modified
+        logical_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Logical Bytes
+        stored_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Stored Bytes
+        compression_ratio:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Compression Ratio
+        computed_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Computed At
+      additionalProperties: true
+      type: object
+      required:
+      - repository
+      - uuid
+      - rotation
+      - chain
+      - mtime
+      - size_bytes
+      - points
+      - restore_points
+      - disks
+      - modified
+      - logical_bytes
+      - stored_bytes
+      - compression_ratio
+      - computed_at
+      title: ChainStatsRow
+    CleanupReport:
+      properties:
+        deleted:
+          type: boolean
+          title: Deleted
+        vms:
+          items:
+            $ref: '#/components/schemas/CleanupVictim'
+          type: array
+          title: Vms
+        skipped_busy:
+          items:
+            type: string
+          type: array
+          title: Skipped Busy
+      type: object
+      required:
+      - deleted
+      - vms
+      - skipped_busy
+      title: CleanupReport
+    CleanupVictim:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        cluster:
+          type: string
+          title: Cluster
+        policy:
+          $ref: '#/components/schemas/RetentionPolicy'
+        chains:
+          items:
+            $ref: '#/components/schemas/ChainRow'
+          type: array
+          title: Chains
+      type: object
+      required:
+      - uuid
+      - name
+      - cluster
+      - policy
+      - chains
+      title: CleanupVictim
+    Cluster-Input:
       properties:
         name:
           type: string
@@ -3077,7 +3690,7 @@ components:
           title: Hypervisors
         vms:
           items:
-            $ref: '#/components/schemas/Vm'
+            $ref: '#/components/schemas/Vm-Input'
           type: array
           title: Vms
       additionalProperties: false
@@ -3085,6 +3698,177 @@ components:
       required:
       - name
       title: Cluster
+    Cluster-Output:
+      properties:
+        name:
+          type: string
+          title: Name
+        hypervisors:
+          items:
+            $ref: '#/components/schemas/Hypervisor'
+          type: array
+          title: Hypervisors
+        vms:
+          items:
+            $ref: '#/components/schemas/Vm-Output'
+          type: array
+          title: Vms
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      title: Cluster
+    ClusterList:
+      properties:
+        clusters:
+          items:
+            $ref: '#/components/schemas/Cluster-Output'
+          type: array
+          title: Clusters
+      type: object
+      required:
+      - clusters
+      title: ClusterList
+    ClusterStatus:
+      properties:
+        as_of:
+          type: string
+          title: As Of
+        hypervisors:
+          additionalProperties:
+            $ref: '#/components/schemas/HypervisorReachability'
+          type: object
+          title: Hypervisors
+      type: object
+      required:
+      - as_of
+      - hypervisors
+      title: ClusterStatus
+    ConfirmResult:
+      properties:
+        confirmed:
+          items:
+            $ref: '#/components/schemas/PendingEntry'
+          type: array
+          title: Confirmed
+        remaining_pending:
+          type: integer
+          title: Remaining Pending
+      type: object
+      required:
+      - confirmed
+      - remaining_pending
+      title: ConfirmResult
+    CoreConfig:
+      properties:
+        system:
+          $ref: '#/components/schemas/SystemConfig'
+        backup:
+          $ref: '#/components/schemas/BackupConfig'
+        runner:
+          $ref: '#/components/schemas/RunnerConfig'
+        notifications:
+          $ref: '#/components/schemas/NotificationsConfig'
+        api:
+          $ref: '#/components/schemas/ApiConfig'
+      additionalProperties: false
+      type: object
+      title: CoreConfig
+      description: 'The tunable backup-server settings edited through the `/config` API.
+
+
+        Grouped under `backup_server.config`; the `repositories` and `clusters`
+
+        data resources live outside it (their own API endpoints), so config edits
+
+        and repository/cluster edits are separate concerns.'
+    DefaultRepository:
+      properties:
+        default_repository:
+          type: string
+          title: Default Repository
+      type: object
+      required:
+      - default_repository
+      title: DefaultRepository
+    DiscoverList:
+      properties:
+        domains:
+          items:
+            $ref: '#/components/schemas/DiscoveredDomain'
+          type: array
+          title: Domains
+        as_of:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: As Of
+        errors:
+          items:
+            type: string
+          type: array
+          title: Errors
+      type: object
+      required:
+      - domains
+      - as_of
+      - errors
+      title: DiscoverList
+    DiscoveredDomain:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: State
+        hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Hypervisor
+        configured:
+          type: boolean
+          title: Configured
+        last_backup_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup At
+        last_backup_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Status
+        last_backup_level:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Level
+        last_backup_job_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Job Id
+      type: object
+      required:
+      - uuid
+      - name
+      - state
+      - hypervisor
+      - configured
+      - last_backup_at
+      - last_backup_status
+      - last_backup_level
+      - last_backup_job_id
+      title: DiscoveredDomain
     HTTPValidationError:
       properties:
         detail:
@@ -3094,6 +3878,403 @@ components:
           title: Detail
       type: object
       title: HTTPValidationError
+    HealthStatus:
+      properties:
+        status:
+          type: string
+          title: Status
+      type: object
+      required:
+      - status
+      title: HealthStatus
+    HostDiskRow:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        device:
+          type: string
+          title: Device
+        read_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Read Bytes
+        write_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Write Bytes
+        reads:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Reads
+        writes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Writes
+        read_time_ms:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Read Time Ms
+        write_time_ms:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Write Time Ms
+        io_time_ms:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Io Time Ms
+        weighted_io_time_ms:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Weighted Io Time Ms
+        in_flight:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: In Flight
+      additionalProperties: true
+      type: object
+      required:
+      - ts
+      - device
+      - read_bytes
+      - write_bytes
+      - reads
+      - writes
+      - read_time_ms
+      - write_time_ms
+      - io_time_ms
+      - weighted_io_time_ms
+      - in_flight
+      title: HostDiskRow
+    HostDiskSamples:
+      properties:
+        samples:
+          items:
+            $ref: '#/components/schemas/HostDiskRow'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - samples
+      title: HostDiskSamples
+    HostFsRow:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        mount:
+          type: string
+          title: Mount
+        total_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Total Bytes
+        used_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Used Bytes
+        free_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Free Bytes
+        inodes_total:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Inodes Total
+        inodes_free:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Inodes Free
+      additionalProperties: true
+      type: object
+      required:
+      - ts
+      - mount
+      - total_bytes
+      - used_bytes
+      - free_bytes
+      - inodes_total
+      - inodes_free
+      title: HostFsRow
+    HostFsSamples:
+      properties:
+        samples:
+          items:
+            $ref: '#/components/schemas/HostFsRow'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - samples
+      title: HostFsSamples
+    HostKey:
+      properties:
+        host:
+          type: string
+          title: Host
+        key_type:
+          type: string
+          title: Key Type
+        key:
+          type: string
+          title: Key
+        fingerprint:
+          type: string
+          title: Fingerprint
+      type: object
+      required:
+      - host
+      - key_type
+      - key
+      - fingerprint
+      title: HostKey
+    HostNetRow:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        iface:
+          type: string
+          title: Iface
+        rx_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Rx Bytes
+        tx_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Tx Bytes
+        rx_packets:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Rx Packets
+        tx_packets:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Tx Packets
+        rx_errs:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Rx Errs
+        tx_errs:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Tx Errs
+        rx_drop:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Rx Drop
+        tx_drop:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Tx Drop
+      additionalProperties: true
+      type: object
+      required:
+      - ts
+      - iface
+      - rx_bytes
+      - tx_bytes
+      - rx_packets
+      - tx_packets
+      - rx_errs
+      - tx_errs
+      - rx_drop
+      - tx_drop
+      title: HostNetRow
+    HostNetSamples:
+      properties:
+        samples:
+          items:
+            $ref: '#/components/schemas/HostNetRow'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - samples
+      title: HostNetSamples
+    HostSampleRow:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        cpu_percent:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Cpu Percent
+        mem_used_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Mem Used Bytes
+        mem_total_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Mem Total Bytes
+        mem_cached_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Mem Cached Bytes
+        swap_total_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Swap Total Bytes
+        swap_used_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Swap Used Bytes
+        load1:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Load1
+        load5:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Load5
+        load15:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Load15
+        iowait_percent:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Iowait Percent
+        procs_running:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Procs Running
+        procs_blocked:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Procs Blocked
+        ctxt_per_second:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Ctxt Per Second
+        service_cpu_percent:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Service Cpu Percent
+        service_rss_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Service Rss Bytes
+        service_fds:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Service Fds
+        core_percents:
+          anyOf:
+          - items:
+              type: number
+            type: array
+          - type: 'null'
+          title: Core Percents
+      additionalProperties: true
+      type: object
+      required:
+      - ts
+      - cpu_percent
+      - mem_used_bytes
+      - mem_total_bytes
+      - mem_cached_bytes
+      - swap_total_bytes
+      - swap_used_bytes
+      - load1
+      - load5
+      - load15
+      - iowait_percent
+      - procs_running
+      - procs_blocked
+      - ctxt_per_second
+      - service_cpu_percent
+      - service_rss_bytes
+      - service_fds
+      title: HostSampleRow
+    HostSamples:
+      properties:
+        samples:
+          items:
+            $ref: '#/components/schemas/HostSampleRow'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - samples
+      title: HostSamples
+    HostkeyScan:
+      properties:
+        trusted:
+          items:
+            $ref: '#/components/schemas/HostKey'
+          type: array
+          title: Trusted
+        pending:
+          items:
+            $ref: '#/components/schemas/PendingEntry'
+          type: array
+          title: Pending
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+      type: object
+      required:
+      - trusted
+      - pending
+      title: HostkeyScan
+      description: Host-key scan triggered by adding/re-pointing an ssh hypervisor.
+    HttpsListener:
+      properties:
+        host:
+          type: string
+          title: Host
+        port:
+          type: integer
+          title: Port
+      type: object
+      required:
+      - host
+      - port
+      title: HttpsListener
     Hypervisor:
       properties:
         name:
@@ -3128,6 +4309,413 @@ components:
       required:
       - name
       title: Hypervisor
+    HypervisorHostkeys:
+      properties:
+        name:
+          type: string
+          title: Name
+        fqdn:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fqdn
+        uri:
+          type: string
+          title: Uri
+          default: qemu+ssh://root@{fqdn}/system
+        nbd_ip:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Nbd Ip
+        nbd_tls:
+          type: boolean
+          title: Nbd Tls
+          default: false
+        max_concurrent_backups:
+          anyOf:
+          - type: integer
+            minimum: 1.0
+          - type: 'null'
+          title: Max Concurrent Backups
+        hostkeys:
+          anyOf:
+          - $ref: '#/components/schemas/HostkeyScan'
+          - type: 'null'
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      title: HypervisorHostkeys
+      description: Hypervisor plus its scan summary (null for non-ssh URIs / no rescan).
+    HypervisorList:
+      properties:
+        hypervisors:
+          items:
+            $ref: '#/components/schemas/Hypervisor'
+          type: array
+          title: Hypervisors
+      type: object
+      required:
+      - hypervisors
+      title: HypervisorList
+    HypervisorReachability:
+      properties:
+        status:
+          type: string
+          title: Status
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+      type: object
+      required:
+      - status
+      title: HypervisorReachability
+    JiraServiceManagementConfig:
+      properties:
+        type:
+          type: string
+          const: jira_service_management
+          title: Type
+          default: jira_service_management
+        api_key:
+          type: string
+          title: Api Key
+      additionalProperties: false
+      type: object
+      required:
+      - api_key
+      title: JiraServiceManagementConfig
+      description: Jira Service Management (Cloud) notification provider.
+    JobCommand:
+      properties:
+        phase:
+          type: string
+          title: Phase
+        argv:
+          items:
+            type: string
+          type: array
+          title: Argv
+        started_at:
+          type: string
+          title: Started At
+        duration_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Duration Seconds
+      type: object
+      required:
+      - phase
+      - argv
+      - started_at
+      title: JobCommand
+    JobCount:
+      properties:
+        kind:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Kind
+        status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status
+        count:
+          type: integer
+          title: Count
+      type: object
+      required:
+      - kind
+      - status
+      - count
+      title: JobCount
+    JobMetrics:
+      properties:
+        job_id:
+          type: string
+          title: Job Id
+        samples:
+          items:
+            $ref: '#/components/schemas/ResourceRow'
+          type: array
+          title: Samples
+        summary:
+          anyOf:
+          - $ref: '#/components/schemas/BackupSummaryRow'
+          - type: 'null'
+        block_io:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Block Io
+        fstype:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fstype
+      type: object
+      required:
+      - job_id
+      - samples
+      - summary
+      - block_io
+      - fstype
+      title: JobMetrics
+    JobPage:
+      properties:
+        jobs:
+          items:
+            $ref: '#/components/schemas/JobRecord'
+          type: array
+          title: Jobs
+        next_cursor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Next Cursor
+      type: object
+      required:
+      - jobs
+      - next_cursor
+      title: JobPage
+    JobRecord:
+      properties:
+        id:
+          type: string
+          title: Id
+        uuid:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        cluster:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster
+        hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Hypervisor
+        kind:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Kind
+        level:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Level
+        status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status
+        created_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Created At
+        started_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Started At
+        ended_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Ended At
+        exit_code:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Exit Code
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+        requested_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Requested By
+        chain_intact:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Chain Intact
+        commands:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/JobCommand'
+            type: array
+          - type: 'null'
+          title: Commands
+      type: object
+      required:
+      - id
+      title: JobRecord
+      description: 'One job, live or from history. History rows carry no `name` (the UI maps
+
+        uuid → name itself); `commands` appears only in per-job detail, and only
+
+        when `api.expose_commands` allows.'
+    Listeners:
+      properties:
+        https:
+          $ref: '#/components/schemas/HttpsListener'
+        mtls:
+          type: boolean
+          title: Mtls
+        client_identities:
+          anyOf:
+          - additionalProperties:
+              type: string
+            type: object
+          - type: 'null'
+          title: Client Identities
+      type: object
+      required:
+      - https
+      - mtls
+      title: Listeners
+    LsEntry:
+      properties:
+        name:
+          type: string
+          title: Name
+        type:
+          type: string
+          title: Type
+        size:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Size
+        modified:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Modified
+        fstype:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fstype
+      type: object
+      required:
+      - name
+      - type
+      - size
+      title: LsEntry
+    LsResult:
+      properties:
+        path:
+          type: string
+          title: Path
+        entries:
+          items:
+            $ref: '#/components/schemas/LsEntry'
+          type: array
+          title: Entries
+      type: object
+      required:
+      - path
+      - entries
+      title: LsResult
+    MountDetail:
+      properties:
+        id:
+          type: string
+          title: Id
+        uuid:
+          type: string
+          title: Uuid
+        rotation:
+          type: string
+          title: Rotation
+        chain:
+          type: string
+          title: Chain
+        disk:
+          type: string
+          title: Disk
+        point:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Point
+        device:
+          type: string
+          title: Device
+        status:
+          type: string
+          title: Status
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+        created_at:
+          type: string
+          title: Created At
+        roots:
+          items:
+            $ref: '#/components/schemas/MountRoot'
+          type: array
+          title: Roots
+        commands:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Commands
+        log:
+          items:
+            type: string
+          type: array
+          title: Log
+      type: object
+      required:
+      - id
+      - uuid
+      - rotation
+      - chain
+      - disk
+      - point
+      - device
+      - status
+      - error
+      - created_at
+      - roots
+      - log
+      title: MountDetail
+    MountList:
+      properties:
+        mounts:
+          items:
+            $ref: '#/components/schemas/MountSummary'
+          type: array
+          title: Mounts
+      type: object
+      required:
+      - mounts
+      title: MountList
     MountRequest:
       properties:
         uuid:
@@ -3161,6 +4749,199 @@ components:
       - rotation
       - chain
       title: MountRequest
+    MountRoot:
+      properties:
+        name:
+          type: string
+          title: Name
+        fstype:
+          type: string
+          title: Fstype
+      type: object
+      required:
+      - name
+      - fstype
+      title: MountRoot
+      description: A mounted filesystem under the mount root (one dir per partition).
+    MountSummary:
+      properties:
+        id:
+          type: string
+          title: Id
+        uuid:
+          type: string
+          title: Uuid
+        rotation:
+          type: string
+          title: Rotation
+        chain:
+          type: string
+          title: Chain
+        disk:
+          type: string
+          title: Disk
+        point:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Point
+        device:
+          type: string
+          title: Device
+        status:
+          type: string
+          title: Status
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+        created_at:
+          type: string
+          title: Created At
+        roots:
+          items:
+            $ref: '#/components/schemas/MountRoot'
+          type: array
+          title: Roots
+      type: object
+      required:
+      - id
+      - uuid
+      - rotation
+      - chain
+      - disk
+      - point
+      - device
+      - status
+      - error
+      - created_at
+      - roots
+      title: MountSummary
+    NotificationsConfig:
+      properties:
+        enabled:
+          type: boolean
+          title: Enabled
+          default: false
+        provider:
+          anyOf:
+          - $ref: '#/components/schemas/JiraServiceManagementConfig'
+          - type: 'null'
+        warning_threshold:
+          type: integer
+          minimum: 1.0
+          title: Warning Threshold
+          default: 1
+        critical_threshold:
+          anyOf:
+          - type: integer
+            minimum: 1.0
+          - type: 'null'
+          title: Critical Threshold
+        warning_priority:
+          type: string
+          enum:
+          - P1
+          - P2
+          - P3
+          - P4
+          - P5
+          title: Warning Priority
+          default: P3
+        critical_priority:
+          type: string
+          enum:
+          - P1
+          - P2
+          - P3
+          - P4
+          - P5
+          title: Critical Priority
+          default: P2
+      additionalProperties: false
+      type: object
+      title: NotificationsConfig
+    NotificationsStatus:
+      properties:
+        enabled:
+          type: boolean
+          title: Enabled
+      type: object
+      required:
+      - enabled
+      title: NotificationsStatus
+    Oneoff:
+      properties:
+        id:
+          type: string
+          title: Id
+        uuid:
+          type: string
+          title: Uuid
+        cluster:
+          type: string
+          title: Cluster
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        level:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Level
+        run_at:
+          type: string
+          title: Run At
+        status:
+          type: string
+          title: Status
+        requested_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Requested By
+        created_at:
+          type: string
+          title: Created At
+        job_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Job Id
+      type: object
+      required:
+      - id
+      - uuid
+      - cluster
+      - name
+      - level
+      - run_at
+      - status
+      - requested_by
+      - created_at
+      - job_id
+      title: Oneoff
+    OneoffOutcome:
+      properties:
+        mode:
+          type: string
+          title: Mode
+        job:
+          anyOf:
+          - $ref: '#/components/schemas/JobRecord'
+          - type: 'null'
+        oneoff:
+          anyOf:
+          - $ref: '#/components/schemas/Oneoff'
+          - type: 'null'
+      type: object
+      required:
+      - mode
+      title: OneoffOutcome
+      description: Immediate runs carry the started job; future ones the persisted one-off.
     OneoffRequest:
       properties:
         uuid:
@@ -3183,6 +4964,586 @@ components:
       required:
       - uuid
       title: OneoffRequest
+    OrphanList:
+      properties:
+        orphans:
+          items:
+            $ref: '#/components/schemas/OrphanRow'
+          type: array
+          title: Orphans
+      type: object
+      required:
+      - orphans
+      title: OrphanList
+    OrphanRow:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        cluster:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster
+        deleted_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Deleted At
+        raw:
+          type: boolean
+          title: Raw
+        chains:
+          type: integer
+          title: Chains
+        points:
+          type: integer
+          title: Points
+        size_bytes:
+          type: integer
+          title: Size Bytes
+        newest:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Newest
+        oldest:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Oldest
+      type: object
+      required:
+      - uuid
+      - repository
+      - name
+      - cluster
+      - deleted_at
+      - raw
+      - chains
+      - points
+      - size_bytes
+      - newest
+      - oldest
+      title: OrphanRow
+    PendingEntry:
+      properties:
+        host:
+          type: string
+          title: Host
+        key_type:
+          type: string
+          title: Key Type
+        key:
+          type: string
+          title: Key
+        fingerprint:
+          type: string
+          title: Fingerprint
+        hypervisor:
+          type: string
+          title: Hypervisor
+        scanned_at:
+          type: string
+          title: Scanned At
+        status:
+          type: string
+          title: Status
+        old_fingerprint:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Old Fingerprint
+      type: object
+      required:
+      - host
+      - key_type
+      - key
+      - fingerprint
+      - hypervisor
+      - scanned_at
+      - status
+      title: PendingEntry
+    PendingList:
+      properties:
+        pending:
+          items:
+            $ref: '#/components/schemas/PendingEntry'
+          type: array
+          title: Pending
+      type: object
+      required:
+      - pending
+      title: PendingList
+    Permission:
+      type: string
+      enum:
+      - all.read
+      - metrics.read
+      - backup.run
+      - restore.run
+      - mount.run
+      - job.cancel
+      - catalog.delete
+      - catalog.purge
+      - inventory.write
+      - hostkey.scan
+      - hostkey.trust
+      - config.write
+      - config.admin
+      - audit.read
+      title: Permission
+    PoolList:
+      properties:
+        pools:
+          items:
+            $ref: '#/components/schemas/StoragePool'
+          type: array
+          title: Pools
+      type: object
+      required:
+      - pools
+      title: PoolList
+    QueueWait:
+      properties:
+        avg_seconds:
+          type: number
+          title: Avg Seconds
+        max_seconds:
+          type: number
+          title: Max Seconds
+      type: object
+      required:
+      - avg_seconds
+      - max_seconds
+      title: QueueWait
+    RbacConfig:
+      properties:
+        roles:
+          additionalProperties:
+            items:
+              $ref: '#/components/schemas/Permission'
+            type: array
+          type: object
+          title: Roles
+      additionalProperties: false
+      type: object
+      title: RbacConfig
+      description: 'Role→permission definitions.
+
+
+        Roles map to permission sets (built-in presets, optionally overridden). The
+
+        role each identity holds is fixed by its cert (admin → superuser, metrics →
+
+        the `metrics` role) or, for the gateway, carried in a signed user
+
+        assertion; there is no cert→role mapping to configure here.'
+    RecurringSchedule:
+      properties:
+        cluster:
+          type: string
+          title: Cluster
+        uuid:
+          type: string
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        schedule:
+          type: string
+          title: Schedule
+        type:
+          type: string
+          title: Type
+        next_run:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Next Run
+      type: object
+      required:
+      - cluster
+      - uuid
+      - name
+      - schedule
+      - type
+      - next_run
+      title: RecurringSchedule
+    RejectResult:
+      properties:
+        rejected:
+          items:
+            $ref: '#/components/schemas/PendingEntry'
+          type: array
+          title: Rejected
+        remaining_pending:
+          type: integer
+          title: Remaining Pending
+      type: object
+      required:
+      - rejected
+      - remaining_pending
+      title: RejectResult
+    RepoForecast:
+      properties:
+        repository:
+          type: string
+          title: Repository
+        growth_bytes_per_day:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Growth Bytes Per Day
+        days_until_full:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Days Until Full
+        as_of:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: As Of
+        window_days:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Window Days
+      type: object
+      required:
+      - repository
+      - growth_bytes_per_day
+      - days_until_full
+      title: RepoForecast
+    RepoForecastList:
+      properties:
+        forecasts:
+          items:
+            $ref: '#/components/schemas/RepoForecast'
+          type: array
+          title: Forecasts
+      type: object
+      required:
+      - forecasts
+      title: RepoForecastList
+    RepoIo:
+      properties:
+        repository:
+          type: string
+          title: Repository
+        device:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Device
+        source:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Source
+        fstype:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fstype
+        block_io:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Block Io
+        slaves:
+          items:
+            type: string
+          type: array
+          title: Slaves
+        samples:
+          items:
+            $ref: '#/components/schemas/HostDiskRow'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - repository
+      - device
+      - source
+      - fstype
+      - block_io
+      - slaves
+      - samples
+      title: RepoIo
+    RepoLatest:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        used_bytes:
+          type: integer
+          title: Used Bytes
+        total_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Total Bytes
+        free_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Free Bytes
+      type: object
+      required:
+      - ts
+      - used_bytes
+      - total_bytes
+      - free_bytes
+      title: RepoLatest
+    RepoSeries:
+      properties:
+        repository:
+          type: string
+          title: Repository
+        latest:
+          $ref: '#/components/schemas/RepoLatest'
+        days_until_full:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Days Until Full
+        samples:
+          items:
+            $ref: '#/components/schemas/RepoSeriesPoint'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - repository
+      - latest
+      - days_until_full
+      - samples
+      title: RepoSeries
+    RepoSeriesList:
+      properties:
+        repositories:
+          items:
+            $ref: '#/components/schemas/RepoSeries'
+          type: array
+          title: Repositories
+      type: object
+      required:
+      - repositories
+      title: RepoSeriesList
+    RepoSeriesPoint:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        used_bytes:
+          type: integer
+          title: Used Bytes
+      type: object
+      required:
+      - ts
+      - used_bytes
+      title: RepoSeriesPoint
+    RepoVmUsage:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        cluster:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster
+        repository:
+          type: string
+          title: Repository
+        used_bytes:
+          type: integer
+          title: Used Bytes
+        chains:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Chains
+        points:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Points
+        newest:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Newest
+        oldest:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Oldest
+        orphan:
+          type: boolean
+          title: Orphan
+          default: false
+      type: object
+      required:
+      - uuid
+      - repository
+      - used_bytes
+      title: RepoVmUsage
+      description: Per-VM slice of a repository's usage (from the storage snapshot).
+    RepositoryBucket:
+      properties:
+        name:
+          type: string
+          title: Name
+        dir:
+          type: string
+          title: Dir
+        default:
+          type: boolean
+          title: Default
+        max_concurrent:
+          type: integer
+          title: Max Concurrent
+        total_bytes:
+          type: integer
+          title: Total Bytes
+        used_bytes:
+          type: integer
+          title: Used Bytes
+        free_bytes:
+          type: integer
+          title: Free Bytes
+        vms:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/RepoVmUsage'
+            type: array
+          - type: 'null'
+          title: Vms
+        vms_as_of:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Vms As Of
+      type: object
+      required:
+      - name
+      - dir
+      - default
+      - max_concurrent
+      - total_bytes
+      - used_bytes
+      - free_bytes
+      title: RepositoryBucket
+      description: Repository + volume usage; `vms`/`vms_as_of` only with `?vms=true`.
+    RepositoryList:
+      properties:
+        repositories:
+          items:
+            $ref: '#/components/schemas/RepositoryBucket'
+          type: array
+          title: Repositories
+      type: object
+      required:
+      - repositories
+      title: RepositoryList
+    RepositoryUsage:
+      properties:
+        repository:
+          type: string
+          title: Repository
+        used_bytes:
+          type: integer
+          title: Used Bytes
+      type: object
+      required:
+      - repository
+      - used_bytes
+      title: RepositoryUsage
+    ResourceRow:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        uuid:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Uuid
+        rchar:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Rchar
+        wchar:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Wchar
+        read_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Read Bytes
+        write_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Write Bytes
+        sock_rx:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Sock Rx
+        sock_tx:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Sock Tx
+        cpu_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Cpu Seconds
+        rss_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Rss Bytes
+      additionalProperties: true
+      type: object
+      required:
+      - ts
+      - uuid
+      - rchar
+      - wchar
+      - read_bytes
+      - write_bytes
+      - sock_rx
+      - sock_tx
+      - cpu_seconds
+      - rss_bytes
+      title: ResourceRow
+      description: A running job's per-process counters (cumulative from process start).
     RestoreMode:
       type: string
       enum:
@@ -3271,6 +5632,71 @@ components:
       - weeks
       - months
       title: RetentionUnit
+    RunnerConfig:
+      properties:
+        backup_command:
+          type: string
+          title: Backup Command
+          default: virtnbdbackup
+        restore_command:
+          type: string
+          title: Restore Command
+          default: virtnbdrestore
+        map_command:
+          type: string
+          title: Map Command
+          default: virtnbdmap
+        virsh_command:
+          type: string
+          title: Virsh Command
+          default: virsh
+        keyscan_command:
+          type: string
+          title: Keyscan Command
+          default: ssh-keyscan
+        start_domain:
+          type: boolean
+          title: Start Domain
+          default: true
+        scratch_dir:
+          type: string
+          format: path
+          title: Scratch Dir
+          default: /var/tmp
+        discovery_timeout:
+          type: number
+          exclusiveMinimum: 0.0
+          title: Discovery Timeout
+          default: 30
+        job_timeout:
+          anyOf:
+          - type: number
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Job Timeout
+      additionalProperties: false
+      type: object
+      title: RunnerConfig
+      description: How virtnbdbackup/virtnbdrestore are invoked (global per backup server).
+    ScanReport:
+      properties:
+        results:
+          items:
+            $ref: '#/components/schemas/ScanResult'
+          type: array
+          title: Results
+        pending_total:
+          type: integer
+          title: Pending Total
+        changed_total:
+          type: integer
+          title: Changed Total
+      type: object
+      required:
+      - results
+      - pending_total
+      - changed_total
+      title: ScanReport
     ScanRequest:
       properties:
         cluster:
@@ -3285,6 +5711,70 @@ components:
           title: Hypervisor
       type: object
       title: ScanRequest
+    ScanResult:
+      properties:
+        hypervisor:
+          type: string
+          title: Hypervisor
+        host:
+          type: string
+          title: Host
+        trusted:
+          items:
+            $ref: '#/components/schemas/HostKey'
+          type: array
+          title: Trusted
+        pending:
+          items:
+            $ref: '#/components/schemas/PendingEntry'
+          type: array
+          title: Pending
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+      type: object
+      required:
+      - hypervisor
+      - host
+      - trusted
+      - pending
+      title: ScanResult
+    ScheduleList:
+      properties:
+        recurring:
+          items:
+            $ref: '#/components/schemas/RecurringSchedule'
+          type: array
+          title: Recurring
+        oneoff:
+          items:
+            $ref: '#/components/schemas/Oneoff'
+          type: array
+          title: Oneoff
+      type: object
+      required:
+      - recurring
+      - oneoff
+      title: ScheduleList
+    SchedulerStatus:
+      properties:
+        running:
+          type: boolean
+          title: Running
+        next_runs:
+          additionalProperties:
+            anyOf:
+            - type: string
+            - type: 'null'
+          type: object
+          title: Next Runs
+      type: object
+      required:
+      - running
+      - next_runs
+      title: SchedulerStatus
     SelectRequest:
       properties:
         fingerprints:
@@ -3306,6 +5796,295 @@ components:
       type: object
       title: SelectRequest
       description: 'Selects pending entries: exactly one of the three.'
+    ServiceStatus:
+      properties:
+        service:
+          type: string
+          title: Service
+        version:
+          type: string
+          title: Version
+        config_file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Config File
+        backup_dir:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Backup Dir
+        scheduler:
+          $ref: '#/components/schemas/SchedulerStatus'
+        notifications:
+          $ref: '#/components/schemas/NotificationsStatus'
+        listeners:
+          $ref: '#/components/schemas/Listeners'
+        caller:
+          $ref: '#/components/schemas/Caller'
+        config_editable_paths:
+          items:
+            type: string
+          type: array
+          title: Config Editable Paths
+      type: object
+      required:
+      - service
+      - version
+      - config_file
+      - backup_dir
+      - scheduler
+      - notifications
+      - listeners
+      - caller
+      - config_editable_paths
+      title: ServiceStatus
+    StoragePool:
+      properties:
+        name:
+          type: string
+          title: Name
+        type:
+          type: string
+          title: Type
+        path:
+          type: string
+          title: Path
+        active:
+          type: boolean
+          title: Active
+        capacity_bytes:
+          type: integer
+          title: Capacity Bytes
+        available_bytes:
+          type: integer
+          title: Available Bytes
+      type: object
+      required:
+      - name
+      - type
+      - path
+      - active
+      - capacity_bytes
+      - available_bytes
+      title: StoragePool
+    SuccessBucket:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        total:
+          type: integer
+          title: Total
+        succeeded:
+          type: integer
+          title: Succeeded
+      type: object
+      required:
+      - ts
+      - total
+      - succeeded
+      title: SuccessBucket
+    SuccessMetrics:
+      properties:
+        window:
+          type: integer
+          title: Window
+        rates:
+          items:
+            $ref: '#/components/schemas/SuccessRate'
+          type: array
+          title: Rates
+        counts:
+          items:
+            $ref: '#/components/schemas/JobCount'
+          type: array
+          title: Counts
+        queue_wait:
+          anyOf:
+          - $ref: '#/components/schemas/QueueWait'
+          - type: 'null'
+      type: object
+      required:
+      - window
+      - rates
+      - counts
+      - queue_wait
+      title: SuccessMetrics
+    SuccessRate:
+      properties:
+        uuid:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Uuid
+        total:
+          type: integer
+          title: Total
+        succeeded:
+          type: integer
+          title: Succeeded
+        success_ratio:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Success Ratio
+      type: object
+      required:
+      - uuid
+      - total
+      - succeeded
+      - success_ratio
+      title: SuccessRate
+    SuccessSeries:
+      properties:
+        bucket:
+          type: integer
+          title: Bucket
+        samples:
+          items:
+            $ref: '#/components/schemas/SuccessBucket'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - bucket
+      - samples
+      title: SuccessSeries
+    SystemConfig:
+      properties:
+        pki:
+          type: string
+          format: path
+          title: Pki
+          default: /etc/ncubed/nc-backup/api/pki
+        qemu_ssh:
+          type: string
+          format: path
+          title: Qemu Ssh
+          default: /etc/ncubed/nc-backup/api/qemu-ssh
+        qemu_tls:
+          type: string
+          format: path
+          title: Qemu Tls
+          default: /etc/ncubed/nc-backup/api/qemu-tls
+        state_dir:
+          type: string
+          format: path
+          title: State Dir
+        max_workers:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Max Workers
+        max_concurrent_backups_per_hypervisor:
+          type: integer
+          minimum: 1.0
+          title: Max Concurrent Backups Per Hypervisor
+          default: 2
+        repository_refresh_seconds:
+          type: integer
+          minimum: 10.0
+          title: Repository Refresh Seconds
+          default: 900
+        hypervisor_status_ttl_seconds:
+          type: integer
+          minimum: 0.0
+          title: Hypervisor Status Ttl Seconds
+          default: 900
+        metrics_enabled:
+          type: boolean
+          title: Metrics Enabled
+          default: true
+        metrics_sample_seconds:
+          type: integer
+          minimum: 1.0
+          title: Metrics Sample Seconds
+          default: 3
+        metrics_fine_retention_days:
+          type: integer
+          minimum: 0.0
+          title: Metrics Fine Retention Days
+          default: 183
+        metrics_retention_days:
+          type: integer
+          minimum: 0.0
+          title: Metrics Retention Days
+          default: 365
+        job_retention_days:
+          type: integer
+          minimum: 0.0
+          title: Job Retention Days
+          default: 1095
+        mount_dir:
+          type: string
+          format: path
+          title: Mount Dir
+          default: /var/tmp/nc-backup-mounts
+        mount_nbd_first:
+          type: integer
+          minimum: 0.0
+          title: Mount Nbd First
+          default: 8
+        mount_nbd_last:
+          type: integer
+          minimum: 0.0
+          title: Mount Nbd Last
+          default: 15
+        mount_idle_timeout_seconds:
+          type: integer
+          minimum: 0.0
+          title: Mount Idle Timeout Seconds
+          default: 1800
+        mount_ready_timeout_seconds:
+          type: integer
+          minimum: 0.0
+          title: Mount Ready Timeout Seconds
+          default: 600
+      additionalProperties: false
+      type: object
+      title: SystemConfig
+      description: How the backup server runs and connects to hypervisors.
+    ThroughputSamples:
+      properties:
+        samples:
+          items:
+            $ref: '#/components/schemas/ResourceRow'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - samples
+      title: ThroughputSamples
+    TrustedKey:
+      properties:
+        host:
+          type: string
+          title: Host
+        key_type:
+          type: string
+          title: Key Type
+        fingerprint:
+          type: string
+          title: Fingerprint
+      type: object
+      required:
+      - host
+      - key_type
+      - fingerprint
+      title: TrustedKey
+      description: known_hosts entry, key blob omitted.
+    TrustedList:
+      properties:
+        hostkeys:
+          items:
+            $ref: '#/components/schemas/TrustedKey'
+          type: array
+          title: Hostkeys
+      type: object
+      required:
+      - hostkeys
+      title: TrustedList
     ValidationError:
       properties:
         loc:
@@ -3351,7 +6130,7 @@ components:
           title: Repository
       type: object
       title: VerifyRequest
-    Vm:
+    Vm-Input:
       properties:
         uuid:
           type: string
@@ -3419,6 +6198,337 @@ components:
       required:
       - uuid
       title: Vm
+    Vm-Output:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        type:
+          $ref: '#/components/schemas/BackupType'
+          default: auto
+        compress:
+          type: boolean
+          title: Compress
+          default: false
+        compress_level:
+          anyOf:
+          - type: integer
+            maximum: 16.0
+            minimum: 1.0
+          - type: 'null'
+          title: Compress Level
+        raw:
+          type: boolean
+          title: Raw
+          default: false
+        verify:
+          type: boolean
+          title: Verify
+          default: true
+        disks:
+          items:
+            type: string
+          type: array
+          title: Disks
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Schedule
+        rotation:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Rotation
+        retention:
+          anyOf:
+          - $ref: '#/components/schemas/RetentionPolicy'
+          - type: 'null'
+        threshold:
+          anyOf:
+          - type: integer
+            minimum: 0.0
+          - type: 'null'
+          title: Threshold
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+      additionalProperties: false
+      type: object
+      required:
+      - uuid
+      title: Vm
+    VmList:
+      properties:
+        vms:
+          items:
+            $ref: '#/components/schemas/Vm-Output'
+          type: array
+          title: Vms
+      type: object
+      required:
+      - vms
+      title: VmList
+    VmLocation:
+      properties:
+        cluster:
+          type: string
+          title: Cluster
+        hypervisor:
+          type: string
+          title: Hypervisor
+        name:
+          type: string
+          title: Name
+        state:
+          type: string
+          title: State
+      type: object
+      required:
+      - cluster
+      - hypervisor
+      - name
+      - state
+      title: VmLocation
+    VmMetrics:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        state:
+          anyOf:
+          - $ref: '#/components/schemas/VmStateRow'
+          - type: 'null'
+        chains:
+          items:
+            $ref: '#/components/schemas/ChainRollupRow'
+          type: array
+          title: Chains
+        success:
+          anyOf:
+          - $ref: '#/components/schemas/SuccessRate'
+          - type: 'null'
+      type: object
+      required:
+      - uuid
+      - state
+      - chains
+      - success
+      title: VmMetrics
+    VmMetricsList:
+      properties:
+        vms:
+          items:
+            $ref: '#/components/schemas/VmMetrics'
+          type: array
+          title: Vms
+      type: object
+      required:
+      - vms
+      title: VmMetricsList
+    VmRepoPoint:
+      properties:
+        ts:
+          type: string
+          title: Ts
+        uuid:
+          type: string
+          title: Uuid
+        repository:
+          type: string
+          title: Repository
+        used_bytes:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Used Bytes
+        chains:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Chains
+        points:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Points
+      additionalProperties: true
+      type: object
+      required:
+      - ts
+      - uuid
+      - repository
+      - used_bytes
+      - chains
+      - points
+      title: VmRepoPoint
+    VmRepoSamples:
+      properties:
+        samples:
+          items:
+            $ref: '#/components/schemas/VmRepoPoint'
+          type: array
+          title: Samples
+      type: object
+      required:
+      - samples
+      title: VmRepoSamples
+    VmStateRow:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        cluster:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Hypervisor
+        state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: State
+        discovered_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Discovered At
+        last_backup_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup At
+        last_backup_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Status
+        last_backup_level:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Level
+        last_backup_job_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Job Id
+        last_verify_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Verify At
+        last_verify_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Verify Status
+        last_verify_job_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Verify Job Id
+        last_restore_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Restore At
+        last_restore_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Restore Status
+        last_restore_level:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Restore Level
+        last_restore_job_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Restore Job Id
+        last_mount_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Mount At
+        last_mount_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Mount Status
+        last_mount_job_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Mount Job Id
+      additionalProperties: true
+      type: object
+      required:
+      - uuid
+      - cluster
+      - name
+      - hypervisor
+      - state
+      - discovered_at
+      - last_backup_at
+      - last_backup_status
+      - last_backup_level
+      - last_backup_job_id
+      - last_verify_at
+      - last_verify_status
+      - last_verify_job_id
+      - last_restore_at
+      - last_restore_status
+      - last_restore_level
+      - last_restore_job_id
+      - last_mount_at
+      - last_mount_status
+      - last_mount_job_id
+      title: VmStateRow
+    VmStorage:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+        total_used_bytes:
+          type: integer
+          title: Total Used Bytes
+        per_repository:
+          items:
+            $ref: '#/components/schemas/RepositoryUsage'
+          type: array
+          title: Per Repository
+      type: object
+      required:
+      - uuid
+      - repository
+      - total_used_bytes
+      - per_repository
+      title: VmStorage
   securitySchemes:
     mutualTLS:
       type: mutualTLS
@@ -3460,7 +6570,5 @@ tags:
   description: Read-only file-restore mounts.
 - name: metrics
   description: Metrics / trends read API.
-- name: hostkeys
-  description: 'SSH host-key trust: scan, review, confirm/reject.'
 - name: audit
   description: Who performed which mutating action.

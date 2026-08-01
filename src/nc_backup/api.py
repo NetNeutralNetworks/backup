@@ -22,6 +22,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from . import __version__
 from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig
@@ -113,12 +114,51 @@ _OPENAPI_TAGS = [
     },
     {"name": "mounts", "description": "Read-only file-restore mounts."},
     {"name": "metrics", "description": "Metrics / trends read API."},
-    {
-        "name": "hostkeys",
-        "description": "SSH host-key trust: scan, review, confirm/reject.",
-    },
     {"name": "audit", "description": "Who performed which mutating action."},
 ]
+
+
+class HealthStatus(BaseModel):
+    status: str  # "ok"
+
+
+class SchedulerStatus(BaseModel):
+    running: bool
+    next_runs: dict[str, str | None]  # vm uuid → next fire time (ISO)
+
+
+class NotificationsStatus(BaseModel):
+    enabled: bool
+
+
+class HttpsListener(BaseModel):
+    host: str
+    port: int
+
+
+class Listeners(BaseModel):
+    https: HttpsListener
+    mtls: bool
+    client_identities: dict[str, str] | None = None  # config.admin callers only
+
+
+class Caller(BaseModel):
+    user: str | None
+    role: str | None
+    permissions: list[str]
+    mechanism: str
+
+
+class ServiceStatus(BaseModel):
+    service: str
+    version: str
+    config_file: str | None
+    backup_dir: str | None
+    scheduler: SchedulerStatus
+    notifications: NotificationsStatus
+    listeners: Listeners
+    caller: Caller
+    config_editable_paths: list[str]
 
 
 def _cutoff(now: datetime.datetime, days: int) -> str | None:
@@ -290,12 +330,18 @@ def create_api_app(
         )
         return JSONResponse(status_code=status, content={"detail": str(exc)})
 
-    @app.get("/health", tags=["service"])
+    @app.get("/health", response_model=HealthStatus, tags=["service"])
     def health() -> dict[str, str]:
         """Liveness probe."""
         return {"status": "ok"}
 
-    @app.get("/api/v1/status", tags=["service"])
+    # exclude_unset: `listeners.client_identities` appears only for config.admin.
+    @app.get(
+        "/api/v1/status",
+        response_model=ServiceStatus,
+        response_model_exclude_unset=True,
+        tags=["service"],
+    )
     def status(
         identity: CallerIdentity = Depends(require_perm(Permission.ALL_READ)),
     ) -> dict[str, Any]:

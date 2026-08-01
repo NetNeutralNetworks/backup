@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import enum
 from http import HTTPStatus
 from typing import Any
@@ -13,7 +12,7 @@ from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
 from .. import catalog, discovery
-from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
+from ..discovery import HostKeyUnverified
 from ..config import Cluster, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
@@ -37,6 +36,46 @@ router = APIRouter(
 class RestoreMode(str, enum.Enum):
     FILES_ONLY = "files_only"
     DEFINE = "define"
+
+
+class JobCommand(BaseModel):
+    phase: str
+    argv: list[str]  # redacted
+    started_at: str
+    duration_seconds: float | None = None
+
+
+class JobRecord(BaseModel):
+    """One job, live or from history. History rows carry no `name` (the UI maps
+    uuid → name itself); `commands` appears only in per-job detail, and only
+    when `api.expose_commands` allows."""
+
+    id: str
+    uuid: str | None = None
+    name: str | None = None
+    cluster: str | None = None
+    hypervisor: str | None = None
+    kind: str | None = None
+    level: str | None = None
+    status: str | None = None
+    created_at: str | None = None
+    started_at: str | None = None
+    ended_at: str | None = None
+    exit_code: int | None = None
+    error: str | None = None
+    requested_by: str | None = None
+    chain_intact: bool | None = None
+    commands: list[JobCommand] | None = None
+
+
+class JobPage(BaseModel):
+    jobs: list[JobRecord]
+    next_cursor: str | None  # set on a full page; pass back for the next one
+
+
+class CancelAck(BaseModel):
+    status: str  # "cancelling"
+    id: str
 
 
 class RestoreRequest(BaseModel):
@@ -139,7 +178,7 @@ def _require_job(request: Request, job_id: str) -> None:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown job '{job_id}'")
 
 
-@router.get("/jobs")
+@router.get("/jobs", response_model=JobPage, response_model_exclude_unset=True)
 def list_jobs(
     request: Request,
     status: str | None = Query(None, description="Filter by job status."),
@@ -189,7 +228,11 @@ async def stream_jobs(request: Request) -> Any:
         yield event
 
 
-@router.get("/jobs/{job_id}")
+# exclude_unset: history rows carry no `name`, and `commands` is stripped when
+# `api.expose_commands` is off — absent keys must stay absent, not become null.
+@router.get(
+    "/jobs/{job_id}", response_model=JobRecord, response_model_exclude_unset=True
+)
 def get_job(request: Request, job_id: str) -> Any:
     """Get one job (live or from history), incl. executed commands; 404 if unknown."""
     state = request.app.state
@@ -201,7 +244,9 @@ def get_job(request: Request, job_id: str) -> Any:
     return record
 
 
-@router.post("/jobs/{job_id}/cancel", status_code=HTTPStatus.ACCEPTED)
+@router.post(
+    "/jobs/{job_id}/cancel", response_model=CancelAck, status_code=HTTPStatus.ACCEPTED
+)
 async def cancel_job(
     request: Request,
     job_id: str,
@@ -256,38 +301,9 @@ async def stream_job(request: Request, job_id: str) -> Any:
         yield {"type": kind, "data": data}
 
 
-@router.get("/vms/{uuid}/location")
-async def vm_location(request: Request, uuid: VmUuid) -> Any:
-    """Find which hypervisor currently defines the VM (via virsh discovery)."""
-    state = request.app.state
-    found = find_vm(state.config, uuid)
-    if found is None:
-        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}'")
-    cluster, _ = found
-    runner_cfg = state.config.config.runner
-    try:
-        loc = await asyncio.to_thread(
-            discovery.locate,
-            cluster.hypervisors,
-            uuid,
-            runner_cfg.virsh_command,
-            timeout=runner_cfg.discovery_timeout,
-            ssh_dir=state.config.config.system.qemu_ssh,
-            tls_dir=state.config.config.system.qemu_tls,
-        )
-    except DomainNotFound as exc:
-        raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))
-    except (DomainAmbiguous, HostKeyUnverified) as exc:
-        raise HTTPException(HTTPStatus.CONFLICT, str(exc))
-    return {
-        "cluster": cluster.name,
-        "hypervisor": loc.hypervisor.name,
-        "name": loc.name,
-        "state": loc.state,
-    }
-
-
-@router.post("/vms/{uuid}/restore", status_code=HTTPStatus.ACCEPTED)
+@router.post(
+    "/vms/{uuid}/restore", response_model=JobRecord, status_code=HTTPStatus.ACCEPTED
+)
 async def trigger_restore(
     request: Request,
     uuid: VmUuid,
@@ -345,7 +361,9 @@ async def trigger_restore(
     return job.summary()
 
 
-@router.post("/vms/{uuid}/verify", status_code=HTTPStatus.ACCEPTED)
+@router.post(
+    "/vms/{uuid}/verify", response_model=JobRecord, status_code=HTTPStatus.ACCEPTED
+)
 async def trigger_verify(
     request: Request,
     uuid: VmUuid,
