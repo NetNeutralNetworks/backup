@@ -174,12 +174,18 @@ function renderUserMenu() {
   const t = currentTheme();
   const seg = (v, icon, lbl) =>
     `<button type="button" class="${t === v ? "active" : ""}" data-theme-set="${v}"><span class="ti">${icon}</span>${lbl}</button>`;
+  const docsLink = currentServer
+    ? `<a class="menu-item" id="menu-api-docs" href="/s/${encodeURIComponent(currentServer)}/docs" target="_blank" rel="noopener"><span class="nav-icon">🕮</span> API docs</a>`
+    : "";
   menu.innerHTML = `
     <div class="menu-section-label">Theme</div>
     <div class="theme-seg">${seg("light", "☀", "Light")}${seg("dark", "☾", "Dark")}${seg("system", "🖳", "System")}</div>
+    ${docsLink}
     <button type="button" class="menu-item danger" id="menu-signout"><span class="nav-icon">⏻</span> Sign out</button>`;
   menu.querySelectorAll("[data-theme-set]").forEach((b) =>
     b.addEventListener("click", (e) => { e.stopPropagation(); applyTheme(b.dataset.themeSet); }));
+  const docs = $("#menu-api-docs");
+  if (docs) docs.addEventListener("click", () => closeUserMenu());
   $("#menu-signout").addEventListener("click", (e) => { e.stopPropagation(); closeUserMenu(); logout(); });
 }
 

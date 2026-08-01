@@ -24,7 +24,9 @@ from ..security import CallerIdentity, require_perm
 from .common import audit, child_or_404, cluster_or_404
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+    prefix="/api/v1",
+    tags=["hostkeys"],
+    dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
 

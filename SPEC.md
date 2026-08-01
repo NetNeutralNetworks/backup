@@ -624,6 +624,8 @@ timing) and accepts either a hash or plaintext.
 | `POST /auth/logout` | clears the session |
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
 | `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped) |
+| `GET /s/{server}/openapi.json` | proxy to the backend's OpenAPI schema |
+| `GET /s/{server}/docs` | API reference for that backend (vendored ReDoc rendering the proxied schema; linked from the user menu) |
 | `GET /fleet/servers` | per-server freshness + ingest liveness (drives the connected/cached badge) |
 | `GET /fleet/jobs` | jobs across all servers, keyset-paginated (`servers`,`kind`,`status`,`limit`,`cursor`); needs `all.read` |
 | `GET /fleet/vms` | per-VM protection state across all servers; needs `all.read` |

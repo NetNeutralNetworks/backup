@@ -31,6 +31,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import (
+    FileResponse,
     JSONResponse,
     RedirectResponse,
     Response,
@@ -110,6 +111,25 @@ _CSP = "; ".join(
         "style-src 'self' 'unsafe-inline'",
         "script-src 'self' 'unsafe-inline'",
         "connect-src 'self'",  # API/SSE are all same-origin via the proxy
+        "form-action 'self'",
+    )
+)
+# The docs viewer (`/s/{server}/docs`, vendored ReDoc) needs a blob: worker for
+# its search index and injects styles at runtime; everything else stays
+# same-origin. Set per-response on that page only — the global CSP is unchanged
+# (SecurityHeadersMiddleware skips headers a response already set).
+_DOCS_CSP = "; ".join(
+    (
+        "default-src 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "img-src 'self' data:",
+        "font-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "script-src 'self'",
+        "worker-src blob:",
+        "connect-src 'self'",
         "form-action 'self'",
     )
 )
@@ -530,22 +550,48 @@ def create_app(gateway: GatewayConfig) -> Starlette:
             media_type="text/plain",
         )
 
-    async def proxy(request: Request) -> Response:
+    async def _gated_client(
+        request: Request,
+    ) -> tuple[httpx.AsyncClient | None, Response | None]:
+        """Session gate + server lookup shared by the /s/{server}/* routes."""
         if not await _authed_ok(request):
-            return JSONResponse(
+            return None, JSONResponse(
                 {"detail": "authentication required"},
                 status_code=HTTPStatus.UNAUTHORIZED,
             )
         server = request.path_params["server"]
         client = clients.get(server)
         if client is None:
-            return JSONResponse(
+            return None, JSONResponse(
                 {"detail": f"unknown server '{server}'"},
                 status_code=HTTPStatus.NOT_FOUND,
             )
+        return client, None
+
+    async def proxy(request: Request) -> Response:
+        client, err = await _gated_client(request)
+        if err or client is None:
+            return err or Response(status_code=HTTPStatus.UNAUTHORIZED)
         rest = request.path_params.get("path")
         upstream_path = "/health" if rest is None else f"/api/{rest}"
         return await proxy_to(client, upstream_path, request)
+
+    async def proxy_openapi(request: Request) -> Response:
+        client, err = await _gated_client(request)
+        if err or client is None:
+            return err or Response(status_code=HTTPStatus.UNAUTHORIZED)
+        return await proxy_to(client, "/openapi.json", request)
+
+    async def api_docs(request: Request) -> Response:
+        """ReDoc shell for the backend's schema — static assets plus a
+        same-origin fetch of /s/{server}/openapi.json, under the docs CSP."""
+        _, err = await _gated_client(request)
+        if err:
+            return err
+        return FileResponse(
+            STATIC_DIR / "docs.html",
+            headers={"content-security-policy": _DOCS_CSP},
+        )
 
     # ---- /ui (proxy-local, gated) ----
 
@@ -746,6 +792,8 @@ def create_app(gateway: GatewayConfig) -> Starlette:
             shared=shared_results,
         ),
         Route("/s/{server}/health", proxy, methods=["GET"]),
+        Route("/s/{server}/docs", api_docs, methods=["GET"]),
+        Route("/s/{server}/openapi.json", proxy_openapi, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),
         Mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static"),
     ]

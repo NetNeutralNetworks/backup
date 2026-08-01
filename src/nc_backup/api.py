@@ -33,9 +33,92 @@ from .rbac import Permission
 from .routers import ALL_ROUTERS
 from .routers.common import CONFIG_SECTIONS, NON_ADMIN_CONFIG_PATHS
 from .scheduler import BackupScheduler
-from .security import CallerIdentity, require_perm, resolve_identity
+from .security import (
+    ASSERTION_AUD,
+    ASSERTION_HEADER,
+    CallerIdentity,
+    require_perm,
+    resolve_identity,
+)
 
 logger = logging.getLogger(__name__)
+
+# OpenAPI metadata served at /openapi.json (and dumped by scripts/gen-openapi.py).
+# securitySchemes/security describe the transport layer, which FastAPI cannot
+# express as route dependencies; they are injected via the openapi() override.
+_API_DESCRIPTION = f"""\
+Backup control-plane API (FastAPI). Served **HTTPS-only with mandatory mTLS** \
+(client cert required). Caller identity is derived from the client-cert CN:
+
+- CN `{ADMIN_CN}` -> superuser (all permissions).
+- CN `{GATEWAY_CN}` -> role carried by a signed Ed25519 user-assertion JWT \
+in the `{ASSERTION_HEADER}` header (aud `{ASSERTION_AUD}`, channel-bound to the \
+peer cert). 403 if the header is absent.
+- CN `{METRICS_CN}` -> `metrics` role.
+
+RBAC permissions gate each route (enforced server-side; this document lists \
+transport/identity schemes only). Error bodies follow FastAPI convention \
+`{{"detail": ...}}`. Job conflicts return 409 with \
+`{{"detail":{{"message":str,"running_job":id}}}}`."""
+
+_OPENAPI_SERVERS = [
+    {
+        "url": "https://{host}:{port}/",
+        "variables": {"host": {"default": "localhost"}, "port": {"default": "8443"}},
+    }
+]
+
+_SECURITY_SCHEMES = {
+    "mutualTLS": {
+        "type": "mutualTLS",
+        "description": "Mandatory client-certificate (mTLS). CN selects identity: "
+        f"{ADMIN_CN} / {GATEWAY_CN} / {METRICS_CN}.",
+    },
+    "userAssertion": {
+        "type": "apiKey",
+        "in": "header",
+        "name": ASSERTION_HEADER,
+        "description": f"Signed Ed25519 JWT (aud {ASSERTION_AUD}) minted by the "
+        f"gateway for CN={GATEWAY_CN} connections. Required when the client cert "
+        "is the gateway identity.",
+    },
+}
+
+_SECURITY = [{"mutualTLS": []}, {"mutualTLS": [], "userAssertion": []}]
+
+# Sidebar group order + blurbs in the API reference (one tag per feature router,
+# plus `service` for the app-level endpoints).
+_OPENAPI_TAGS = [
+    {"name": "service", "description": "Liveness and service/identity summary."},
+    {"name": "config", "description": "Tunable settings block (read/replace)."},
+    {
+        "name": "clusters",
+        "description": "Clusters / hypervisors / VMs CRUD and domain discovery.",
+    },
+    {
+        "name": "jobs",
+        "description": "Backup/restore triggers, job history, SSE streaming.",
+    },
+    {
+        "name": "schedules",
+        "description": "Recurring (cron) and one-off backup schedules.",
+    },
+    {
+        "name": "catalog",
+        "description": "Backup catalog, retention cleanup, orphans, storage.",
+    },
+    {
+        "name": "repositories",
+        "description": "Backup repositories: list/get with usage, CRUD.",
+    },
+    {"name": "mounts", "description": "Read-only file-restore mounts."},
+    {"name": "metrics", "description": "Metrics / trends read API."},
+    {
+        "name": "hostkeys",
+        "description": "SSH host-key trust: scan, review, confirm/reject.",
+    },
+    {"name": "audit", "description": "Who performed which mutating action."},
+]
 
 
 def _cutoff(now: datetime.datetime, days: int) -> str | None:
@@ -111,11 +194,22 @@ def create_api_app(
     # cert identity, or trusted in-process) and resolves its permissions. Routes
     # add `require_perm(...)` for the specific permission they need.
     app = FastAPI(
-        title="nc-backup",
+        title="nc-backup control-plane API",
+        description=_API_DESCRIPTION,
         version=__version__,
+        servers=_OPENAPI_SERVERS,
+        openapi_tags=_OPENAPI_TAGS,
         lifespan=lifespan,
         dependencies=[Depends(resolve_identity)],
     )
+
+    def _openapi() -> dict[str, Any]:
+        schema = FastAPI.openapi(app)
+        schema.setdefault("components", {})["securitySchemes"] = _SECURITY_SCHEMES
+        schema["security"] = _SECURITY
+        return schema
+
+    app.openapi = _openapi  # type: ignore[method-assign]
     app.state.config = config if config is not None else AppConfig()
     app.state.config_path = pathlib.Path(config_path) if config_path else None
     # Names this backend's TLS cert carries (serve.py); a gateway assertion's
@@ -196,12 +290,12 @@ def create_api_app(
         )
         return JSONResponse(status_code=status, content={"detail": str(exc)})
 
-    @app.get("/health")
+    @app.get("/health", tags=["service"])
     def health() -> dict[str, str]:
         """Liveness probe."""
         return {"status": "ok"}
 
-    @app.get("/api/v1/status")
+    @app.get("/api/v1/status", tags=["service"])
     def status(
         identity: CallerIdentity = Depends(require_perm(Permission.ALL_READ)),
     ) -> dict[str, Any]:

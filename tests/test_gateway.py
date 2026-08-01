@@ -113,6 +113,8 @@ def test_auth_gate_blocks_before_login(app):
         assert client.get("/auth/me").status_code == 401
         assert client.get("/ui/schema").status_code == 401
         assert client.get("/s/a/api/v1/status").status_code == 401
+        assert client.get("/s/a/openapi.json").status_code == 401
+        assert client.get("/s/a/docs").status_code == 401
 
 
 def test_local_login_logout_flow(app):
@@ -149,6 +151,25 @@ def test_unknown_server_404(app):
     with TestClient(app, base_url="https://testserver") as client:
         _login(client)
         assert client.get("/s/nope/api/v1/status").status_code == 404
+        assert client.get("/s/nope/openapi.json").status_code == 404
+        assert client.get("/s/nope/docs").status_code == 404
+
+
+def test_api_docs_page_and_schema_proxy(app):
+    calls = _stub_upstreams(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        assert tc.get("/s/a/openapi.json").status_code == 200
+        assert calls[-1] == ("a", "/openapi.json")  # root path, not /api-prefixed
+        page = tc.get("/s/a/docs")
+        assert page.status_code == 200
+        assert page.headers["content-type"].startswith("text/html")
+        # The docs page carries its own CSP (ReDoc worker); global CSP elsewhere.
+        assert "worker-src blob:" in page.headers["content-security-policy"]
+        assert "worker-src" not in tc.get("/auth/me").headers["content-security-policy"]
+        # The assets the shell references resolve through the static mount.
+        for asset in ("/vendor/redoc.standalone.js", "/js/docs.js"):
+            assert tc.get(asset).status_code == 200, asset
 
 
 def test_proxy_forwards_content_length_and_disposition(app):

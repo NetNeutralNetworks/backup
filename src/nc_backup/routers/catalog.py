@@ -31,7 +31,9 @@ from .common import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+    prefix="/api/v1",
+    tags=["catalog"],
+    dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
 

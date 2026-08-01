@@ -27,7 +27,9 @@ from .common import (
 )
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+    prefix="/api/v1",
+    tags=["config"],
+    dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
 # A config edit needs config.write; whether it may touch admin-only fields is

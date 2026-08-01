@@ -35,7 +35,9 @@ from .common import (
 )
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+    prefix="/api/v1",
+    tags=["mounts"],
+    dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
 # Opening a mount and reading its files (ls/download) all need mount.run;

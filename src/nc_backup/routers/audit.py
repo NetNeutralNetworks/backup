@@ -16,7 +16,7 @@ from fastapi.sse import EventSourceResponse
 from ..rbac import Permission
 from ..security import require_perm
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(prefix="/api/v1", tags=["audit"])
 
 
 @router.get("/audit", dependencies=[Depends(require_perm(Permission.AUDIT_READ))])

@@ -172,6 +172,7 @@ body {
   padding: 9px 8px; color: var(--text); font-size: 13px; display: flex; align-items: center; gap: 10px; cursor: pointer;
 }
 .menu-item:hover { background: var(--bg-hover); }
+a.menu-item { text-decoration: none; }
 .menu-item.danger { color: var(--err); }
 
 .sidebar-footer {

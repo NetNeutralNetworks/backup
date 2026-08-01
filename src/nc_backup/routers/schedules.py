@@ -28,7 +28,9 @@ from ..security import CallerIdentity, require_perm
 from .common import VmUuidField, audit, find_vm
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+    prefix="/api/v1",
+    tags=["schedules"],
+    dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
 

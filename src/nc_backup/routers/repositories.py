@@ -28,7 +28,9 @@ from .common import (
 )
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.ALL_READ))]
+    prefix="/api/v1",
+    tags=["repositories"],
+    dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
 _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]

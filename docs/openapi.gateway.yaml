@@ -16,7 +16,7 @@ info:
         The gateway strips any inbound assertion header and re-mints a signed
         Ed25519 user assertion for the session's (user, role) before forwarding
         over that backend's mTLS client. The entire control-plane API surface
-        (see openapi.api.json) is reachable through this prefix.
+        (see openapi.api.yaml) is reachable through this prefix.
 
     Authorization: fleet routes gate the session role against the built-in RBAC
     roles (fail-closed for custom roles). Auth failures return 401
@@ -491,6 +491,23 @@ paths:
     delete: { tags: [proxy], summary: Proxy DELETE to backend API, responses: { "200": { $ref: "#/components/responses/Proxied" } } }
     patch:  { tags: [proxy], summary: Proxy PATCH to backend API,  responses: { "200": { $ref: "#/components/responses/Proxied" } } }
 
+  /s/{server}/docs:
+    get:
+      tags: [proxy]
+      summary: API reference viewer for a backend (ReDoc)
+      description: |
+        HTML shell rendering the backend's schema (fetched same-origin from
+        /s/{server}/openapi.json) with a locally served ReDoc bundle. Carries a
+        page-specific CSP allowing ReDoc's blob: search worker.
+      parameters: [ { $ref: "#/components/parameters/Server" } ]
+      responses:
+        "200":
+          description: Viewer page
+          content:
+            text/html: { schema: { type: string } }
+        "401": { description: No session }
+        "404": { description: Unknown server }
+
   /s/{server}/health:
     get:
       tags: [proxy]
@@ -498,6 +515,21 @@ paths:
       parameters: [ { $ref: "#/components/parameters/Server" } ]
       responses:
         "200": { description: Backend health passthrough }
+        "404": { description: Unknown server }
+        "502": { description: Backend unreachable }
+
+  /s/{server}/openapi.json:
+    get:
+      tags: [proxy]
+      summary: Proxy to a backend's /openapi.json
+      description: The backend control-plane API's own OpenAPI schema (see openapi.api.yaml).
+      parameters: [ { $ref: "#/components/parameters/Server" } ]
+      responses:
+        "200":
+          description: Backend schema passthrough
+          content:
+            application/json: { schema: { type: object } }
+        "401": { description: No session }
         "404": { description: Unknown server }
         "502": { description: Backend unreachable }
 
@@ -563,7 +595,7 @@ components:
     Proxied:
       description: |
         Response proxied verbatim from the backend control-plane API, including
-        status code, body, and streaming (SSE / downloads). See openapi.api.json
+        status code, body, and streaming (SSE / downloads). See openapi.api.yaml
         for the actual per-endpoint schemas. 401 if no session identity; 404
         unknown server; 502 backend unreachable.
 

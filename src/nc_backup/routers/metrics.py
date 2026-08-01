@@ -31,7 +31,9 @@ from ..security import require_perm
 from .common import VmUuidFilter
 
 router = APIRouter(
-    prefix="/api/v1", dependencies=[Depends(require_perm(Permission.METRICS_READ))]
+    prefix="/api/v1",
+    tags=["metrics"],
+    dependencies=[Depends(require_perm(Permission.METRICS_READ))],
 )
 
 _SUMMARY_KINDS = frozenset({"backup", "verify", "restore", "mount"})

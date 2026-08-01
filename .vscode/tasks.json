@@ -1,0 +1,12 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Generate OpenAPI spec",
+            "type": "process",
+            "command": "${workspaceFolder}/.venv/bin/python",
+            "args": ["${workspaceFolder}/scripts/gen-openapi.py"],
+            "problemMatcher": []
+        }
+    ]
+}
