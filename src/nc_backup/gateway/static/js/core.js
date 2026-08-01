@@ -1,0 +1,448 @@
+/* ---------------- helpers ---------------- */
+
+import {
+  ALL,
+  CALLER_PERMS,
+  availableServers,
+  currentServer,
+  scope,
+  setCallerPerms,
+  setCurrentServer,
+  vmNames,
+} from "./state.js";
+import { connectEvents, connectMetricsStream } from "./live.js";
+import { loadFooterVersion, renderLogin } from "./main.js";
+
+export const $ = (sel, root = document) => root.querySelector(sel);
+export const main = $("#main");
+
+/* Data-plane origin for the selected server (api() paths are relative to this). */
+export function serverBase() {
+  return `/s/${encodeURIComponent(currentServer)}`;
+}
+
+/* The {id, label, url} of the currently selected backup server. */
+export function currentServerInfo() {
+  return availableServers.find((s) => s.id === currentServer) || null;
+}
+
+/* Cross-server ("all servers") view scope. */
+export function isAllScope() {
+  return scope === ALL;
+}
+
+export function serverLabel(id) {
+  return availableServers.find((s) => s.id === id)?.label || id;
+}
+
+/* Compact relative-age text for freshness badges (e.g. "12s", "4m", "2h"). */
+function agoText(iso) {
+  if (!iso) return "never";
+  const secs = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (secs < 60) return `${Math.round(secs)}s ago`;
+  if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
+  if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
+  return `${Math.round(secs / 86400)}d ago`;
+}
+
+/* A small connected/cached server chip (dot + label). */
+export function srvChip(id) {
+  return `<span class="srv-chip"><span class="dot dot-ok"></span>${esc(serverLabel(id))}</span>`;
+}
+
+/* Find a row by uuid, disambiguated by its owning server when the caller is in
+ * all-scope — the same uuid can exist on several backup servers. */
+export function findOn(rows, server, uuid) {
+  return rows.find((r) => r.uuid === uuid && (!server || !r.server || r.server === server));
+}
+
+/* The per-page scope/freshness line. In all-scope it reports the aggregation
+ * cache freshness (from a payload's `as_of` map); otherwise the active server. */
+export function scopeContextHtml(asOf) {
+  if (isAllScope()) {
+    const times = Object.values(asOf || {}).filter(Boolean).sort();
+    const freshest = times.length ? times[times.length - 1] : null;
+    const badge = freshest
+      ? `<span class="cache-badge" title="Cross-server views are served from the UI gateway's local cache, reconciled from each server and topped up by live event-stream deltas.">◴ aggregated from UI cache · reconciled ${esc(agoText(freshest))}</span>`
+      : `<span class="cache-badge warn">◴ cache warming…</span>`;
+    return `<div class="ctx-line">Showing <span class="srv-tag">all backup servers</span> ${badge}</div>`;
+  }
+  return serverCtxHtml();
+}
+
+/* Context line for cross-server views polled live from each server (clusters,
+ * repositories — not held in the fleet cache). */
+export function fanoutCtxHtml() {
+  return `<div class="ctx-line">Showing <span class="srv-tag">all backup servers</span>
+    <span class="cache-badge ok" title="Polled live from each server (not the aggregation cache)">● all servers · live</span></div>`;
+}
+
+/* Per-server context line (the active server + a live indicator). Used where a
+ * view is inherently single-server even under all-scope (e.g. config). */
+export function serverCtxHtml() {
+  return `<div class="ctx-line">Backup server: <span class="srv-tag">${esc(serverLabel(currentServer))}</span>
+    <span class="cache-badge ok" title="Live via this server's event stream">● live</span></div>`;
+}
+
+/* Substitute {fqdn} in a hypervisor URI — the actual connection string the
+ * backup server uses to reach that host. */
+function resolveUri(hv) {
+  return (hv.uri || "").replace("{fqdn}", hv.fqdn || "");
+}
+
+/* FQDN / connection-URI / NBD cells for a hypervisor row — shared by every
+ * hypervisor table so they read identically. */
+export function hvCells(hv) {
+  return `<td class="mono small">${esc(hv.fqdn || "")}</td>
+    <td class="mono small" title="${esc(hv.uri)}">${esc(resolveUri(hv))}</td>
+    <td class="small">${esc(hv.nbd_ip || hv.fqdn || "")}${hv.nbd_tls ? " · tls" : ""}</td>`;
+}
+
+/* Best-effort client-side mirror of the server's Hypervisor.uri validation
+ * (config.py _validate_uri) — catches the common mistakes before submit. The
+ * server's 422 stays authoritative and renders inline if anything slips past. */
+const HV_URI_SCHEMES = ["qemu", "qemu+ssh", "qemu+tls"];
+export function hypervisorUriError(uri, fqdn) {
+  if (!uri) return "libvirt URI is required";
+  if (uri.includes("?")) return "query parameters are not allowed in the URI";
+  if (uri.includes("#")) return "a URI fragment is not allowed";
+  const scheme = uri.split("://", 1)[0].toLowerCase();
+  if (!HV_URI_SCHEMES.includes(scheme)) {
+    return `transport '${scheme}' is not allowed (use ${HV_URI_SCHEMES.join(", ")})`;
+  }
+  const resolved = uri.replace("{fqdn}", fqdn || "");
+  if (/\s/.test(resolved)) return "the URI must not contain whitespace";
+  // A host/user beginning with '-' would be read by ssh as an option.
+  const authority = (resolved.split("://")[1] || "").split("/")[0];
+  const host = authority.includes("@") ? authority.split("@").pop() : authority;
+  const user = authority.includes("@") ? authority.split("@")[0] : "";
+  if (host.startsWith("-")) return `invalid host '${host}'`;
+  if (user.startsWith("-")) return `invalid username '${user}'`;
+  return null;
+}
+
+export function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+export function fmtBytes(n) {
+  if (n == null) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  let v = Number(n);
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+export function fmtRate(bps) {
+  if (bps == null) return "—";
+  return `${fmtBytes(bps)}/s`;
+}
+
+/* Storage-pressure coloring shared by every usage bar/tile. */
+export function usageClass(pct) { return pct > 90 ? "err" : pct > 75 ? "warn" : ""; }
+
+/* Sum total/used/free bytes across repositories; `get` maps a row to the object
+ * carrying the *_bytes fields (e.g. r.latest for fleet snapshots). */
+export function sumRepoBytes(repos, get = (r) => r) {
+  return (repos || []).reduce((a, r) => {
+    const l = get(r) || {};
+    a.total += l.total_bytes || 0; a.used += l.used_bytes || 0; a.free += l.free_bytes || 0;
+    return a;
+  }, { total: 0, used: 0, free: 0 });
+}
+
+export function sinceQ(since, joiner = "?") { return since ? `${joiner}since=${encodeURIComponent(since)}` : ""; }
+export function fmtPct(v) { return `${Math.round(v)}%`; }
+export function fmtCores(v) { return `${v.toFixed(2)} cores`; }
+
+/* Trailing-edge debounce (coalesces live-event refresh bursts). */
+export function debounce(fn, ms) {
+  let t;
+  return () => { clearTimeout(t); t = setTimeout(fn, ms); };
+}
+
+/* Short-TTL GET memo: callers hitting the same endpoint+window in one redraw
+ * tick (the `since` URL is quantized to the second, see ncChart.draw) share a
+ * single in-flight request instead of each fetching independently. Caches the
+ * promise, so synchronous callers in a tick get the same one; only for
+ * idempotent reads (never mutations). */
+function memoized(fetcher, defaultTtl) {
+  const cache = new Map();  // path -> {at, promise}
+  return (path, ttl = defaultTtl) => {
+    const now = Date.now();
+    const hit = cache.get(path);
+    if (hit && now - hit.at < ttl) return hit.promise;
+    const promise = fetcher(path);
+    cache.set(path, { at: now, promise });
+    if (cache.size > 128) {  // opportunistic eviction of stale entries
+      for (const [k, v] of cache) if (now - v.at >= ttl) cache.delete(k);
+    }
+    return promise;
+  };
+}
+export const cachedApi = memoized((path) => api(path), 1500);
+/* Same memo for gateway /fleet/* GETs, so a redraw burst across all-scope
+ * charts sharing one `since` collapses into one upstream fan-out. Separate
+ * cache: fleet paths aren't server-scoped. */
+export const fleetCached = memoized((path) => fleet(path), 2500);
+
+// Inverse of fmtBytes: "1MB"/"2.3GiB"/"500K"/"1024" → bytes. The API is
+// bytes-only, so forms convert before sending. Returns null for empty input
+// (field unset) and NaN for anything unparseable (caller shows an error).
+export function parseSize(str) {
+  if (str == null) return null;
+  const s = String(str).trim();
+  if (!s) return null;
+  const m = s.match(/^([0-9]*\.?[0-9]+)\s*([a-zA-Z]*)$/);
+  if (!m) return NaN;
+  const units = {
+    "": 1, b: 1, k: 1e3, kb: 1e3, kib: 1024, m: 1e6, mb: 1e6, mib: 1024 ** 2,
+    g: 1e9, gb: 1e9, gib: 1024 ** 3, t: 1e12, tb: 1e12, tib: 1024 ** 4,
+  };
+  const unit = m[2].toLowerCase();
+  if (!(unit in units)) return NaN;
+  return Math.round(parseFloat(m[1]) * units[unit]);
+}
+
+export function fmtTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return esc(iso);
+  return d.toLocaleString(undefined, {
+    month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  });
+}
+
+// Options for a restore-point <select>, shared by the mount and restore dialogs
+// so both read identically: a "whole chain" default, then each point as
+// `point <i> · <date> · <token>` (date dropped when unknown; the last point is
+// flagged as equivalent to the whole chain). `times` maps a token -> ISO.
+export function restorePointOptions(points, times) {
+  times = times || {};
+  return (
+    `<option value="" selected>Latest (whole chain)</option>` +
+    points
+      .map(
+        (p, i) =>
+          `<option value="${esc(p)}">point ${i}${times[p] ? ` · ${fmtTime(times[p])}` : ""} · ${esc(p)}${i === points.length - 1 ? " (= whole chain)" : ""}</option>`,
+      )
+      .join("")
+  );
+}
+
+export function fmtDuration(startIso, endIso) {
+  if (!startIso) return "—";
+  const start = new Date(startIso).getTime();
+  const end = endIso ? new Date(endIso).getTime() : Date.now();
+  const s = Math.max(0, Math.round((end - start) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+/* Duration text wrapped so a still-running job (no end) carries a
+   data-elapsed-start marker; the global ticker advances it once a second. */
+export function elapsedHtml(startIso, endIso) {
+  if (!startIso) return "—";
+  const attr = endIso ? "" : ` data-elapsed-start="${esc(startIso)}"`;
+  return `<span${attr}>${fmtDuration(startIso, endIso)}</span>`;
+}
+
+// Hypervisor reachability badge (reuses the job-pill palette): up=green,
+// down=red, unverified=amber, checking/unknown=neutral.
+export function hvStatusPill(status) {
+  const cls = { up: "pill-succeeded", down: "pill-failed", unverified: "pill-cancelling" }[status]
+    || "pill-neutral";
+  const label = status === "checking" ? "checking…" : (status || "unknown");
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
+export function pill(status) {
+  const known = ["succeeded", "failed", "running", "queued", "cancelling", "cancelled", "interrupted", "skipped"];
+  // Mount lifecycle statuses reuse the closest job-pill styling (label unchanged):
+  // mapping ≈ in-progress, ready ≈ done-ok, closed ≈ neutral/finished.
+  const alias = {
+    mapping: "running", ready: "succeeded", closed: "neutral",
+    // one-off scheduled-backup statuses, styled by their closest job pill:
+    pending: "queued", firing: "running", fired: "succeeded", missed: "failed",
+  };
+  const key = alias[status] || status;
+  const cls = known.includes(key) ? `pill-${key}` : "pill-neutral";
+  return `<span class="pill ${cls}">${esc(status)}</span>`;
+}
+
+export function toast(message, kind = "info") {
+  const node = document.createElement("div");
+  node.className = `toast ${kind}`;
+  node.textContent = message;
+  $("#toasts").appendChild(node);
+  setTimeout(() => node.remove(), 5000);
+}
+
+/* Gateway-local fleet endpoint (cross-server, served from the aggregation
+ * cache): GET /fleet/{path}. Not proxied to any single backend. */
+export async function fleet(path) {
+  return handleResponse(await fetch(`/fleet${path}`));
+}
+
+/* Make `id` the active server (per-server views/streams/permissions target it)
+ * without changing the view scope — used when drilling into a specific server's
+ * detail from a cross-server list. */
+export function focusServer(id) {
+  if (!id || id === currentServer) return;
+  setCurrentServer(id);
+  localStorage.setItem("nc-server", id);
+  setCallerPerms({});  // permissions are per server
+  refreshServerBindings();
+}
+
+/* Re-point everything that hangs off the active server: nav gating, footer
+ * version, and the event + metrics streams. */
+export function refreshServerBindings() {
+  updateAuditNav();
+  loadFooterVersion();
+  connectEvents();
+  connectMetricsStream();
+}
+
+export async function api(path, options = {}) {
+  return apiOn(currentServer, path, options);
+}
+
+/* Like `api`, but against a specific server (not necessarily the active one) —
+ * used to schedule/cancel a one-off on the backend the user picked in all-scope.
+ * Same JSON-body handling, 401 handling and detailed error decoding as `api`. */
+export async function apiOn(serverId, path, options = {}) {
+  const opts = { ...options };
+  if (opts.body !== undefined && typeof opts.body !== "string") {
+    opts.body = JSON.stringify(opts.body);
+    opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  }
+  return handleResponse(await fetch(`/s/${encodeURIComponent(serverId)}/api/v1${path}`, opts));
+}
+
+/* Shared response handling for every gateway fetch: 401 → login screen; error
+ * bodies decoded to a detailed message (incl. pydantic 422 arrays). */
+async function handleResponse(response) {
+  if (response.status === 401) {
+    // Session expired / not logged in — drop to the login screen.
+    renderLogin();
+    throw new Error("authentication required");
+  }
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      const data = await response.json();
+      const d = data.detail ?? data;
+      if (typeof d === "string") detail = d;
+      else if (Array.isArray(d)) {
+        // pydantic 422: [{loc, msg, ...}, ...] → one line per error
+        detail = d.map((e) => `${(e.loc || []).join(".")}: ${e.msg || JSON.stringify(e)}`).join("\n");
+      } else detail = d.message || JSON.stringify(d);
+    } catch { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  if (response.status === 204) return null;
+  const type = response.headers.get("content-type") || "";
+  return type.includes("json") ? response.json() : response.text();
+}
+
+/* ---------------- shared data ---------------- */
+
+export async function fetchAllVms() {
+  const clusters = (await api("/clusters")).clusters || [];
+  const vms = [];
+  for (const cluster of clusters) {
+    for (const vm of cluster.vms || []) vms.push({ cluster: cluster.name, ...vm });
+  }
+  indexVmNames(vms);
+  return { clusters, vms };
+}
+
+export function indexVmNames(vms) {
+  for (const vm of vms || []) if (vm.name) vmNames[vm.uuid] = vm.name;
+}
+/* Seed vmNames from the fleet cache (uuid→name across all servers) so
+ * cross-server views resolve names instead of raw UUIDs. Best-effort. */
+export async function loadFleetVmNames() {
+  try {
+    const data = await fleet("/vms");
+    for (const v of data.vms || []) if (v.uuid && v.name) vmNames[v.uuid] = v.name;
+  } catch { /* names are best-effort */ }
+}
+
+/* Open a job's detail on its owning server (from an all-servers list): repoint
+ * the active server (scope stays "__all__") so the per-server job-detail view
+ * fetches the right backend, then navigate. */
+window.openJob = (server, id) => {
+  focusServer(server);
+  location.hash = `#/jobs/${encodeURIComponent(id)}`;
+};
+
+export async function loadVmNames() {
+  try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
+  // Also seed from the repository read-model: it unions configured VMs and
+  // orphans (names from meta.json) across every repository, so historical jobs,
+  // mounts, and orphaned backups resolve a name instead of a raw uuid. A null
+  // orphan name never overwrites a good config name (indexVmNames skips nulls).
+  try {
+    const buckets = (await api("/repositories?vms=true")).repositories || [];
+    for (const b of buckets || []) indexVmNames(b.vms || []);
+  } catch { /* keep last-known names on error */ }
+}
+
+/* The standard VM identity cell used across every table: the name over the
+ * uuid, or just the uuid when the name isn't known (e.g. an orphan). Keeps a
+ * single consistent format everywhere a VM is shown. */
+export function vmCell(name, uuid) {
+  const u = `<span class="mono small muted">${esc(uuid || "")}</span>`;
+  return name ? `${esc(name)}<br>${u}` : `<span class="mono small">${esc(uuid || "—")}</span>`;
+}
+
+export async function callerPerms() {
+  const key = currentServer || "";
+  if (!CALLER_PERMS[key]) {
+    const st = await api("/status");
+    const caller = st.caller || {};
+    const permissions = caller.permissions || [];
+    CALLER_PERMS[key] = {
+      permissions,
+      role: caller.role || null,
+      user: caller.user || null,
+      // Config-form gating keys on config.admin (unrestricted config edits).
+      admin: permissions.includes("config.admin"),
+      editablePaths: st.config_editable_paths || [],
+    };
+  }
+  return CALLER_PERMS[key];
+}
+
+/* Whether the current server's caller holds a permission (UX gating only — the
+ * backend is the real enforcer and 403s a request the caller may not make). */
+export async function hasPerm(perm) {
+  const perms = await callerPerms();
+  return perms.permissions.includes(perm);
+}
+
+/* Show the Audit nav item only when this server's caller holds audit.read
+ * (UX only — the endpoint 403s without it). Hidden when /status is unreachable. */
+export async function updateAuditNav() {
+  const item = $('#nav [data-view="audit"]');
+  if (!item) return;
+  let visible = false;
+  try { visible = await hasPerm("audit.read"); } catch { /* keep hidden */ }
+  item.style.display = visible ? "" : "none";
+}
+
+/* Remove any `[data-perm]` control the caller lacks the permission for. UX
+ * only; the backend still enforces every action. */
+export async function gatePerms(root = main) {
+  const perms = await callerPerms();
+  root.querySelectorAll("[data-perm]").forEach((el) => {
+    if (!perms.permissions.includes(el.dataset.perm)) el.remove();
+  });
+}

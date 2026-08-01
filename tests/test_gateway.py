@@ -342,6 +342,8 @@ def test_security_headers_present_on_every_response(app):
             assert h["referrer-policy"] == "no-referrer"
             assert h["cross-origin-opener-policy"] == "same-origin"
             assert "geolocation=()" in h["permissions-policy"]
+            # Static files revalidate via ETag instead of ?v= cache busters.
+            assert h["cache-control"] == "no-cache"
             # HTTPS-only gateway → HSTS is unconditional.
             assert "max-age=" in h["strict-transport-security"]
             csp = h["content-security-policy"]

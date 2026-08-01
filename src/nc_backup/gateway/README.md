@@ -21,6 +21,18 @@ present a client certificate — so this is a reverse proxy that:
 
 Installed with the package (`pip install -e .`) — no separate extra.
 
+### Static UI layout
+
+The SPA is native ES modules under `static/js/` — no build step. `index.html`
+loads `js/main.js` (routing, theme, auth, boot) as the entry module; each view
+lives in its own module (`dashboard.js`, `vms.js`, `jobs.js`, …) over shared
+plumbing (`core.js` helpers/API, `charts.js` ECharts infra, `components.js`
+dialogs/cron editor, `live.js` SSE). Shared mutable state lives in `state.js`:
+imported bindings are read-only, so cross-module writes go through its
+setters. Caching is `Cache-Control: no-cache` + the StaticFiles ETag — every
+load revalidates (304s when unchanged), so there are no `?v=` cache busters.
+The vendored ECharts stays a classic script; modules use the `echarts` global.
+
 ## Run
 
 ```sh

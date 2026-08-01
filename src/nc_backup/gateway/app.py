@@ -121,6 +121,10 @@ _SECURITY_HEADERS: dict[str, str] = {
     "referrer-policy": "no-referrer",
     "cross-origin-opener-policy": "same-origin",
     "permissions-policy": "geolocation=(), camera=(), microphone=(), payment=()",
+    # Force revalidation instead of stale caches: static files answer 304 via
+    # StaticFiles' ETag/Last-Modified (ESM imports can't carry ?v= busters),
+    # and API responses are dynamic. Skipped when a response sets its own.
+    "cache-control": "no-cache",
 }
 
 
