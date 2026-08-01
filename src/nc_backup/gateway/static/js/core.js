@@ -289,6 +289,19 @@ export async function fleet(path) {
   return handleResponse(await fetch(`/fleet${path}`));
 }
 
+/* Gateway-local admin endpoint: /gateway/{path}. Edits the gateway's own config
+ * (the backup servers it proxies) rather than talking to any backend, so it is
+ * admin-only and the mutations are same-origin checked server-side — the browser
+ * sets Origin on these automatically. Bodies are JSON, as apiOn does. */
+export async function gateway(path, options = {}) {
+  const opts = { ...options };
+  if (opts.body !== undefined && typeof opts.body !== "string") {
+    opts.body = JSON.stringify(opts.body);
+    opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  }
+  return handleResponse(await fetch(`/gateway${path}`, opts));
+}
+
 /* Make `id` the active server (per-server views/streams/permissions target it)
  * without changing the view scope — used when drilling into a specific server's
  * detail from a cross-server list. */

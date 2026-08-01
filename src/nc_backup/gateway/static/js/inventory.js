@@ -1,6 +1,7 @@
 /* ---------------- servers ---------------- */
 
 import {
+  authRole,
   availableServers,
   clusterView,
   currentServer,
@@ -17,6 +18,7 @@ import {
   fleet,
   focusServer,
   gatePerms,
+  gateway,
   hvCells,
   hvStatusPill,
   isAllScope,
@@ -39,42 +41,186 @@ import {
   wireVmEditButtons,
   wireVmRemoveButtons,
 } from "./vms.js";
+import { openModal, wireForm, wireTypedConfirm } from "./components.js";
 import { renderConfig } from "./config.js";
-import { apiServer, populateServerPicker, route } from "./main.js";
+import { apiServer, populateServerPicker, route, setRestartPending } from "./main.js";
 
 export async function renderServers() {
+  const admin = authRole === "admin";
   main.innerHTML = `<div class="pagehead"><h1>Backup servers</h1>
     <div class="sub">The backends this web UI manages. Open a server for its status and to edit its configuration.</div></div>
+    ${admin ? `<div class="toolbar"><span class="spacer"></span>
+      <button class="primary" id="srv-add">Add backup server…</button></div>` : ""}
     <div class="panel table-wrap"><table id="servers-table">
       <thead><tr><th>Server</th><th>Connection</th><th>Version</th><th>Scheduler</th><th>Status</th><th></th></tr></thead>
       <tbody><tr><td colspan="6" class="muted">Loading…</td></tr></tbody></table></div>`;
 
+  // The gateway's own view of its config: entries it has not yet built a client
+  // for (`live: false`) are enrolled but waiting on a restart. Admin-only, so
+  // everyone else falls back to the picker list.
+  let configured = null;
+  if (admin) configured = await gateway("/servers").catch(() => null);
+  const rows = configured?.servers || availableServers;
+  const liveOf = (id) => (configured ? configured.servers.find((s) => s.id === id)?.live : true);
+
   const statuses = await Promise.all(
-    availableServers.map((s) => apiServer(s.id, "/status").catch((err) => ({ _error: err.message })))
+    rows.map((s) => (liveOf(s.id)
+      ? apiServer(s.id, "/status").catch((err) => ({ _error: err.message }))
+      : Promise.resolve({ _pending: true })))
   );
 
-  $("#servers-table tbody").innerHTML = availableServers.map((s, i) => {
-    const st = statuses[i];
-    const reachable = st && !st._error;
-    const nextRuns = reachable ? Object.keys(st.scheduler?.next_runs || {}).length : 0;
-    const statusPill = s.id === currentServer
-      ? `<span class="pill pill-running">active</span>`
-      : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`;
-    return `<tr class="clickable" data-open="${esc(s.id)}">
-      <td><b>${esc(s.label)}</b></td>
-      <td class="mono small muted">${esc(s.url)}</td>
-      <td class="small">${reachable ? `v${esc(st.version)}` : "—"}</td>
-      <td class="small">${reachable ? (st.scheduler?.running ? `running · ${nextRuns} VM${nextRuns === 1 ? "" : "s"}` : "stopped") : `<span style="color:var(--err)">${esc(st?._error || "unreachable")}</span>`}</td>
-      <td>${statusPill}</td>
-      <td class="row-actions"><div class="actions"><button class="slim" data-open="${esc(s.id)}">Open ›</button></div></td>
-    </tr>`;
-  }).join("");
+  if (!rows.length) {
+    $("#servers-table tbody").innerHTML = `<tr><td colspan="6" class="empty">
+      No backup servers yet.${admin
+        ? ` Run <span class="mono">nbctl pki export-gateway</span> on a backup server, then add its enrollment string above.`
+        : ""}</td></tr>`;
+  } else {
+    $("#servers-table tbody").innerHTML = rows.map((s, i) => {
+      const st = statuses[i];
+      const pending = st?._pending;
+      const reachable = st && !st._error && !pending;
+      const nextRuns = reachable ? Object.keys(st.scheduler?.next_runs || {}).length : 0;
+      const statusPill = pending
+        ? `<span class="pill pill-pending">restart required</span>`
+        : s.id === currentServer
+          ? `<span class="pill pill-running">active</span>`
+          : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`;
+      return `<tr class="clickable" data-open="${esc(s.id)}">
+        <td><b>${esc(s.label)}</b>${s.default ? ` <span class="small muted">· default</span>` : ""}</td>
+        <td class="mono small muted">${esc(s.url)}</td>
+        <td class="small">${reachable ? `v${esc(st.version)}` : "—"}</td>
+        <td class="small">${pending
+          ? `<span class="muted">not connected until restart</span>`
+          : reachable ? (st.scheduler?.running ? `running · ${nextRuns} VM${nextRuns === 1 ? "" : "s"}` : "stopped")
+          : `<span style="color:var(--err)">${esc(st?._error || "unreachable")}</span>`}</td>
+        <td>${statusPill}</td>
+        <td class="row-actions"><div class="actions">
+          ${admin ? `<button class="slim" data-edit-srv="${esc(s.id)}">Edit</button>
+            <button class="slim danger" data-rm-srv="${esc(s.id)}">Remove</button>` : ""}
+          ${liveOf(s.id) ? `<button class="slim" data-open="${esc(s.id)}">Open ›</button>` : ""}
+        </div></td>
+      </tr>`;
+    }).join("");
+  }
 
   main.querySelectorAll("#servers-table [data-open]").forEach((el) => {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       location.hash = `#/servers/${encodeURIComponent(el.dataset.open)}`;
     });
+  });
+  if (!admin) return;
+  $("#srv-add").onclick = () => serverAddDialog();
+  // These sit inside a [data-open] row, so they must not bubble into it.
+  main.querySelectorAll("[data-edit-srv]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      serverEditDialog(rows.find((s) => s.id === el.dataset.editSrv));
+    });
+  });
+  main.querySelectorAll("[data-rm-srv]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      serverRemoveDialog(rows.find((s) => s.id === el.dataset.rmSrv));
+    });
+  });
+}
+
+/* Enroll a backup server from the string `nbctl pki export-gateway` prints on
+ * that server. It carries the URL, the CA and a client bundle — a credential, so
+ * it goes straight to the gateway and is never echoed back. */
+function serverAddDialog() {
+  const backdrop = openModal("Add backup server", `
+    <p class="muted small">Run <span class="mono">nbctl pki export-gateway</span> on the backup
+      server and paste the enrollment string it writes. It contains a private key.</p>
+    <label class="field"><span>Enrollment string</span>
+      <textarea class="json-edit" style="min-height:120px" id="s-token"
+        placeholder="ncbhost1.…" autocomplete="off" spellcheck="false"></textarea></label>
+    <label class="field"><span>Name in this UI <span class="muted">(optional)</span></span>
+      <input type="text" id="s-label" placeholder="taken from the enrollment string"></label>
+    <label class="check"><input type="checkbox" class="toggle" id="s-default">
+      <span>Preselect this server in the picker</span></label>
+    <div class="form-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Add server</button>
+    </div>`);
+  wireForm(backdrop, async () => {
+    const token = $("#s-token", backdrop).value.trim();
+    if (!token) throw new Error("an enrollment string is required");
+    const body = { token, default: $("#s-default", backdrop).checked };
+    const label = $("#s-label", backdrop).value.trim();
+    if (label) body.label = label;
+    const res = await gateway("/servers", { method: "POST", body });
+    backdrop.remove();
+    toast(`added ${res.server.label}`, "success");
+    setRestartPending(true);
+    route();
+  });
+}
+
+/* Edit a configured server. Credentials are replaced only by pasting a fresh
+ * enrollment string; the certificate paths are never editable from here. */
+function serverEditDialog(server) {
+  if (!server) return;
+  const backdrop = openModal(`Edit ${server.label}`, `
+    <label class="field"><span>Id (fixed)</span><span class="mono">${esc(server.id)}</span></label>
+    <label class="field"><span>Name in this UI</span>
+      <input type="text" id="e-label" value="${esc(server.label)}"></label>
+    <label class="field"><span>URL</span>
+      <input type="text" id="e-url" class="mono" value="${esc(server.url)}"></label>
+    <div class="form-warning">The host must be one the backup server's own certificate
+      names, or every request is rejected. Changing it here is not checked against that
+      certificate — re-enroll instead if the server was renamed.</div>
+    <label class="check"><input type="checkbox" class="toggle" id="e-default" ${server.default ? "checked" : ""}>
+      <span>Preselect this server in the picker</span></label>
+    <label class="field"><span>Replace credentials <span class="muted">(optional)</span></span>
+      <textarea class="json-edit" style="min-height:90px" id="e-token"
+        placeholder="paste a new enrollment string to rotate the certificate"
+        autocomplete="off" spellcheck="false"></textarea></label>
+    <div class="form-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="primary" data-go>Save</button>
+    </div>`);
+  wireForm(backdrop, async () => {
+    const body = {
+      label: $("#e-label", backdrop).value.trim(),
+      url: $("#e-url", backdrop).value.trim(),
+      default: $("#e-default", backdrop).checked,
+    };
+    if (!body.label) throw new Error("name is required");
+    if (!body.url) throw new Error("url is required");
+    const token = $("#e-token", backdrop).value.trim();
+    if (token) body.token = token;
+    await gateway(`/servers/${encodeURIComponent(server.id)}`, { method: "PATCH", body });
+    backdrop.remove();
+    toast(`saved ${body.label}`, "success");
+    setRestartPending(true);
+    route();
+  });
+}
+
+function serverRemoveDialog(server) {
+  if (!server) return;
+  const backdrop = openModal(`Remove ${server.label}`, `
+    <p>This drops <b>${esc(server.label)}</b> from the gateway and deletes its client
+      certificate bundle. Backups on that server are untouched, and it can be added again
+      with a new enrollment string.</p>
+    <label class="field"><span>Type <span class="mono">${esc(server.id)}</span> to confirm</span>
+      <input type="text" id="rm-confirm" class="mono" autocomplete="off"></label>
+    <div class="form-error"></div>
+    <div class="modal-actions">
+      <button data-cancel>Cancel</button>
+      <button class="danger" data-go disabled>Remove server</button>
+    </div>`);
+  wireTypedConfirm(backdrop, "#rm-confirm", server.id);
+  wireForm(backdrop, async () => {
+    await gateway(`/servers/${encodeURIComponent(server.id)}`, { method: "DELETE" });
+    backdrop.remove();
+    toast(`removed ${server.label}`, "success");
+    setRestartPending(true);
+    route();
   });
 }
 

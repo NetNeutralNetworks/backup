@@ -247,7 +247,7 @@ def test_fleet_audit_requires_audit_read(app):
         assert client.get("/fleet/audit").status_code == 403
         assert client.get("/fleet/jobs").status_code == 200
         assert client.get("/fleet/vms").status_code == 200
-        client.post("/auth/logout")
+        client.post("/auth/logout", headers={"Origin": "https://testserver"})
         # admin has audit.read -> 200 and sees the row.
         _login(client, user="admin")
         r = client.get("/fleet/audit")

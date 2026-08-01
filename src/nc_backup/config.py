@@ -780,6 +780,10 @@ class GatewayConfig(_Model):
     session_idle_timeout_minutes: int = Field(default=30, ge=0)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     servers: list[BackendServer] = Field(default_factory=list)
+    # Where an enrolled server's client bundle is written, one directory per id.
+    # Holds private keys. Matches `nbctl gateway --mtls-dir`, so the CLI and the
+    # UI put bundles in the same place.
+    mtls_dir: pathlib.Path = Field(default=DEFAULT_GATEWAY_MTLS_DIR)
     cache: FleetCacheConfig = Field(default_factory=FleetCacheConfig)
 
     secret_fields: ClassVar[tuple[str, ...]] = ("session_secret",)

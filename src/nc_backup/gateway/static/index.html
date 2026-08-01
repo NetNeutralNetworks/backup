@@ -44,7 +44,11 @@
         </div>
       </div>
     </nav>
-    <main id="main" class="main"></main>
+    <div class="content">
+      <!-- Outside #main: route() replaces #main on every navigation. -->
+      <div id="global-banner" class="global-banner" hidden></div>
+      <main id="main" class="main"></main>
+    </div>
   </div>
   <div id="toasts" class="toasts"></div>
   <div id="modal-root"></div>

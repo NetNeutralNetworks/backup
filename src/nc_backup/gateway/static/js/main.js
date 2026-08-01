@@ -16,6 +16,7 @@ import {
   setAvailableServers,
   setCallerPerms,
   setCurrentServer,
+  setRestartRequired,
   setScopeState,
   viewCleanups,
 } from "./state.js";
@@ -244,6 +245,25 @@ function showAppChrome(show) {
   if (sidebar) sidebar.style.display = show ? "flex" : "none";
   const area = $("#user-area");
   if (area) area.style.display = show && authMode !== "none" ? "block" : "none";
+  const banner = $("#global-banner");
+  if (banner && !show) banner.hidden = true;  // never over the login screen
+}
+
+/* Show/hide the pending-restart banner. The flag is the gateway's own answer to
+ * "does my config file still match what I loaded?", so it survives a page reload
+ * and clears itself once serve-gateway restarts. */
+export function setRestartPending(pending) {
+  setRestartRequired(pending);
+  const banner = $("#global-banner");
+  if (!banner) return;
+  banner.hidden = !pending;
+  if (!pending) { banner.innerHTML = ""; return; }
+  banner.innerHTML = `<span class="banner-text">
+      <span class="banner-title">Restart required.</span>
+      The backup server configuration has changed on disk. This gateway builds each
+      server's connection at startup, so restart <span class="mono">serve-gateway</span>
+      before the changes take effect.
+    </span>`;
 }
 
 export function populateServerPicker() {
@@ -291,12 +311,19 @@ async function boot() {
   setAuthRole(me.role || null);
   if (authMode !== "none" && me.user) renderUserChip(me.user, me.role);
   setAvailableServers(me.servers || []);
+  setRestartPending(!!me.restart_required);
   if (!availableServers.some((s) => s.id === currentServer)) {
     setCurrentServer(availableServers[0]?.id || null);
     if (currentServer) localStorage.setItem("nc-server", currentServer);
   }
   if (!currentServer) {
-    main.innerHTML = `<div class="panel">No backup servers are configured.</div>`;
+    // Nothing enrolled yet. Still render the shell and land on Servers, which is
+    // where an admin adds the first one — every other view needs a backend, and
+    // the live streams have nothing to connect to.
+    showAppChrome(true);
+    renderNav();
+    location.hash = "#/servers";
+    await renderServers();
     return;
   }
   // Resolve the persisted scope: keep "__all__" only with >1 server; otherwise

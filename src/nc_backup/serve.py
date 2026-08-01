@@ -301,7 +301,7 @@ def serve_gateway(
     config = service.gateway
     _require_tls_present(service.tls)
 
-    app = create_app(config)
+    app = create_app(config, config_path=path)
 
     bind_host = host or config.host
     bind_port = port or config.port

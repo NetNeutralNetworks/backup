@@ -158,6 +158,25 @@ gateway identity is only authorized when carrying a per-user assertion, which
 only the running gateway mints. **Restart `serve-gateway`** to pick the server
 up; clients and signing keys are built at startup.
 
+### …or from the web UI
+
+The **Backup servers** page has the same three actions for signed-in admins:
+paste the enrollment string into "Add backup server…", edit a server's name, URL
+or default flag, and remove one behind a typed confirmation. Editing can also
+rotate the credentials — paste a fresh enrollment string — but never exposes the
+certificate paths, which stay derived from the server's id.
+
+Until `serve-gateway` restarts, an enrolled server is listed as *restart
+required* and a banner sits above every page. That banner is the gateway
+comparing its config file against what it actually loaded, so it appears for CLI
+and hand edits too, and clears itself on restart.
+
+These routes (`/gateway/servers`) are **admin-only** and refuse a request whose
+`Origin` isn't this gateway — the session cookie's `SameSite=lax` is the only
+other CSRF defence, and they write a private key and the config file. The same
+Origin check covers `/auth/logout`. A tool calling them directly must send the
+header; the CLI does not use them at all, it edits the files.
+
 A server already configured is refused: by id, by URL (normalized), and by CA
 fingerprint — which catches the same host enrolled again under a different name.
 `--force` overrides only the last of these, for two distinct servers that

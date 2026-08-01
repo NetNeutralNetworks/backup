@@ -49,6 +49,7 @@ from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from .broker import EventBroker
 from .cache import FleetCache
 from .fleet import SharedResults, make_fleet_routes
+from .servers import make_server_routes, restart_required
 from .ingest import FleetIngest
 from .metrics_relay import MetricsRelay
 from .store import GatewayStore
@@ -207,7 +208,26 @@ def _client_is_loopback(request: Request) -> bool:
     return ip.is_loopback
 
 
-def create_app(gateway: GatewayConfig) -> Starlette:
+def same_origin(request: Request) -> bool:
+    """True when the request carries an Origin matching this gateway's own.
+
+    The only CSRF defence on gateway-local state-changing routes beyond the
+    session cookie's SameSite=lax. Fails closed on a missing Origin: browsers send
+    it on every `fetch` that isn't a plain GET, and nothing else legitimately POSTs
+    here — the CLI edits the config file directly.
+    """
+    origin = request.headers.get("origin")
+    return bool(origin) and origin == f"{request.url.scheme}://{request.url.netloc}"
+
+
+def create_app(
+    gateway: GatewayConfig, config_path: pathlib.Path | str | None = None
+) -> Starlette:
+    """Build the gateway app.
+
+    `config_path` is the gateway config file the server-management routes edit;
+    without it they refuse to write and nothing can report a pending restart.
+    """
     mode = gateway.auth.mode
     if mode == AuthMode.LOCAL and not (gateway.auth.local and gateway.auth.local.users):
         logger.warning(
@@ -621,6 +641,9 @@ def create_app(gateway: GatewayConfig) -> Starlette:
                 "role": request.session.get("role", dev_role),
                 "mode": mode.value,
                 "servers": servers_meta,
+                # The SPA's boot payload and its keepalive ping, so the pending
+                # -restart banner appears without polling anything new.
+                "restart_required": restart_required(gateway, config_path),
             }
         )
 
@@ -726,6 +749,13 @@ def create_app(gateway: GatewayConfig) -> Starlette:
         return RedirectResponse("/", status_code=HTTPStatus.FOUND)
 
     async def auth_logout(request: Request) -> Response:
+        # State-changing, so it carries the same CSRF gate as the server-management
+        # routes: without it any site could force a visitor's session closed.
+        if not same_origin(request):
+            return JSONResponse(
+                {"detail": "cross-origin request refused"},
+                status_code=HTTPStatus.FORBIDDEN,
+            )
         sid = request.session.get("sid")
         if sid:
             store.delete_session(sid)  # invalidate the refresh token server-side
@@ -790,6 +820,16 @@ def create_app(gateway: GatewayConfig) -> Starlette:
             session_identity=_session_identity,
             relay=metrics_relay,
             shared=shared_results,
+        ),
+        *make_server_routes(
+            gateway=gateway,
+            authed_ok=_authed_ok,
+            session_role=_session_role,
+            same_origin=same_origin,
+            config_path=config_path,
+            mtls_dir=gateway.mtls_dir,
+            store=store,
+            live_ids=frozenset(clients),
         ),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/docs", api_docs, methods=["GET"]),

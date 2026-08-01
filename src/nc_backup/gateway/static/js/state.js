@@ -15,6 +15,9 @@ export let vmView = localStorage.getItem("nc-vm-view") || "simple";  // simple |
 export let availableServers = [];
 export let authMode = "none";
 export let authRole = null;  // the gateway session's role (gates the Sign-in audit tab)
+/* The config file has servers this process didn't start with, so serve-gateway
+ * must be restarted before they work. Server-side truth, from /auth/me. */
+export let restartRequired = false;
 
 export function setCurrentServer(v) { currentServer = v; }
 export function setScopeState(v) { scope = v; }
@@ -23,6 +26,7 @@ export function setVmView(v) { vmView = v; }
 export function setAvailableServers(v) { availableServers = v; }
 export function setAuthMode(v) { authMode = v; }
 export function setAuthRole(v) { authRole = v; }
+export function setRestartRequired(v) { restartRequired = v; }
 
 /* Caller permissions from /status, cached per server for the session (the
  * backend cert identity — hence admin-ness — and the editable-path whitelist

@@ -104,6 +104,10 @@ def _stub_upstreams(app):
     return calls
 
 
+# Gateway-local mutations require a same-origin Origin header, as a browser sends.
+_ORIGIN = {"Origin": "https://testserver"}
+
+
 def _login(client):
     return client.post("/auth/login", json={"username": "admin", "password": "pw"})
 
@@ -133,7 +137,7 @@ def test_local_login_logout_flow(app):
             {"id": "a", "label": "A", "url": "https://a.example:8443"},
             {"id": "b", "label": "B", "url": "https://b.example:8443"},
         ]
-        assert client.post("/auth/logout").status_code == 200
+        assert client.post("/auth/logout", headers=_ORIGIN).status_code == 200
         assert client.get("/auth/me").status_code == 401
 
 
@@ -520,7 +524,7 @@ def test_gateway_auth_events_are_audited(app):
         events = [(r["event"], r["actor"]) for r in c.get("/auth/audit").json()]
         assert ("login.success", "admin") in events
         assert ("login.failure", "admin") in events
-        assert c.post("/auth/logout").status_code == 200
+        assert c.post("/auth/logout", headers=_ORIGIN).status_code == 200
         # Logout is recorded too (read via the store: the session is now cleared,
         # so the admin-only endpoint would 401).
         assert "logout" in [r["event"] for r in app.state.store.list_auth_audit()]

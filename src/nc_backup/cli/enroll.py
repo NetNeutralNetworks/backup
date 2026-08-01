@@ -360,32 +360,52 @@ def write_bundle(mtls_dir: pathlib.Path | str, payload: EnrollmentPayload) -> No
     write_private(target / "cacert.pem", payload.cacert, 0o644)
 
 
+def _others(gateway: GatewayConfig, exclude_id: str | None) -> list[BackendServer]:
+    """Every configured server but the one being edited."""
+    return [s for s in gateway.servers if s.id != exclude_id]
+
+
+def url_collision(
+    gateway: GatewayConfig, url: str, *, exclude_id: str | None = None
+) -> BackendServer | None:
+    """The entry already pointing at `url`, comparing normalized forms."""
+    target = normalized_url(url)
+    for existing in _others(gateway, exclude_id):
+        if normalized_url(str(existing.url)) == target:
+            return existing
+    return None
+
+
 def check_duplicate(
-    gateway: GatewayConfig, payload: EnrollmentPayload, *, force: bool = False
+    gateway: GatewayConfig,
+    payload: EnrollmentPayload,
+    *,
+    force: bool = False,
+    exclude_id: str | None = None,
 ) -> None:
     """Reject a backup host already configured, however it was named.
 
     Three distinct ways the same host shows up twice — an id collision only catches
     the last of them. A duplicate would double-count the host in every fleet rollup
-    and appear twice in the picker.
+    and appear twice in the picker. `exclude_id` skips the entry being updated, which
+    is otherwise its own duplicate.
     """
-    for existing in gateway.servers:
+    for existing in _others(gateway, exclude_id):
         if existing.id == payload.id:
             raise EnrollmentError(
                 f"server id {payload.id!r} is already configured ({existing.url}); "
                 "pass --id to name it differently, or 'nbctl gateway servers rm' first"
             )
-    target = normalized_url(payload.url)
-    for existing in gateway.servers:
-        if normalized_url(str(existing.url)) == target:
-            raise EnrollmentError(
-                f"{existing.url} is already configured as {existing.id!r} — the same "
-                "backup server, added twice"
-            )
+    clash = url_collision(gateway, payload.url, exclude_id=exclude_id)
+    if clash is not None:
+        raise EnrollmentError(
+            f"{clash.url} is already configured as {clash.id!r} — the same "
+            "backup server, added twice"
+        )
     if force:
         return
     fingerprint = ca_fingerprint(payload.cacert)
-    for existing in gateway.servers:
+    for existing in _others(gateway, exclude_id):
         if ca_fingerprint_file(existing.cacert) == fingerprint:
             raise EnrollmentError(
                 f"this backup server's CA is already trusted as {existing.id!r} "
@@ -418,6 +438,77 @@ def install(
     gateway = GatewayConfig.model_validate(service.gateway.model_dump(mode="json"))
 
     write_bundle(mtls_dir, payload)
+    save_service_section(config_path, "gateway", gateway.model_dump(mode="json"))
+    return entry
+
+
+def update(
+    server_id: str,
+    config_path: pathlib.Path | str,
+    *,
+    mtls_dir: pathlib.Path | str = DEFAULT_GATEWAY_MTLS_DIR,
+    label: str | None = None,
+    url: str | None = None,
+    default: bool | None = None,
+    payload: EnrollmentPayload | None = None,
+    force: bool = False,
+) -> BackendServer:
+    """Edit a configured server in place. Only the given fields change.
+
+    `payload` replaces the credentials from a fresh enrollment string, which is
+    validated in full and rewrites the bundle. A `url` given without one can only be
+    checked for being https — the gateway holds the backend's CA, not the names its
+    server cert carries — so a host that cert doesn't cover will 403 at first request.
+    """
+    config_path = pathlib.Path(config_path)
+    service = load_gateway_config(config_path)
+    entry = next((s for s in service.gateway.servers if s.id == server_id), None)
+    if entry is None:
+        raise EnrollmentError(f"no server {server_id!r} in {config_path}")
+
+    if payload is not None:
+        # The token supplies credentials for *this* entry, so it keeps its id (and
+        # with it its bundle directory). A url given alongside wins over the token's.
+        payload.id = server_id
+        if url is not None:
+            payload.url = url
+        if label is not None:
+            payload.label = label
+        validate(payload)
+        check_duplicate(service.gateway, payload, force=force, exclude_id=server_id)
+        url = payload.url
+
+    if url is not None:
+        if urlsplit(url).scheme != "https":
+            raise EnrollmentError(f"url must be https, got {url!r}")
+        clash = url_collision(service.gateway, url, exclude_id=server_id)
+        if clash is not None:
+            raise EnrollmentError(
+                f"{clash.url} is already configured as {clash.id!r} — the same "
+                "backup server, added twice"
+            )
+        entry.url = url
+    if label is not None:
+        if not label.strip():
+            raise EnrollmentError("label must not be empty")
+        entry.label = label
+    if default:
+        for other in _others(service.gateway, server_id):
+            other.default = False
+    if default is not None:
+        entry.default = default
+    if payload is not None:
+        # New credentials are managed by us, so the entry follows them into the
+        # bundle directory even if it previously pointed somewhere hand-configured.
+        fresh = server_entry(payload, mtls_dir, default=entry.default)
+        entry.cert, entry.key, entry.cacert = fresh.cert, fresh.key, fresh.cacert
+
+    # Re-validate the whole section before touching disk: a config we'd refuse to
+    # load must never be written.
+    gateway = GatewayConfig.model_validate(service.gateway.model_dump(mode="json"))
+
+    if payload is not None:
+        write_bundle(mtls_dir, payload)
     save_service_section(config_path, "gateway", gateway.model_dump(mode="json"))
     return entry
 
