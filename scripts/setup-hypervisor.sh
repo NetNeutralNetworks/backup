@@ -92,9 +92,9 @@ NBD_MODULES_LOAD="${NBD_MODULES_LOAD:-/etc/modules-load.d/nbd.conf}"
 NBD_MODPROBE_CONF="${NBD_MODPROBE_CONF:-/etc/modprobe.d/nbd.conf}"
 NBD_MAX_PART="${NBD_MAX_PART:-16}"
 # virtnbdbackup is installed from the project's pinned .deb (below), not apt:
-# the archive lags and misses --ssh-private-key (2.47), which nc-backup needs
+# the archive lags and misses --ssh-private-key (2.48), which nc-backup needs
 # for the qemu+ssh data path.
-VIRTNBDBACKUP_VERSION="${VIRTNBDBACKUP_VERSION:-2.47}"
+VIRTNBDBACKUP_VERSION="${VIRTNBDBACKUP_VERSION:-2.48}"
 PKGS=(libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit openssh-server curl)
 
 ALL_NAMES=("$OFF_NAME" "$TWO_NAME" "$RAW_NAME" "$MAN_NAME")
@@ -320,7 +320,7 @@ else
   log "  all packages present."
 fi
 
-# virtnbdbackup from the project's pinned .deb (>= 2.47 for --ssh-private-key,
+# virtnbdbackup from the project's pinned .deb (>= 2.48 for --ssh-private-key,
 # which nc-backup passes for the qemu+ssh data path). apt installs the .deb so
 # its compiled deps (python3-libnbd/-libvirt) resolve from the archive.
 cur_ver="$(command -v virtnbdbackup >/dev/null && virtnbdbackup --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
