@@ -39,11 +39,50 @@ The vendored ECharts stays a classic script; modules use the `echarts` global.
 nc-backup serve-gateway --config-file /etc/ncubed/nc-backup/gateway/config.yaml
 ```
 
-Started separately from `nc-backup serve-api` (the backup API). The gateway
-always serves HTTPS using the **shared `tls` certificate** — the same cert the
-backup API presents. That PKI is created by `nbctl pki init`; if the gateway is
-on a host without it, point `tls.cert/key` at existing certs. `--host`/`--port` override
-the listener.
+Started separately from `nc-backup serve-api` (the backup API). `--host`/`--port`
+override the listener.
+
+### The gateway's certificate
+
+The gateway serves HTTPS from `tls.cert`/`tls.key` and refuses to start unless
+those **and** `tls.cacert` are present and loadable — even though the :9443
+listener is server-cert only and never verifies clients, so `cacert` is required
+but otherwise unused.
+
+Co-located with a backup API, that is the shared cert `nbctl pki init` writes to
+`/etc/ncubed/nc-backup/tls`. On a **gateway-only host** there is no such PKI, so
+generate one:
+
+```sh
+nbctl gateway tls init --name gw.example.com
+```
+
+This mints a throwaway CA, issues the server cert from it, and writes all three
+files to the paths `tls.cert/key/cacert` already name. Names come from `--name`
+(repeatable) plus `tls.server_names`; the first becomes the CN, and loopback is
+always covered. Trust the written `cacert.pem` in the browser or OS store to
+avoid a warning.
+
+The CA key is discarded immediately, as `pki init` does — so there is no renewal.
+`--force` reissues, which mints a *new* CA that must be trusted again; that is
+also how you add a hostname or replace an expiring cert.
+
+The certificate lasts 397 days — shorter than the API's 10-year server cert
+because this one is browser-facing, and Safari and Chrome enforce the
+CA/Browser-Forum 398-day cap even on a root you imported yourself. `--days`
+overrides it, at the cost of those browsers refusing the certificate. The CA
+itself lasts 10 years, and `ca._leaf_not_after` clamps any leaf to it.
+
+To use a certificate from a real CA instead, point `tls.cert/key/cacert` at your
+own files and don't run this command — put the issuing chain in `cacert.pem` so
+the startup check passes. Fronting the gateway with a TLS-terminating proxy works
+too, and is the common production choice.
+
+Refused outright, even with `--force`: writing over the backup API's own
+`cacert.pem`. That file is the API listener's `ssl_ca_certs`, so replacing it
+would make the API reject every client certificate it ever issued — admin,
+metrics and every enrolled gateway at once. Point the gateway's `tls.*` paths at
+a gateway-only directory instead.
 
 ### Config (the `gateway:` section)
 
@@ -86,7 +125,7 @@ gateway:
 
 Each backup server runs its own CA, so the gateway needs that server's CA cert
 and a client bundle it issued. `pki export-gateway` packages them with the URL
-into one string, and `gateway add` installs it.
+into one string, and `gateway servers add` installs it.
 
 On the **backup server**:
 
@@ -106,9 +145,9 @@ than left to fail at runtime.
 On the **gateway**:
 
 ```sh
-nbctl gateway add @hv01-enrollment.txt --verify
-nbctl gateway list -t
-nbctl gateway rm hv01
+nbctl gateway servers add @hv01-enrollment.txt --verify
+nbctl gateway servers list -t
+nbctl gateway servers rm hv01
 ```
 
 `add` writes the bundle to `/etc/ncubed/nc-backup/gateway/mtls/<id>/` (0700, key

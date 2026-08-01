@@ -1,7 +1,7 @@
 """Gateway enrollment strings: one token that carries a backup host's identity.
 
 `nbctl pki export-gateway` packs a host's URL, its CA cert and the gateway client
-bundle into a single line; `nbctl gateway add` unpacks it on the gateway, writes the
+bundle into a single line; `nbctl gateway servers add` unpacks it on the gateway, writes the
 bundle and appends the `servers[]` entry. This module is the codec plus its
 validation — neither command trusts the token before `validate()` has passed.
 
@@ -373,7 +373,7 @@ def check_duplicate(
         if existing.id == payload.id:
             raise EnrollmentError(
                 f"server id {payload.id!r} is already configured ({existing.url}); "
-                "pass --id to name it differently, or 'nbctl gateway rm' first"
+                "pass --id to name it differently, or 'nbctl gateway servers rm' first"
             )
     target = normalized_url(payload.url)
     for existing in gateway.servers:

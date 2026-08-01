@@ -41,6 +41,7 @@ from ..config import (  # from config (not pki) → no cryptography import
     DEFAULT_GATEWAY_MTLS_DIR,
     DEFAULT_PKI_DIR,
     DEFAULT_TLS_DIR,
+    GATEWAY_LEAF_DAYS,
 )
 
 DEFAULT_URL = "https://localhost:8443"
@@ -281,7 +282,7 @@ def _cmd_pki_export_gateway(args: argparse.Namespace) -> int:
         pki.write_private(out, token + "\n", 0o600)
         print(f"wrote {out} (0600) for {payload.url}")
         print("This file contains a private key. Move it over ssh/scp, then run:")
-        print(f"  nbctl gateway add @{out.name}")
+        print(f"  nbctl gateway servers add @{out.name}")
     return 0
 
 
@@ -393,6 +394,46 @@ def _cmd_gateway_list(args: argparse.Namespace) -> int:
         print(_render_table(rows, ["id", "label", "url", "default", "bundle"]))
     else:
         print(json.dumps(rows, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_gateway_tls_init(args: argparse.Namespace) -> int:
+    """Generate the gateway's own HTTPS certificate."""
+    import socket
+
+    from . import ca, pki  # lazy: pulls in cryptography
+    from ..config import load_api_config, load_gateway_config
+
+    # Both loads fall back to defaults when the file is absent, without writing one —
+    # a gateway-only host has neither config yet.
+    tls = load_gateway_config(_gateway_config_path(args)).tls
+    # The gateway's tls paths default to the dir `pki init` writes, so hand the
+    # generator the API's CA cert to refuse a collision with.
+    api_cacert = load_api_config(args.config).tls.cacert
+
+    try:
+        result = pki.bootstrap_gateway_tls(
+            tls.cert,
+            tls.key,
+            tls.cacert,
+            hostname=socket.gethostname(),
+            server_names=[*args.name, *tls.server_names],
+            days=args.days or GATEWAY_LEAF_DAYS,
+            force=args.force,
+            api_cacert=api_cacert,
+        )
+    except (pki.GatewayTlsError, ca.CertIssueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"issued {result.cert} (CN={result.common_name})")
+    print(f"  key:    {result.key}")
+    print(f"  CA:     {result.cacert}")
+    print(f"  names:  {', '.join(result.sans)}")
+    print(f"  expires {result.not_after:%Y-%m-%d}")
+    print(f"Trust {result.cacert} in the browser (or OS store) to avoid a warning;")
+    print("reissuing with --force mints a new CA that must be trusted again.")
+    print("restart serve-gateway to present it")
     return 0
 
 
@@ -1030,7 +1071,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     pki_export = pki_sub.add_parser(
         "export-gateway",
         help="package this server's URL + CA + gateway client bundle as one "
-        "enrollment string for 'nbctl gateway add'",
+        "enrollment string for 'nbctl gateway servers add'",
     )
     # dest avoids the global --url (the API base URL); this one is advertised to
     # the gateway, and defaults to tls.server_names[0] or the server cert's CN.
@@ -1053,7 +1094,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     pki_export.set_defaults(func=_cmd_pki_export_gateway)
 
     gateway_p = subparsers.add_parser(
-        "gateway", help="manage the backup servers this gateway proxies (local file)"
+        "gateway", help="manage this gateway's local state: backup servers and its cert"
     )
     gateway_p.add_argument(
         "--gateway-config",
@@ -1068,7 +1109,12 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     gateway_sub = gateway_p.add_subparsers(dest="gateway_command", required=True)
 
-    gw_add = gateway_sub.add_parser(
+    servers_p = gateway_sub.add_parser(
+        "servers", help="the backup servers this gateway proxies"
+    )
+    servers_sub = servers_p.add_subparsers(dest="servers_command", required=True)
+
+    gw_add = servers_sub.add_parser(
         "add", help="add a backup server from an enrollment string"
     )
     gw_add.add_argument(
@@ -1090,14 +1136,43 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     gw_add.set_defaults(func=_cmd_gateway_add)
 
-    gw_list = gateway_sub.add_parser("list", help="list configured backup servers")
+    gw_list = servers_sub.add_parser("list", help="list configured backup servers")
     gw_list.set_defaults(func=_cmd_gateway_list)
 
-    gw_rm = gateway_sub.add_parser(
+    gw_rm = servers_sub.add_parser(
         "rm", help="remove a backup server and its enrollment bundle"
     )
     gw_rm.add_argument("id", help="server id to remove")
     gw_rm.set_defaults(func=_cmd_gateway_rm)
+
+    tls_p = gateway_sub.add_parser("tls", help="the gateway's own HTTPS certificate")
+    tls_sub = tls_p.add_subparsers(dest="tls_command", required=True)
+    tls_init = tls_sub.add_parser(
+        "init",
+        help="generate the gateway's server certificate from a throwaway CA, at the "
+        "paths the gateway config's tls section names",
+    )
+    tls_init.add_argument(
+        "--name",
+        action="append",
+        default=[],
+        metavar="FQDN",
+        help="a name browsers reach this gateway by; repeatable. Added to "
+        "tls.server_names from the config; the first becomes the CN",
+    )
+    tls_init.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help=f"certificate lifetime in days (default: {GATEWAY_LEAF_DAYS}; Safari and "
+        "Chrome reject server certs valid beyond 398 days)",
+    )
+    tls_init.add_argument(
+        "--force",
+        action="store_true",
+        help="replace an existing certificate (mints a new CA to trust)",
+    )
+    tls_init.set_defaults(func=_cmd_gateway_tls_init)
 
     _add_crud_group(
         subparsers,

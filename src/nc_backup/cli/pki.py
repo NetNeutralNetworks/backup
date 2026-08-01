@@ -47,13 +47,16 @@ OCSP. Each host runs its own CA, so the blast radius is that one host:
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import logging
 import os
 import pathlib
 import shutil
 from collections.abc import Iterable
 
-from ..config import ADMIN_CN, GATEWAY_CN, METRICS_CN
+from cryptography import x509
+
+from ..config import ADMIN_CN, GATEWAY_CN, GATEWAY_LEAF_DAYS, METRICS_CN
 from . import ca
 
 logger = logging.getLogger(__name__)
@@ -65,6 +68,10 @@ class PkiIncompleteError(Exception):
     Unrecoverable: the CA key was discarded at bootstrap, so the missing pieces can't
     be reissued to match the surviving CA. The only fix is to replace the whole PKI.
     """
+
+
+class GatewayTlsError(Exception):
+    """The gateway's server cert can't be written where it was asked to go."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -201,6 +208,92 @@ def _incomplete(pki_dir: pathlib.Path, missing: Iterable[pathlib.Path]) -> str:
         "after bootstrap by design, so these cannot be reissued. Clear the PKI and "
         "server certs, re-run `nbctl pki init`, and re-enroll any gateways."
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class GatewayTls:
+    cert: pathlib.Path
+    key: pathlib.Path
+    cacert: pathlib.Path
+    common_name: str
+    sans: list[str]
+    not_after: datetime.datetime
+
+
+def bootstrap_gateway_tls(
+    cert: pathlib.Path | str,
+    key: pathlib.Path | str,
+    cacert: pathlib.Path | str,
+    *,
+    hostname: str = "localhost",
+    server_names: list[str] | None = None,
+    days: int = GATEWAY_LEAF_DAYS,
+    force: bool = False,
+    api_cacert: pathlib.Path | str | None = None,
+) -> GatewayTls:
+    """Issue the gateway's browser-facing server cert from a throwaway CA.
+
+    The gateway listener presents `cert`/`key` and never verifies clients, but
+    `_require_tls_present` demands a loadable `cacert` too — so the CA cert is written
+    alongside as the thing an operator imports to silence browser warnings.
+
+    Like `bootstrap`, the CA key is never persisted: it signs one leaf and is dropped.
+    Reissuing therefore mints a whole new CA, which callers must say out loud. Unlike
+    `bootstrap` that is safe here, because nothing pins this cert — no enrolled backend
+    depends on it and no client verifies it.
+    """
+    cert, key, cacert = pathlib.Path(cert), pathlib.Path(key), pathlib.Path(cacert)
+
+    # The gateway's tls paths default to the same dir `pki init` writes. Replacing the
+    # API's cacert.pem there would swap the CA its listener verifies clients against,
+    # rejecting admin, metrics and every enrolled gateway at once. There is no safe
+    # in-place replacement, so --force does not reach this.
+    if api_cacert is not None:
+        api_cacert = pathlib.Path(api_cacert)
+        if api_cacert.exists() and _same_file(cacert, api_cacert):
+            raise GatewayTlsError(
+                f"{cacert} is the backup API's CA certificate. Overwriting it would "
+                "make the API reject every client certificate it has issued. Point the "
+                "gateway config's tls.cert/key/cacert at a gateway-only directory."
+            )
+
+    existing = [p for p in (cert, key, cacert) if p.exists()]
+    if existing and not force:
+        names = ", ".join(str(p) for p in existing)
+        raise GatewayTlsError(
+            f"refusing to overwrite {names} — pass --force to reissue (this mints a "
+            "new CA, which every browser must trust again)"
+        )
+
+    for parent in {cert.parent, key.parent, cacert.parent}:
+        parent.mkdir(parents=True, exist_ok=True)
+        parent.chmod(0o700)  # holds a private key — not world-traversable
+
+    cn = next((n for n in (server_names or []) if n), None) or hostname or "localhost"
+    sans: list[str] = []
+    for name in [cn, *(server_names or []), "localhost", "127.0.0.1", "::1"]:
+        if name and name not in sans:
+            sans.append(name)
+
+    logger.info("gateway tls: generating cert (CN=%s, SANs=%s)", cn, sans)
+    ca_cert, ca_key = ca.generate_ca(cn="nc-backup gateway CA")
+    leaf, leaf_key = ca.issue_server_cert(
+        ca_cert.encode(), ca_key.encode(), cn=cn, sans=sans, days=days
+    )
+    write_private(cert, leaf, 0o644)
+    write_private(key, leaf_key, 0o600)
+    write_private(cacert, ca_cert, 0o644)
+
+    not_after = x509.load_pem_x509_certificate(leaf.encode()).not_valid_after_utc
+    return GatewayTls(cert, key, cacert, cn, sans, not_after)
+
+
+def _same_file(a: pathlib.Path, b: pathlib.Path) -> bool:
+    """True when two paths name the same file, following symlinks."""
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
 
 
 def stage_gateway_bundle(

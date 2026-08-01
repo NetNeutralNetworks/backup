@@ -245,12 +245,20 @@ gateway:                # the gateway (runs when `serve-gateway` starts)
     auth: { mode, dev_role, local, oauth }, servers: [{id, label, url, cert, key, cacert, default}] }
 ```
 
-A `servers[]` entry is written by `nbctl gateway add <enrollment string>`, which
+A `servers[]` entry is written by `nbctl gateway servers add <enrollment string>`, which
 also writes that server's client bundle to
 `/etc/ncubed/nc-backup/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}`
 (dir 0700, key 0600) — one directory per enrolled server, alongside the flat
 bundle `nbctl pki init` stages for a co-located backend. The string comes from
 `nbctl pki export-gateway` on the backup server. See `src/nc_backup/gateway/README.md`.
+
+The gateway's `tls:` block is the shared server cert when it is co-located with an API.
+On a gateway-only host, `nbctl gateway tls init` issues one from a throwaway CA into the
+paths `tls.cert/key/cacert` name — 397 days by default, since Safari and Chrome reject
+browser-facing certs valid beyond 398, and reissued with `--force`. It refuses, `--force`
+included, to write
+over the API's `cacert.pem`: that file is the API listener's `ssl_ca_certs`, and replacing
+it invalidates every client certificate the API has issued.
 
 ### Reference configs
 

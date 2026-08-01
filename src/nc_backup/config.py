@@ -76,6 +76,12 @@ DEFAULT_GATEWAY_MTLS_DIR = pathlib.Path("/etc/ncubed/nc-backup/gateway/mtls")
 ADMIN_CN = "nc-backup-admin"
 GATEWAY_CN = "nc-backup-gateway"
 METRICS_CN = "nc-backup-metrics"
+# Lifetime of the gateway's own HTTPS certificate (`nbctl gateway tls init`). Shorter
+# than the API's 10-year server cert because this one is browser-facing: Safari and
+# Chrome enforce the CA/Browser-Forum 398-day cap even on a root the operator imported,
+# and reject anything longer. `--days` overrides it; reissue with `--force`.
+# Here rather than in pki.py so the CLI can name it without importing cryptography.
+GATEWAY_LEAF_DAYS = 397
 # Operational state (job/history DB), independent of the backup volumes.
 DEFAULT_STATE_DIR = pathlib.Path("/var/lib/nc-backup")
 
