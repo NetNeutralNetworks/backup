@@ -383,6 +383,31 @@ paths:
                         server_id: { type: string }
                         repositories: { type: array, items: { type: object } }
                         error: { type: string }
+
+  /fleet/orphans:
+    get:
+      tags: [fleet]
+      summary: Cross-server orphaned backups (live fan-out, shared)
+      description: >
+        Same freshness contract as /fleet/clusters — live shared fan-out,
+        invalidated on writes through the proxy.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        server_id: { type: string }
+                        orphans: { type: array, items: { type: object } }
+                        error: { type: string }
         "400": { $ref: "#/components/responses/BadServers" }
 
   /fleet/schedules:

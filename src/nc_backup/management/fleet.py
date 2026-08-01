@@ -348,6 +348,21 @@ def make_fleet_routes(
             }
         )
 
+    async def fleet_orphans(request: Request) -> Response:
+        """Orphaned backups across servers — live shared fan-out (same
+        freshness contract as `fleet_clusters`)."""
+        if not await authed_ok(request):
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if not _perm(request, Permission.ALL_READ):
+            return JSONResponse({"detail": "insufficient permissions"}, status_code=403)
+        scope, err = _requested_servers(request)
+        if err is not None:
+            return err
+        results, errors = await _shared_fanout(request, scope, "/orphans", {})
+        return JSONResponse(
+            {"servers": _per_server_fanout_payload(scope, results, errors, "orphans")}
+        )
+
     async def fleet_schedules(request: Request) -> Response:
         """Recurring + one-off schedules across servers (cache-backed; the
         ingest loop re-pulls a server's snapshot on its job events, so a one-off
@@ -595,6 +610,7 @@ def make_fleet_routes(
         Route("/fleet/vms", fleet_vms, methods=["GET"]),
         Route("/fleet/clusters", fleet_clusters, methods=["GET"]),
         Route("/fleet/repositories", fleet_repositories, methods=["GET"]),
+        Route("/fleet/orphans", fleet_orphans, methods=["GET"]),
         Route("/fleet/schedules", fleet_schedules, methods=["GET"]),
         Route("/fleet/audit/stream", fleet_audit_stream, methods=["GET"]),
         Route("/fleet/audit", fleet_audit, methods=["GET"]),

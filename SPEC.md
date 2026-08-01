@@ -628,6 +628,7 @@ timing) and accepts either a hash or plaintext.
 | `GET /fleet/vms` | per-VM protection state across all servers; needs `all.read` |
 | `GET /fleet/clusters` | cluster inventory across all servers, **live fan-out** (shared ~10s, invalidated on writes through the proxy); needs `all.read` |
 | `GET /fleet/repositories` | repository list + usage across all servers, **live fan-out** (same sharing); needs `all.read` |
+| `GET /fleet/orphans` | orphaned backups across all servers, **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/schedules` | recurring + one-off schedules across all servers (snapshot-mirrored; a server's job events trigger an immediate re-pull); needs `all.read` |
 | `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
 | `GET /fleet/metrics/backups` | backup-performance samples across servers (each carries `server_id`; duration/throughput/sizes); needs `metrics.read` |
@@ -670,8 +671,8 @@ page is served by **live fan-out** (`/fleet/metrics/{host,repositories}` — one
 call per server, fail-soft per server). Identical fan-outs are **shared**:
 concurrent requests collapse to one upstream sweep and the result is reused for
 ~10s (`since`/`until` are time-bucketed in the share key), so N open viewers
-cost one sweep per window, not N. The cross-server Clusters and Repositories
-inventories (`/fleet/{clusters,repositories}`) use the same shared fan-out —
+cost one sweep per window, not N. The cross-server Clusters, Repositories and
+Orphans inventories (`/fleet/{clusters,repositories,orphans}`) use the same shared fan-out —
 config-derived state is never mirrored, and the proxy invalidates the shared
 results after any mutating backend call so a post-edit read is never stale.
 Charts are seeded from that, then kept live

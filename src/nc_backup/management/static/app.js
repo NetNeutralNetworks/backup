@@ -2081,15 +2081,15 @@ async function renderMetricsAll() {
   main.innerHTML = `
     <div class="pagehead"><h1>Metrics</h1><div class="sub">Across all backup servers.</div></div>
     ${fanoutCtxHtml()}
+    <div class="callout">Per-device disk, network and filesystem metrics are per-server —
+      <strong>open a server</strong> for those.</div>
     <div id="m-repo-summary"></div>
     <h2>Backup activity</h2>
     <div class="panel chart-grid" id="m-fleet"></div>
     <h2>Backup servers <span class="muted small">— host &amp; service, live per server</span></h2>
     <div class="panel chart-grid" id="m-host-all"></div>
     <h2>Repository usage over time</h2>
-    <div class="panel chart-grid" id="m-repos-all"></div>
-    <div class="callout">Per-device disk, network and filesystem metrics are per-server —
-      <strong>open a server</strong> for those.</div>`;
+    <div class="panel chart-grid" id="m-repos-all"></div>`;
 
   // --- Backup activity (cache-backed) ---
   const el = $("#m-fleet");
@@ -2538,18 +2538,25 @@ function wireViewToggle(sel, current, storageKey, apply) {
   });
 }
 
-/* One read-only cluster fold for the cross-server view (no mutation actions;
- * VM rows drill into the owning server). */
+/* One cluster fold for the cross-server view. Every action button carries its
+ * owning server; the handlers focus that server, then reuse the same dialogs
+ * as the single-server page. */
 function clusterFoldAll(server, c, simple) {
+  const hvActions = (hv) => `<td class="row-actions"><div class="actions">
+    <button class="slim" data-perm="inventory.write" data-server="${esc(server)}" data-edit-hv="${esc(c.name)}|${esc(hv.name)}">Edit</button>
+    <button class="slim danger" data-perm="inventory.write" data-server="${esc(server)}" data-rm-hv="${esc(c.name)}|${esc(hv.name)}">Remove</button>
+  </div></td>`;
   const hvRows = (c.hypervisors || []).map((hv) => `<tr>
     <td><b>${esc(hv.name)}</b></td>
     ${simple ? "" : hvCells(hv)}
+    ${hvActions(hv)}
   </tr>`).join("");
   const vmRows = (c.vms || []).map((vm) => `<tr class="clickable" onclick="openVm('${esc(server)}','${esc(vm.uuid)}')">
     <td>${vmCell(vm.name, vm.uuid)}</td>
     <td>${esc(vm.type || "auto")}</td>
     <td class="mono small">${esc(vm.schedule || "manual")}</td>
     ${simple ? "" : `<td class="mono small">${esc(vm.rotation || "—")}</td>`}
+    ${vmActionsCell(vm, server)}
   </tr>`).join("");
   return `<details class="cluster panel">
     <summary>
@@ -2557,18 +2564,23 @@ function clusterFoldAll(server, c, simple) {
       <h2>⬡ ${esc(c.name)}</h2>
       ${srvChip(server)}
       <span class="muted small">· ${(c.hypervisors || []).length} hypervisors · ${(c.vms || []).length} VMs</span>
+      <span class="spacer"></span>
+      <button class="slim" data-perm="inventory.write" data-server="${esc(server)}" data-add-hv="${esc(c.name)}">Add hypervisor…</button>
+      <button class="slim" data-perm="inventory.write" data-server="${esc(server)}" data-add-vm="${esc(c.name)}">Add VM…</button>
+      <button class="slim danger" data-perm="inventory.write" data-server="${esc(server)}" data-rm-cluster="${esc(c.name)}">Delete cluster…</button>
     </summary>
     <div class="section-head"><span class="sh-title">Hypervisors</span></div>
     ${(c.hypervisors || []).length
-      ? `<div class="table-wrap"><table><thead><tr><th>Name</th>${simple ? "" : "<th>FQDN</th><th>Connection URI</th><th>NBD</th>"}</tr></thead><tbody>${hvRows}</tbody></table></div>`
+      ? `<div class="table-wrap"><table><thead><tr><th>Name</th>${simple ? "" : "<th>FQDN</th><th>Connection URI</th><th>NBD</th>"}<th></th></tr></thead><tbody>${hvRows}</tbody></table></div>`
       : `<div class="empty">no hypervisors</div>`}
     <details class="subfold"><summary><span class="fold-caret">▸</span> VMs (${(c.vms || []).length})</summary>
-      <div class="subfold-body"><div class="table-wrap"><table><thead><tr><th>VM</th><th>Type</th><th>Schedule</th>${simple ? "" : "<th>Rotation</th>"}</tr></thead><tbody>${vmRows}</tbody></table></div></div>
+      <div class="subfold-body"><div class="table-wrap"><table><thead><tr><th>VM</th><th>Type</th><th>Schedule</th>${simple ? "" : "<th>Rotation</th>"}<th></th></tr></thead><tbody>${vmRows}</tbody></table></div></div>
     </details>
   </details>`;
 }
 
-/* Cross-server clusters: one gateway call (shared live fan-out), read-only. */
+/* Cross-server clusters: one gateway call (shared live fan-out). Mutations
+ * focus the owning server, then reuse the single-server dialogs. */
 async function renderClustersAll() {
   const results = (await fleet("/clusters")).servers || [];
   const simple = clusterView === "simple";
@@ -2577,11 +2589,49 @@ async function renderClustersAll() {
     : (r.clusters || []).map((c) => clusterFoldAll(r.server_id, c, simple)));
   main.innerHTML = `
     <div class="toolbar"><h1>Clusters</h1><span class="spacer"></span>
-      ${segmentedHtml("cluster-view", simple)}</div>
+      ${segmentedHtml("cluster-view", simple)}
+      <button class="primary" data-perm="inventory.write" id="add-cluster">Add cluster…</button></div>
     ${fanoutCtxHtml()}
-    <div class="note-line" style="margin-bottom:12px">Read-only across all servers — open a VM to manage it, or switch to a single server to edit its clusters.</div>
     ${blocks.length ? blocks.join("") : `<div class="empty">no clusters</div>`}`;
   wireViewToggle("#cluster-view", clusterView, "nc-cluster-view", (v) => { clusterView = v; renderClusters(); });
+  $("#add-cluster")?.addEventListener("click", () => clusterAddDialog({ pickServer: true }));
+
+  const clustersOf = (server) =>
+    results.find((r) => r.server_id === server)?.clusters || [];
+  // Buttons inside a fold <summary>: focus the owning server and don't let the
+  // click toggle the fold.
+  const noFold = (btn, fn) => btn.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation(); focusServer(btn.dataset.server); fn(btn);
+  });
+  main.querySelectorAll("[data-add-hv]").forEach((btn) =>
+    noFold(btn, () => hypervisorEditDialog(btn.dataset.addHv, { ...NEW_HYPERVISOR }, true)));
+  main.querySelectorAll("[data-add-vm]").forEach((btn) =>
+    noFold(btn, () => vmAddDialog(btn.dataset.addVm)));
+  main.querySelectorAll("[data-rm-cluster]").forEach((btn) =>
+    noFold(btn, () => {
+      const cluster = clustersOf(btn.dataset.server).find((c) => c.name === btn.dataset.rmCluster);
+      if (cluster) clusterRemoveDialog(cluster);
+    }));
+  main.querySelectorAll("[data-edit-hv]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      focusServer(btn.dataset.server);
+      const [clusterName, hvName] = btn.dataset.editHv.split("|");
+      const hv = clustersOf(btn.dataset.server).find((c) => c.name === clusterName)
+        ?.hypervisors?.find((h) => h.name === hvName);
+      if (hv) hypervisorEditDialog(clusterName, hv);
+    }));
+  main.querySelectorAll("[data-rm-hv]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      focusServer(btn.dataset.server);
+      const [clusterName, hvName] = btn.dataset.rmHv.split("|");
+      hypervisorRemoveDialog(clusterName, hvName);
+    }));
+  // VM row actions (Schedule backup / Edit / Remove) — server-qualified.
+  const allVms = results.flatMap((r) => (r.clusters || []).flatMap((c) =>
+    (c.vms || []).map((vm) => ({ cluster: c.name, ...vm }))));
+  wireBackupButtons();
+  wireVmEditButtons(allVms);
+  wireVmRemoveButtons(allVms);
 }
 
 async function renderClusters() {
@@ -2685,13 +2735,15 @@ async function renderClusters() {
 /* ---------------- VMs ---------------- */
 
 /* Backup / Edit / Remove actions for a VM row (permission-gated) — shared by
- * the cluster fold tables and the VMs page. */
-function vmActionsCell(vm) {
+ * the cluster fold tables and the VMs page. In all-scope, `server` tags each
+ * button with its owning server; the wire* handlers focus it before acting. */
+function vmActionsCell(vm, server = null) {
+  const srv = server ? ` data-server="${esc(server)}"` : "";
   return `<td class="row-actions" onclick="event.stopPropagation()">
     <div class="actions">
-      <button class="slim" data-perm="backup.run" data-backup="${esc(vm.uuid)}">Backup</button>
-      <button class="slim" data-perm="inventory.write" data-edit-vm="${esc(vm.uuid)}">Edit</button>
-      <button class="slim danger" data-perm="inventory.write" data-rm-vm="${esc(vm.uuid)}">Remove</button>
+      <button class="slim primary" data-perm="backup.run"${srv} data-backup="${esc(vm.uuid)}">Schedule backup</button>
+      <button class="slim" data-perm="inventory.write"${srv} data-edit-vm="${esc(vm.uuid)}">Edit</button>
+      <button class="slim danger" data-perm="inventory.write"${srv} data-rm-vm="${esc(vm.uuid)}">Remove</button>
     </div></td>`;
 }
 
@@ -2725,8 +2777,12 @@ function vmTable(vms, clusterName) {
 
 function wireBackupButtons(root = main) {
   root.querySelectorAll("[data-backup]").forEach((btn) => {
-    // The VM "Backup" button opens the shared backup modal with the VM fixed.
-    btn.addEventListener("click", () => scheduleDialog({ uuid: btn.dataset.backup }));
+    // Opens the shared backup modal with the VM fixed; a data-server tag
+    // (all-scope rows) focuses the owning server first.
+    btn.addEventListener("click", () => {
+      focusServer(btn.dataset.server);
+      scheduleDialog({ uuid: btn.dataset.backup });
+    });
   });
   gatePerms(root);  // drop action buttons the caller can't use (UX only)
 }
@@ -2817,6 +2873,7 @@ function wireCompressToggle(backdrop, prefix, originalCompress) {
 function wireVmEditButtons(vms, root = main) {
   root.querySelectorAll("[data-edit-vm]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      focusServer(btn.dataset.server);
       const vm = vms.find((v) => v.uuid === btn.dataset.editVm);
       if (vm) vmEditDialog(vm);
     });
@@ -2989,8 +3046,15 @@ async function vmAddDialog(clusterName) {
   });
 }
 
-function clusterAddDialog() {
+/* opts.pickServer (all-scope): choose the backup server the cluster lands on. */
+function clusterAddDialog(opts = {}) {
+  const pick = opts.pickServer && availableServers.length > 1;
+  const serverField = pick ? `
+    <label class="field"><span>Server</span>
+      <select id="c-server">${availableServers.map((s) =>
+    `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`).join("")}</select></label>` : "";
   const backdrop = openModal("Add cluster", `
+    ${serverField}
     <label class="field"><span>Name</span>
       <input type="text" id="c-name" placeholder="cluster-a" autocomplete="off"></label>
     <div class="form-error" id="c-error"></div>
@@ -3001,6 +3065,7 @@ function clusterAddDialog() {
   wireForm(backdrop, async () => {
     const name = $("#c-name", backdrop).value.trim();
     if (!name) throw new Error("name is required");
+    if (pick) focusServer($("#c-server", backdrop).value);
     await api("/clusters", { method: "POST", body: { name, hypervisors: [], vms: [] } });
     backdrop.remove();
     toast(`cluster ${name} added`, "success");
@@ -3107,12 +3172,16 @@ function lastBackupCell(job) {
   return `${pill(job.status)} <span class="${cls} small">${fmtTime(at)}</span>`;
 }
 
-/* Cross-server VMs, from the fleet cache's vm_state (protection status). Read
- * only — a row drills into its owning server to edit/back up. */
+/* Cross-server VMs, from the fleet cache's vm_state (protection status), plus
+ * each server's orphaned backups (live shared fan-out). Row actions focus the
+ * owning server, then reuse the single-server dialogs. */
 async function renderVmsAll() {
   let data;
   try { data = await fleet("/vms"); }
   catch (err) { toast(err.message, "error"); data = { vms: [], as_of: {} }; }
+  const orphanResults = await fleet("/orphans").then((d) => d.servers || []).catch(() => []);
+  const orphans = orphanResults.flatMap((r) =>
+    (r.orphans || []).map((o) => ({ server: r.server_id, ...o })));
   const vms = (data.vms || []).slice().sort((a, b) =>
     (a.server_id + a.name).localeCompare(b.server_id + b.name));
   const lastCell = (vm) => vm.last_backup_at
@@ -3123,7 +3192,7 @@ async function renderVmsAll() {
     ${scopeContextHtml(data.as_of)}
     <div class="panel table-wrap">
       ${vms.length ? `<table>
-        <thead><tr><th>Server</th><th>VM</th><th>Cluster · hypervisor</th><th>State</th><th>Last backup</th></tr></thead>
+        <thead><tr><th>Server</th><th>VM</th><th>Cluster · hypervisor</th><th>State</th><th>Last backup</th><th></th></tr></thead>
         <tbody>${vms.map((vm) => `
           <tr class="clickable" onclick="openVm('${esc(vm.server_id)}','${esc(vm.uuid)}')">
             <td class="small">${srvChip(vm.server_id)}</td>
@@ -3131,9 +3200,64 @@ async function renderVmsAll() {
             <td class="small">${esc(vm.cluster || "—")}${vm.hypervisor ? ` · ${esc(vm.hypervisor)}` : ""}</td>
             <td class="small">${esc(vm.state || "—")}</td>
             <td>${lastCell(vm)}</td>
+            ${vmActionsCell(vm, vm.server_id)}
           </tr>`).join("")}</tbody></table>`
         : `<div class="empty">no VMs</div>`}
-    </div>`;
+    </div>
+    ${orphans.length ? `
+    <h2>Orphaned backups (${orphans.length})</h2>
+    <p class="muted small">Backups of VMs that were removed from a server's config — still
+    restorable and prunable.</p>
+    <div class="panel table-wrap">
+      <table>
+        <thead><tr><th>Server</th><th>VM</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
+        <tbody>${orphans.map((o) => `
+          <tr class="clickable" onclick="openVm('${esc(o.server)}','${esc(o.uuid)}')">
+            <td class="small">${srvChip(o.server)}</td>
+            <td>${vmCell(o.name, o.uuid)}</td>
+            <td>${esc(o.cluster || "—")}</td>
+            <td class="small">${fmtTime(o.deleted_at)}</td>
+            <td>${o.chains}</td>
+            <td>${fmtBytes(o.size_bytes)}</td>
+            <td class="row-actions" onclick="event.stopPropagation()">
+              <div class="actions">
+                <button class="slim" data-perm="restore.run" data-server="${esc(o.server)}" data-restore-orphan="${esc(o.uuid)}">Restore</button>
+                <button class="slim danger" data-perm="catalog.purge" data-server="${esc(o.server)}" data-prune="${esc(o.uuid)}">Prune…</button>
+              </div>
+            </td>
+          </tr>`).join("")}</tbody></table>
+    </div>` : ""}`;
+  wireBackupButtons();
+  // Edit/Remove need the VM's config entry — fetched from the owning server on
+  // click (the fleet cache's vm_state rows don't carry schedule/rotation).
+  const withConfigVm = (btn, uuid, fn) => btn.addEventListener("click", async () => {
+    focusServer(btn.dataset.server);
+    const vm = (await fetchAllVms()).vms.find((v) => v.uuid === uuid);
+    if (vm) fn(vm);
+    else toast("VM not found in the server's config", "error");
+  });
+  main.querySelectorAll("[data-edit-vm]").forEach((btn) =>
+    withConfigVm(btn, btn.dataset.editVm, vmEditDialog));
+  main.querySelectorAll("[data-rm-vm]").forEach((btn) =>
+    withConfigVm(btn, btn.dataset.rmVm, vmRemoveDialog));
+  main.querySelectorAll("[data-restore-orphan]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      focusServer(btn.dataset.server);
+      const uuid = btn.dataset.restoreOrphan;
+      const [{ clusters }, chains] = await Promise.all([
+        fetchAllVms(),
+        api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
+      ]);
+      restoreDialog(uuid, chains, { orphan: true, clusters });
+    }));
+  main.querySelectorAll("[data-prune]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      focusServer(btn.dataset.server);
+      const orphan = orphans.find((o) =>
+        o.server === btn.dataset.server && o.uuid === btn.dataset.prune);
+      pruneOrphanDialog(btn.dataset.prune, orphan?.name);
+    }));
+  gatePerms();
 }
 
 /* Open a VM's detail on its owning server (from the cross-server list). */
@@ -3275,7 +3399,7 @@ async function renderVmDetail(uuid) {
           ${orphan ? "" : `<dt>Location</dt><dd id="vm-location" class="muted">unknown — <a href="#" id="locate-link">locate</a></dd>`}
         </dl>
         <div class="actions" style="align-self:flex-start">
-          <button class="primary" data-backup="${esc(uuid)}" ${vm ? "" : "disabled"}>Backup…</button>
+          <button class="primary" data-backup="${esc(uuid)}" ${vm ? "" : "disabled"}>Schedule backup</button>
           <button id="restore-btn" ${canRestore ? "" : "disabled"}>Restore…</button>
           <button data-edit-vm="${esc(uuid)}" ${vm ? "" : "disabled"}>Edit…</button>
           ${vm ? `<button class="danger" data-rm-vm="${esc(uuid)}">Remove…</button>` : ""}
@@ -3783,6 +3907,7 @@ function vmRemoveDialog(vm) {
 function wireVmRemoveButtons(vms, root = main) {
   root.querySelectorAll("[data-rm-vm]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      focusServer(btn.dataset.server);
       const vm = vms.find((v) => v.uuid === btn.dataset.rmVm);
       if (vm) vmRemoveDialog(vm);
     });
@@ -4631,7 +4756,7 @@ async function scheduleDialog(opts = {}) {
   async function loadVms() {
     vmSel.innerHTML = `<option value="">loading…</option>`;
     try {
-      const clusters = await apiServer(serverOf(), "/clusters");
+      const clusters = (await apiServer(serverOf(), "/clusters")).clusters || [];
       const vms = [];
       for (const c of clusters) for (const v of c.vms || []) vms.push({ cluster: c.name, ...v });
       vms.sort((a, b) => (a.name || a.uuid).localeCompare(b.name || b.uuid));

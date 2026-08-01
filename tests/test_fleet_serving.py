@@ -501,6 +501,10 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
     def backend_a(request):
         if request.url.path.endswith("/clusters"):
             return httpx.Response(200, json={"clusters": [{"name": "c1", "vms": []}]})
+        if request.url.path.endswith("/orphans"):
+            return httpx.Response(
+                200, json={"orphans": [{"uuid": "u9", "name": "old-vm", "chains": 2}]}
+            )
         return httpx.Response(
             200, json={"repositories": [{"name": "primary", "dir": "/b"}]}
         )
@@ -526,6 +530,9 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
         repos = c.get("/fleet/repositories").json()
         assert repos["servers"][0]["repositories"][0]["name"] == "primary"
         assert "error" in repos["servers"][1]
+        orphans = c.get("/fleet/orphans").json()
+        assert orphans["servers"][0]["orphans"][0]["uuid"] == "u9"
+        assert "error" in orphans["servers"][1]
         # Scoping.
         scoped = c.get("/fleet/clusters?servers=a").json()
         assert [r["server_id"] for r in scoped["servers"]] == ["a"]
