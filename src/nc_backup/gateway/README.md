@@ -77,9 +77,55 @@ gateway:
   `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`.
 - **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
   at your provider); `group_roles` maps the user's groups to a backend role.
-- Every backend is reached with the single `gateway` client bundle staged under
+- A co-located backend is reached with the `gateway` client bundle staged under
   `/etc/ncubed/nc-backup/gateway/mtls` by `nbctl pki init`; point a server
   entry's `cert`/`key`/`cacert` elsewhere only to use a different bundle.
+  Remote backup servers are enrolled (below), which fills those paths in.
+
+## Adding a backup server
+
+Each backup server runs its own CA, so the gateway needs that server's CA cert
+and a client bundle it issued. `pki export-gateway` packages them with the URL
+into one string, and `gateway add` installs it.
+
+On the **backup server**:
+
+```sh
+nbctl pki export-gateway              # → ./<host>-enrollment.txt (0600)
+```
+
+The URL defaults to `https://<tls.server_names[0]>:<api.port>`, falling back to
+the server certificate's CN; `--url` overrides it. The id and label default to
+that hostname. The URL's host must be one of the server certificate's names —
+the backend binds each user assertion to the name the gateway verified it as, so
+a URL it doesn't recognise would 403 every request. That is checked here rather
+than left to fail at runtime.
+
+**The file contains a private key.** Move it over ssh/scp and delete it after.
+
+On the **gateway**:
+
+```sh
+nbctl gateway add @hv01-enrollment.txt --verify
+nbctl gateway list -t
+nbctl gateway rm hv01
+```
+
+`add` writes the bundle to `/etc/ncubed/nc-backup/gateway/mtls/<id>/` (0700, key
+0600) and appends the `servers[]` entry. `--default` preselects it in the picker,
+`--id`/`--label`/`--url` override the exported values, and `--verify` probes the
+backend over the new bundle — a 403 there is the expected answer, since the
+gateway identity is only authorized when carrying a per-user assertion, which
+only the running gateway mints. **Restart `serve-gateway`** to pick the server
+up; clients and signing keys are built at startup.
+
+A server already configured is refused: by id, by URL (normalized), and by CA
+fingerprint — which catches the same host enrolled again under a different name.
+`--force` overrides only the last of these, for two distinct servers that
+genuinely share a CA.
+
+`rm` deletes the bundle directory only when it is one `add` wrote; a
+hand-configured or shared bundle path is left in place.
 
 Light/dark theme toggle in the sidebar footer (first visit follows the OS
 `prefers-color-scheme`; the choice persists in `localStorage`).

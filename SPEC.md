@@ -245,6 +245,13 @@ gateway:                # the gateway (runs when `serve-gateway` starts)
     auth: { mode, dev_role, local, oauth }, servers: [{id, label, url, cert, key, cacert, default}] }
 ```
 
+A `servers[]` entry is written by `nbctl gateway add <enrollment string>`, which
+also writes that server's client bundle to
+`/etc/ncubed/nc-backup/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}`
+(dir 0700, key 0600) — one directory per enrolled server, alongside the flat
+bundle `nbctl pki init` stages for a co-located backend. The string comes from
+`nbctl pki export-gateway` on the backup server. See `src/nc_backup/gateway/README.md`.
+
 ### Reference configs
 
 Two annotated references, `api.config.example.yaml` and

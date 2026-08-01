@@ -37,6 +37,7 @@ import yaml
 
 from ..config import (  # from config (not pki) → no cryptography import
     DEFAULT_API_CONFIG_PATH,
+    DEFAULT_GATEWAY_CONFIG_PATH,
     DEFAULT_GATEWAY_MTLS_DIR,
     DEFAULT_PKI_DIR,
     DEFAULT_TLS_DIR,
@@ -236,6 +237,172 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
     if staged:
         print(f"staged gateway client bundle in {DEFAULT_GATEWAY_MTLS_DIR}")
     print("(existing certificates were left untouched)")
+    return 0
+
+
+def _cmd_pki_export_gateway(args: argparse.Namespace) -> int:
+    """Package this host's URL + CA + gateway bundle as one enrollment string."""
+    from . import enroll, pki  # lazy: pulls in cryptography only for pki commands
+    from ..config import ApiServiceConfig, load_api_config
+
+    cfg_path = pathlib.Path(args.config)
+    service = load_api_config(cfg_path) if cfg_path.exists() else ApiServiceConfig()
+    try:
+        payload = enroll.build(
+            service.backup_server.config.system.pki,
+            service.tls.cert,
+            port=service.backup_server.config.api.port,
+            configured_names=service.tls.server_names,
+            url=args.url_advertise,
+            server_id=args.id,
+            label=args.label,
+        )
+    except (enroll.EnrollmentError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    token = enroll.encode(payload)
+    if args.stdout:
+        print(
+            "warning: this string contains a private key — treat it as a credential",
+            file=sys.stderr,
+        )
+        print(token)
+    else:
+        out = pathlib.Path(args.out or f"{payload.id}-enrollment.txt")
+        pki.write_private(out, token + "\n", 0o600)
+        print(f"wrote {out} (0600) for {payload.url}")
+        print("This file contains a private key. Move it over ssh/scp, then run:")
+        print(f"  nbctl gateway add @{out.name}")
+    return 0
+
+
+def _read_token(source: str) -> str:
+    """An enrollment string given inline, as @file, or as - for stdin."""
+    if source == "-":
+        return sys.stdin.read()
+    if source.startswith("@"):
+        return pathlib.Path(source[1:]).read_text(encoding="utf-8")
+    return source
+
+
+def _gateway_config_path(args: argparse.Namespace) -> pathlib.Path:
+    """The gateway config to edit, refusing a path whose directory doesn't exist.
+
+    The default location's directory is created on demand (a fresh gateway host has
+    no config yet), but an explicit --gateway-config must already have one — a typo
+    would otherwise silently create a config file nothing ever reads.
+    """
+    path = pathlib.Path(args.gateway_config)
+    if path == DEFAULT_GATEWAY_CONFIG_PATH or path.parent.is_dir():
+        return path
+    raise SystemExit(f"error: no such directory: {path.parent}")
+
+
+def _cmd_gateway_add(args: argparse.Namespace) -> int:
+    """Add a backup server to the gateway config from an enrollment string."""
+    from . import enroll  # lazy: pulls in cryptography
+
+    path = _gateway_config_path(args)
+    try:
+        payload = enroll.decode(_read_token(args.token))
+        if args.id:
+            payload.id = args.id.lower()
+        if args.label:
+            payload.label = args.label
+        if args.url_advertise:
+            payload.url = args.url_advertise
+        entry = enroll.install(
+            payload,
+            path,
+            mtls_dir=args.mtls_dir,
+            make_default=args.default,
+            force=args.force,
+        )
+    except (enroll.EnrollmentError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"added {entry.id} ({entry.label}) → {entry.url}")
+    print(f"  bundle: {entry.cert.parent}")
+    print(f"  config: {path}")
+    # A failed probe is a warning, not a rollback: the server is configured either
+    # way, so the restart hint still stands and only the exit code carries it.
+    reachable = _verify_backend(entry) if args.verify else True
+    print("restart serve-gateway to activate it")
+    return 0 if reachable else 1
+
+
+def _verify_backend(entry: Any) -> bool:
+    """Probe /health over the newly written bundle.
+
+    Checks what this bundle alone can prove: the URL resolves, the backend's cert
+    verifies against the enrolled CA, and the backend accepts our client cert. A
+    403 is the *expected* answer — the gateway identity is only authorized when it
+    carries a per-user assertion, which just the running gateway mints. So any HTTP
+    reply means the enrollment is sound; only a transport failure is a problem.
+    Never blocks the write: a host that is merely down must still enroll.
+    """
+    ctx = ssl.create_default_context(cafile=str(entry.cacert))
+    ctx.load_cert_chain(certfile=str(entry.cert), keyfile=str(entry.key))
+    try:
+        with httpx.Client(verify=ctx, timeout=10.0) as client:
+            response = client.get(str(entry.url).rstrip("/") + "/health")
+    except (httpx.HTTPError, ssl.SSLError, OSError) as exc:
+        sys.stdout.flush()  # keep the warning in order when stdout is piped
+        print(f"  verify: could not reach {entry.url}: {exc}", file=sys.stderr)
+        return False
+    if response.status_code == 403:
+        print(
+            f"  verify: mTLS accepted by {entry.url} "
+            "(403 without a user assertion is expected)"
+        )
+    else:
+        print(f"  verify: HTTP {response.status_code} from {entry.url}")
+    return True
+
+
+def _cmd_gateway_list(args: argparse.Namespace) -> int:
+    from ..config import load_gateway_config
+
+    # A gateway with no config yet lists nothing; a path whose *directory* is wrong
+    # is a typo and says so rather than reporting an empty fleet.
+    path = _gateway_config_path(args)
+    servers = load_gateway_config(path).gateway.servers if path.exists() else []
+    rows = [
+        {
+            "id": s.id,
+            "label": s.label,
+            "url": str(s.url),
+            "default": s.default,
+            "bundle": "ok"
+            if all(pathlib.Path(p).is_file() for p in (s.cert, s.key, s.cacert))
+            else "MISSING",
+        }
+        for s in servers
+    ]
+    if args.table:
+        print(_render_table(rows, ["id", "label", "url", "default", "bundle"]))
+    else:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_gateway_rm(args: argparse.Namespace) -> int:
+    from . import enroll  # lazy: pulls in cryptography
+
+    path = _gateway_config_path(args)
+    try:
+        entry, removed = enroll.remove(args.id, path, mtls_dir=args.mtls_dir)
+    except (enroll.EnrollmentError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"removed {entry.id} ({entry.url}) from {path}")
+    if removed:
+        print(f"  deleted bundle {removed}")
+    else:
+        print(f"  left {entry.cert.parent} in place (not a managed enrollment bundle)")
+    print("restart serve-gateway to apply")
     return 0
 
 
@@ -851,6 +1018,78 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "default locations (idempotent; never overwrites existing certs)",
     )
     pki_init.set_defaults(func=_cmd_pki_init)
+
+    pki_export = pki_sub.add_parser(
+        "export-gateway",
+        help="package this server's URL + CA + gateway client bundle as one "
+        "enrollment string for 'nbctl gateway add'",
+    )
+    # dest avoids the global --url (the API base URL); this one is advertised to
+    # the gateway, and defaults to tls.server_names[0] or the server cert's CN.
+    pki_export.add_argument(
+        "--url",
+        dest="url_advertise",
+        help="URL the gateway should reach this server at (default: "
+        "https://<tls.server_names[0]>:<api.port>)",
+    )
+    pki_export.add_argument("--id", help="server id on the gateway (default: the host)")
+    pki_export.add_argument("--label", help="label shown in the UI (default: the host)")
+    pki_export.add_argument(
+        "--out", help="output file (default: ./<id>-enrollment.txt, written 0600)"
+    )
+    pki_export.add_argument(
+        "--stdout",
+        action="store_true",
+        help="print the string instead of writing a file (it holds a private key)",
+    )
+    pki_export.set_defaults(func=_cmd_pki_export_gateway)
+
+    gateway_p = subparsers.add_parser(
+        "gateway", help="manage the backup servers this gateway proxies (local file)"
+    )
+    gateway_p.add_argument(
+        "--gateway-config",
+        default=str(DEFAULT_GATEWAY_CONFIG_PATH),
+        help=f"gateway config file (default: {DEFAULT_GATEWAY_CONFIG_PATH})",
+    )
+    gateway_p.add_argument(
+        "--mtls-dir",
+        default=str(DEFAULT_GATEWAY_MTLS_DIR),
+        help=f"where enrolled client bundles live, one directory per server id "
+        f"(default: {DEFAULT_GATEWAY_MTLS_DIR})",
+    )
+    gateway_sub = gateway_p.add_subparsers(dest="gateway_command", required=True)
+
+    gw_add = gateway_sub.add_parser(
+        "add", help="add a backup server from an enrollment string"
+    )
+    gw_add.add_argument(
+        "token", help="the enrollment string, @FILE to read one, or - for stdin"
+    )
+    gw_add.add_argument("--id", help="override the server id")
+    gw_add.add_argument("--label", help="override the UI label")
+    gw_add.add_argument("--url", dest="url_advertise", help="override the backend URL")
+    gw_add.add_argument(
+        "--default", action="store_true", help="preselect this server in the UI picker"
+    )
+    gw_add.add_argument(
+        "--force",
+        action="store_true",
+        help="allow a server whose CA is already trusted (two servers sharing a CA)",
+    )
+    gw_add.add_argument(
+        "--verify", action="store_true", help="probe /health over the new bundle"
+    )
+    gw_add.set_defaults(func=_cmd_gateway_add)
+
+    gw_list = gateway_sub.add_parser("list", help="list configured backup servers")
+    gw_list.set_defaults(func=_cmd_gateway_list)
+
+    gw_rm = gateway_sub.add_parser(
+        "rm", help="remove a backup server and its enrollment bundle"
+    )
+    gw_rm.add_argument("id", help="server id to remove")
+    gw_rm.set_defaults(func=_cmd_gateway_rm)
 
     _add_crud_group(
         subparsers,

@@ -59,7 +59,7 @@ class ResolvedTls:
     metrics_key: pathlib.Path
 
 
-def _write(path: pathlib.Path, text: str, mode: int) -> None:
+def write_private(path: pathlib.Path, text: str, mode: int = 0o600) -> None:
     """Write `text` to `path`, created with `mode` from the start.
 
     Uses os.open so a private key (0600) is never briefly world-readable
@@ -111,8 +111,8 @@ def bootstrap(
     if not (r.pki_ca_cert.exists() and r.ca_key.exists()):
         logger.info("bootstrap: generating CA in %s", pki_dir)
         cert, key = ca.generate_ca()
-        _write(r.pki_ca_cert, cert, 0o644)
-        _write(r.ca_key, key, 0o600)
+        write_private(r.pki_ca_cert, cert, 0o644)
+        write_private(r.ca_key, key, 0o600)
 
     ca_cert_pem = r.pki_ca_cert.read_bytes()
     ca_key_pem = r.ca_key.read_bytes()
@@ -120,7 +120,7 @@ def bootstrap(
     # Place the CA cert alongside the server certs so the HTTPS listener's
     # ssl_ca_certs (and clients) can verify against it without reaching into pki.
     if not r.ca_cert.exists():
-        _write(r.ca_cert, ca_cert_pem.decode(), 0o644)
+        write_private(r.ca_cert, ca_cert_pem.decode(), 0o644)
 
     if not (r.server_cert.exists() and r.server_key.exists()):
         host = hostname or "localhost"
@@ -130,26 +130,26 @@ def bootstrap(
                 sans.append(name)
         logger.info("bootstrap: generating server cert (CN=%s, SANs=%s)", host, sans)
         cert, key = ca.issue_server_cert(ca_cert_pem, ca_key_pem, cn=host, sans=sans)
-        _write(r.server_cert, cert, 0o644)
-        _write(r.server_key, key, 0o600)
+        write_private(r.server_cert, cert, 0o644)
+        write_private(r.server_key, key, 0o600)
 
     if not (r.admin_cert.exists() and r.admin_key.exists()):
         logger.info("bootstrap: generating admin client cert (CN=%s)", ADMIN_CN)
         cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=ADMIN_CN)
-        _write(r.admin_cert, cert, 0o644)
-        _write(r.admin_key, key, 0o600)
+        write_private(r.admin_cert, cert, 0o644)
+        write_private(r.admin_key, key, 0o600)
 
     if not (r.gateway_cert.exists() and r.gateway_key.exists()):
         logger.info("bootstrap: generating gateway client cert (CN=%s)", GATEWAY_CN)
         cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=GATEWAY_CN)
-        _write(r.gateway_cert, cert, 0o644)
-        _write(r.gateway_key, key, 0o600)
+        write_private(r.gateway_cert, cert, 0o644)
+        write_private(r.gateway_key, key, 0o600)
 
     if not (r.metrics_cert.exists() and r.metrics_key.exists()):
         logger.info("bootstrap: generating metrics client cert (CN=%s)", METRICS_CN)
         cert, key = ca.issue_client_cert(ca_cert_pem, ca_key_pem, cn=METRICS_CN)
-        _write(r.metrics_cert, cert, 0o644)
-        _write(r.metrics_key, key, 0o600)
+        write_private(r.metrics_cert, cert, 0o644)
+        write_private(r.metrics_key, key, 0o600)
 
     return r
 
@@ -183,7 +183,7 @@ def stage_gateway_bundle(
         dst = gateway_dir / name
         if name.endswith(".key"):
             # Recreate the key at 0600 (never a world-readable copy window).
-            _write(dst, src.read_text(encoding="utf-8"), 0o600)
+            write_private(dst, src.read_text(encoding="utf-8"), 0o600)
         else:
             shutil.copyfile(src, dst)
             dst.chmod(0o644)
