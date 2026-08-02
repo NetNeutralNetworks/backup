@@ -1,16 +1,13 @@
 """Backup scheduler (APScheduler `AsyncIOScheduler`).
 
-Two trigger kinds, both calling `JobManager.submit_backup` on the service's
-event loop:
+Two trigger kinds, both calling `JobManager.submit_backup` on the event loop:
 
-- **recurring** — one `CronTrigger` per VM that has a `schedule`. Misfire grace
-  + coalescing mean a window missed while the service was down fires once on
+- **recurring** — one `CronTrigger` per VM with a `schedule`. Misfire grace +
+  coalescing make a window missed while the service was down fire once on
   restart rather than storming. Rebuilt from config whenever it changes.
-- **one-off** — a `DateTrigger` per pending row in the durable `oneoff_backups`
-  table (a backup requested for a specific future time). The store is the source
-  of truth, so one-offs are re-registered on start and after every config reload
-  and thus survive a restart; a claim guard prevents a double-fire. One missed
-  while the service was down fires once on recovery (`misfire_grace_time=None`).
+- **one-off** — a `DateTrigger` per pending `oneoff_backups` row. The store is
+  the source of truth, so these are re-registered on start and after every
+  reload and survive a restart; a claim guard prevents a double-fire.
 
 `rotation` stays on croniter (folder math); this owns only *when to fire*.
 """

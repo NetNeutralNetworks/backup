@@ -11,8 +11,7 @@ from fastapi.responses import PlainTextResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
-from .. import catalog, discovery
-from ..discovery import HostKeyUnverified
+from .. import catalog
 from ..config import Cluster, Vm
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
@@ -221,11 +220,8 @@ def list_jobs(
 
 @router.get("/jobs/stream", response_class=EventSourceResponse)
 async def stream_jobs(request: Request) -> Any:
-    """SSE of global job lifecycle events (queued/started/finished).
-
-    Registered before `/jobs/{job_id}` so the static path isn't captured as a
-    job id (the collision class this router avoids).
-    """
+    """SSE of global job lifecycle events (queued/started/finished)."""
+    # Registered before `/jobs/{job_id}` so the static path isn't read as a job id.
     async for event in request.app.state.jobs.events():
         yield event
 
@@ -341,12 +337,6 @@ async def trigger_restore(
             disks=body.disks,
             requested_by=ident.subject,
         )
-    except discovery.PoolNotFound as exc:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
-    except discovery.PoolQueryError as exc:
-        raise HTTPException(HTTPStatus.BAD_GATEWAY, str(exc))
-    except HostKeyUnverified as exc:
-        raise HTTPException(HTTPStatus.CONFLICT, str(exc))
     except ValueError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     audit(

@@ -50,8 +50,8 @@ export function srvChip(id) {
   return `<span class="srv-chip"><span class="dot dot-ok"></span>${esc(serverLabel(id))}</span>`;
 }
 
-/* Find a row by uuid, disambiguated by its owning server when the caller is in
- * all-scope — the same uuid can exist on several backup servers. */
+/* Find a row by uuid, disambiguated by owning server in all-scope: the same uuid
+ * can exist on several backup servers. */
 export function findOn(rows, server, uuid) {
   return rows.find((r) => r.uuid === uuid && (!server || !r.server || r.server === server));
 }
@@ -159,7 +159,7 @@ export function usageClass(pct) { return pct > 90 ? "err" : pct > 75 ? "warn" : 
 
 /* Sum total/used/free bytes across repositories; `get` maps a row to the object
  * carrying the *_bytes fields (e.g. r.latest for fleet snapshots). */
-export function sumRepoBytes(repos, get = (r) => r) {
+function sumRepoBytes(repos, get = (r) => r) {
   return (repos || []).reduce((a, r) => {
     const l = get(r) || {};
     a.total += l.total_bytes || 0; a.used += l.used_bytes || 0; a.free += l.free_bytes || 0;
@@ -177,11 +177,9 @@ export function debounce(fn, ms) {
   return () => { clearTimeout(t); t = setTimeout(fn, ms); };
 }
 
-/* Short-TTL GET memo: callers hitting the same endpoint+window in one redraw
- * tick (the `since` URL is quantized to the second, see ncChart.draw) share a
- * single in-flight request instead of each fetching independently. Caches the
- * promise, so synchronous callers in a tick get the same one; only for
- * idempotent reads (never mutations). */
+/* Short-TTL GET memo: callers hitting the same endpoint+window in one redraw tick
+ * share a single in-flight request. Caches the promise, so synchronous callers in
+ * a tick get the same one. Idempotent reads only, never mutations. */
 function memoized(fetcher, defaultTtl) {
   const cache = new Map();  // path -> {at, promise}
   return (path, ttl = defaultTtl) => {
@@ -202,9 +200,8 @@ export const cachedApi = memoized((path) => api(path), 1500);
  * cache: fleet paths aren't server-scoped. */
 export const fleetCached = memoized((path) => fleet(path), 2500);
 
-// Inverse of fmtBytes: "1MB"/"2.3GiB"/"500K"/"1024" → bytes. The API is
-// bytes-only, so forms convert before sending. Returns null for empty input
-// (field unset) and NaN for anything unparseable (caller shows an error).
+// Inverse of fmtBytes: "1MB"/"2.3GiB"/"500K" → bytes, since the API is bytes-only.
+// null for empty input (field unset), NaN for unparseable (caller shows an error).
 export function parseSize(str) {
   if (str == null) return null;
   const s = String(str).trim();
@@ -230,10 +227,9 @@ export function fmtTime(iso) {
   });
 }
 
-// Options for a restore-point <select>, shared by the mount and restore dialogs
-// so both read identically: a "whole chain" default, then each point as
-// `point <i> · <date> · <token>` (date dropped when unknown; the last point is
-// flagged as equivalent to the whole chain). `times` maps a token -> ISO.
+// Options for a restore-point <select>, shared by the mount and restore dialogs:
+// a "whole chain" default, then each point as `point <i> · <date> · <token>`.
+// `times` maps a token -> ISO; the last point equals the whole chain.
 export function restorePointOptions(points, times) {
   times = times || {};
   return (
@@ -302,22 +298,26 @@ export async function fleet(path) {
   return handleResponse(await fetch(`/fleet${path}`));
 }
 
-/* Gateway-local admin endpoint: /gateway/{path}. Edits the gateway's own config
- * (the backup servers it proxies) rather than talking to any backend, so it is
- * admin-only and the mutations are same-origin checked server-side — the browser
- * sets Origin on these automatically. Bodies are JSON, as apiOn does. */
-export async function gateway(path, options = {}) {
+/* JSON-encode a non-string body and set the matching Content-Type. */
+function withJsonBody(options) {
   const opts = { ...options };
   if (opts.body !== undefined && typeof opts.body !== "string") {
     opts.body = JSON.stringify(opts.body);
     opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
   }
-  return handleResponse(await fetch(`/gateway${path}`, opts));
+  return opts;
 }
 
-/* Make `id` the active server (per-server views/streams/permissions target it)
- * without changing the view scope — used when drilling into a specific server's
- * detail from a cross-server list. */
+/* Gateway-local admin endpoint: /gateway/{path}. Edits the gateway's own config
+ * (the backup servers it proxies) rather than talking to any backend, so it is
+ * admin-only and the mutations are same-origin checked server-side — the browser
+ * sets Origin on these automatically. Bodies are JSON, as apiOn does. */
+export async function gateway(path, options = {}) {
+  return handleResponse(await fetch(`/gateway${path}`, withJsonBody(options)));
+}
+
+/* Make `id` the active server without changing the view scope — for drilling into
+ * one server's detail from a cross-server list. */
 export function focusServer(id) {
   if (!id || id === currentServer) return;
   setCurrentServer(id);
@@ -339,16 +339,11 @@ export async function api(path, options = {}) {
   return apiOn(currentServer, path, options);
 }
 
-/* Like `api`, but against a specific server (not necessarily the active one) —
- * used to schedule/cancel a one-off on the backend the user picked in all-scope.
- * Same JSON-body handling, 401 handling and detailed error decoding as `api`. */
+/* Like `api`, but against a specific server — e.g. scheduling a one-off on the
+ * backend the user picked in all-scope. Same body/401/error handling. */
 export async function apiOn(serverId, path, options = {}) {
-  const opts = { ...options };
-  if (opts.body !== undefined && typeof opts.body !== "string") {
-    opts.body = JSON.stringify(opts.body);
-    opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
-  }
-  return handleResponse(await fetch(`/s/${encodeURIComponent(serverId)}/api/v1${path}`, opts));
+  const url = `/s/${encodeURIComponent(serverId)}/api/v1${path}`;
+  return handleResponse(await fetch(url, withJsonBody(options)));
 }
 
 /* Shared response handling for every gateway fetch: 401 → login screen; error
@@ -419,19 +414,17 @@ export async function loadFleetVmNames() {
 
 export async function loadVmNames() {
   try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
-  // Also seed from the repository read-model: it unions configured VMs and
-  // orphans (names from meta.json) across every repository, so historical jobs,
-  // mounts, and orphaned backups resolve a name instead of a raw uuid. A null
-  // orphan name never overwrites a good config name (indexVmNames skips nulls).
+  // Also seed from the repository read-model, which unions configured VMs and
+  // orphans across every repository, so historical jobs and orphaned backups
+  // resolve a name. A null orphan name never overwrites a config name.
   try {
     const buckets = (await api("/repositories?vms=true")).repositories || [];
     for (const b of buckets || []) indexVmNames(b.vms || []);
   } catch { /* keep last-known names on error */ }
 }
 
-/* The standard VM identity cell used across every table: the name over the
- * uuid, or just the uuid when the name isn't known (e.g. an orphan). Keeps a
- * single consistent format everywhere a VM is shown. */
+/* The VM identity cell used in every table: name over uuid, or just the uuid
+ * when the name isn't known (e.g. an orphan). */
 export function vmCell(name, uuid) {
   const u = `<span class="mono small muted">${esc(uuid || "")}</span>`;
   return name ? `${esc(name)}<br>${u}` : `<span class="mono small">${esc(uuid || "—")}</span>`;

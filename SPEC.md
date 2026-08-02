@@ -161,7 +161,9 @@ to stdout/stderr instead of logging.
   argv secret redaction.
 - `jobs.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
   output pub/sub (progress classification), failure/recovery/retention
-  orchestration.
+  orchestration. Mixes in `jobs_metrics.py` (sampling, summaries, chain sizes,
+  `vm_state`) and `jobs_space.py` (free-space guard); `job_errors.py` holds
+  `JobConflict`/`JobError`, re-exported from `jobs.py`.
 - `store.py` — `JobStore` (SQLite, WAL) with `PRAGMA user_version` migrations;
   keyset-paginated history.
 - `catalog.py` — filesystem-derived chain listing, chain detail
@@ -331,7 +333,7 @@ backup_server:
       port: 8443
       expose_commands: true                     # include executed commands in job detail/stream
       rbac:
-        roles: {}                               # role→permission overrides; an entry replaces that role's set
+        roles: {}                               # role→permission overrides; an entry replaces that role's set ("admin" cannot be narrowed)
   repositories:                                 # backup destinations (managed by /repositories, any client)
     repositories:
       - { name: primary, dir: /mnt/backup, max_concurrent: 4 }
@@ -447,7 +449,11 @@ Built-in roles (`rbac.BUILTIN_ROLES`, overridable via `api.rbac.roles`):
   `mount.run`, `job.cancel`, `catalog.delete`, `inventory.write`,
   `hostkey.scan`, `config.write`.
 - **admin** — every permission (adds `catalog.purge`, `config.admin`,
-  `hostkey.trust`, `audit.read`).
+  `hostkey.trust`, `audit.read`). An `api.rbac.roles` entry may **not** narrow
+  it: config validation rejects one that drops any permission, because the
+  gateway gates its own admin UI on the built-in preset rather than on a
+  backend's config, so a narrowed `admin` would admit a user to that UI and then
+  have the backend 403 their calls. Use a differently-named role instead.
 - **metrics** — `metrics.read` only (the `/api/v1/metrics/*` router, incl. the
   Prometheus scrape endpoint) and nothing else.
 
@@ -534,6 +540,25 @@ fixed-CN client certs that `nbctl pki init` mints from the CA in `<root>/api/pki
 `admin` (`nc-backup-admin`), `gateway` (`nc-backup-gateway`), and `metrics`
 (`nc-backup-metrics`). An identity's role is fixed by its cert; there is no
 CN→role allow-list to configure.
+
+The CA key is never written to disk, so the PKI is immutable: there is no
+renewal, reissue or per-leaf rotation. Bootstrap is therefore all-or-nothing —
+a complete PKI is a no-op, an absent one is generated whole, and a *partial*
+one is refused, because the missing pieces can't be recreated to match the
+surviving CA.
+
+#### Revoking a host's certificates
+
+There is no CRL and no OCSP. Each host runs its own CA, so the blast radius is
+that one host; revocation means replacing its whole PKI:
+
+1. Clear `<root>/api/pki` (and the server cert, to re-mint it), then re-run
+   `nbctl pki init`.
+2. `nbctl gateway servers rm <id>` on each enrolled gateway. This must come
+   first: `enroll.check_duplicate` rejects a host already configured by id, URL
+   or CA fingerprint.
+3. `nbctl pki export-gateway` on the host, then `nbctl gateway servers add
+   <token>` on each gateway.
 
 ### SSH host-key trust (`hostkeys.py`)
 

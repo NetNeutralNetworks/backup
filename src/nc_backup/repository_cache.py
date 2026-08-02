@@ -1,22 +1,15 @@
 """Background-refreshed per-VM repository breakdown, projected over the store.
 
-The Repositories view needs used-bytes / chain-count / newest per configured
-VM, which means stat-walking every file of every chain. On a high-latency
-backup volume (NFS / spinning disks) that walk takes seconds, and doing it
-in-band on every request both starves the event loop and floods the volume's
-IOPS against running backups.
+The Repositories view needs used-bytes / chain-count / newest per VM, which means
+stat-walking every chain — seconds of work on a high-latency backup volume, so it
+must not run in-band. A background task recomputes it on a slow timer and
+(debounced) whenever a backup finishes, reusing an mtime-keyed `ChainSizeCache` so
+unchanged chains are never re-stat'd. Each walk is recorded (change-deduped) as a
+`repository_samples` generation, so the view survives a restart without a cold
+walk and usage trends fall out for free. The endpoint returns the last snapshot.
 
-So a single background task recomputes the breakdown on a slow timer and
-whenever a backup finishes (debounced), reusing an mtime-keyed `ChainSizeCache`
-so unchanged chains are never re-stat'd. Each walk is also recorded (change-
-deduped) as a `repository_samples` generation in the metrics store, so the view
-survives a restart (rehydrated from the newest generation — no cold walk) and
-usage trends fall out for free. The endpoint just returns the last snapshot.
-
-`DiscoveryCache` is the sibling for VM discovery: it refreshes the per-VM
-`vm_state` read-model (which hypervisor holds each UUID, its name + run-state)
-on its own timer so the VMs list is one read-model lookup instead of a live
-`virsh` fan-out per request.
+`DiscoveryCache` is the sibling for VM discovery, refreshing the `vm_state`
+read-model so the VMs list is a lookup rather than a live `virsh` fan-out.
 """
 
 from __future__ import annotations
@@ -357,18 +350,14 @@ class RepositoryCache:
 class DiscoveryCache:
     """On-demand per-VM discovery read-model (`vm_state`).
 
-    Locates which hypervisor currently defines each configured UUID (and its
-    name + run-state) via `virsh`, and upserts that into `vm_state`, so the VMs
-    list reads the last-known state instantly (surviving a restart) instead of
-    fanning out `virsh` on every request.
+    Locates which hypervisor defines each configured UUID (plus name and run-state)
+    via `virsh` and upserts it, so the VMs list reads last-known state instantly
+    instead of fanning out on every request.
 
-    Discovery is refreshed only **on demand** — a cold read, an explicit
-    `?refresh=true`, or opportunistically when a backup locates the VM. The
-    service never probes hypervisors in the background (matching the rest of the
-    system, which connects over SSH/TLS only when a request needs it), so a
-    freshly started service — e.g. before its SSH key is set up — makes no
-    unsolicited connections. Display-only: a backup always locates the VM live
-    and never trusts this snapshot for routing.
+    Refreshed **only on demand** — a cold read, `?refresh=true`, or opportunistically
+    when a backup locates the VM — so a freshly started service, e.g. before its SSH
+    key is set up, makes no unsolicited connections. Display-only: a backup always
+    locates the VM live and never trusts this snapshot for routing.
     """
 
     def __init__(

@@ -1,16 +1,14 @@
 """On-demand relay of each backend's /metrics/stream to browser SSE clients.
 
-Unlike the always-on ingest streams (jobs/audit, which fill the cache), host and
-repository telemetry is high-frequency and never stored — so the gateway only
-holds an upstream `/metrics/stream` connection to a backend **while a browser is
-actually watching** the all-scope Metrics page. Subscriptions are reference-
-counted per server: the first viewer of a server opens its upstream connection,
-the last viewer to leave closes it. Idle → zero upstream connections.
+Host and repository telemetry is high-frequency and never stored, so unlike the
+always-on ingest streams the gateway holds an upstream connection only **while a
+browser is watching**. Subscriptions are reference-counted per server: the first
+viewer opens it, the last to leave closes it. Idle → zero upstream connections.
 
-Each upstream event (`{type, data}`) is tagged with `server_id` and fanned out to
-the matching browser subscribers (bounded queue, drop-on-full — a slow client is
-dropped, never stalls the relay). The upstream connection authenticates as a
-fixed least-privilege metrics-read identity, re-minted on reconnect.
+Each event is tagged with `server_id` and fanned out to the matching subscribers
+(bounded queue, drop-on-full, so a slow client never stalls the relay). Upstream
+authenticates as a fixed least-privilege metrics-read identity, re-minted on
+reconnect.
 """
 
 from __future__ import annotations
@@ -21,12 +19,13 @@ from collections.abc import Callable
 
 import httpx2 as httpx
 
-from ..security import ASSERTION_HEADER
 from ..util import sse_data
+from .upstream import follow_sse
 
 logger = logging.getLogger(__name__)
 
-_API = "/api/v1/metrics/stream"
+# follow_sse prepends the /api/v1 prefix.
+_PATH = "/metrics/stream"
 _BACKOFF = 5.0  # seconds between reconnect attempts
 
 
@@ -91,30 +90,20 @@ class MetricsRelay:
         client = self._clients.get(server_id)
         if client is None:
             return
-        while True:
-            try:
-                token = self._mint(server_id, self._user, self._role)
-                if token is None:
-                    await asyncio.sleep(_BACKOFF)
-                    continue
-                async with client.stream(
-                    "GET",
-                    _API,
-                    headers={ASSERTION_HEADER: token, "accept": "text/event-stream"},
-                    timeout=httpx.Timeout(30.0, read=None),
-                ) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        payload = sse_data(line)
-                        if payload is not None:
-                            self._publish(
-                                server_id, {"server_id": server_id, **payload}
-                            )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — reconnect on any drop
-                logger.debug("metrics relay for %s dropped: %s", server_id, exc)
-            await asyncio.sleep(_BACKOFF)
+
+        async def _on_line(line: str) -> None:
+            payload = sse_data(line)
+            if payload is not None:
+                self._publish(server_id, {"server_id": server_id, **payload})
+
+        await follow_sse(
+            client,
+            _PATH,
+            mint=lambda: self._mint(server_id, self._user, self._role),
+            on_line=_on_line,
+            backoff=_BACKOFF,
+            describe=f"metrics relay for {server_id}",
+        )
 
     async def aclose(self) -> None:
         for task in self._tasks.values():

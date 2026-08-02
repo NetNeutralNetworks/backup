@@ -183,7 +183,6 @@ async def close_mount(
 def mount_detail(request: Request, mount_id: str) -> Any:
     """Full record for the mount page: status/error + captured output, plus the
     executed commands when `api.expose_commands` is set."""
-    _mount_or_404(request, mount_id)
     state = request.app.state
     return strip_commands_unless_exposed(state, state.mounts.detail(mount_id))
 
@@ -237,7 +236,6 @@ def download_from_mount(
 @router.get("/mounts/{mount_id}/ls", response_model=LsResult, dependencies=_MOUNT_RUN)
 def ls_mount(request: Request, mount_id: str, path: str = "") -> Any:
     """List a directory within the mount (`path` relative to the mount root)."""
-    _mount_or_404(request, mount_id)
     return request.app.state.mounts.ls(mount_id, path)
 
 
@@ -248,10 +246,8 @@ def ls_mount(request: Request, mount_id: str, path: str = "") -> Any:
 )
 async def stream_mount(request: Request, mount_id: str) -> Any:
     """SSE stream of a mount's live output — command/line/progress/status events,
-    the same shape as a job's stream, so the UI renders mount progress like a backup.
-
-    Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
-    ownership/existence is checked by the dependency before streaming."""
+    the same shape as a job's stream. Existence is checked by the dependency before
+    streaming, so an unknown mount 404s rather than erroring mid-stream."""
     state = request.app.state
     async for event in sse_events(state, state.mounts.stream(mount_id)):
         yield event

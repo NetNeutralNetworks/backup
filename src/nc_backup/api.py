@@ -1,11 +1,9 @@
 """FastAPI application factory.
 
-Assembles the control-plane app: shared state (config, config lock, TLS, job
-manager, scheduler), the app-wide mTLS authorization dependency, the
-`JobConflict` exception handler, the `/health` + `/api/v1/status` endpoints,
-and the feature routers from `nc_backup.routers` (config, clients, clusters,
-jobs, catalog). Routers reach the shared state via `request.app.state` — see
-`routers/common.py`.
+Assembles the control-plane app: shared state (config, config lock, job manager,
+scheduler), the app-wide mTLS authorization dependency, the exception handlers,
+the `/health` + `/api/v1/status` endpoints, and the feature routers. Routers
+reach the shared state via `request.app.state` — see `routers/common.py`.
 """
 
 from __future__ import annotations
@@ -26,6 +24,13 @@ from pydantic import BaseModel
 
 from . import __version__
 from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig, state_dir
+from .discovery import (
+    DomainAmbiguous,
+    DomainNotFound,
+    HostKeyUnverified,
+    PoolNotFound,
+    PoolQueryError,
+)
 from .jobs import JobConflict, JobManager
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
@@ -203,9 +208,8 @@ def create_api_app(
         scheduler = BackupScheduler(app.state.jobs, lambda: app.state.config)
         scheduler.start()
         app.state.scheduler = scheduler
-        # Background-refresh the Repositories view off the request path (needs the
-        # running loop for its tasks). VM discovery is refreshed on demand only —
-        # the service never probes hypervisors in the background.
+        # Background-refresh the Repositories view off the request path. VM
+        # discovery stays on-demand — nothing probes hypervisors in the background.
         app.state.repository_cache.start()
         # Sample the backup server's own CPU/memory over time (local /proc only).
         if app.state.config.config.system.metrics_enabled:
@@ -255,17 +259,15 @@ def create_api_app(
     # `server` claim must name one of them. Empty → every gateway assertion is
     # rejected (fail closed).
     app.state.assertion_servers = frozenset(assertion_servers or ())
-    # Serializes every config mutation (read → splice → validate → persist →
-    # swap). Mutating endpoints are sync `def`s running in the threadpool, so
-    # two concurrent writes would otherwise both splice the same old config
-    # and one update would be silently lost.
+    # Serializes every config mutation (read → splice → validate → persist → swap).
+    # Mutating endpoints are sync `def`s on the threadpool, so without this two
+    # concurrent writes would splice the same old config and one would be lost.
     app.state.config_lock = threading.Lock()
 
-    # Lazy metrics store: created on first use (once state_dir exists), so merely
-    # constructing the app never touches the filesystem; None when disabled.
-    # The lock makes first-access safe — the cache, job finalizers and request
-    # threads can all call this concurrently, and two connections opening the
-    # same WAL db at once would otherwise collide ("database is locked").
+    # Lazy metrics store, so constructing the app never touches the filesystem;
+    # None when disabled. The lock makes first access safe — the cache, job
+    # finalizers and request threads can all call this at once, and two connections
+    # opening the same WAL db would collide with "database is locked".
     _metrics_box: dict[str, MetricsStore] = {}
     _metrics_lock = threading.Lock()
 
@@ -307,17 +309,34 @@ def create_api_app(
 
     @app.exception_handler(JobConflict)
     async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:
-        # One place maps "a job is already running for this VM" to a 409 with
+        # One place maps "a job is already running for this VM" to a 409 carrying
         # the running job's id, instead of a try/except per submit route.
         return JSONResponse(
             status_code=HTTPStatus.CONFLICT,
             content={"detail": {"message": str(exc), "running_job": exc.job_id}},
         )
 
+    # Discovery failures map to the same status everywhere, so map them once here
+    # instead of an identical try/except ladder in five routes. `ValueError` is
+    # deliberately NOT registered: a route that means "bad input" catches it
+    # locally, so an unexpected one still surfaces as a 500 rather than a 400.
+    for _exc_type, _status in (
+        (DomainNotFound, HTTPStatus.NOT_FOUND),
+        (DomainAmbiguous, HTTPStatus.CONFLICT),
+        (HostKeyUnverified, HTTPStatus.CONFLICT),
+        (PoolNotFound, HTTPStatus.BAD_REQUEST),
+        (PoolQueryError, HTTPStatus.BAD_GATEWAY),
+    ):
+
+        def _handler(request: Request, exc: Exception, status: int = _status):
+            return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+        app.add_exception_handler(_exc_type, _handler)
+
     @app.exception_handler(MountError)
     async def mount_error_to_http(request: Request, exc: MountError) -> JSONResponse:
-        # Map the mount exception family to status codes in one place, so the
-        # mounts router stays a thin pass-through (no per-route try/except).
+        # Map the mount exception family in one place, so the mounts router stays a
+        # thin pass-through with no per-route try/except.
         status = (
             404
             if isinstance(exc, MountNotFound)
@@ -344,11 +363,10 @@ def create_api_app(
     ) -> dict[str, Any]:
         """Service summary: version, config path/state, scheduler, mTLS.
 
-        Also tells the caller who it is (user/role/permissions) so the UI can
-        gate controls. Requires `all.read` (so the metrics scrape identity can't
-        read service internals). The fixed client identities (admin/gateway/metrics
-        CNs) are included only for a `config.admin` caller — they shouldn't be
-        broadcast to every client.
+        Also reports who the caller is (user/role/permissions) so the UI can gate
+        controls. Requires `all.read`, so the metrics scrape identity can't read
+        service internals; the fixed client identities are included only for a
+        `config.admin` caller rather than broadcast to everyone.
         """
         config: AppConfig = app.state.config
         data: dict[str, Any] = {
@@ -376,11 +394,10 @@ def create_api_app(
                 },
             },
         }
-        # Identity for the UI: role, the permissions it holds, and which config
-        # paths it may edit (so the config form gates fields instead of failing
-        # the save with a 403). A config.admin caller may edit anything (the
-        # top-level sections cover their subtrees); a config.write caller is
-        # limited to the NON_ADMIN whitelist the backend enforces.
+        # Which config paths the caller may edit, so the form gates fields instead
+        # of failing the save with a 403. config.admin may edit anything (the
+        # top-level sections cover their subtrees); config.write is limited to the
+        # NON_ADMIN allow-list the backend enforces.
         if identity.has(Permission.CONFIG_ADMIN):
             editable = list(CONFIG_SECTIONS)
         elif identity.has(Permission.CONFIG_WRITE):

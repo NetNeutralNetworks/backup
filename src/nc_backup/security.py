@@ -1,26 +1,18 @@
 """mTLS identity + authorization for the (single) HTTPS listener.
 
-The API is served only over **HTTPS with mandatory mTLS** (``serve.py``): uvicorn
-is configured with ``ssl_cert_reqs=CERT_REQUIRED`` so the TLS handshake rejects
-any client without a CA-signed certificate (the authentication boundary). This
-module adds *identity* and *authorization*:
+``serve.py`` sets ``ssl_cert_reqs=CERT_REQUIRED``, so the handshake rejects any
+client without a CA-signed cert — that is the authentication boundary. This
+module adds identity and authorization on top:
 
-* ``resolve_identity`` — every route: authenticates the caller and resolves the
-  permissions it holds (see :class:`CallerIdentity`). Exactly three client certs
-  are accepted: the ``admin`` cert is a superuser; the ``gateway`` cert carries a
-  per-user role via a signed assertion (and is rejected without one); the
-  ``metrics`` cert holds the ``metrics`` role (the /metrics/* router only). An
-  in-process caller (Starlette ``TestClient``) is trusted. Any other cert → 403.
+* ``resolve_identity`` — per route: authenticates the caller and resolves its
+  permissions (see :class:`CallerIdentity`).
 * ``require_perm(permission)`` — a route dependency requiring one permission.
 * ``verify_assertion`` — validates a gateway user assertion (Ed25519, pinned)
   against the public key of *this connection's* peer cert (channel binding).
 
-uvicorn doesn't expose the peer cert in the ASGI scope by default. We capture it
-(parsed dict + DER) in a tiny ``H11Protocol`` subclass at ``connection_made`` and
-inject it into the per-request scope via a ``scope`` property setter — a minimal
-seam that avoids reimplementing uvicorn's request-parsing loop. Requests with no
-peer cert only occur in-process (Starlette ``TestClient``); they're trusted since
-no network listener can produce them.
+uvicorn doesn't expose the peer cert in the ASGI scope, so ``ClientCertProtocol``
+lifts it there — see its docstring for the invariant that a certless request can
+only be in-process.
 """
 
 from __future__ import annotations
@@ -77,10 +69,8 @@ _ASSERTION_CLAIMS = jwt.JWTClaimsRegistry(
 class ClientCertProtocol(H11Protocol):
     """H11 protocol that lifts the verified peer certificate into the ASGI scope.
 
-    This is the single, confined transport-specific adapter — the only place that
-    reaches for uvicorn/asyncio transport internals. Everything downstream depends
-    solely on the ``_TLS_CERT_EXT`` scope-key contract (via ``peer_cert_from_scope``),
-    never on uvicorn internals.
+    The single confined adapter reaching for uvicorn/asyncio transport internals;
+    everything downstream depends only on the ``_TLS_CERT_EXT`` scope-key contract.
 
     It relies on two uvicorn-internal contracts, both guarded by
     ``tests/test_mtls.py`` (which drives the whole chain over real TLS) and by the
@@ -90,10 +80,10 @@ class ClientCertProtocol(H11Protocol):
       2. uvicorn assigns ``self.scope = {...}`` once per request on this instance —
          intercepted by the ``scope`` setter to inject the cert.
 
-    The setter runs for *every* request on the connection, so the key is always
-    present on a real listener request (a cert dict, or ``None`` if — impossibly
-    under CERT_REQUIRED — none was presented); its absence means the request never
-    went through this protocol (an in-process Starlette TestClient call).
+    Because the setter runs for *every* request on the connection, the key is always
+    present on a real listener request. Its absence therefore means the request never
+    went through this protocol — i.e. an in-process Starlette TestClient call, which
+    no network listener can produce and which is trusted on that basis.
     """
 
     def connection_made(self, transport: Any) -> None:  # type: ignore[override]
@@ -130,9 +120,8 @@ class ClientCertProtocol(H11Protocol):
 def cert_identities(peer_cert: dict[str, Any] | None) -> list[str]:
     """Identities a client cert presents: its CN plus every DNS/URI/IP SAN.
 
-    ``getpeercert()`` shapes:
-      subject: ((('commonName', 'x'),), ...)   # tuple of RDN tuples
-      subjectAltName: (('DNS', 'x'), ('IP Address', 'y'), ...)
+    ``getpeercert()`` shapes: subject is a tuple of RDN tuples
+    ``((('commonName', 'x'),), ...)``; subjectAltName ``(('DNS', 'x'), ...)``.
     """
     if not peer_cert:
         return []
@@ -148,12 +137,9 @@ def cert_identities(peer_cert: dict[str, Any] | None) -> list[str]:
 
 
 def peer_cert_from_scope(request: Request) -> dict[str, Any] | None:
-    """The verified peer cert for this request, or None if none was presented.
-
-    None both when the request never went through the mTLS listener (in-process)
-    and when it did but presented no cert — use `_came_through_listener` to tell
-    those apart before trusting a certless request.
-    """
+    """The verified peer cert, or None — both when the request never went through
+    the mTLS listener and when it did but presented none. Use
+    `_came_through_listener` to tell those apart."""
     return request.scope.get("extensions", {}).get(_TLS_CERT_EXT)
 
 
@@ -163,13 +149,8 @@ def peer_cert_der_from_scope(request: Request) -> bytes | None:
 
 
 def _came_through_listener(request: Request) -> bool:
-    """True if this request passed through ClientCertProtocol (the mTLS listener).
-
-    The adapter sets `_TLS_CERT_EXT` on *every* request it handles, so the key's
-    presence marks a real network request over mandatory mTLS; its absence marks a
-    genuine in-process caller (Starlette TestClient), which is trusted since no
-    network listener can produce a certless request.
-    """
+    """True if this request passed through ClientCertProtocol (the mTLS listener),
+    which sets `_TLS_CERT_EXT` on every request it handles."""
     return _TLS_CERT_EXT in request.scope.get("extensions", {})
 
 
@@ -203,13 +184,12 @@ def verify_assertion(
 ) -> tuple[str, str]:
     """Verify a gateway user assertion against the connection's peer key.
 
-    Returns ``(user, role)``. The signature is checked against the public key of
-    the *TLS peer certificate this request arrived on* (channel binding): a
-    stolen assertion is useless without the gateway private key at the TLS layer.
-    The algorithm is pinned to Ed25519 and the claims (sub/role/aud/server/exp)
-    are validated; `server` must name one of this backend's own TLS cert names
-    (`allowed_servers`), so an assertion minted for another backend is rejected.
-    Any failure raises 403 — the reason is logged, never the token.
+    Returns ``(user, role)``. Checked against the public key of the TLS peer cert
+    this request arrived on (channel binding), so a stolen assertion is useless
+    without the gateway private key. The algorithm is pinned to Ed25519, the claims
+    validated, and `server` must name one of this backend's own TLS cert names — an
+    assertion minted for another backend is rejected. Any failure raises 403; the
+    reason is logged, never the token.
     """
     if not peer_der:
         # No channel key to bind to (can't happen on the real listener).
@@ -349,12 +329,9 @@ def resolve_identity(request: Request) -> CallerIdentity:
 
 
 def require_perm(perm: Permission):
-    """A dependency that resolves the caller and requires `perm`.
-
-    Depends on `resolve_identity` (FastAPI caches it per request, so the caller is
-    resolved once regardless of how many permission checks a route composes).
-    Returns the `CallerIdentity` so a handler can read the actor for audit.
-    """
+    """A dependency resolving the caller and requiring `perm`, returning the
+    `CallerIdentity` so a handler can read the actor for audit. FastAPI caches
+    `resolve_identity` per request, so the caller is resolved once."""
 
     def dependency(
         identity: CallerIdentity = Depends(resolve_identity),

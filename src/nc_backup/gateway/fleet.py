@@ -1,27 +1,19 @@
 """Gateway-local fleet endpoints: cross-server views served from `FleetCache`.
 
-Unlike `/s/{server}/api/...` (which reverse-proxies one backend), these read the
-local aggregation cache directly, so an "all servers" list is one SQLite query —
-fast, correctly keyset-paginated, and still renderable when a backend is down
-(each payload carries per-server `as_of` freshness). The ingest loop keeps the
-cache near-real-time; the SPA polls these for the fleet views.
+These read the local aggregation cache directly rather than proxying, so an "all
+servers" list is one SQLite query — keyset-paginated and still renderable when a
+backend is down (each payload carries per-server `as_of` freshness). The
+`/fleet/*/stream` endpoints subscribe to the in-process `EventBroker` for the
+same views live.
 
-Permission model: the browser session's role is resolved against the built-in
-role presets (`rbac.BUILTIN_ROLES`), fail-closed — a custom (non-built-in) role
-is denied the aggregate views and falls back to the per-server proxy, which the
-backend still authorizes. Audit is strictly `audit.read` so a viewer can't read
-it here.
-
-`/fleet/jobs/stream` and `/fleet/audit/stream` are the aggregate SSE endpoints:
-they subscribe to the in-process `EventBroker` (fed by the ingest loops as live
-events land) and fan job/audit events across servers to the browser, honoring the
-same permission gate and `?servers=` scoping as their polled counterparts.
+Permission model: the session's role is resolved against `rbac.BUILTIN_ROLES`,
+fail-closed — a custom role is denied the aggregate views and falls back to the
+per-server proxy, which the backend still authorizes. Audit needs `audit.read`.
 """
 
 from __future__ import annotations
 
 import asyncio
-import datetime
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from http import HTTPStatus
@@ -32,8 +24,10 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from ..config import GatewayConfig
-from ..rbac import BUILTIN_ROLES, Permission
+from ..util import iso_to_epoch
+from ..rbac import Permission, role_grants
 from ..security import ASSERTION_HEADER
+from .responses import unauthorized
 
 _MAX_LIMIT = 1000
 _DEFAULT_LIMIT = 100
@@ -50,13 +44,10 @@ def _bucket_ts(value: str) -> object:
     Charts quantize `since` per redraw tick, so exact values never repeat across
     polls or viewers; bucketing lets near-identical windows share one fan-out.
     Unparseable values key as themselves (fail safe: no sharing)."""
-    try:
-        dt = datetime.datetime.fromisoformat(str(value))
-    except ValueError:
+    epoch = iso_to_epoch(value)
+    if epoch is None:
         return value
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.UTC)
-    return int(dt.timestamp()) // _FANOUT_KEY_BUCKET
+    return int(epoch) // _FANOUT_KEY_BUCKET
 
 
 class SharedResults:
@@ -136,8 +127,7 @@ def make_fleet_routes(
 
     def _perm(request: Request, perm: Permission) -> bool:
         """Whether the session role grants `perm` per the built-in presets."""
-        role = session_role(request)
-        return perm in BUILTIN_ROLES.get(role or "", frozenset())
+        return role_grants(session_role(request), perm)
 
     def _requested_servers(
         request: Request,
@@ -167,10 +157,7 @@ def make_fleet_routes(
         permission (403), then `?servers=` scope parse (400 on unknown ids).
         Returns (scope, error-response); scope=None means all servers."""
         if not await authed_ok(request):
-            return None, JSONResponse(
-                {"detail": "authentication required"},
-                status_code=HTTPStatus.UNAUTHORIZED,
-            )
+            return None, unauthorized()
         if perm is not None and not _perm(request, perm):
             return None, JSONResponse(
                 {"detail": "insufficient permissions"},

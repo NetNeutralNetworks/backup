@@ -118,16 +118,14 @@ _ChainKey = tuple[str, str, str]  # (uuid, rotation, chain)
 class ChainSizeCache:
     """mtime-keyed cache of per-chain listings, to skip re-stat'ing on refresh.
 
-    A chain's `.data` files are immutable once written, so a chain whose
-    directory mtime is unchanged since the last walk has the same size / points
-    / restore points — no need to re-`stat()` every file. On a high-latency
-    backup volume (NFS) that turns each `list_chains` after the first into a
-    cheap dir-mtime check per chain instead of an O(files) stat storm.
+    A chain's `.data` files are immutable once written, so an unchanged directory
+    mtime means unchanged size/points/restore points. On a high-latency volume that
+    turns every `list_chains` after the first into a dir-mtime check per chain
+    rather than an O(files) stat storm.
 
-    Cycle-scoped: `begin()` rotates the current generation to the previous one
-    and starts an empty current, so entries for deleted chains fall out after a
-    refresh (no unbounded growth). Purely in-memory and always rebuildable — it
-    never persists, keeping the catalog filesystem-derived and DB-independent.
+    Cycle-scoped: `begin()` rotates the current generation to previous, so deleted
+    chains fall out after a refresh. In-memory and always rebuildable, keeping the
+    catalog filesystem-derived and DB-independent.
     """
 
     def __init__(self) -> None:
@@ -139,12 +137,9 @@ class ChainSizeCache:
         self._prev, self._cur = self._cur, {}
 
     def get(self, key: _ChainKey, mtime: float) -> ChainEntry | None:
-        """Cached entry for `key` if its dir mtime is unchanged, else None.
-
-        Checks the current generation first so repeat lookups within one walk
-        (e.g. an orphan listed for the snapshot and again for its chain rows)
-        hit without re-stat'ing.
-        """
+        """Cached entry for `key` if its dir mtime is unchanged, else None. Checks
+        the current generation first, so repeat lookups within one walk hit without
+        re-stat'ing."""
         hit = self._cur.get(key) or self._prev.get(key)
         if hit is not None and hit[0] == mtime:
             self._cur[key] = hit  # carry it into this generation
@@ -198,9 +193,9 @@ def read_chain_meta(chain_dir: pathlib.Path | str) -> dict[str, Any] | None:
 def chain_is_compressed(chain_dir: pathlib.Path | str) -> bool | None:
     """Whether a chain's base was compressed: True/False, or None when unknown.
 
-    None means no readable marker (an unmarked legacy chain) — callers treat it
-    as "don't know", never as "not compressed": the mount path falls back to
-    virtnbdmap's own guard, and chain resolution leaves the chain unchanged.
+    None means no readable marker. Callers must treat that as "don't know", never
+    as "not compressed" — the mount path falls back to virtnbdmap's own guard and
+    chain resolution leaves the chain unchanged.
     """
     meta = read_chain_meta(chain_dir)
     if meta is None:
@@ -727,11 +722,9 @@ def _is_uuid(name: str) -> bool:
 
 
 def vm_dirs(backup_dir: pathlib.Path) -> list[str]:
-    """Names of the per-uuid dirs under `backup_dir`.
-
-    Only UUID-parseable names count — a repository dir may hold other
-    directories (`state/`, `logs/` when it doubles as the state dir, operator
-    files), and none of those are VM backups."""
+    """Names of the per-uuid dirs under `backup_dir`. Only UUID-parseable names
+    count: a repository dir may also hold `state/`, `logs/` or operator files,
+    none of which are VM backups."""
     root = pathlib.Path(backup_dir)
     if not root.is_dir():
         return []

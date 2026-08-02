@@ -1,15 +1,13 @@
 """Fleet aggregation cache for the gateway (SQLite).
 
-A read-through mirror of each backup server's disposable read-models
-(`history.db` jobs + audit, `metrics.db` rollups), keyed by `server_id`, so the
-gateway can serve cross-server "all servers" views from one local query — fast,
-correctly paginated, and still renderable when a backend is unreachable.
+A read-through mirror of each backup server's disposable read-models, keyed by
+`server_id`, so cross-server views are one local query — fast, paginated, and
+still renderable when a backend is unreachable.
 
-Not a source of truth: every row is copied from a server whose own DB is itself
-a read-model (SPEC §14). Losing this DB costs only history/aggregate speed until
-the next reconcile — nothing here is authoritative. Kept in its own file (not
-`gateway.db`) so it can be wiped and rebuilt without dropping OAuth sessions,
-and so its high-churn ingest never contends with the auth write path.
+Not a source of truth: every row is copied from a server whose own DB is itself a
+read-model (SPEC §14), so losing this file costs only speed until the next
+reconcile. Its own file so it can be wiped without dropping OAuth sessions and so
+its high-churn ingest never contends with the auth write path.
 
 Raw per-job `resource_samples` are deliberately NOT mirrored (bulky, only viewed
 per-job) — fetch those from the origin on demand.
@@ -20,13 +18,12 @@ from __future__ import annotations
 import datetime
 import json
 import pathlib
-import sqlite3
 import threading
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from ..store import open_versioned
-from ..util import escape_like
+from ..store import open_db, upsert_sql
+from ..util import escape_like, iso_to_epoch
 from ..util import utcnow_iso as _now
 
 # Mirrored columns per table, origin order + a leading `server_id`. Kept as
@@ -261,19 +258,6 @@ _BASELINE = 0
 _MIGRATIONS: tuple[str, ...] = (_SCHEMA, _MIGRATION_V2)
 
 
-def _iso_to_epoch(s: str | None) -> float | None:
-    """Parse an ISO timestamp to a UTC epoch; naive values are treated as UTC."""
-    if not s:
-        return None
-    try:
-        dt = datetime.datetime.fromisoformat(str(s))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.UTC)
-    return dt.timestamp()
-
-
 def _epoch_to_iso(epoch: float) -> str:
     return datetime.datetime.fromtimestamp(epoch, datetime.UTC).isoformat()
 
@@ -290,24 +274,13 @@ def _bind(value: Any) -> Any:
     return value
 
 
-def _upsert_sql(table: str, cols: Sequence[str], pk: Sequence[str]) -> str:
-    """Build an idempotent INSERT … ON CONFLICT upsert over `cols` (pk = key)."""
-    placeholders = ", ".join("?" * len(cols))
-    non_pk = [c for c in cols if c not in pk]
-    base = f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})"
-    if non_pk:  # mutable rows (jobs, summaries, chain/vm state) refresh in place
-        sets = ", ".join(f"{c}=excluded.{c}" for c in non_pk)
-        return f"{base} ON CONFLICT({', '.join(pk)}) DO UPDATE SET {sets}"
-    return f"{base} ON CONFLICT({', '.join(pk)}) DO NOTHING"  # append-only (audit)
-
-
-_JOB_UPSERT = _upsert_sql("jobs", _JOB_COLS, ("server_id", "id"))
-_SUMMARY_UPSERT = _upsert_sql("backup_summary", _SUMMARY_COLS, ("server_id", "job_id"))
-_CHAIN_UPSERT = _upsert_sql(
+_JOB_UPSERT = upsert_sql("jobs", _JOB_COLS, ("server_id", "id"))
+_SUMMARY_UPSERT = upsert_sql("backup_summary", _SUMMARY_COLS, ("server_id", "job_id"))
+_CHAIN_UPSERT = upsert_sql(
     "chain_stats", _CHAIN_COLS, ("server_id", "repository", "uuid", "rotation", "chain")
 )
-_VM_STATE_UPSERT = _upsert_sql("vm_state", _VM_STATE_COLS, ("server_id", "uuid"))
-_AUDIT_UPSERT = _upsert_sql("audit", _AUDIT_COLS, ("server_id", "remote_id"))
+_VM_STATE_UPSERT = upsert_sql("vm_state", _VM_STATE_COLS, ("server_id", "uuid"))
+_AUDIT_UPSERT = upsert_sql("audit", _AUDIT_COLS, ("server_id", "remote_id"))
 # Schedules are replaced whole per server (see _SCHEMA), so plain INSERTs.
 _RECURRING_INSERT = (
     f"INSERT INTO schedule_recurring ({', '.join(_RECURRING_COLS)}) "
@@ -324,22 +297,16 @@ class FleetCache:
 
     def __init__(self, path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        with self._lock:
-            open_versioned(
-                self._conn,
-                schema=_SCHEMA,
-                version=_VERSION,
-                migrations=_MIGRATIONS,
-                floor=_BASELINE,
-                name="fleet-cache.db",
-            )
+        self._conn = open_db(
+            self.path,
+            schema=_SCHEMA,
+            version=_VERSION,
+            migrations=_MIGRATIONS,
+            floor=_BASELINE,
+            name="fleet-cache.db",
+            pragmas=("PRAGMA foreign_keys=ON",),
+        )
 
     # -- ingest -------------------------------------------------------------
 
@@ -450,11 +417,18 @@ class FleetCache:
     # -- reads (aggregate, cross-server) -----------------------------------
 
     @staticmethod
-    def _server_filter(servers: Sequence[str] | None) -> tuple[str, list[Any]]:
+    def _where(
+        servers: Sequence[str] | None, base: str = "1=1"
+    ) -> tuple[str, list[Any]]:
+        """Opening WHERE clause scoped to `servers` (all of them when empty).
+
+        The always-true `base` lets every caller append further `AND ...` terms
+        unconditionally.
+        """
         if not servers:
-            return "", []
+            return f"WHERE {base}", []
         marks = ", ".join("?" * len(servers))
-        return f" AND server_id IN ({marks})", list(servers)
+        return f"WHERE {base} AND server_id IN ({marks})", list(servers)
 
     def list_jobs(
         self,
@@ -471,11 +445,7 @@ class FleetCache:
         Sort is stable on that triple so pagination never repeats or skips rows.
         """
         limit = max(1, min(limit, 1000))
-        where = "WHERE 1=1"
-        params: list[Any] = []
-        sf, sp = self._server_filter(servers)
-        where += sf
-        params += sp
+        where, params = self._where(servers)
         if kind:
             where += " AND kind=?"
             params.append(kind)
@@ -514,11 +484,7 @@ class FleetCache:
         `category` the action's dotted prefix — so the same filters give the
         same answer whichever scope the UI is in."""
         limit = max(1, min(limit, 1000))
-        where = "WHERE 1=1"
-        params: list[Any] = []
-        sf, sp = self._server_filter(servers)
-        where += sf
-        params += sp
+        where, params = self._where(servers)
         if actions:
             marks = ", ".join("?" * len(actions))
             where += f" AND action IN ({marks})"
@@ -542,11 +508,7 @@ class FleetCache:
     def vm_states(
         self, *, servers: Sequence[str] | None = None
     ) -> list[dict[str, Any]]:
-        where = "WHERE 1=1"
-        params: list[Any] = []
-        sf, sp = self._server_filter(servers)
-        where += sf
-        params += sp
+        where, params = self._where(servers)
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT * FROM vm_state {where} ORDER BY server_id, name", params
@@ -557,8 +519,7 @@ class FleetCache:
         self, *, servers: Sequence[str] | None = None
     ) -> dict[str, list[dict[str, Any]]]:
         """Recurring + one-off schedules across servers (rows carry server_id)."""
-        sf, sp = self._server_filter(servers)
-        where = "WHERE 1=1" + sf
+        where, sp = self._where(servers)
         with self._lock:
             rec = self._conn.execute(
                 f"SELECT * FROM schedule_recurring {where} ORDER BY server_id, name",
@@ -583,11 +544,7 @@ class FleetCache:
         """Backup-performance samples across servers, newest-first. Each row
         carries `server_id` so the UI can split one series per server."""
         limit = max(1, min(limit, 5000))
-        where = "WHERE 1=1"
-        params: list[Any] = []
-        sf, sp = self._server_filter(servers)
-        where += sf
-        params += sp
+        where, params = self._where(servers)
         if kind:
             where += " AND kind=?"
             params.append(kind)
@@ -614,11 +571,7 @@ class FleetCache:
         (ISO, UTC). Bucketed in Python so ISO parsing is robust across formats.
         """
         bucket = max(3600, min(bucket, 604800))
-        where = "WHERE kind='backup'"
-        params: list[Any] = []
-        sf, sp = self._server_filter(servers)
-        where += sf
-        params += sp
+        where, params = self._where(servers, "kind='backup'")
         if since:
             where += " AND created_at >= ?"
             params.append(since)
@@ -628,7 +581,7 @@ class FleetCache:
             ).fetchall()
         agg: dict[tuple[str, int], dict[str, int]] = {}
         for r in rows:
-            epoch = _iso_to_epoch(r["created_at"])
+            epoch = iso_to_epoch(r["created_at"])
             if epoch is None:
                 continue
             b = (int(epoch) // bucket) * bucket

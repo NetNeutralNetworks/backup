@@ -7,7 +7,7 @@ import contextlib
 import datetime
 import json
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -21,6 +21,23 @@ def utcnow_iso() -> str:
     """Current UTC time as an ISO-8601 string (the timestamp format stored
     throughout the job/metrics/cache databases)."""
     return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+def iso_to_epoch(value: Any) -> float | None:
+    """Parse an ISO timestamp to a UTC epoch, or None if unparseable.
+
+    Naive values are read as UTC — every timestamp this system stores is UTC, so
+    reading one as local time would silently shift it.
+    """
+    if not value:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    return dt.timestamp()
 
 
 def make_runner(timeout: float | None) -> Runner:
@@ -60,6 +77,41 @@ def probe_map(items: Sequence[Any], probe: Callable[[Any], Any]) -> list[Any]:
         return [probe(x) for x in items]
     with ThreadPoolExecutor(max_workers=min(MAX_PROBES, len(items))) as pool:
         return list(pool.map(probe, items))
+
+
+async def replay_then_follow(
+    *,
+    backlog: list[tuple[str, Any]],
+    status: str,
+    terminal: frozenset[str] | tuple[str, ...],
+    subscribers: set[asyncio.Queue[Any]],
+    maxsize: int,
+) -> AsyncIterator[tuple[str, Any]]:
+    """Replay `backlog`, then follow live events until a terminal status.
+
+    Shared by a job's and a mount's output stream. The snapshot the caller passes
+    and the subscriber registration here both happen before the first await, so on
+    the single event loop they are atomic against a concurrent publish — no event
+    is missed or duplicated.
+    """
+    queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=maxsize)
+    finished = status in terminal
+    if finished:
+        backlog = [*backlog, ("status", status)]
+    else:
+        subscribers.add(queue)
+    try:
+        for event in backlog:
+            yield event
+        if finished:
+            return
+        while True:
+            event = await queue.get()
+            yield event
+            if event[0] == "status" and event[1] in terminal:
+                return
+    finally:
+        subscribers.discard(queue)
 
 
 def offer_drop_oldest(queue: asyncio.Queue[Any], item: Any) -> None:

@@ -21,11 +21,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import VmUuidField, audit, find_vm, strip_commands_unless_exposed
+from .common import VmUuidField, audit, strip_commands_unless_exposed, vm_or_404
 from .jobs import JobRecord
 
 router = APIRouter(
@@ -136,10 +135,7 @@ async def create_oneoff(
     Immediate runs return the started job; a future run persists a pending
     one-off (409 if the VM is busy only applies to the immediate path)."""
     state = request.app.state
-    found = find_vm(state.config, body.uuid)
-    if found is None:
-        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{body.uuid}'")
-    cluster, vm = found
+    cluster, vm = vm_or_404(state, body.uuid)
     level = body.level.value if body.level else None
 
     run_at = _parse_run_at(body.run_at) if body.run_at else None
@@ -149,10 +145,6 @@ async def create_oneoff(
             job = await state.jobs.submit_backup(
                 cluster, vm, level, requested_by=ident.subject
             )
-        except DomainNotFound as exc:
-            raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))
-        except (DomainAmbiguous, HostKeyUnverified) as exc:
-            raise HTTPException(HTTPStatus.CONFLICT, str(exc))
         except ValueError as exc:
             raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
         audit(

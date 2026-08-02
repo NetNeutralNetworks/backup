@@ -79,3 +79,28 @@ def test_rbacconfig_rejects_removed_cert_role_fields():
 def test_rbacconfig_accepts_custom_role_definitions():
     cfg = RbacConfig(roles={"auditor": [Permission.ALL_READ, Permission.AUDIT_READ]})
     assert cfg.roles["auditor"] == [Permission.ALL_READ, Permission.AUDIT_READ]
+
+
+def test_rbacconfig_rejects_narrowing_admin():
+    """`admin` must keep every permission: the gateway gates its own admin UI on
+    the built-in preset, so a narrowed admin here would admit a user to that UI
+    and then have the backend 403 their calls."""
+    with pytest.raises(ValidationError, match="cannot drop permissions"):
+        RbacConfig(roles={"admin": [Permission.ALL_READ]})
+    # The message names what would be lost, so the operator can see the gap.
+    with pytest.raises(ValidationError, match="config.admin"):
+        RbacConfig(roles={"admin": sorted(ALL_PERMISSIONS - {Permission.CONFIG_ADMIN})})
+
+
+def test_rbacconfig_allows_restating_admin_in_full():
+    """Spelling out every permission changes nothing, so it is not an error."""
+    cfg = RbacConfig(roles={"admin": sorted(ALL_PERMISSIONS)})
+    assert effective_roles(cfg.roles)["admin"] == ALL_PERMISSIONS
+
+
+def test_rbacconfig_still_allows_narrowing_other_builtins():
+    """Only `admin` is pinned; a deployment may still restrict operator/viewer."""
+    cfg = RbacConfig(roles={"operator": [Permission.ALL_READ]})
+    roles = effective_roles(cfg.roles)
+    assert roles["operator"] == frozenset({Permission.ALL_READ})
+    assert roles["admin"] == ALL_PERMISSIONS

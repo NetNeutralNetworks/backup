@@ -53,8 +53,6 @@ def _hostkey_hint(hv_names: Sequence[str]) -> str:
 # Per-virsh-call timeout. One unreachable hypervisor should slow discovery by
 # at most this much (probes run concurrently), not block a backup for long.
 DEFAULT_TIMEOUT = 30.0
-# Concurrent hypervisor probes per locate/list_domains call.
-_MAX_PROBES = 8
 
 
 @dataclass

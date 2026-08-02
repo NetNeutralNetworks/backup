@@ -104,8 +104,10 @@ def test_emit_returns_nonzero_on_error_status():
 
 def test_parser_wires_subcommands():
     parser = client.build_parser()
-    assert parser.parse_args(["health"]).func is client._cmd_health
-    assert parser.parse_args(["status"]).func is client._cmd_status
+    health = parser.parse_args(["health"])
+    assert health.func is client._crud and health.path_template == "/health"
+    status = parser.parse_args(["status"])
+    assert status.func is client._crud and status.path_template == "/api/v1/status"
     get_whole = parser.parse_args(["config", "get"])
     assert get_whole.func is client._cmd_config_get and get_whole.section is None
     assert parser.parse_args(["config", "get", "backup"]).section == "backup"
@@ -156,7 +158,8 @@ def test_parser_wires_backup_locate_jobs():
     assert b.at == "2026-08-01T02:00"
 
     loc = parser.parse_args(["locate", "u-1"])
-    assert loc.func is client._cmd_locate and loc.uuid == "u-1"
+    assert loc.func is client._crud and loc.uuid == "u-1"
+    assert loc.path_template == "/api/v1/vms/{uuid}/location"
 
 
 def test_parser_wires_mounts():
@@ -280,7 +283,7 @@ def test_parser_wires_orphans():
     parser = client.build_parser()
 
     a = parser.parse_args(["orphans", "list"])
-    assert a.func is client._cmd_orphans_list
+    assert a.func is client._crud and a.path_template == "/api/v1/orphans"
 
     a = parser.parse_args(["orphans", "prune", "u-1", "--force"])
     assert a.func is client._cmd_orphans_prune

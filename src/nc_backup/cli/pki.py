@@ -1,48 +1,16 @@
 """Local PKI bootstrap for the CLI.
 
-`nbctl pki init` generates a CA, a server certificate, and the three fixed client
-certificates (admin, gateway, metrics), then stages the gateway's client bundle. The
-backup **server** never generates anything; it only consumes the resulting files. This
-lets the service run with mandatory mTLS without hand-running ``openssl``.
+`nbctl pki init` generates the CA, the server cert and the three fixed client certs
+(admin, gateway, metrics), then stages the gateway's bundle. The server only ever
+consumes these files. Client bundles land in ``pki_dir()`` and the server-facing
+cert in ``tls_dir()``, so the two are never distributed together.
 
-**The CA key is never written to disk.** It exists only in memory for the single
-issuance pass, then is discarded. The host authorizes exactly three fixed CNs (see
-security.py) and never gains new identities, so nothing needs to issue again — and a
-key that is never persisted cannot be stolen to mint an admin cert. The cost is that
-the PKI is immutable: no renewal, no reissue, no per-leaf rotation.
-
-That makes bootstrap all-or-nothing rather than per-file idempotent. A complete PKI is
-a no-op; an absent one is generated whole; a **partial** one is refused, because
-without the key the missing pieces can't be recreated to match the surviving CA.
-
-The material is split across two fixed directories (see the path functions in
-nc_backup.config; NC_BACKUP_ROOT moves the tree) so the client bundles aren't
-distributed alongside the server-facing cert:
-
-  ``pki_dir()`` (the API's private PKI):
-    cacert.pem               the CA cert (verifies server + clients)
-    admin.pem / admin.key    the admin client cert (superuser; the only identity
-                             allowed to run `pki init`, and only from localhost)
-    gateway.pem / gateway.key  the gateway's client cert (carries per-user
-                             roles via a signed assertion)
-    nc-backup-metrics.pem / .key  a scrape identity limited to the /metrics/*
-                             router
-
-  ``tls_dir()`` (server-facing, presented by both listeners):
-    server.pem / server.key  the HTTPS server cert (serverAuth; key is 0600)
-    cacert.pem               a copy of the CA cert (the listener's ssl_ca_certs)
-
-The admin bundle to hand to the local operator is ``admin.pem`` + ``admin.key`` +
-``cacert.pem``, all in the PKI dir.
-
-Revoking a host's certificates means replacing its whole PKI — there is no CRL and no
-OCSP. Each host runs its own CA, so the blast radius is that one host:
-
-  1. clear ``pki_dir`` (and the server cert, to re-mint it) and re-run `nbctl pki init`
-  2. `nbctl gateway servers rm <id>` on each enrolled gateway — this must come first, since
-     `enroll.check_duplicate` rejects a host already configured by id, URL or CA
-     fingerprint
-  3. `nbctl pki export-gateway` on the host, then `nbctl gateway servers add <token>`
+**The CA key is never written to disk** — it lives in memory for the single issuance
+pass and is discarded, so it cannot be stolen to mint an admin cert. The host
+authorizes exactly three fixed CNs (see security.py) and never gains new identities,
+so nothing needs to issue again. The cost is an immutable PKI: bootstrap is
+all-or-nothing, and a *partial* PKI is refused because the missing pieces can't be
+recreated to match the surviving CA. See SPEC.md for the revocation procedure.
 """
 
 from __future__ import annotations
@@ -65,11 +33,8 @@ logger = logging.getLogger(__name__)
 
 
 class PkiIncompleteError(Exception):
-    """Some PKI material is present and some is missing.
-
-    Unrecoverable: the CA key was discarded at bootstrap, so the missing pieces can't
-    be reissued to match the surviving CA. The only fix is to replace the whole PKI.
-    """
+    """Some PKI material is present and some missing. Unrecoverable — the CA key
+    was discarded at bootstrap, so the only fix is to replace the whole PKI."""
 
 
 class GatewayTlsError(Exception):

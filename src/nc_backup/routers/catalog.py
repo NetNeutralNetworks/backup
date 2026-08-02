@@ -27,6 +27,8 @@ from .common import (
     find_vm,
     repositories_for_uuid,
     repositories_or_400,
+    repository_or_404,
+    require_idle,
     resolve_chain_repo,
 )
 
@@ -232,14 +234,10 @@ def prune_vm_backups(
             f"VM '{uuid}' is in the config; delete individual chains or "
             "remove the VM first",
         )
-    if state.jobs.is_active(uuid):
-        raise HTTPException(HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'")
+    require_idle(state, uuid)
     repos = repositories_or_400(state)
-    if (
-        repository is not None
-        and state.config.repositories.repository_by_name(repository) is None
-    ):
-        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'")
+    if repository is not None:
+        repository_or_404(state, repository)
     targets = [r for r in repos if repository is None or r.name == repository]
     pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
     if not pruned:
@@ -297,8 +295,7 @@ def delete_backup(
         raise HTTPException(
             HTTPStatus.BAD_REQUEST, "deleting a backup requires ?force=true"
         )
-    if state.jobs.is_active(uuid):
-        raise HTTPException(HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'")
+    require_idle(state, uuid)
     repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
     # Deleting a VM's LAST remaining chain is a purge — counted across repos.
     if not ident.has(Permission.CATALOG_PURGE):

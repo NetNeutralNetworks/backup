@@ -584,13 +584,11 @@ paths:
       description: 'Cluster status: per-hypervisor libvirt reachability (up/down/unverified).
 
 
-        Computed on demand (when the UI shows the cluster) and cached with a TTL, so
+        Probed on demand and cached with a TTL, so a page view contacts each host at
 
-        a page view probes each host at most once per window — the service still makes
+        most once per window and nothing probes in the background. Untrusted SSH hosts
 
-        no *background* hypervisor connections. Untrusted SSH hosts are reported
-
-        `unverified` without being contacted.'
+        are reported `unverified` without being contacted at all.'
       operationId: cluster_status_api_v1_clusters__cluster__status_get
       parameters:
       - name: cluster
@@ -1207,12 +1205,7 @@ paths:
       tags:
       - jobs
       summary: Stream Jobs
-      description: 'SSE of global job lifecycle events (queued/started/finished).
-
-
-        Registered before `/jobs/{job_id}` so the static path isn''t captured as a
-
-        job id (the collision class this router avoids).'
+      description: SSE of global job lifecycle events (queued/started/finished).
       operationId: stream_jobs_api_v1_jobs_stream_get
       responses:
         '200':
@@ -1916,18 +1909,14 @@ paths:
       tags:
       - metrics
       summary: Metrics Stream
-      description: 'SSE push of freshly recorded samples, as they land in the store.
+      description: 'SSE push of freshly recorded samples, so charts subscribe instead of polling.
 
 
-        Events: `host` (scalar host row every sample tick), `host_detail`
+        Events: `host` (scalar row per sample tick), `host_detail` (per-device
 
-        (per-device disk/net/fs rows, spaced), `resource` (a running job''s
+        disk/net/fs rows, spaced), `resource` (a running job''s per-process counters),
 
-        per-process counters), `repository` (changed usage rows after a walk),
-
-        `summary` (a finished job''s coarse aggregate). Charts subscribe here
-
-        instead of polling.'
+        `repository` (changed usage rows after a walk), `summary` (a finished job).'
       operationId: metrics_stream_api_v1_metrics_stream_get
       responses:
         '200':
@@ -2282,12 +2271,9 @@ paths:
       summary: Stream Mount
       description: 'SSE stream of a mount''s live output — command/line/progress/status events,
 
-        the same shape as a job''s stream, so the UI renders mount progress like a backup.
+        the same shape as a job''s stream. Existence is checked by the dependency before
 
-
-        Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
-
-        ownership/existence is checked by the dependency before streaming.'
+        streaming, so an unknown mount 404s rather than erroring mid-stream.'
       operationId: stream_mount_api_v1_mounts__mount_id__stream_get
       parameters:
       - name: mount_id
@@ -2345,13 +2331,11 @@ paths:
       description: 'The configured repositories, each with its volume total/used/free.
 
 
-        With `?vms=true`, each repository carries a per-VM breakdown (used bytes,
+        `?vms=true` adds a per-VM breakdown (used bytes, chains, points, newest) from a
 
-        chains, points, newest) served from a background-refreshed snapshot (see
+        background-refreshed snapshot, plus its `vms_as_of` timestamp; `?refresh=true`
 
-        `RepositoryCache`) plus its `vms_as_of` timestamp; `?refresh=true` forces a
-
-        fresh walk. Read-only; edit with the POST/PUT/DELETE endpoints.'
+        forces a fresh walk.'
       operationId: list_repositories_api_v1_repositories_get
       parameters:
       - name: vms
@@ -2624,15 +2608,13 @@ paths:
       description: 'Service summary: version, config path/state, scheduler, mTLS.
 
 
-        Also tells the caller who it is (user/role/permissions) so the UI can
+        Also reports who the caller is (user/role/permissions) so the UI can gate
 
-        gate controls. Requires `all.read` (so the metrics scrape identity can''t
+        controls. Requires `all.read`, so the metrics scrape identity can''t read
 
-        read service internals). The fixed client identities (admin/gateway/metrics
+        service internals; the fixed client identities are included only for a
 
-        CNs) are included only for a `config.admin` caller — they shouldn''t be
-
-        broadcast to every client.'
+        `config.admin` caller rather than broadcast to everyone.'
       operationId: status_api_v1_status_get
       responses:
         '200':
@@ -3104,14 +3086,7 @@ components:
       - name
       - dir
       title: BackupRepository
-      description: 'A backup destination: a named directory with its own concurrency cap.
-
-
-        VMs write their new backups to their assigned repository (else the default).
-
-        A VM''s backups may span repositories over time (browse/restore/retention
-
-        aggregate across them); this only picks where NEW backups land.'
+      description: 'A backup destination: a named directory with its own concurrency cap.'
     BackupRow:
       properties:
         rotation:
@@ -3777,14 +3752,11 @@ components:
       additionalProperties: false
       type: object
       title: CoreConfig
-      description: 'The tunable backup-server settings edited through the `/config` API.
+      description: 'The tunable settings edited through the `/config` API, under
 
+        `backup_server.config`. `repositories` and `clusters` have their own
 
-        Grouped under `backup_server.config`; the `repositories` and `clusters`
-
-        data resources live outside it (their own API endpoints), so config edits
-
-        and repository/cluster edits are separate concerns.'
+        endpoints, so those edits stay a separate concern.'
     DefaultRepository:
       properties:
         default_repository:
@@ -5138,16 +5110,9 @@ components:
       additionalProperties: false
       type: object
       title: RbacConfig
-      description: 'Role→permission definitions.
+      description: 'Role→permission definitions. Which role an identity holds is fixed by its
 
-
-        Roles map to permission sets (built-in presets, optionally overridden). The
-
-        role each identity holds is fixed by its cert (admin → superuser, metrics →
-
-        the `metrics` role) or, for the gateway, carried in a signed user
-
-        assertion; there is no cert→role mapping to configure here.'
+        cert, or carried in the gateway''s signed assertion — not configured here.'
     RecurringSchedule:
       properties:
         cluster:
@@ -5615,14 +5580,12 @@ components:
       - count
       - unit
       title: RetentionPolicy
-      description: 'How much backup history to keep.
+      description: 'How much backup history to keep, applied per whole rotation folder.
 
 
-        `unit=rotations` keeps the newest `count` rotation folders; the time units
+        `unit=rotations` keeps the newest `count` folders; time units delete folders
 
-        delete folders older than `count` of that unit. Applied per whole rotation
-
-        folder at cleanup time.'
+        older than `count` of that unit.'
     RetentionUnit:
       type: string
       enum:
@@ -6024,12 +5987,9 @@ components:
       additionalProperties: false
       type: object
       title: SystemConfig
-      description: 'How the backup server runs and connects to hypervisors.
+      description: 'How the backup server runs and connects to hypervisors. The dirs it owns
 
-
-        The dirs the server owns (PKI, qemu credentials, state) are fixed — see the
-
-        path functions at the top of this module.'
+        are fixed — see the path functions at the top of this module.'
     ThroughputSamples:
       properties:
         samples:

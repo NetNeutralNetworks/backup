@@ -1,12 +1,10 @@
 """The gateway ASGI app.
 
-Serves the static SPA and reverse-proxies ``/s/{server}/*`` to the matching
-backup server over HTTPS with that server's client certificate, behind an auth
-gate (local fixed user or OIDC). Certs and secrets come from the unified config
-(``GatewayConfig``) and never touch the browser.
-
-Built by ``nc-backup serve-gateway`` (see ``serve.py``). The backup API's config
-schema is served at ``/ui/schema`` for the SPA's typed forms.
+Serves the static SPA and reverse-proxies ``/s/{server}/*`` to the matching backup
+server over HTTPS with that server's client certificate, behind an auth gate (local
+user or OIDC). Certs and secrets come from ``GatewayConfig`` and never touch the
+browser. Built by ``nc-backup serve-gateway``; the backup API's config schema is
+served at ``/ui/schema`` for the SPA's typed forms.
 """
 
 from __future__ import annotations
@@ -45,6 +43,7 @@ from joserfc.jwk import OKPKey
 
 from ..config import AuthMode, CoreConfig, GatewayConfig, server_bundle, state_dir
 from ..passwords import hash_password, verify_password
+from ..rbac import Permission, role_grants
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from .broker import EventBroker
 from .cache import FleetCache
@@ -53,6 +52,7 @@ from .servers import make_server_routes, restart_required
 from .ingest import FleetIngest
 from .metrics_relay import MetricsRelay
 from .store import GatewayStore
+from .responses import admin_required, cross_origin_refused, unauthorized
 
 logger = logging.getLogger(__name__)
 
@@ -82,25 +82,20 @@ _SKIP_REQUEST_HEADERS = {
     ASSERTION_HEADER,
 }
 # Hop-by-hop headers only. Content-Length is END-TO-END and must be forwarded:
-# dropping it forced every proxied response (including file downloads) into
-# chunked framing with no definite length, which some browsers mishandle on
-# reused connections. `transfer-encoding` is dropped because we re-stream the
-# body ourselves (Starlette re-adds chunked when there's no Content-Length).
+# without it every proxied response falls back to chunked framing with no definite
+# length, which some browsers mishandle on reused connections. `transfer-encoding`
+# goes because we re-stream the body ourselves.
 _SKIP_RESPONSE_HEADERS = {"connection", "keep-alive", "transfer-encoding"}
 # Methods with no request body, safe to transparently retry once when a pooled
 # upstream connection was closed by the backend and fails on reuse.
 _RETRIABLE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
-# Response security headers stamped on every gateway response. Kept as one block
-# so the policy is easy to review and tighten over time (revisit against current
-# browser guidance — this is the part that ages). The gateway is HTTPS-only, so
-# HSTS is unconditional. Keys are lowercase (ASGI raw-header convention).
+# Response security headers stamped on every gateway response. The gateway is
+# HTTPS-only, so HSTS is unconditional. Keys are lowercase (ASGI convention).
 #
-# CSP note: `script-src`/`style-src` carry 'unsafe-inline' because the current
-# SPA uses an inline theme-bootstrap script, inline event handlers, and inline
-# `style=` attributes. Removing those (externalize the bootstrap, switch to
-# addEventListener + classes) lets us drop 'unsafe-inline' and reach a strict
-# `script-src 'self'`. Everything else is already locked to same-origin.
+# `script-src`/`style-src` carry 'unsafe-inline' because the SPA uses an inline
+# theme-bootstrap script, inline event handlers and inline `style=` attributes.
+# Everything else is locked to same-origin.
 _CSP = "; ".join(
     (
         "default-src 'self'",
@@ -115,10 +110,9 @@ _CSP = "; ".join(
         "form-action 'self'",
     )
 )
-# The docs viewer (`/s/{server}/docs`, vendored ReDoc) needs a blob: worker for
-# its search index and injects styles at runtime; everything else stays
-# same-origin. Set per-response on that page only — the global CSP is unchanged
-# (SecurityHeadersMiddleware skips headers a response already set).
+# The docs viewer (`/s/{server}/docs`, vendored ReDoc) needs a blob: worker for its
+# search index and injects styles at runtime. Set per-response on that page only;
+# SecurityHeadersMiddleware skips headers a response already set.
 _DOCS_CSP = "; ".join(
     (
         "default-src 'self'",
@@ -325,12 +319,8 @@ def create_app(
         _mint_cache[cache_key] = (token, now + _ASSERTION_TTL)
         return token
 
-    # Background fleet-cache ingest: per-server reconcile + SSE tasks that fill
-    # the cache via the same signed-assertion path the proxy uses, as a
-    # least-privilege identity. Started/stopped in the lifespan below.
-    # Live event fan-out: ingest publishes job/audit events into the broker as
-    # they land, and the /fleet/*/stream endpoints subscribe to push them to the
-    # browser. Same event loop, so no locking.
+    # Live event fan-out: ingest publishes job/audit events here as they land and
+    # the /fleet/*/stream endpoints subscribe. Same event loop, so no locking.
     broker = EventBroker()
 
     # On-demand relay of each backend's /metrics/stream to the all-scope Metrics
@@ -506,10 +496,7 @@ def create_app(
         user, role = _session_identity(request)
         if not user or not role:
             # Unreachable behind _authed (login always sets both); fail closed.
-            return JSONResponse(
-                {"detail": "authentication required"},
-                status_code=HTTPStatus.UNAUTHORIZED,
-            )
+            return unauthorized()
         token = _mint_assertion(server_id, user, role)
         if token is not None:
             headers[ASSERTION_HEADER] = token
@@ -587,10 +574,7 @@ def create_app(
     ) -> tuple[httpx.AsyncClient | None, Response | None]:
         """Session gate + server lookup shared by the /s/{server}/* routes."""
         if not await _authed_ok(request):
-            return None, JSONResponse(
-                {"detail": "authentication required"},
-                status_code=HTTPStatus.UNAUTHORIZED,
-            )
+            return None, unauthorized()
         server = request.path_params["server"]
         client = clients.get(server)
         if client is None:
@@ -631,10 +615,7 @@ def create_app(
 
     async def schema(request: Request) -> Response:
         if not await _authed_ok(request):
-            return JSONResponse(
-                {"detail": "authentication required"},
-                status_code=HTTPStatus.UNAUTHORIZED,
-            )
+            return unauthorized()
         return JSONResponse(config_schema)
 
     # ---- /auth ----
@@ -764,10 +745,7 @@ def create_app(
         # State-changing, so it carries the same CSRF gate as the server-management
         # routes: without it any site could force a visitor's session closed.
         if not same_origin(request):
-            return JSONResponse(
-                {"detail": "cross-origin request refused"},
-                status_code=HTTPStatus.FORBIDDEN,
-            )
+            return cross_origin_refused()
         sid = request.session.get("sid")
         if sid:
             store.delete_session(sid)  # invalidate the refresh token server-side
@@ -786,14 +764,12 @@ def create_app(
         """Gateway sign-in activity (login/logout), admin-only. Distinct from the
         per-backend audit log, since auth happens at the gateway."""
         if not await _authed_ok(request):
-            return JSONResponse(
-                {"detail": "authentication required"},
-                status_code=HTTPStatus.UNAUTHORIZED,
-            )
-        if request.session.get("role") != "admin":
-            return JSONResponse(
-                {"detail": "admin role required"}, status_code=HTTPStatus.FORBIDDEN
-            )
+            return unauthorized()
+        # Same gate as the server-management routes: the permission, resolved
+        # through _session_role so mode=none's dev role counts — not a literal
+        # role-name match, which a custom role could spoof.
+        if not role_grants(_session_role(request), Permission.CONFIG_ADMIN):
+            return admin_required()
         return JSONResponse(store.list_auth_audit(limit=200))
 
     @contextlib.asynccontextmanager
@@ -857,10 +833,9 @@ def create_app(
             "gateway.session_secret unset — using a random secret; "
             "logins will not survive a restart"
         )
-    # The gateway is HTTPS-only, so the session cookie is always Secure — the
-    # browser never sends it in cleartext.
-    # Security headers outermost so they cover every response (static, auth,
-    # proxied). Session cookie handling stays inside it.
+    # The gateway is HTTPS-only, so the session cookie is always Secure. Security
+    # headers go outermost to cover every response (static, auth, proxied), with
+    # cookie handling inside them.
     middleware = [
         Middleware(SecurityHeadersMiddleware, headers=_SECURITY_HEADERS),
         Middleware(

@@ -300,7 +300,7 @@ def _chain_job(tmp_path, job_id="j1"):
 
 
 def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
-    from nc_backup import jobs as jobs_mod
+    from nc_backup import jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
     cfg = AppConfig(
@@ -311,7 +311,7 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
     (out / "vda.full.data").write_bytes(b"x" * 100)
 
     monkeypatch.setattr(
-        jobs_mod.subprocess,
+        jobs_metrics.subprocess,
         "run",
         _FakeDump("{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}"),
     )
@@ -332,7 +332,7 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
     # An increment lands: chain totals grow; the job's own numbers are the delta.
     (out / "vda.inc.virtnbdbackup.1.data").write_bytes(b"x" * 20)
     monkeypatch.setattr(
-        jobs_mod.subprocess,
+        jobs_metrics.subprocess,
         "run",
         _FakeDump(
             "{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}\n"
@@ -352,7 +352,7 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
 
 
 def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
-    from nc_backup import jobs as jobs_mod
+    from nc_backup import jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
     cfg = AppConfig(
@@ -361,7 +361,7 @@ def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg, metrics=lambda: store)
     job, out = _chain_job(tmp_path)
     (out / "vda.full.data").write_bytes(b"x" * 100)
-    monkeypatch.setattr(jobs_mod.subprocess, "run", _FakeDump("garbage", rc=1))
+    monkeypatch.setattr(jobs_metrics.subprocess, "run", _FakeDump("garbage", rc=1))
     result = jm._record_chain_sizes(store, job)
     # No logical size, but the stored bytes are still authoritative.
     assert result == {
@@ -490,10 +490,10 @@ def test_finalize_publishes_summary_event(tmp_path, monkeypatch):
 
 def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
     """Sample-first cadence: a sub-interval job still records ≥1 sample."""
-    from nc_backup import jobs as jobs_mod
+    from nc_backup import jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
-    monkeypatch.setattr(jobs_mod, "_EARLY_INTERVAL", 0.02)
+    monkeypatch.setattr(jobs_metrics, "_EARLY_INTERVAL", 0.02)
     monkeypatch.setattr(
         resource,
         "sample",
@@ -524,7 +524,7 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
 
     async def scenario():
         # interval=3s, but the early cadence (0.02s here) samples right away.
-        sampler = jobs_mod._ResourceSampler(job, store, 3.0, "backup")
+        sampler = jobs_metrics._ResourceSampler(job, store, 3.0, "backup")
         sampler.start()
         await asyncio.sleep(0.1)  # < the 3s configured interval
         job.proc.returncode = 0  # process exits

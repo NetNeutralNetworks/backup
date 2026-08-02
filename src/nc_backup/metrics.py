@@ -1,10 +1,7 @@
 """Derived metrics store (SQLite, stdlib `sqlite3`).
 
-Trends + a per-VM read-model, all rebuildable — never the source of truth (the
-filesystem + YAML are). Lives at `{state_dir}/metrics.db`, recreated empty if
-absent; losing it costs only charts and the last-known discovery/last-backup
-cache. Same engine conventions as `store.JobStore` (WAL, single locked
-connection, `PRAGMA user_version` migration runner).
+Trends + a per-VM read-model at `{state_dir}/metrics.db`, all rebuildable and
+never the source of truth. Same engine conventions as `store.JobStore`.
 
 Tables:
 - `vm_state`      — one row per VM: last-known discovery + last-backup.
@@ -27,22 +24,19 @@ import datetime
 import json
 import logging
 import pathlib
-import sqlite3
 import statistics
 import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .store import open_versioned
+from .store import open_db, upsert_sql
 from .util import offer_drop_oldest
 
 logger = logging.getLogger(__name__)
 
 # The CURRENT schema (version _VERSION), executed directly on a fresh DB; the
-# deltas below upgrade existing DBs to the same end state (drift is guarded by
-# a schema-equivalence test). Squash policy: when the delta window gets long,
-# fold old deltas in here, raise _BASELINE, delete them — pre-baseline DBs are
-# recreated (this store is disposable), so _MIGRATIONS stays bounded.
+# deltas below upgrade existing DBs to the same end state (drift is guarded by a
+# schema-equivalence test). See `store.open_versioned` for the squash policy.
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS vm_state (
       uuid TEXT PRIMARY KEY,
@@ -521,24 +515,15 @@ class MetricsBus:
 class MetricsStore:
     def __init__(self, path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._migrate()
-
-    def _migrate(self) -> None:
-        with self._lock:
-            open_versioned(
-                self._conn,
-                schema=_SCHEMA,
-                version=_VERSION,
-                migrations=_MIGRATIONS,
-                floor=_BASELINE,
-                name="metrics.db",
-            )
+        self._conn = open_db(
+            self.path,
+            schema=_SCHEMA,
+            version=_VERSION,
+            migrations=_MIGRATIONS,
+            floor=_BASELINE,
+            name="metrics.db",
+        )
 
     # ---- vm_state ----------------------------------------------------------
 
@@ -550,12 +535,7 @@ class MetricsStore:
         a row with state='absent'.
         """
         cols = ("uuid", *_DISCOVERY_COLS)
-        sql = (
-            f"INSERT INTO vm_state ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            "ON CONFLICT(uuid) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _DISCOVERY_COLS)
-        )
+        sql = upsert_sql("vm_state", cols, ("uuid",), _DISCOVERY_COLS)
         with self._lock:
             self._conn.executemany(sql, [[r.get(c) for c in cols] for r in rows])
             self._conn.commit()
@@ -569,12 +549,7 @@ class MetricsStore:
         conflict — discovery owns them.
         """
         cols = ("uuid", "cluster", "name", *update_cols)
-        sql = (
-            f"INSERT INTO vm_state ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            "ON CONFLICT(uuid) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in update_cols)
-        )
+        sql = upsert_sql("vm_state", cols, ("uuid",), update_cols)
         with self._lock:
             self._conn.execute(sql, [row.get(c) for c in cols])
             self._conn.commit()
@@ -848,12 +823,7 @@ class MetricsStore:
     # ---- backup_summary ----------------------------------------------------
 
     def record_summary(self, row: dict[str, Any]) -> None:
-        sql = (
-            f"INSERT INTO backup_summary ({', '.join(_SUMMARY_COLS)}) "
-            f"VALUES ({', '.join('?' * len(_SUMMARY_COLS))}) "
-            "ON CONFLICT(job_id) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _SUMMARY_COLS if c != "job_id")
-        )
+        sql = upsert_sql("backup_summary", _SUMMARY_COLS, ("job_id",))
         with self._lock:
             self._conn.execute(sql, [row.get(c) for c in _SUMMARY_COLS])
             self._conn.commit()
@@ -932,12 +902,7 @@ class MetricsStore:
         if not rows:
             return
         cols = (*_CHAIN_KEY_COLS, *_CHAIN_WALK_COLS)
-        sql = (
-            f"INSERT INTO chain_stats ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            "ON CONFLICT(repository, uuid, rotation, chain) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _CHAIN_WALK_COLS)
-        )
+        sql = upsert_sql("chain_stats", cols, _CHAIN_KEY_COLS, _CHAIN_WALK_COLS)
         params = [
             [json.dumps(r.get(c)) if c in _CHAIN_JSON_COLS else r.get(c) for c in cols]
             for r in rows
@@ -949,12 +914,7 @@ class MetricsStore:
     def upsert_chain_sizes(self, row: dict[str, Any]) -> None:
         """Upsert finalize-owned columns for one chain (walk columns preserved)."""
         cols = (*_CHAIN_KEY_COLS, *_CHAIN_SIZE_COLS)
-        sql = (
-            f"INSERT INTO chain_stats ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            "ON CONFLICT(repository, uuid, rotation, chain) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _CHAIN_SIZE_COLS)
-        )
+        sql = upsert_sql("chain_stats", cols, _CHAIN_KEY_COLS, _CHAIN_SIZE_COLS)
         with self._lock:
             self._conn.execute(sql, [row.get(c) for c in cols])
             self._conn.commit()

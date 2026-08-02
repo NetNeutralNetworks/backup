@@ -1,12 +1,10 @@
 """Role-based access control: the permission vocabulary and role presets.
 
 A *permission* is the atomic unit the API enforces; a *role* is a named set of
-permissions. Built-in roles (viewer/operator/admin) are presets a deployment may
-override or extend via `api.rbac.roles`.
+them, overridable via `api.rbac.roles`.
 
-This module is a leaf: it must not import `config` (config imports it), so the
-permission vocabulary has one home shared by backend enforcement and the config
-models.
+A leaf module: it must not import `config` (config imports it), so the vocabulary
+has one home shared by backend enforcement and the config models.
 """
 
 from __future__ import annotations
@@ -49,12 +47,13 @@ _OPERATOR: frozenset[Permission] = _VIEWER | {
 # The metrics scrape identity: the /metrics/* router and nothing else.
 _METRICS: frozenset[Permission] = frozenset({Permission.METRICS_READ})
 
-# The gateway's fleet-cache ingest identity: read-only across the API
-# plus the audit log, and nothing that mutates — so the gateway can mirror
-# jobs/metrics/audit under least privilege instead of running as admin.
+# The gateway's fleet-cache ingest identity: read-only plus the audit log and
+# nothing that mutates, so the mirror runs under least privilege, not as admin.
 _CACHE: frozenset[Permission] = _VIEWER | {Permission.AUDIT_READ}
 
-# Built-in role presets. `admin` always holds every permission.
+# Built-in role presets. An `api.rbac.roles` override can redefine any of these
+# except `admin`, which config validation pins to every permission — the gateway
+# gates its own admin UI on this preset rather than on the backend's config.
 BUILTIN_ROLES: dict[str, frozenset[Permission]] = {
     "viewer": _VIEWER,
     "operator": _OPERATOR,
@@ -64,14 +63,25 @@ BUILTIN_ROLES: dict[str, frozenset[Permission]] = {
 }
 
 
+def role_grants(role: str | None, perm: Permission) -> bool:
+    """Whether `role` holds `perm` per the built-in presets — fail closed.
+
+    The gateway's own gates use this rather than a backend's configured roles: it
+    holds no `api.rbac.roles`, so an unknown or custom role grants nothing here and
+    falls back to the per-server proxy, which the backend still authorizes.
+    """
+    return perm in BUILTIN_ROLES.get(role or "", frozenset())
+
+
 def effective_roles(
     overrides: dict[str, list[Permission]] | None = None,
 ) -> dict[str, frozenset[Permission]]:
-    """Built-in role presets merged with config overrides.
+    """Built-in role presets merged with config overrides. An entry *replaces* a
+    role's permission set wholesale rather than adding to it, so a deployment can
+    redefine a built-in role as well as add new ones.
 
-    An override entry *replaces* that role's permission set wholesale (it does
-    not add to a preset), so a deployment can both redefine a built-in role and
-    add new named roles.
+    `RbacConfig` rejects an override that narrows `admin`, so every caller can rely
+    on `admin` holding every permission.
     """
     roles = dict(BUILTIN_ROLES)
     for name, perms in (overrides or {}).items():

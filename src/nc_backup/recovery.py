@@ -1,42 +1,14 @@
 """Conservative hypervisor cleanup for a VM UUID, via `virsh`.
 
-Killing (or losing) a `virtnbdbackup` run leaves state on the hypervisor that
-blocks the next backup: the domain's state-change lock and a leftover
-`virtnbdbackup.*` checkpoint. It can also leave a partial output dir and a stale
-`/var/tmp/virtnbdbackup.*` socket/scratch file on the backup server. `recover`
-clears these:
+A killed or lost `virtnbdbackup` run leaves state that blocks the next backup:
+the domain's state-change lock, a leftover `virtnbdbackup.*` checkpoint and its
+qcow2 dirty bitmap, virtnbdbackup's own checkpoint store, a partial output dir,
+and stale `{scratch_dir}/virtnbdbackup.*` files. `recover` clears them.
 
-1. Resolve which hypervisor currently defines the domain (discovery).
-2. `virsh domjobabort <domain>` — release the state-change lock.
-3. `virsh checkpoint-delete <domain> --checkpointname <cp>` for any leftover
-   `virtnbdbackup.*` checkpoint — a *real* delete (not `--metadata`), so libvirt
-   also removes the checkpoint's qcow2 dirty bitmap. Leaving the bitmap behind
-   (metadata-only) strands it, and the next full then recreates the same
-   checkpoint name and QEMU rejects it ("Bitmap already exists").
-4. Remove any *dangling* `virtnbdbackup.*` dirty bitmap still in the disks — one
-   with no matching libvirt checkpoint (e.g. one virtnbdbackup itself orphaned
-   via a metadata-only delete). Live via QMP `block-dirty-bitmap-remove` on a
-   running domain, else offline via `qemu-img bitmap --remove`. Safe because
-   recovery always abandons the chain (the next backup is a fresh full).
-5. Empty virtnbdbackup's own checkpoint store (`checkpoint_dir`, on the backup
-   server). Its saved checkpoint definitions no longer match libvirt or the
-   qcow2 bitmaps just removed; left in place, the next full fails trying to
-   *redefine* them ("missing or broken bitmap"). Only passed for a chained
-   backup being abandoned.
-6. Remove a partial output dir (only when the caller knows it is safe — a fresh
-   chain, never an existing one whose earlier backups are still good).
-7. Remove stale `{scratch_dir}/virtnbdbackup.*` socket/scratch files. These are
-   NOT namespaced per domain, so the caller must only pass `scratch_dir` when no
-   other backup/restore could be using it (the JobManager passes None while
-   another job is active).
-
-Steps 3–5 run only when `checkpoints=True` (all discard chain state, so they
-are skipped for an in-place retry that must keep its chain).
-
-Idempotent and best-effort: missing lock/checkpoint/domain are all fine, so it
-is safe to call pre-flight. Every executed command is handed to the optional
-`record` callback so the JobManager can attribute it to the job (phase
-"recovery").
+The checkpoint-discarding steps run only when `checkpoints=True`, so an in-place
+retry that must keep its chain skips them. Idempotent and best-effort — a missing
+lock, checkpoint or domain is fine, so it is safe to call pre-flight. Every
+command is handed to the optional `record` callback for job attribution.
 """
 
 from __future__ import annotations
@@ -120,6 +92,12 @@ def recover(
     is emptied when `checkpoints=True`, keeping it in sync with the checkpoints
     and bitmaps this call removes; pass None for a copy/restore, which do not own
     that store.
+
+    `{scratch_dir}/virtnbdbackup.*` files are NOT namespaced per domain, so only
+    pass `scratch_dir` when no other backup/restore could be using it (the
+    JobManager passes None while another job is active). `output_dir` likewise
+    only when a partial dir is safe to delete — a fresh chain, never one whose
+    earlier backups are still good.
     """
     runner = discovery._resolve_runner(runner, timeout)
     result = RecoveryResult()

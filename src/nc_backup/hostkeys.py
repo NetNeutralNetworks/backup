@@ -1,26 +1,20 @@
 """SSH host-key trust for hypervisor connections: scan → review → confirm.
 
-Hypervisors are reached over ``qemu+ssh://`` (discovery, backups, recovery),
-so ssh must be able to verify each host's key. This module owns that trust
-store — ``{qemu_ssh_dir()}/known_hosts`` — end to end:
+This module owns ``{qemu_ssh_dir()}/known_hosts`` end to end:
 
-* ``scan`` probes hypervisors with ``ssh-keyscan`` and classifies each offered
-  key against known_hosts: already **trusted**, **new**, or **changed** (same
-  host + key type, different key — a possible MITM). New/changed keys are
-  never trusted automatically: they land in a *pending* store
-  (``known_hosts.pending.json`` next to known_hosts, so a restart loses
-  nothing) as reviewable entries with OpenSSH-style ``SHA256:`` fingerprints.
+* ``scan`` classifies each key ``ssh-keyscan`` offers as trusted, **new**, or
+  **changed** (same host + type, different key — a possible MITM). New and
+  changed keys are **never trusted automatically**; they land in a pending store
+  (``known_hosts.pending.json``) with OpenSSH-style ``SHA256:`` fingerprints.
 * ``confirm`` / ``reject`` resolve pending entries. Only ``confirm`` writes to
-  known_hosts; confirming a *changed* key also removes the stale key it
-  replaces.
-* ``augment_uri`` pins every ``*+ssh`` libvirt URI to this store via libvirt's
-  ssh-transport query parameters (``known_hosts=``, and ``keyfile=`` when the
-  ssh dir holds a private key), so connections verify against exactly the keys
-  an operator confirmed. ``no_verify`` is never added.
+  known_hosts; confirming a *changed* key also removes the key it replaces.
+* ``augment_uri`` pins every ``*+ssh`` URI to this store (``known_hosts=``, plus
+  ``keyfile=`` when the ssh dir holds a private key) so connections verify
+  against exactly the keys an operator confirmed. ``no_verify`` is never added.
 
-``ssh-keyscan`` runs through the same injectable-runner seam as `discovery`,
-so tests never spawn processes. A module lock + atomic writes serialize the
-pending/known_hosts read-modify-writes within the (single) API process.
+``ssh-keyscan`` runs through the same injectable-runner seam as `discovery`, so
+tests never spawn processes. A module lock + atomic writes serialize the
+read-modify-writes within the single API process.
 """
 
 from __future__ import annotations

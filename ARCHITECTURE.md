@@ -190,7 +190,11 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
   (`virtnbdmap` cannot map them), keyed off the chain's compression marker.
 - `jobs.py` — `JobManager`: the per-UUID mutex, live job registry, NBD-port
   allocation, cancellation handles, and the **progress pub/sub** feeding the
-  persisted log, an in-memory ring buffer, and SSE subscribers.
+  persisted log, an in-memory ring buffer, and SSE subscribers. Two mixins keep
+  it to that core: `jobs_metrics.py` (resource sampling, the coarse per-job
+  summary, chain sizes and the `vm_state` read-model) and `jobs_space.py` (the
+  free-space estimate and guard). `job_errors.py` holds `JobConflict`/`JobError`
+  as a leaf both can raise; both are re-exported from `jobs.py`.
 - `store.py` — `JobStore` on SQLite (operational history only; `user_version`
   migrations).
 - `scheduler.py` — the APScheduler `AsyncIOScheduler`; one cron trigger per

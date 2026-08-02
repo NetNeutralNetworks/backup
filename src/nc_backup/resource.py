@@ -1,18 +1,12 @@
 """Per-process resource sampling for backup/restore subprocesses (Linux only).
 
-Two sources, sampled while a virtnbdbackup/virtnbdrestore process runs so a
-job's Disk and Network throughput can be derived from deltas:
+Sampled while the process runs so Disk and Network throughput can be derived from
+deltas: `/proc/<pid>/io` byte counters, and the process's own TCP sockets via
+`SOCK_DIAG` netlink. For a backup those sockets are the NBD connections to the
+hypervisor — an NFS repo's storage traffic is kernel-side and not counted.
 
-- `/proc/<pid>/io` — syscall (`rchar`/`wchar`) and block-device
-  (`read_bytes`/`write_bytes`) byte counters.
-- `SOCK_DIAG` (`inet_diag`) netlink — the process's own TCP sockets' cumulative
-  `tcpi_bytes_received`/`tcpi_bytes_acked`, summed. For a backup these are the
-  NBD connection(s) to the hypervisor; an NFS repo's storage traffic is
-  kernel-side and is not counted here (see the metrics plan).
-
-Everything is best-effort: a vanished process, unreadable file, or missing
-kernel support yields zeros rather than raising, so sampling never disturbs a
-running job.
+Best-effort throughout: a vanished process, unreadable file or missing kernel
+support yields zeros rather than raising, so sampling never disturbs a job.
 """
 
 from __future__ import annotations

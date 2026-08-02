@@ -195,16 +195,6 @@ def _emit(args: argparse.Namespace, response: httpx.Response) -> int:
     return rc
 
 
-def _cmd_health(args: argparse.Namespace) -> int:
-    response = _api_request(args, "GET", "/health")
-    return _emit(args, response)
-
-
-def _cmd_status(args: argparse.Namespace) -> int:
-    response = _api_request(args, "GET", "/api/v1/status")
-    return _emit(args, response)
-
-
 def _service_config(args: argparse.Namespace):
     """The service config if the file exists, else defaults (pki commands)."""
     from ..config import ApiServiceConfig, load_api_config
@@ -572,17 +562,6 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return _emit(args, response)
 
 
-def _cmd_locate(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "GET", f"/api/v1/vms/{args.uuid}/location"))
-
-
-def _cmd_domains(args: argparse.Namespace) -> int:
-    return _emit(
-        args,
-        _api_request(args, "GET", f"/api/v1/clusters/{args.cluster}/discover"),
-    )
-
-
 def _warn_changed_keys(response: httpx.Response) -> None:
     """Loud stderr warning for keys that differ from the trusted one (MITM?)."""
     if not response.is_success:
@@ -615,10 +594,6 @@ def _cmd_hostkeys_scan(args: argparse.Namespace) -> int:
     response = _api_request(args, "POST", "/api/v1/hostkeys/scan", json=body)
     _warn_changed_keys(response)
     return _emit(args, response)
-
-
-def _cmd_hostkeys_list(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "GET", "/api/v1/hostkeys"))
 
 
 def _cmd_hostkeys_pending(args: argparse.Namespace) -> int:
@@ -672,10 +647,6 @@ def _cmd_backups_rm(args: argparse.Namespace) -> int:
 def _cmd_cleanup(args: argparse.Namespace) -> int:
     params = {"force": "true"} if args.force else {}
     return _emit(args, _api_request(args, "POST", "/api/v1/cleanup", params=params))
-
-
-def _cmd_orphans_list(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "GET", "/api/v1/orphans"))
 
 
 def _cmd_orphans_prune(args: argparse.Namespace) -> int:
@@ -841,10 +812,6 @@ def _cmd_storage(args: argparse.Namespace) -> int:
     if not args.uuid:
         args.unwrap = "repositories"
     return _emit(args, _api_request(args, "GET", path))
-
-
-def _cmd_repositories(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "GET", "/api/v1/repositories"))
 
 
 def _cmd_jobs_list(args: argparse.Namespace) -> int:
@@ -1017,10 +984,23 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
+    _add_service_commands(subparsers)
+    _add_pki_commands(subparsers)
+    _add_gateway_commands(subparsers)
+    _add_inventory_commands(subparsers)
+    _add_backup_commands(subparsers)
+    _add_job_commands(subparsers)
+    _add_catalog_commands(subparsers)
+    _add_restore_commands(subparsers)
+    return parser
+
+
+def _add_service_commands(subparsers: Any) -> None:
+    """Liveness, status and the `config` get/set group."""
     health = subparsers.add_parser("health", help="check service liveness")
-    health.set_defaults(func=_cmd_health)
+    health.set_defaults(func=_crud, method="GET", path_template="/health")
     status = subparsers.add_parser("status", help="show service status")
-    status.set_defaults(func=_cmd_status)
+    status.set_defaults(func=_crud, method="GET", path_template="/api/v1/status")
 
     config_p = subparsers.add_parser("config", help="get/replace configuration")
     config_sub = config_p.add_subparsers(dest="config_command", required=True)
@@ -1039,6 +1019,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     _add_body_args(config_set)
     config_set.set_defaults(func=_cmd_config_set)
 
+
+def _add_pki_commands(subparsers: Any) -> None:
+    """`pki init` and `pki export-gateway`."""
     pki_p = subparsers.add_parser(
         "pki", help="local CA/PKI: generate the CA + the fixed client certs"
     )
@@ -1075,6 +1058,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     pki_export.set_defaults(func=_cmd_pki_export_gateway)
 
+
+def _add_gateway_commands(subparsers: Any) -> None:
+    """`gateway servers` and `gateway tls` (this gateway's own state)."""
     gateway_p = subparsers.add_parser(
         "gateway", help="manage this gateway's local state: backup servers and its cert"
     )
@@ -1147,6 +1133,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     tls_init.set_defaults(func=_cmd_gateway_tls_init)
 
+
+def _add_inventory_commands(subparsers: Any) -> None:
+    """Clusters / hypervisors / VMs CRUD, and repositories."""
     _add_crud_group(
         subparsers,
         name="clusters",
@@ -1179,11 +1168,16 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "repositories", help="list configured backup repositories"
     )
     repositories.set_defaults(
-        func=_cmd_repositories,
+        func=_crud,
+        method="GET",
+        path_template="/api/v1/repositories",
         table_columns=["name", "dir", "default", "max_concurrent"],
         unwrap="repositories",
     )
 
+
+def _add_backup_commands(subparsers: Any) -> None:
+    """Running backups, VM discovery and SSH host-key trust."""
     backup = subparsers.add_parser(
         "backup", help="back up a VM now, or schedule one with --at"
     )
@@ -1210,13 +1204,17 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "locate", help="find which hypervisor currently defines a VM"
     )
     locate.add_argument("uuid", help="VM uuid")
-    locate.set_defaults(func=_cmd_locate)
+    locate.set_defaults(
+        func=_crud, method="GET", path_template="/api/v1/vms/{uuid}/location"
+    )
 
     domains = subparsers.add_parser(
         "domains", help="discover all libvirt domains on a cluster's hypervisors"
     )
     domains.add_argument("cluster", help="cluster name")
-    domains.set_defaults(func=_cmd_domains)
+    domains.set_defaults(
+        func=_crud, method="GET", path_template="/api/v1/clusters/{cluster}/discover"
+    )
 
     hostkeys = subparsers.add_parser(
         "hostkeys", help="SSH host-key trust for hypervisors (scan → confirm)"
@@ -1232,7 +1230,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     hk_scan.set_defaults(func=_cmd_hostkeys_scan)
     hk_list = hk_sub.add_parser("list", help="keys currently trusted (known_hosts)")
     hk_list.set_defaults(
-        func=_cmd_hostkeys_list,
+        func=_crud,
+        method="GET",
+        path_template="/api/v1/hostkeys",
         table_columns=["host", "key_type", "fingerprint"],
         unwrap="hostkeys",
     )
@@ -1264,6 +1264,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         p.add_argument("--all", action="store_true", help="select all pending keys")
         p.set_defaults(func=_cmd_hostkeys_resolve, action=op)
 
+
+def _add_job_commands(subparsers: Any) -> None:
+    """Job history, the global event stream and the audit log."""
     jobs = subparsers.add_parser("jobs", help="inspect backup/restore jobs + history")
     jobs_sub = jobs.add_subparsers(dest="op", required=True)
     jobs_list = jobs_sub.add_parser("list", help="job history (newest first)")
@@ -1314,6 +1317,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         unwrap="audit",
     )
 
+
+def _add_catalog_commands(subparsers: Any) -> None:
+    """Browsing backups, file-restore mounts, cleanup and orphans."""
     backups = subparsers.add_parser("backups", help="browse/delete a VM's backups")
     b_sub = backups.add_subparsers(dest="op", required=True)
     p = b_sub.add_parser("list", help="list backup chains (all VMs, or one uuid)")
@@ -1421,7 +1427,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     o_sub = orphans.add_subparsers(dest="op", required=True)
     p = o_sub.add_parser("list", help="list orphaned VM backups")
-    p.set_defaults(func=_cmd_orphans_list, unwrap="orphans")
+    p.set_defaults(
+        func=_crud, method="GET", path_template="/api/v1/orphans", unwrap="orphans"
+    )
     p = o_sub.add_parser(
         "prune", help="delete ALL of an orphan's backups (requires --force)"
     )
@@ -1432,6 +1440,9 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     p.set_defaults(func=_cmd_orphans_prune)
 
+
+def _add_restore_commands(subparsers: Any) -> None:
+    """Restore, verify and storage usage."""
     restore = subparsers.add_parser("restore", help="restore a VM from a backup chain")
     restore.add_argument("uuid")
     restore.add_argument(
@@ -1487,8 +1498,6 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     storage = subparsers.add_parser("storage", help="storage usage (volume, or one VM)")
     storage.add_argument("uuid", nargs="?", help="VM uuid; omit for the whole volume")
     storage.set_defaults(func=_cmd_storage)
-
-    return parser
 
 
 def _add_body_args(parser: argparse.ArgumentParser) -> None:

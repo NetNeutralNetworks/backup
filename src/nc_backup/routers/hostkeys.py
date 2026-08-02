@@ -98,7 +98,7 @@ def _selection(body: SelectRequest) -> dict[str, Any]:
 
 
 @router.get("/hostkeys", response_model=TrustedList)
-def list_trusted(request: Request) -> Any:
+def list_trusted() -> Any:
     """Host keys currently trusted (known_hosts), without the key blobs."""
     ssh_dir = qemu_ssh_dir()
     return {
@@ -110,7 +110,7 @@ def list_trusted(request: Request) -> Any:
 
 
 @router.get("/hostkeys/pending", response_model=PendingList)
-def list_pending(request: Request) -> Any:
+def list_pending() -> Any:
     """Scanned keys awaiting review; `status: changed` = possible MITM."""
     ssh_dir = qemu_ssh_dir()
     return {"pending": [asdict(e) for e in hostkeys.list_pending(ssh_dir)]}

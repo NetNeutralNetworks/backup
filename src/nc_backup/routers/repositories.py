@@ -125,10 +125,9 @@ async def list_repositories(
 ) -> dict[str, Any]:
     """The configured repositories, each with its volume total/used/free.
 
-    With `?vms=true`, each repository carries a per-VM breakdown (used bytes,
-    chains, points, newest) served from a background-refreshed snapshot (see
-    `RepositoryCache`) plus its `vms_as_of` timestamp; `?refresh=true` forces a
-    fresh walk. Read-only; edit with the POST/PUT/DELETE endpoints.
+    `?vms=true` adds a per-VM breakdown (used bytes, chains, points, newest) from a
+    background-refreshed snapshot, plus its `vms_as_of` timestamp; `?refresh=true`
+    forces a fresh walk.
     """
     return {"repositories": await _usage_buckets(request, None, vms, refresh)}
 

@@ -13,9 +13,6 @@ Everything runs as local subprocesses on the backup server (no hypervisor). This
 needs the `nbd` kernel module loaded on the host with partition support
 (`modprobe nbd max_part=16`), `/dev/nbd*` exposed to the container, `nbdkit`
 installed (virtnbdmap's backend), and CAP_SYS_ADMIN to mount — see the deploy docs.
-
-Modeled on `RepositoryCache` (background task lifecycle) and the `RecoveryResult`
-best-effort-teardown idiom in `recovery.py`.
 """
 
 from __future__ import annotations
@@ -41,7 +38,7 @@ from typing import Any
 from . import catalog, engine
 from .config import AppConfig
 from .engine import ANSI_RE, PROGRESS_RE, iter_output
-from .util import offer_drop_oldest
+from .util import offer_drop_oldest, replay_then_follow
 from .util import utcnow_iso as _now
 
 logger = logging.getLogger(__name__)
@@ -71,11 +68,10 @@ _TERMINAL = ("ready", "failed", "closed")
 # How many finished mounts to retain (in memory) so completed/failed/closed ones
 # stay listed alongside active ones. Not persisted across a service restart.
 _HISTORY_MAX = 100
-# Filesystem types we never try to mount: no data to browse, or need extra
-# tooling (LVM/LUKS) that the plan scopes out for now. A BLANK fstype is NOT in
-# here on purpose: inside a container lsblk's FSTYPE column is often empty (it
-# reads the udev db, which isn't populated), so we still try to mount such a
-# partition and let mount(8) probe the superblock itself.
+# Filesystem types never worth mounting: no data to browse, or needing LVM/LUKS
+# tooling that is out of scope. A BLANK fstype is deliberately absent — in a
+# container lsblk's FSTYPE column is often empty (it reads an unpopulated udev db),
+# so such a partition is still tried and mount(8) probes the superblock itself.
 _UNMOUNTABLE_FSTYPES = frozenset(
     {"swap", "LVM2_member", "crypto_LUKS", "linux_raid_member"}
 )
@@ -381,30 +377,18 @@ class MountManager:
         """
         session = self._session_or_404(mount_id)
         session.last_used = time.monotonic()
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(
-            maxsize=_SUBSCRIBER_BUFFER
-        )
         backlog: list[tuple[str, Any]] = [("command", c) for c in session.commands]
         backlog += [("line", line) for line in session.log]
         if session.progress is not None:
             backlog.append(("progress", session.progress))
-        terminal = session.status in _TERMINAL
-        if terminal:
-            backlog.append(("status", session.status))
-        else:
-            session.subscribers.add(queue)
-        try:
-            for event in backlog:
-                yield event
-            if terminal:
-                return
-            while True:
-                event = await queue.get()
-                yield event
-                if event[0] == "status" and event[1] in _TERMINAL:
-                    return
-        finally:
-            session.subscribers.discard(queue)
+        async for event in replay_then_follow(
+            backlog=backlog,
+            status=session.status,
+            terminal=_TERMINAL,
+            subscribers=session.subscribers,
+            maxsize=_SUBSCRIBER_BUFFER,
+        ):
+            yield event
 
     def _resolve_within(self, session: MountSession, rel: str) -> pathlib.Path:
         """Resolve a user-supplied path against the mount root, refusing escapes.
@@ -429,10 +413,8 @@ class MountManager:
         root = session.mount_root.resolve()
         if not rel:
             # The mount root's entries ARE the mounted filesystems (one dir per
-            # partition). List them from the session so browsing always starts
-            # from a known-good set of roots — a single mounted whole-disk fs, an
-            # empty set (failed/partial mount), or several partitions — instead of
-            # depending on a stat of the (possibly odd) mount-root directory.
+            # partition). List them from the session so browsing starts from a
+            # known-good set of roots rather than a stat of the mount root.
             return {
                 "path": "",
                 "entries": [
@@ -535,10 +517,10 @@ class MountManager:
         if not chain_dir.is_dir():
             raise MountNotFound(f"no such chain {rotation}/{chain} for VM '{uuid}'")
 
-        # virtnbdmap cannot map compressed backups; deny early with a clear
-        # reason instead of failing deep in the mapper. Marker-based: an unmarked
-        # legacy chain (chain_is_compressed → None) still falls through to
-        # virtnbdmap's own guard, which reports the same limitation.
+        # virtnbdmap cannot map compressed backups; deny early with a clear reason
+        # instead of failing deep in the mapper. Marker-based, so an unmarked chain
+        # (chain_is_compressed → None) falls through to virtnbdmap's own guard,
+        # which reports the same limitation.
         if catalog.chain_is_compressed(chain_dir):
             raise MountError(
                 f"chain {rotation}/{chain} is compressed; virtnbdmap cannot map "
@@ -586,11 +568,10 @@ class MountManager:
         # finishes. Re-persisted on each transition below.
         await self._persist(session)
 
-        # Map + mount runs in the background (it streams progress and can take a
-        # while replaying increments); the caller gets the mount id immediately
-        # and the UI switches to the job page and follows the live stream — the
-        # same shape as submitting a backup/restore job. Terminal state ('ready' /
-        # 'failed') is published on the stream when it finishes.
+        # Map + mount runs in the background since replaying increments takes a
+        # while; the caller gets the mount id immediately and follows the live
+        # stream, the same shape as submitting a job. The terminal state is
+        # published on that stream when it finishes.
         session.open_task = asyncio.create_task(
             self._run_open(session, backup_dir, data_files),
             name=f"mount-open-{mount_id}",
@@ -652,12 +633,11 @@ class MountManager:
             uuid=session.uuid,
         )
         self._publish(session, "command", " ".join(argv))
-        # virtnbdmap stays running for the mount's lifetime (it holds the nbdkit
-        # server backing the device); we keep the handle and kill it on close. A
-        # drain task streams its output (log lines + tqdm progress) live.
-        # start_new_session puts virtnbdmap AND the nbdkit child it spawns in their
-        # own process group, so teardown can kill the group and never orphan nbdkit
-        # (an orphan would keep holding its port + the /dev/nbd binding).
+        # virtnbdmap runs for the mount's lifetime (it holds the nbdkit server
+        # backing the device), so keep the handle and kill it on close while a drain
+        # task streams its output. start_new_session puts virtnbdmap AND its nbdkit
+        # child in their own process group, so teardown kills the group and never
+        # orphans nbdkit — an orphan would keep its port and /dev/nbd binding.
         session.proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,

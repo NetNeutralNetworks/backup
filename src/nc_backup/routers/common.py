@@ -40,12 +40,10 @@ from ..security import CallerIdentity
 logger = logging.getLogger(__name__)
 
 
-# VM uuids are declared as `uuid.UUID`, so pydantic does the parsing (422 on
-# junk; `format: uuid` in the schema) — then the AfterValidator hands handlers
-# the canonical lowercase-hyphenated STRING, because downstream the uuid is a
-# filesystem path component, argv token, SQL key and URL id, and config-side
-# `Vm.uuid` is the same canonical string (`config.DomainUUID`). One conversion
-# point; no UUID-vs-str comparisons anywhere past the boundary.
+# Declared as `uuid.UUID` so pydantic parses it (422 on junk, `format: uuid` in the
+# schema), then handed on as the canonical string — matching `config.DomainUUID`,
+# for the reasons given there. One conversion point, so nothing past the boundary
+# ever compares a UUID against a str.
 
 # Shared path parameter (`/vms/{uuid}/...` routes).
 VmUuid = Annotated[
@@ -105,12 +103,9 @@ NON_ADMIN_CONFIG_PATHS: tuple[str, ...] = (
 
 
 def _changed_leaf_paths(old: Any, new: Any, prefix: str = "") -> list[str]:
-    """Dotted paths of every leaf that differs between two config dumps.
-
-    Recurses into dicts; anything else (scalars, lists) compares as a whole leaf.
-    So `clusters` (a list) yields the single path `clusters` when it changes,
-    while nested objects yield e.g. `backup.retention.count`.
-    """
+    """Dotted paths of every leaf differing between two config dumps. Recurses into
+    dicts; scalars and lists compare as whole leaves, so a changed `clusters` list
+    yields just `clusters` while nested objects yield `backup.retention.count`."""
     if isinstance(old, dict) and isinstance(new, dict):
         changed: list[str] = []
         for key in old.keys() | new.keys():
@@ -132,11 +127,10 @@ def authorize_config_change(
 ) -> None:
     """Reject a config edit touching an admin-only field without `config.admin`.
 
-    A `config.admin` caller may change anything. For a caller with only
-    `config.write`, every leaf that differs between the current and proposed
-    `config` block must be covered by `NON_ADMIN_CONFIG_PATHS`; otherwise 403. A
-    no-op write (nothing changed) is always allowed. Only the `config` block is
-    diffed — `repositories` and `clusters` are edited through their own resources.
+    For a `config.write`-only caller, every leaf differing between the current and
+    proposed `config` block must be covered by `NON_ADMIN_CONFIG_PATHS`, else 403;
+    a no-op write is always allowed. Only the `config` block is diffed —
+    `repositories` and `clusters` have their own resources.
     """
     if identity.has(Permission.CONFIG_ADMIN):
         return
@@ -167,11 +161,9 @@ def audit(
 
 
 def config_change_detail(old: AppConfig, new: AppConfig) -> str | None:
-    """Audit detail for a config write: the changed dotted paths.
-
-    Field names only — never values, so secrets can't leak into the audit log.
-    Capped so a sweeping edit doesn't balloon the row.
-    """
+    """Audit detail for a config write: the changed dotted paths. Field names only,
+    never values, so secrets can't leak into the audit log; capped so a sweeping
+    edit doesn't balloon the row."""
     changed = sorted(
         _changed_leaf_paths(
             old.config.model_dump(mode="json"), new.config.model_dump(mode="json")
@@ -237,12 +229,9 @@ def repositories_or_400(state: State) -> list:
 
 
 def repositories_for_uuid(state: State, uuid: str) -> list[tuple[str, pathlib.Path]]:
-    """(name, dir) for every configured repository that holds a `{uuid}` dir.
-
-    The aggregate view of a VM's backups: chains for a uuid may be spread across
-    repositories (a VM's repository can change over time). Empty if the uuid has
-    no chains anywhere; raises 400 if no repositories are configured at all.
-    """
+    """(name, dir) for every configured repository holding a `{uuid}` dir — the
+    aggregate view, since a VM's chains may span repositories over time. Empty if
+    the uuid has no chains anywhere; 400 if no repositories are configured."""
     repos = repositories_or_400(state)
     if not catalog._components_safe(uuid):
         return []
@@ -258,9 +247,9 @@ def resolve_chain_repo(
 ) -> tuple[str, pathlib.Path]:
     """The single repository (name, dir) holding a specific chain.
 
-    With `repository`, use it (404 if unknown or the chain isn't there). Else
-    find the unique repository that has the chain: 404 if none, 409 if more than
-    one (the caller must disambiguate with `?repository=`).
+    With `repository`, use it (404 if unknown or the chain isn't there). Otherwise
+    find the unique repository holding it: 404 if none, 409 if several, which the
+    caller disambiguates with `?repository=`.
     """
     repos = repositories_or_400(state)
     if not catalog._components_safe(uuid, rotation, chain):
@@ -268,11 +257,7 @@ def resolve_chain_repo(
             HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
         )
     if repository is not None:
-        r = state.config.repositories.repository_by_name(repository)
-        if r is None:
-            raise HTTPException(
-                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
-            )
+        r = repository_or_404(state, repository)
         if not catalog.chain_path(r.dir, uuid, rotation, chain).is_dir():
             raise HTTPException(
                 404,
@@ -299,11 +284,8 @@ def resolve_chain_repo(
 
 
 def validated_config(state: State, data: dict[str, Any]) -> AppConfig:
-    """Validate a full config dump against the *runtime* config type.
-
-    At runtime `state.config` is a `BackupServerConfig`; validating against that
-    exact type keeps its `extra="forbid"` guarantees. Raises 422 on failure.
-    """
+    """Validate a full config dump against the *runtime* config type, so its
+    `extra="forbid"` guarantees hold. Raises 422 on failure."""
     cls = type(state.config)
     data = dict(data)
     try:
@@ -327,10 +309,9 @@ def validated_config(state: State, data: dict[str, Any]) -> AppConfig:
 def merge_patch(target: Any, patch: Any) -> Any:
     """Apply an RFC 7386 JSON Merge Patch of `patch` onto `target`.
 
-    Objects merge recursively; a null removes that member (which then takes its
-    config default on re-validation); any other value — including a list —
-    replaces wholesale. Secrets the client omits are left as they are in
-    `target`, so they are never round-tripped.
+    Objects merge recursively, a null removes that member (which then takes its
+    default on re-validation), and any other value — lists included — replaces
+    wholesale. Omitted secrets are left as-is, so they are never round-tripped.
     """
     if not isinstance(patch, dict):
         return patch
@@ -386,6 +367,26 @@ def save_repositories(
         "default_repository": default_repository,
     }
     persist_config(state, validated_config(state, data))
+
+
+def repository_or_404(state: State, name: str) -> BackupRepository:
+    repo = state.config.repositories.repository_by_name(name)
+    if repo is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown repository '{name}'")
+    return repo
+
+
+def vm_or_404(state: State, uuid: str) -> tuple[Cluster, Vm]:
+    found = find_vm(state.config, uuid)
+    if found is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}'")
+    return found
+
+
+def require_idle(state: State, uuid: str) -> None:
+    """409 while a job holds this VM, so a delete can't race a running backup."""
+    if state.jobs.is_active(uuid):
+        raise HTTPException(HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'")
 
 
 def cluster_or_404(state: State, name: str) -> tuple[int, Cluster]:

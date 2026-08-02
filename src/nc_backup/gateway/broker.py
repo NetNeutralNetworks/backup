@@ -1,14 +1,9 @@
-"""In-process pub/sub that fans live fleet events out to browser SSE clients.
+"""In-process pub/sub fanning live fleet events out to browser SSE clients.
 
-The ingest loops already follow each backend's `/jobs/stream` and `/audit/stream`
-to keep the cache current; after upserting an event they also `publish()` it here,
-and the gateway's `/fleet/jobs/stream` / `/fleet/audit/stream` endpoints subscribe
-so an "all servers" view updates live without polling every backend from the
-browser.
-
-Single event loop, so no locking. A subscriber that can't keep up has events
-dropped (bounded queue, `put_nowait`) rather than stalling ingest — the periodic
-reconcile backfills anything a slow client missed, so the cache stays correct.
+Ingest publishes here after upserting an event; the `/fleet/*/stream` endpoints
+subscribe, so an "all servers" view updates without the browser polling every
+backend. Single event loop, so no locking. A subscriber that can't keep up has
+events dropped rather than stalling ingest — the periodic reconcile backfills them.
 """
 
 from __future__ import annotations

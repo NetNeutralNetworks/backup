@@ -2,7 +2,7 @@
 
 import asyncio
 
-from nc_backup import discovery, jobs, recovery
+from nc_backup import discovery, jobs, jobs_space, recovery
 from nc_backup.config import AppConfig
 from nc_backup.jobs import JobManager
 
@@ -809,7 +809,7 @@ def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):
     # Volume almost full → the default 10% floor cannot be met (reserved is 0
     # here since disk_sizes is stubbed to {} by the autouse fixture).
     monkeypatch.setattr(
-        jobs.storage,
+        jobs_space.storage,
         "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 995, "free_bytes": 5},
     )

@@ -350,6 +350,20 @@ def _store(request: Request) -> Any:
     return store
 
 
+async def _samples(request: Request, method: str, *args: Any, **kwargs: Any) -> Any:
+    """`{"samples": ...}` from a MetricsStore series method, run off the loop.
+
+    Signatures stay explicit on each route so FastAPI still derives the query
+    parameters and OpenAPI schema from them; only the shared body lives here.
+    """
+    store = _store(request)
+    return {
+        "samples": await asyncio.to_thread(
+            lambda: getattr(store, method)(*args, **kwargs)
+        )
+    }
+
+
 def _check_kind(kind: str | None) -> None:
     if kind is not None and kind not in _SUMMARY_KINDS:
         raise HTTPException(
@@ -412,11 +426,7 @@ async def host_metrics(
 
     `?cores=true` adds the per-core CPU list to each sample (larger payload).
     """
-    store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.host_series(since=since, until=until, cores=cores)
-    )
-    return {"samples": samples}
+    return await _samples(request, "host_series", since=since, until=until, cores=cores)
 
 
 @router.get("/metrics/host/disks", response_model=HostDiskSamples)
@@ -427,11 +437,7 @@ async def host_disk_metrics(
     until: str | None = None,
 ) -> dict[str, Any]:
     """Per-block-device cumulative I/O counters over time."""
-    store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.host_disk_series(device, since=since, until=until)
-    )
-    return {"samples": samples}
+    return await _samples(request, "host_disk_series", device, since=since, until=until)
 
 
 @router.get("/metrics/host/fs", response_model=HostFsSamples)
@@ -442,11 +448,7 @@ async def host_fs_metrics(
     until: str | None = None,
 ) -> dict[str, Any]:
     """Per-mount filesystem usage + inodes over time."""
-    store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.host_fs_series(mount, since=since, until=until)
-    )
-    return {"samples": samples}
+    return await _samples(request, "host_fs_series", mount, since=since, until=until)
 
 
 @router.get("/metrics/host/nets", response_model=HostNetSamples)
@@ -457,11 +459,7 @@ async def host_net_metrics(
     until: str | None = None,
 ) -> dict[str, Any]:
     """Per-interface cumulative traffic/error counters over time."""
-    store = _store(request)
-    samples = await asyncio.to_thread(
-        lambda: store.host_net_series(iface, since=since, until=until)
-    )
-    return {"samples": samples}
+    return await _samples(request, "host_net_series", iface, since=since, until=until)
 
 
 @router.get("/metrics/jobs", response_model=JobMetrics)
@@ -612,13 +610,11 @@ async def repositories_io(
 
 @router.get("/metrics/stream", response_class=EventSourceResponse)
 async def metrics_stream(request: Request) -> Any:
-    """SSE push of freshly recorded samples, as they land in the store.
+    """SSE push of freshly recorded samples, so charts subscribe instead of polling.
 
-    Events: `host` (scalar host row every sample tick), `host_detail`
-    (per-device disk/net/fs rows, spaced), `resource` (a running job's
-    per-process counters), `repository` (changed usage rows after a walk),
-    `summary` (a finished job's coarse aggregate). Charts subscribe here
-    instead of polling.
+    Events: `host` (scalar row per sample tick), `host_detail` (per-device
+    disk/net/fs rows, spaced), `resource` (a running job's per-process counters),
+    `repository` (changed usage rows after a walk), `summary` (a finished job).
     """
     _store(request)  # metrics off -> 503, consistent with the other routes
     async for event in request.app.state.metrics_bus.subscribe():

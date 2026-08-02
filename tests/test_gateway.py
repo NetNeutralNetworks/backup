@@ -21,6 +21,9 @@ from nc_backup.gateway import app as gateway_app
 from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
 
+_LOOPBACK = ("127.0.0.1", 40000)  # mode=none is granted to loopback peers only
+
+
 def _cfg(mode="local"):
     return GatewayConfig.model_validate(
         {
@@ -693,3 +696,39 @@ def test_a_missing_bundle_skips_the_server_instead_of_crashing():
     with TestClient(app, base_url="https://testserver") as client:
         client.post("/auth/login", json={"username": "admin", "password": "pw"})
         assert client.get("/s/a/health").status_code == 404
+
+
+def test_auth_audit_allows_dev_role_under_mode_none(monkeypatch):
+    """`mode=none` has no session, so the role comes from `dev_role`.
+
+    The gate resolves it through `_session_role` (as the proxy and the
+    server-management routes do); reading `session["role"]` directly would 403 a
+    loopback dev user whose `dev_role` is admin.
+    """
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg(mode="none"))
+    with TestClient(app, base_url="https://testserver", client=_LOOPBACK) as c:
+        assert c.get("/auth/audit").status_code == 200
+
+
+def test_auth_audit_denies_non_admin_dev_role_under_mode_none(monkeypatch):
+    """Still fails closed when `dev_role` is not an admin-equivalent role."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg(mode="none")
+    cfg.auth.dev_role = "viewer"
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver", client=_LOOPBACK
+    ) as c:
+        assert c.get("/auth/audit").status_code == 403
+
+
+def test_auth_audit_denies_custom_role_named_admin(monkeypatch):
+    """The gate is a permission check, not a role-name match: a custom role is
+    unknown to the built-in presets and grants nothing."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg(mode="none")
+    cfg.auth.dev_role = "Admin"  # not the built-in `admin`
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver", client=_LOOPBACK
+    ) as c:
+        assert c.get("/auth/audit").status_code == 403

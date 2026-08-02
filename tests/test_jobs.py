@@ -477,12 +477,12 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
 
 
 def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monkeypatch):
-    import nc_backup.jobs as jobs_mod
+    import nc_backup.jobs_space as jobs_space
     from nc_backup.jobs import Job, JobError
 
     jm = _mgr(tmp_path)  # min_free_percent defaults to 10
     monkeypatch.setattr(
-        jobs_mod.storage,
+        jobs_space.storage,
         "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
     )
@@ -502,12 +502,12 @@ def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monke
 
 
 def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
-    import nc_backup.jobs as jobs_mod
+    import nc_backup.jobs_space as jobs_space
     from nc_backup.jobs import Job
 
     jm = _mgr(tmp_path)
     monkeypatch.setattr(
-        jobs_mod.storage,
+        jobs_space.storage,
         "volume_usage",
         lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
     )
@@ -526,7 +526,7 @@ def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
 
 
 def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
-    import nc_backup.jobs as jobs_mod
+    import nc_backup.jobs_space as jobs_space
     from nc_backup.jobs import Job
 
     cfg = AppConfig(
@@ -540,7 +540,7 @@ def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
     def boom(d):  # must not even be consulted when disabled
         raise AssertionError("volume_usage should not be called")
 
-    monkeypatch.setattr(jobs_mod.storage, "volume_usage", boom)
+    monkeypatch.setattr(jobs_space.storage, "volume_usage", boom)
     jm._reservations = {"x": ("r", 10**12)}
     jm._check_free_space(
         Job(

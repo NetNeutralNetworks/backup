@@ -2,15 +2,6 @@
 
 The YAML file is the source of truth. These Pydantic models validate it,
 serialize it back out (atomic write), and redact secrets for API responses.
-
-Schema:
-
-    clusters:
-      - name: ...
-        hypervisors: [{name, fqdn, uri, nbd_ip, nbd_tls}, ...]
-        vms:         [{uuid, name, type, compress, schedule, rotation}, ...]
-
-plus top-level system / backup / runner / notifications / api / scheduler settings.
 """
 
 from __future__ import annotations
@@ -40,17 +31,15 @@ from pydantic import (
 )
 
 from .passwords import hash_password, is_hashed
-from .rbac import Permission
+from .rbac import ALL_PERMISSIONS, Permission
 
 logger = logging.getLogger(__name__)
 
 # ---- fixed service-owned paths ------------------------------------------------
-# Where the service keeps its own material (configs, PKI/TLS, libvirt credential
-# dirs, state) is fixed, not configurable: every location is derived from one
-# root so the pieces can never disagree. NC_BACKUP_ROOT moves the whole tree
-# (tests, containers); NC_BACKUP_STATE_DIR moves the operational state. Both are
-# read per call so they are monkeypatchable. Functions live here (not pki.py) so
-# the CLI can use them without importing the cryptography-backed pki/ca modules.
+# Every service-owned location derives from one root so the pieces can never
+# disagree. NC_BACKUP_ROOT moves the tree, NC_BACKUP_STATE_DIR the operational
+# state; both are read per call so tests can monkeypatch them. These live here,
+# not pki.py, so the CLI can use them without importing cryptography.
 _DEFAULT_ROOT = pathlib.Path("/etc/ncubed/nc-backup")
 _DEFAULT_STATE_DIR = pathlib.Path("/var/lib/nc-backup")
 
@@ -141,20 +130,15 @@ def state_dir() -> pathlib.Path:
     return pathlib.Path(os.environ.get("NC_BACKUP_STATE_DIR") or _DEFAULT_STATE_DIR)
 
 
-# The three fixed client-cert identities the API accepts. Defined here (core) so
-# both the CLI PKI tooling and the server's authorization layer share one source
-# of truth. There is no other client identity and no allow-list.
+# The only three client-cert identities the API accepts — there is no allow-list.
 #   admin   → superuser (the only cert allowed to run `pki init`, from localhost)
-#   gateway → the gateway; carries per-user roles via a signed assertion
+#   gateway → carries per-user roles via a signed assertion
 #   metrics → a scrape identity limited to the /metrics/* router
 ADMIN_CN = "nc-backup-admin"
 GATEWAY_CN = "nc-backup-gateway"
 METRICS_CN = "nc-backup-metrics"
-# Lifetime of the gateway's own HTTPS certificate (`nbctl gateway tls init`). Shorter
-# than the API's 10-year server cert because this one is browser-facing: Safari and
-# Chrome enforce the CA/Browser-Forum 398-day cap even on a root the operator imported,
-# and reject anything longer. `--days` overrides it; reissue with `--force`.
-# Here rather than in pki.py so the CLI can name it without importing cryptography.
+# Lifetime of the browser-facing gateway cert (`nbctl gateway tls init`). Safari and
+# Chrome enforce the CA/Browser-Forum 398-day cap even on an operator-imported root.
 GATEWAY_LEAF_DAYS = 397
 
 # The API is served over a single transport: HTTPS with **mandatory** mTLS.
@@ -233,11 +217,10 @@ class _Model(BaseModel):
 
 
 def _reject_removed_path_keys(section: str, data: Any, removed: dict[str, str]) -> Any:
-    """Fail a load carrying a config key whose path is now fixed, by name.
+    """Reject a config key whose path is fixed, naming the canonical location.
 
     Silently ignoring a path someone set on purpose is how you end up serving a
-    cert you didn't intend, so these keys are rejected — but with the canonical
-    location instead of a bare pydantic "extra inputs are not permitted".
+    cert you didn't intend.
     """
     if isinstance(data, dict):
         found = sorted(k for k in removed if k in data)
@@ -252,23 +235,20 @@ def _reject_removed_path_keys(section: str, data: Any, removed: dict[str, str]) 
 
 
 class RetentionPolicy(_Model):
-    """How much backup history to keep.
+    """How much backup history to keep, applied per whole rotation folder.
 
-    `unit=rotations` keeps the newest `count` rotation folders; the time units
-    delete folders older than `count` of that unit. Applied per whole rotation
-    folder at cleanup time.
+    `unit=rotations` keeps the newest `count` folders; time units delete folders
+    older than `count` of that unit.
     """
 
     count: int = Field(ge=1)
     unit: RetentionUnit
 
 
-# A libvirt domain UUID: declared as `uuid.UUID` so pydantic parses it (any
-# standard form; junk rejected), then stored as the canonical lowercase-
-# hyphenated string. VM identity keys backup paths ({backup_dir}/{uuid}/...),
-# argv tokens and SQL keys, so canonicalizing at the door means a crafted uuid
-# can never carry path separators or shlex tokens downstream. The explicit
-# serializer matches the runtime str (the declared type only drives parsing).
+# A libvirt domain UUID: parsed as `uuid.UUID` (junk rejected), stored as the
+# canonical lowercase-hyphenated string. The uuid keys backup paths, argv tokens
+# and SQL keys, so canonicalizing at the door means a crafted one can never carry
+# path separators or shlex tokens downstream.
 DomainUUID = Annotated[
     uuidlib.UUID, AfterValidator(str), PlainSerializer(str, return_type=str)
 ]
@@ -279,50 +259,35 @@ class Vm(_Model):
     name: str | None = None  # last-known display name (informational)
     type: BackupType = BackupType.AUTO
     compress: bool = False
-    # lz4 compression level (virtnbdbackup --compress=<level>); higher = smaller
-    # but slower. Only meaningful when compress is true; None applies the default
-    # (8) at backup time. Rejected when compress is false so stale settings can't
-    # linger silently.
+    # lz4 level (virtnbdbackup --compress=<level>); None = the default 8. Rejected
+    # when compress is false so a stale setting can't linger silently.
     compress_level: int | None = Field(default=None, ge=1, le=16)
     raw: bool = False  # also back up raw (non-qcow2) disks (virtnbdbackup --raw)
-    # Run the post-backup verify phase after each backup. False skips it (the
-    # job succeeds once the backup itself finishes); on-demand verify stays
-    # available.
+    # Run the post-backup verify phase. False still leaves on-demand verify.
     verify: bool = True
     disks: list[str] = Field(
         default_factory=list
     )  # target dev names to back up; empty = all
     schedule: CronExpr | None = None  # cron; no schedule → not auto-backed-up
-    # Rotation-period cron for chained (`auto`) VMs — when a new period folder
-    # (fresh chain) starts. `copy` VMs are standalone fulls (each backup is its
-    # own folder), so they have no rotation: it must be unset for a copy, and
-    # defaults to monthly for an auto VM.
+    # When a chained (`auto`) VM starts a new period folder. Must be unset for a
+    # `copy` (each is a standalone full in its own folder); defaults to monthly.
     rotation: CronExpr | None = None
     retention: RetentionPolicy | None = (
         None  # overrides top-level retention for this VM
     )
-    # Minimum amount of changed data (bytes) required to run an incremental or
-    # differential backup (virtnbdbackup --threshold). When less than this has
-    # changed since the last checkpoint the inc/diff is skipped; a full is never
-    # skipped. None/unset = always back up. API takes bytes only; the CLI/UI
-    # accept human sizes (e.g. "1MB") and convert before sending.
+    # Changed bytes required to run an inc/diff (virtnbdbackup --threshold); below
+    # it the run is skipped. A full is never skipped. None = always back up.
     threshold: int | None = Field(default=None, ge=0)
-    # Backup repository (destination) name for this VM's NEW backups; None uses
-    # the default repository. Referential integrity (it names a real repository)
-    # is enforced by AppConfig. Existing backups in other repositories stay
-    # first-class (browse/restore/retention aggregate across repositories).
+    # Where this VM's NEW backups go; None uses the default repository. AppConfig
+    # enforces that it names a real one. Old backups elsewhere stay first-class.
     repository: str | None = None
 
     @model_validator(mode="after")
     def _validate_crons(self) -> Vm:
-        # schedule/rotation strings are validated by the CronExpr field type; the
-        # cross-field rules (compress_level, copy-vs-rotation, auto default) live
-        # here because they depend on more than one field.
+        # Cross-field rules only; the cron strings themselves are CronExpr-validated.
         if self.compress_level is not None and not self.compress:
             raise ValueError("compress_level: only valid when compress is true")
         if self.type == BackupType.COPY:
-            # A copy is a standalone full — each backup lands in its own folder,
-            # so a rotation period is meaningless and must not be set.
             if self.rotation is not None:
                 raise ValueError(
                     "rotation: 'copy' VMs do not use a rotation (each copy is a "
@@ -358,9 +323,9 @@ class Hypervisor(_Model):
 
     @model_validator(mode="after")
     def _validate_uri(self) -> Hypervisor:
-        """Fail closed on the connection target: the URI dictates what the
-        server runs (`virsh -c`, `ssh`), so allow-list the transport and reject
-        hosts/users that could be parsed as ssh options or carry shell payloads."""
+        """Fail closed on the connection target: the URI dictates what the server
+        runs (`virsh -c`, `ssh`), so allow-list the transport and reject hosts and
+        users that could parse as ssh options or carry shell payloads."""
         if self.fqdn and not _SAFE_HOST_RE.match(self.fqdn):
             raise ValueError(f"fqdn: invalid hostname {self.fqdn!r}")
         resolved = self.uri.replace("{fqdn}", self.fqdn or "")
@@ -371,9 +336,8 @@ class Hypervisor(_Model):
                 f"uri: transport {parts.scheme!r} is not allowed "
                 f"(use one of: {', '.join(sorted(_ALLOWED_URI_SCHEMES))})"
             )
-        # The server pins its own known_hosts/keyfile/pkipath onto the connection
-        # URI at run time; a stored query would let a caller smuggle transport
-        # params (socket=, no_verify, command=). Forbid them outright.
+        # The server pins known_hosts/keyfile/pkipath onto the URI at run time; a
+        # stored query could smuggle transport params (socket=, no_verify, command=).
         if parts.query:
             raise ValueError(
                 "uri: query parameters are not allowed (the server pins "
@@ -383,8 +347,7 @@ class Hypervisor(_Model):
             raise ValueError("uri: fragment is not allowed")
         if parts.username is not None and not _SAFE_SSH_USER_RE.match(parts.username):
             raise ValueError(f"uri: invalid username {parts.username!r}")
-        # Host may be empty (local qemu:///system) or still hold an unresolved
-        # {fqdn} when no fqdn is set yet; validate only a concrete host.
+        # Host may be empty (local qemu:///system) or an unresolved {fqdn}.
         host = parts.hostname
         if host and "{fqdn}" not in host and not _SAFE_HOST_RE.match(host):
             raise ValueError(f"uri: invalid host {host!r}")
@@ -408,10 +371,9 @@ class Cluster(_Model):
 
 
 class TlsConfig(_Model):
-    # The server-facing TLS the listeners present, always at the fixed tls_dir()
-    # paths; `nbctl pki init` generates the files there (see cli/pki.py). To
-    # supply your own, place files at those paths — the generators never
-    # overwrite existing material.
+    # Server-facing TLS, always at the fixed tls_dir() paths. `nbctl pki init`
+    # generates it there; to supply your own, place files at those paths — the
+    # generators never overwrite existing material.
     server_names: list[str] = Field(
         default_factory=list
     )  # extra SANs for the server cert
@@ -431,16 +393,32 @@ class TlsConfig(_Model):
 
 
 class RbacConfig(_Model):
-    """Role→permission definitions.
-
-    Roles map to permission sets (built-in presets, optionally overridden). The
-    role each identity holds is fixed by its cert (admin → superuser, metrics →
-    the `metrics` role) or, for the gateway, carried in a signed user
-    assertion; there is no cert→role mapping to configure here.
-    """
+    """Role→permission definitions. Which role an identity holds is fixed by its
+    cert, or carried in the gateway's signed assertion — not configured here."""
 
     # Override or add role presets; an entry replaces that role's permission set.
+    # `admin` is the one role that cannot be narrowed — see below.
     roles: dict[str, list[Permission]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _admin_keeps_every_permission(self) -> RbacConfig:
+        """Refuse an override that narrows `admin`.
+
+        `admin` means "every permission" across the whole system: the gateway
+        gates its own admin UI on the built-in preset rather than on this config,
+        so a narrowed `admin` here would admit a user to that UI and then have the
+        backend 403 their calls. Rejected rather than silently pinned, so a
+        deployment that meant to restrict something is told to add its own role.
+        """
+        admin = self.roles.get("admin")
+        if admin is not None and frozenset(admin) != ALL_PERMISSIONS:
+            missing = sorted(p.value for p in ALL_PERMISSIONS - frozenset(admin))
+            raise ValueError(
+                "api.rbac.roles.admin cannot drop permissions "
+                f"({', '.join(missing)}); admin always holds all of them. "
+                "Define a differently-named role for a restricted set."
+            )
+        return self
 
 
 class ApiConfig(_Model):
@@ -473,11 +451,9 @@ class NotificationsConfig(_Model):
     enabled: bool = False
     provider: NotificationProvider | None = None
 
-    # Successive per-VM backup-failure alerting. A VM's consecutive-failure
-    # counter increments on each failed backup and resets on success; an alert
-    # fires on every failure once the counter reaches `warning_threshold`, and
-    # escalates to `critical_priority` once it reaches `critical_threshold`.
-    # Defaults preserve alert-on-first-failure at P3.
+    # Per-VM consecutive-failure alerting: the counter increments on each failed
+    # backup and resets on success. An alert fires on every failure once it reaches
+    # `warning_threshold`, escalating at `critical_threshold`.
     warning_threshold: int = Field(default=1, ge=1)
     critical_threshold: int | None = Field(default=None, ge=1)
     warning_priority: JsmPriority = "P3"
@@ -500,55 +476,42 @@ class NotificationsConfig(_Model):
 
 
 class SystemConfig(_Model):
-    """How the backup server runs and connects to hypervisors.
-
-    The dirs the server owns (PKI, qemu credentials, state) are fixed — see the
-    path functions at the top of this module.
-    """
+    """How the backup server runs and connects to hypervisors. The dirs it owns
+    are fixed — see the path functions at the top of this module."""
 
     max_workers: int | None = None  # max simultaneous backups (default: CPU count)
-    # Max simultaneous backups per hypervisor; excess backups queue (they are
-    # not skipped). A per-hypervisor override wins (Hypervisor.max_concurrent_backups).
+    # Excess backups queue rather than being skipped; a per-hypervisor override wins.
     max_concurrent_backups_per_hypervisor: int = Field(default=2, ge=1)
-    # How often (seconds) the per-VM repository breakdown is recomputed in the
-    # background. The Repositories view serves the last snapshot instantly instead
-    # of walking the whole backup volume on every open; a walk is also triggered
-    # (debounced) whenever a backup finishes. Default 15 min.
+    # How often the per-VM repository breakdown is recomputed in the background, so
+    # the Repositories view serves a snapshot instead of walking the volume. A walk
+    # is also triggered (debounced) when a backup finishes.
     repository_refresh_seconds: int = Field(default=900, ge=10)
-    # How long (seconds) a cluster's on-demand hypervisor-reachability probe is
-    # cached, so viewing the Clusters page probes each host at most once per
-    # window (no background probing). 0 disables the cache (probe every view).
-    # Default 15 min, matching the repository snapshot cadence.
+    # How long a cluster's on-demand reachability probe is cached (there is no
+    # background probing). 0 probes on every view.
     hypervisor_status_ttl_seconds: int = Field(default=900, ge=0)
     # Metrics (trends) — all derived/disposable, never source of truth.
     metrics_enabled: bool = True  # master off-switch for recording
-    # How often (seconds) metrics are sampled into the fine time-series — both a
-    # running backup/restore's /proc resource counters and the backup server's own
-    # CPU%/memory. One cadence for all metrics. Cheap (small /proc reads); default 3s.
+    # One sampling cadence for all metrics: a running job's /proc counters and the
+    # server's own CPU/memory. Cheap (small /proc reads).
     metrics_sample_seconds: int = Field(default=3, ge=1)
-    # Retention: fine per-sample resource series (default 6 months); coarse
-    # per-backup summaries + repository usage samples (default 1 year); job rows
-    # + their logs (default 3 years). 0 = keep forever.
+    # Retention tiers: fine per-sample series, coarse summaries + repository usage,
+    # then job rows and their logs. 0 = keep forever.
     metrics_fine_retention_days: int = Field(default=183, ge=0)
     metrics_retention_days: int = Field(default=365, ge=0)
     job_retention_days: int = Field(default=1095, ge=0)
-    # Read-only file-restore mounts (see MountManager): where a mapped backup's
-    # filesystems are mounted, and the pool of /dev/nbdN device indices the mapper
-    # may claim. The nbd kernel module must be loaded on the host with partition
-    # support (`modprobe nbd max_part=16`) and /dev/nbd* exposed to the container.
+    # Read-only file-restore mounts. The host needs the nbd module loaded with
+    # partition support (`modprobe nbd max_part=16`) and /dev/nbd* in the container.
     mount_dir: pathlib.Path = pathlib.Path("/var/tmp/nc-backup-mounts")
-    # Device indices usable for mounts (/dev/nbd{first..last}). Keep clear of any
-    # indices virtnbdbackup itself might use; a mount claims one for its lifetime.
+    # /dev/nbd{first..last} usable for mounts; keep clear of indices virtnbdbackup
+    # may use. A mount claims one for its lifetime.
     mount_nbd_first: int = Field(default=8, ge=0)
     mount_nbd_last: int = Field(default=15, ge=0)
-    # Auto-close a mount left idle (no browse/download) this long, so a forgotten
-    # session never leaks a block device + mount indefinitely. 0 disables reaping.
+    # Auto-close an idle mount so a forgotten session can't leak a block device.
+    # 0 disables reaping.
     mount_idle_timeout_seconds: int = Field(default=1800, ge=0)
-    # How long to wait for virtnbdmap to report the mapped /dev/nbdN before giving
-    # up. A large VM's mapper spends minutes writing its block map before it
-    # reports "Done mapping", so this must comfortably exceed that; raise it for
-    # very large disks. 0 = wait indefinitely (bounded only by the mapper staying
-    # alive — if it exits, the mount fails at once regardless).
+    # How long to wait for virtnbdmap to report the mapped /dev/nbdN. A large VM's
+    # mapper spends minutes writing its block map first, so this must exceed that.
+    # 0 = wait indefinitely (bounded only by the mapper staying alive).
     mount_ready_timeout_seconds: int = Field(default=600, ge=0)
 
     @model_validator(mode="before")
@@ -573,15 +536,10 @@ class SystemConfig(_Model):
 
 
 class BackupRepository(_Model):
-    """A backup destination: a named directory with its own concurrency cap.
+    """A backup destination: a named directory with its own concurrency cap."""
 
-    VMs write their new backups to their assigned repository (else the default).
-    A VM's backups may span repositories over time (browse/restore/retention
-    aggregate across them); this only picks where NEW backups land.
-    """
-
-    # Fail closed on markup/control characters: the name is a display label
-    # that reaches the gateway SPA and every API client verbatim.
+    # Fail closed on markup/control characters: the name reaches the gateway SPA
+    # and every API client verbatim.
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
     dir: pathlib.Path  # base directory backups are written to
     # Max simultaneous backups writing to this repository; excess queue.
@@ -599,9 +557,8 @@ class RepositoriesConfig(_Model):
 
     # Backup destinations.
     repositories: list[BackupRepository] = Field(default_factory=list)
-    # Name of the repository VMs that don't name one write to. Optional when a
-    # single repository is configured (it's the default); required when several
-    # are. Referential integrity (it names a real repository) is enforced below.
+    # Where VMs that name no repository write. Optional with a single repository
+    # (it is the default), required with several.
     default_repository: str | None = None
 
     @model_validator(mode="after")
@@ -641,9 +598,8 @@ class BackupConfig(_Model):
     retention: RetentionPolicy | None = Field(
         default_factory=lambda: RetentionPolicy(count=2, unit=RetentionUnit.MONTHS)
     )
-    # Free space (percent of the backup volume) that must remain after this and
-    # every running/queued backup completes; a backup that would breach it is
-    # refused at start time. 0 disables the check.
+    # Percent of the backup volume that must remain free once this and every
+    # running/queued backup completes; a backup that would breach it is refused.
     min_free_percent: float = Field(default=10, ge=0, le=100)
     # Seconds a missed scheduled run may still fire late (coalesced into one).
     misfire_grace_time: int = Field(default=3600, ge=0)
@@ -665,22 +621,18 @@ class RunnerConfig(_Model):
     )
     start_domain: bool = True
     scratch_dir: pathlib.Path = pathlib.Path("/var/tmp")
-    # Per-virsh-call timeout (seconds) for discovery/recovery probes; bounds
-    # how long an unreachable hypervisor can stall a backup submission.
+    # Per-virsh-call timeout, bounding how long an unreachable hypervisor can
+    # stall a backup submission.
     discovery_timeout: float = Field(default=30, gt=0)
-    # Wall-clock ceiling (seconds) for a backup/restore run; a job past it is
-    # cancelled via the normal SIGTERM→SIGKILL path and marked failed.
-    # None (default) = no limit.
+    # Wall-clock ceiling for a run; past it the job is cancelled via the normal
+    # SIGTERM→SIGKILL path and marked failed. None = no limit.
     job_timeout: float | None = Field(default=None, gt=0)
 
 
 class CoreConfig(_Model):
-    """The tunable backup-server settings edited through the `/config` API.
-
-    Grouped under `backup_server.config`; the `repositories` and `clusters`
-    data resources live outside it (their own API endpoints), so config edits
-    and repository/cluster edits are separate concerns.
-    """
+    """The tunable settings edited through the `/config` API, under
+    `backup_server.config`. `repositories` and `clusters` have their own
+    endpoints, so those edits stay a separate concern."""
 
     system: SystemConfig = Field(default_factory=SystemConfig)
     backup: BackupConfig = Field(default_factory=BackupConfig)
@@ -702,8 +654,7 @@ class AppConfig(_Model):
         uuids = [v.uuid for c in self.clusters for v in c.vms]
         if len(uuids) != len(set(uuids)):
             raise ValueError("duplicate VM uuid across clusters")
-        # Every VM's named repository must exist (this validator is the only one
-        # that sees both `repositories.repositories` and `clusters`).
+        # Only this validator sees both `repositories.repositories` and `clusters`.
         repo_names = {r.name for r in self.repositories.repositories}
         for c in self.clusters:
             for v in c.vms:
@@ -730,12 +681,8 @@ class AppConfig(_Model):
 
 
 class BackupServerConfig(AppConfig):
-    """The backup API config as it appears under `backup_server`.
-
-    A thin alias of AppConfig (kept as its own type so config plumbing and tests
-    can name the `backup_server` section explicitly); the API runs whenever
-    `serve-api` is started.
-    """
+    """AppConfig as it appears under `backup_server` — its own type so config
+    plumbing and tests can name that section explicitly."""
 
 
 class AuthMode(enum.StrEnum):
@@ -770,14 +717,13 @@ class OAuthConfig(_Model):
     client_id: str
     client_secret: str
     redirect_base: HttpUrl  # + /auth/callback (must be registered at the provider)
-    # `offline_access` requests a refresh token so the gateway can silently renew
-    # the access token; without it the session ends at the access token's expiry.
+    # `offline_access` requests a refresh token so the gateway can silently renew;
+    # without it the session ends at the access token's expiry.
     scopes: list[str] = Field(
         default_factory=lambda: ["openid", "email", "profile", "offline_access"]
     )
-    # Claim holding the user's groups, mapped to a role via group_roles (first
-    # match in declaration order). No match → default_role, or login is denied
-    # when default_role is None (fail closed).
+    # Groups claim, mapped to a role via group_roles (first match in declaration
+    # order). No match → default_role, or login denied when it is None (fail closed).
     groups_claim: str = "groups"
     group_roles: dict[str, str] = Field(default_factory=dict)
     default_role: str | None = None
@@ -786,9 +732,8 @@ class OAuthConfig(_Model):
 
 
 class AuthConfig(_Model):
-    # Defaults to local login. With no `local` block there are no users, so
-    # every login is rejected (fail closed) until users are configured;
-    # `none` must be opted into explicitly (localhost dev only).
+    # With no `local` block there are no users, so every login is rejected until
+    # some are configured. `none` must be opted into explicitly (localhost dev).
     mode: AuthMode = AuthMode.LOCAL
     local: LocalAuthConfig | None = None
     oauth: OAuthConfig | None = None
@@ -803,11 +748,8 @@ class AuthConfig(_Model):
 
 
 class BackendServer(_Model):
-    """A backup server the gateway reaches over mTLS.
-
-    The client bundle the gateway presents is derived from the id —
-    `server_bundle(id)`, which is where enrollment writes it.
-    """
+    """A backup server the gateway reaches over mTLS. The client bundle it
+    presents is `server_bundle(id)`, where enrollment writes it."""
 
     id: str  # used in /s/{id}/... proxy URLs and as the bundle directory name
     label: str  # shown in the UI picker
@@ -830,14 +772,8 @@ class BackendServer(_Model):
 class FleetCacheConfig(_Model):
     """Background ingest into the gateway's fleet aggregation cache.
 
-    The gateway mirrors each backend's read-models — jobs, metrics rollups and
-    the audit log — into a local SQLite cache so cross-server views are fast and
-    survive an unreachable backend. All three streams are mirrored unconditionally
-    (there is no per-stream opt-out). Least privilege: the ingester authenticates
-    with the same signed assertion the proxy uses, as `ingest_role`/`ingest_user`;
-    the default `cache` role is read-only across the API plus `audit.read` and
-    nothing that mutates. `ingest_role` must hold `audit.read` (the `cache` role
-    does) — a role without it makes the audit pull 403 each cycle.
+    `ingest_role` must hold `audit.read` (the default `cache` role does) — without
+    it the audit pull 403s every cycle.
     """
 
     enabled: bool = True
@@ -863,11 +799,8 @@ class GatewayConfig(_Model):
     # Always served over the shared TLS cert — there is no plain-HTTP transport
     # (matching the API). The session cookie is therefore always Secure.
     session_secret: str | None = None  # signs the session cookie; random if unset
-    # Idle-session timeout: a logged-in session with no requests for this many
-    # minutes is expired and must re-authenticate. Sliding — each request resets
-    # the clock. 0 disables it. Applies to `local` and `oauth` sessions (`none`
-    # has no session); an `oauth` session is additionally capped by the IdP access
-    # token's own expiry, whichever comes first.
+    # Sliding idle timeout — each request resets the clock; 0 disables it. An
+    # `oauth` session is additionally capped by the IdP token's expiry.
     session_idle_timeout_minutes: int = Field(default=30, ge=0)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     servers: list[BackendServer] = Field(default_factory=list)
@@ -896,22 +829,15 @@ class GatewayConfig(_Model):
 
 
 class ApiServiceConfig(_Model):
-    """The backup API's config file: shared TLS + the backup server section.
-
-    Loaded by `serve-api` (and `nbctl` for `pki`). Its `tls` is the same server
-    cert the gateway file also carries; the two files are independent.
-    """
+    """The backup API's config file (`serve-api`, and `nbctl pki`). Its `tls`
+    names the same server cert the gateway file does; the files are independent."""
 
     tls: TlsConfig = Field(default_factory=TlsConfig)
     backup_server: BackupServerConfig = Field(default_factory=BackupServerConfig)
 
 
 class GatewayServiceConfig(_Model):
-    """The gateway's config file: shared TLS + the gateway section.
-
-    Loaded by `serve-gateway`. Its `tls` names the same server cert the API
-    file carries (defaults point at the shared tls dir).
-    """
+    """The gateway's config file (`serve-gateway`): shared TLS + gateway section."""
 
     tls: TlsConfig = Field(default_factory=TlsConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
@@ -940,10 +866,8 @@ def _load_service_file(
 ) -> Any:
     """Parse a service config file (or defaults if absent).
 
-    With `initialize` (the serve commands), a default file is written when none
-    exists — best-effort: a read-only dir logs a warning and falls back to
-    in-memory defaults. Read-only callers (the CLI, tests) leave it False so a
-    load never has side effects.
+    `initialize` (the serve commands) writes a default file when none exists,
+    best-effort. Read-only callers leave it False so a load has no side effects.
     """
     path = pathlib.Path(path)
     if path.exists():
@@ -972,9 +896,8 @@ def load_gateway_config(
 ) -> GatewayServiceConfig:
     """Load the gateway's config file (tls + gateway).
 
-    With `initialize` (set by `serve-gateway`), gateway secrets are additionally
-    hardened (plaintext password → hash, missing session secret → generated) and
-    persisted — best-effort.
+    `initialize` additionally hardens secrets (plaintext password → hash, missing
+    session secret → generated) and persists them, best-effort.
     """
     service = _load_service_file(path, GatewayServiceConfig, initialize=initialize)
     if initialize:
@@ -1009,13 +932,8 @@ def _harden_gateway(gateway: GatewayConfig, path: pathlib.Path) -> None:
 
 
 def save_service_section(path: pathlib.Path | str, key: str, section: Any) -> None:
-    """Atomically replace ONE top-level section of a service file, preserving the
-    others.
-
-    `section` is a JSON-serializable dict (a model dump). Used by the backup API
-    (key="backup_server") so it never clobbers the co-resident `tls` section, and
-    by gateway-secret hardening (key="gateway").
-    """
+    """Atomically replace ONE top-level section, preserving the others — so the
+    backup API never clobbers the co-resident `tls` section."""
     if key not in _SERVICE_KEYS:
         raise ValueError(f"unknown service section '{key}'")
     path = pathlib.Path(path)
@@ -1061,25 +979,18 @@ def _redact_in_place(model: BaseModel, data: dict[str, Any]) -> None:
 
 
 def redacted_dict(config: BaseModel) -> dict[str, Any]:
-    """JSON-serializable dump with secret values masked (for API responses).
-
-    Generic: walks the model tree and masks any field named in a
-    `secret_fields` ClassVar (notification provider keys, gateway
-    passwords/OAuth secrets, ...), so a new secret field only needs to be
-    declared on its model to be redacted everywhere.
-    """
+    """JSON-serializable dump with secrets masked (for API responses). Walks the
+    model tree, so a new secret is redacted everywhere once declared in
+    `secret_fields`."""
     data = config.model_dump(mode="json")
     _redact_in_place(config, data)
     return data
 
 
 def masked_secret_fields(model: BaseModel, prefix: str = "") -> list[str]:
-    """Dotted paths of any secret field still holding the redaction mask.
-
-    A write path uses this to reject a config body that echoes back a redacted
-    `GET` response verbatim: the placeholder must never be persisted as the real
-    secret. Clients omit unchanged secrets (PATCH) or send the real value.
-    """
+    """Dotted paths of any secret field still holding the redaction mask, so a
+    write can reject a body echoing a redacted GET back: the placeholder must
+    never be persisted as the real secret."""
     found: list[str] = []
     for name in getattr(model, "secret_fields", ()):
         if getattr(model, name, None) == REDACTED:

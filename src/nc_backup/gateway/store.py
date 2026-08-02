@@ -17,7 +17,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from ..store import open_versioned
+from ..store import open_db, upsert_sql
 from ..util import utcnow_iso as _now
 
 _SCHEMA = """
@@ -60,34 +60,30 @@ _MIGRATIONS: tuple[str, ...] = (
 )
 
 
+_TOKEN_UPSERT = upsert_sql(
+    "oauth_tokens", ("sid", "refresh_token", "updated_at"), ("sid",)
+)
+
+
 class GatewayStore:
     """Tiny SQLite store for gateway server-side session state."""
 
     def __init__(self, path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        with self._lock:
-            open_versioned(
-                self._conn,
-                schema=_SCHEMA,
-                version=_VERSION,
-                migrations=_MIGRATIONS,
-                floor=_BASELINE,
-                name="gateway.db",
-            )
+        self._conn = open_db(
+            self.path,
+            schema=_SCHEMA,
+            version=_VERSION,
+            migrations=_MIGRATIONS,
+            floor=_BASELINE,
+            name="gateway.db",
+        )
 
     def put_refresh_token(self, sid: str, refresh_token: str) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO oauth_tokens (sid, refresh_token, updated_at) "
-                "VALUES (?, ?, ?) ON CONFLICT(sid) DO UPDATE SET "
-                "refresh_token = excluded.refresh_token, "
-                "updated_at = excluded.updated_at",
+                _TOKEN_UPSERT,
                 (sid, refresh_token, _now()),
             )
             self._conn.commit()

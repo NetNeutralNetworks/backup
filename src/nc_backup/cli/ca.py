@@ -1,19 +1,15 @@
-"""The service's small in-process CA.
-
-Generates the CA itself (``generate_ca``), the server certificate
-(``issue_server_cert``), and client certificates (``issue_client_cert``) — used
-by ``nbctl pki init`` bootstrap (see ``pki.py``). All functions return PEM
+"""The service's small in-process CA: ``generate_ca``, ``issue_server_cert`` and
+``issue_client_cert``, used by ``nbctl pki init`` (see ``pki.py``). All return PEM
 strings and never touch the filesystem.
 
-Issuance happens exactly once, during that bootstrap: the CA key is never written
-to disk, so these functions cannot be called again for a host. Leaf expiry is
-therefore clamped to the CA's own — nothing can be reissued once the CA lapses.
+Issuance happens exactly once, at bootstrap — the CA key is never written to disk,
+so these cannot be called again for a host. Leaf expiry is therefore clamped to the
+CA's own: nothing can be reissued once the CA lapses.
 
-Key algorithms: the CA and the server cert use **ECDSA P-256** (secp256r1),
-because browsers do not accept Ed25519 for TLS server certificates and the
-server cert is browser-facing (the gateway's web UI). Client certs stay **Ed25519**
-— they authenticate only to the Python API, and the gateway client key doubles
-as the Ed25519 user-assertion signing key (see security.py).
+Key algorithms: the CA and server cert use **ECDSA P-256**, because browsers do not
+accept Ed25519 for TLS server certificates and the server cert is browser-facing.
+Client certs stay **Ed25519** — they authenticate only to the Python API, and the
+gateway client key doubles as the user-assertion signing key (see security.py).
 """
 
 from __future__ import annotations

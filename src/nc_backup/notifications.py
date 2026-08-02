@@ -1,12 +1,11 @@
 """Provider-based alerts for failed backups, driven by `AppConfig.notifications`.
 
-No-op when notifications are disabled or unconfigured. The first (and currently
-only) provider is **Jira Service Management** — the successor to OpsGenie — via
-its Ops integration-events API with `GenieKey` auth. New providers drop in by
-adding a branch keyed on the provider `type`.
+No-op when notifications are disabled or unconfigured. The only provider is
+**Jira Service Management**, via its Ops integration-events API with `GenieKey`
+auth; new providers drop in as a branch keyed on the provider `type`.
 
-Calls are made with `httpx` and are best-effort: a delivery failure is logged
-and swallowed (a backup must never fail because an alert couldn't be sent).
+Delivery is best-effort — a failure is logged and swallowed, because a backup
+must never fail just because an alert couldn't be sent.
 """
 
 from __future__ import annotations

@@ -1,19 +1,18 @@
 """Gateway-local routes for managing the backup servers this gateway proxies.
 
-The browser equivalent of `nbctl gateway servers add|list|rm`: paste an enrollment
-string, edit a connection, drop one. All the real work — validating the token,
-rejecting duplicates, writing the bundle and the config section — is `cli.enroll`,
-unchanged; these routes are the HTTP skin plus its access control.
+The browser equivalent of `nbctl gateway servers add|list|rm`. Validating the
+token, rejecting duplicates and writing the bundle is all `cli.enroll`; these
+routes are the HTTP skin plus its access control.
 
 Three gates on every mutation, in order: an authenticated session, the
-`config.admin` permission (admin only — operator holds `config.write` but not this),
-and a same-origin check, since the session cookie's SameSite=lax is the gateway's
-only other CSRF defence.
+`config.admin` permission (operator holds `config.write` but not this), and a
+same-origin check — the session cookie's SameSite=lax is the only other CSRF
+defence.
 
 **Nothing here takes effect until `serve-gateway` restarts.** `create_app` builds
-each server's mTLS client, signing key and ingest tasks once at startup, so a server
-written here has no client until the process comes back. `restart_required` reports
-that by diffing the config file against what this process actually loaded, which
+each server's mTLS client, signing key and ingest tasks once at startup, so a
+server written here has no client until the process comes back. `restart_required`
+reports that by diffing the config file against what this process loaded, which
 catches CLI and hand edits too.
 """
 
@@ -32,7 +31,8 @@ from starlette.routing import Route
 
 from ..cli import enroll
 from ..config import BackendServer, GatewayConfig, load_gateway_config
-from ..rbac import BUILTIN_ROLES, Permission
+from ..rbac import Permission, role_grants
+from .responses import admin_required, cross_origin_refused, error, unauthorized
 
 logger = logging.getLogger(__name__)
 
@@ -89,28 +89,37 @@ def make_server_routes(
     async def _deny(request: Request, *, mutating: bool) -> Response | None:
         """The shared gate. Returns a response to send, or None to proceed."""
         if not await authed_ok(request):
-            return JSONResponse(
-                {"detail": "authentication required"},
-                status_code=HTTPStatus.UNAUTHORIZED,
-            )
-        role = session_role(request) or ""
-        if Permission.CONFIG_ADMIN not in BUILTIN_ROLES.get(role, frozenset()):
-            return JSONResponse(
-                {"detail": "admin role required"}, status_code=HTTPStatus.FORBIDDEN
-            )
+            return unauthorized()
+        if not role_grants(session_role(request), Permission.CONFIG_ADMIN):
+            return admin_required()
         if not mutating:
             return None
         if not same_origin(request):
-            return JSONResponse(
-                {"detail": "cross-origin request refused"},
-                status_code=HTTPStatus.FORBIDDEN,
-            )
+            return cross_origin_refused()
         if config_path is None:
             return JSONResponse(
                 {"detail": "the gateway config file location is unknown"},
                 status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
         return None
+
+    def _enroll_failed(
+        exc: Exception, action: str, server_id: str, *, missing: HTTPStatus
+    ) -> Response:
+        """The shared failure ladder for an enrollment mutation.
+
+        `missing` is the status an EnrollmentError maps to — 400 for a bad token
+        on add/update, 404 for removing a server that isn't enrolled.
+        """
+        if isinstance(exc, enroll.EnrollmentError):
+            return error(str(exc), missing)
+        # `add` fails before an id is known, so name the server only when we have one.
+        target = f" '{server_id}'" if server_id else ""
+        logger.error("gateway: could not %s server%s: %s", action, target, exc)
+        verb = "remove" if action == "remove" else "write"
+        return error(
+            f"could not {verb} the server's files", HTTPStatus.INTERNAL_SERVER_ERROR
+        )
 
     def _audit(request: Request, event: str, target: str, detail: str = "") -> None:
         if store is None:
@@ -184,16 +193,8 @@ def make_server_routes(
                     setattr(payload, field, str(value))
             payload.id = payload.id.lower()
             entry = enroll.install(payload, config_path, force=bool(data.get("force")))
-        except enroll.EnrollmentError as exc:
-            return JSONResponse(
-                {"detail": str(exc)}, status_code=HTTPStatus.BAD_REQUEST
-            )
-        except OSError as exc:
-            logger.error("gateway: could not add a server: %s", exc)
-            return JSONResponse(
-                {"detail": "could not write the server's files"},
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
+        except (enroll.EnrollmentError, OSError) as exc:
+            return _enroll_failed(exc, "add", "", missing=HTTPStatus.BAD_REQUEST)
         _audit(request, "add", entry.id, str(entry.url))
         return JSONResponse(
             {"server": _public(entry), "restart_required": True},
@@ -215,15 +216,9 @@ def make_server_routes(
                 payload=_token(data),
                 force=bool(data.get("force")),
             )
-        except enroll.EnrollmentError as exc:
-            return JSONResponse(
-                {"detail": str(exc)}, status_code=HTTPStatus.BAD_REQUEST
-            )
-        except OSError as exc:
-            logger.error("gateway: could not update server '%s': %s", server_id, exc)
-            return JSONResponse(
-                {"detail": "could not write the server's files"},
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+        except (enroll.EnrollmentError, OSError) as exc:
+            return _enroll_failed(
+                exc, "update", server_id, missing=HTTPStatus.BAD_REQUEST
             )
         _audit(request, "update", entry.id, str(entry.url))
         return JSONResponse({"server": _public(entry), "restart_required": True})
@@ -235,13 +230,9 @@ def make_server_routes(
         server_id = request.path_params["server"]
         try:
             entry, _ = enroll.remove(server_id, config_path)
-        except enroll.EnrollmentError as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=HTTPStatus.NOT_FOUND)
-        except OSError as exc:
-            logger.error("gateway: could not remove server '%s': %s", server_id, exc)
-            return JSONResponse(
-                {"detail": "could not remove the server's files"},
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+        except (enroll.EnrollmentError, OSError) as exc:
+            return _enroll_failed(
+                exc, "remove", server_id, missing=HTTPStatus.NOT_FOUND
             )
         if fleet_cache is not None:
             # Drop the server's mirrored rows now; nothing refreshes them once

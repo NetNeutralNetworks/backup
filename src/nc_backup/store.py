@@ -14,6 +14,7 @@ import logging
 import pathlib
 import sqlite3
 import threading
+from collections.abc import Sequence
 from typing import Any
 from .util import escape_like
 from .util import utcnow_iso as _now
@@ -38,14 +39,6 @@ _COLUMNS = (
     "commands",
     "requested_by",
     "chain_intact",
-)
-
-# Invariant over _COLUMNS — built once, not per upsert (fires every job transition).
-_UPSERT_SQL = (
-    f"INSERT INTO jobs ({', '.join(_COLUMNS)}) "
-    f"VALUES ({', '.join('?' * len(_COLUMNS))}) "
-    "ON CONFLICT(id) DO UPDATE SET "
-    + ", ".join(f"{c}=excluded.{c}" for c in _COLUMNS if c != "id")
 )
 
 # The CURRENT schema (version _VERSION), executed directly on a fresh DB — the
@@ -86,13 +79,12 @@ _SCHEMA = """
 _VERSION = 7  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
-# Ordered schema deltas for versions _BASELINE.._VERSION. The DB's
-# `PRAGMA user_version` is the count of migrations applied; on open, an
-# existing DB runs any with an index >= that. Add a step by appending here AND
-# folding the same change into _SCHEMA (+ bump _VERSION). Squash policy: when
-# this window gets long, fold old deltas into _SCHEMA, raise _BASELINE, and
-# delete them — pre-baseline DBs are recreated (disposable), so the tuple
-# stays bounded instead of growing forever.
+# Ordered schema deltas for versions _BASELINE.._VERSION. `PRAGMA user_version` is
+# the count applied; on open a DB runs any with an index >= that. Add a step by
+# appending here AND folding the same change into _SCHEMA (+ bump _VERSION).
+# Squash policy: when this window gets long, fold old deltas into _SCHEMA, raise
+# _BASELINE and delete them — pre-baseline DBs are disposable and get recreated,
+# so the tuple stays bounded.
 # Migration 1 uses IF NOT EXISTS so it also adopts a pre-migration DB.
 _MIGRATIONS: tuple[str, ...] = (
     # 1 — initial jobs table. FROZEN: do not edit; add columns via a new migration.
@@ -149,6 +141,60 @@ _MIGRATIONS: tuple[str, ...] = (
 # orphan (recover_orphans marks it interrupted). Mounts add "mapping"/"ready" —
 # a mount is a job whose live device can't survive a restart.
 _ACTIVE = ("queued", "running", "cancelling", "mapping", "ready")
+
+
+def upsert_sql(
+    table: str,
+    cols: Sequence[str],
+    pk: Sequence[str],
+    update: Sequence[str] | None = None,
+) -> str:
+    """Build an idempotent INSERT … ON CONFLICT upsert over `cols` (pk = key).
+
+    `update` narrows what the conflict path overwrites; the rest are insert-only.
+    That is how two writers share a row without clobbering each other — discovery
+    owns a vm_state row's identity columns, the walk and finalize passes own
+    disjoint halves of chain_stats. Default: every non-pk column.
+    """
+    placeholders = ", ".join("?" * len(cols))
+    sets = [c for c in (update if update is not None else cols) if c not in pk]
+    base = f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})"
+    if sets:  # mutable rows (jobs, summaries, chain/vm state) refresh in place
+        assignments = ", ".join(f"{c}=excluded.{c}" for c in sets)
+        return f"{base} ON CONFLICT({', '.join(pk)}) DO UPDATE SET {assignments}"
+    return f"{base} ON CONFLICT({', '.join(pk)}) DO NOTHING"  # append-only (audit)
+
+
+def open_db(
+    path: pathlib.Path | str,
+    *,
+    schema: str,
+    version: int,
+    migrations: tuple[str, ...],
+    floor: int = 0,
+    name: str = "database",
+    pragmas: Sequence[str] = (),
+) -> sqlite3.Connection:
+    """Open (creating the parent dir) a WAL-mode connection at `path`, brought to
+    schema `version` by `open_versioned`. WAL makes a commit an append plus an
+    occasional checkpoint rather than a full journal fsync."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    for pragma in pragmas:
+        conn.execute(pragma)
+    open_versioned(
+        conn,
+        schema=schema,
+        version=version,
+        migrations=migrations,
+        floor=floor,
+        name=name,
+    )
+    return conn
 
 
 def open_versioned(
@@ -230,29 +276,22 @@ def open_versioned(
         )
 
 
+# Invariant over _COLUMNS — built once, not per upsert (fires every job transition).
+_UPSERT_SQL = upsert_sql("jobs", _COLUMNS, ("id",))
+
+
 class JobStore:
     def __init__(self, path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        # WAL: a commit is an append + occasional checkpoint instead of a
-        # full journal fsync — status updates fire on every job transition.
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._migrate()
-
-    def _migrate(self) -> None:
-        with self._lock:
-            open_versioned(
-                self._conn,
-                schema=_SCHEMA,
-                version=_VERSION,
-                migrations=_MIGRATIONS,
-                floor=_BASELINE,
-                name="history.db",
-            )
+        self._conn = open_db(
+            self.path,
+            schema=_SCHEMA,
+            version=_VERSION,
+            migrations=_MIGRATIONS,
+            floor=_BASELINE,
+            name="history.db",
+        )
 
     def record_audit(
         self,

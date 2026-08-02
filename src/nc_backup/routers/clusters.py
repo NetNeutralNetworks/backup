@@ -29,12 +29,13 @@ from .common import (
     child_or_404,
     cluster_or_404,
     dump,
-    find_vm,
     index_by,
     orphan_vm_backups,
     replace_cluster,
     require_body_matches,
+    require_idle,
     save_clusters,
+    vm_or_404,
 )
 
 logger = logging.getLogger(__name__)
@@ -390,10 +391,7 @@ async def list_hypervisor_pools(
     state = request.app.state
     _, c = cluster_or_404(state, cluster)
     _, hv = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
-    try:
-        pools = await state.jobs.list_pools(hv)
-    except discovery.PoolQueryError as exc:
-        raise HTTPException(HTTPStatus.BAD_GATEWAY, str(exc))
+    pools = await state.jobs.list_pools(hv)
     return {"pools": [asdict(p) for p in pools]}
 
 
@@ -401,10 +399,9 @@ async def list_hypervisor_pools(
 async def cluster_status(request: Request, cluster: str) -> Any:
     """Cluster status: per-hypervisor libvirt reachability (up/down/unverified).
 
-    Computed on demand (when the UI shows the cluster) and cached with a TTL, so
-    a page view probes each host at most once per window — the service still makes
-    no *background* hypervisor connections. Untrusted SSH hosts are reported
-    `unverified` without being contacted.
+    Probed on demand and cached with a TTL, so a page view contacts each host at
+    most once per window and nothing probes in the background. Untrusted SSH hosts
+    are reported `unverified` without being contacted at all.
     """
     cluster_or_404(request.app.state, cluster)  # 404 for an unknown cluster
     return await request.app.state.discovery_cache.cluster_reachability(cluster)
@@ -477,10 +474,7 @@ def delete_vm(
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
         j, vm = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
-        if state.jobs.is_active(uuid):
-            raise HTTPException(
-                HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'"
-            )
+        require_idle(state, uuid)
         vms = [v for k, v in enumerate(c.vms) if k != j]
         replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
     audit(state, ident, "inventory.vm.delete", target=f"{cluster}/{uuid}")
@@ -527,25 +521,17 @@ def put_vm(
 async def vm_location(request: Request, uuid: VmUuid) -> Any:
     """Find which hypervisor currently defines the VM (via virsh discovery)."""
     state = request.app.state
-    found = find_vm(state.config, uuid)
-    if found is None:
-        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}'")
-    cluster, _ = found
+    cluster, _ = vm_or_404(state, uuid)
     runner_cfg = state.config.config.runner
-    try:
-        loc = await asyncio.to_thread(
-            discovery.locate,
-            cluster.hypervisors,
-            uuid,
-            runner_cfg.virsh_command,
-            timeout=runner_cfg.discovery_timeout,
-            ssh_dir=qemu_ssh_dir(),
-            tls_dir=qemu_tls_dir(),
-        )
-    except discovery.DomainNotFound as exc:
-        raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))
-    except (discovery.DomainAmbiguous, discovery.HostKeyUnverified) as exc:
-        raise HTTPException(HTTPStatus.CONFLICT, str(exc))
+    loc = await asyncio.to_thread(
+        discovery.locate,
+        cluster.hypervisors,
+        uuid,
+        runner_cfg.virsh_command,
+        timeout=runner_cfg.discovery_timeout,
+        ssh_dir=qemu_ssh_dir(),
+        tls_dir=qemu_tls_dir(),
+    )
     return {
         "cluster": cluster.name,
         "hypervisor": loc.hypervisor.name,

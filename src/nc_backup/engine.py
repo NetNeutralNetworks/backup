@@ -172,12 +172,9 @@ def build_local_chain_argv(
 ) -> list[str]:
     """virtnbdrestore argv for a local chain operation (`-o verify` / `-o dump`).
 
-    - `verify` checks a chain in place.
-    - `dump` reads the local sparsestream headers and reports, per data file,
-      the disk name, `dataSize` (logical backed-up bytes) and `virtualSize`.
-
-    Both read the local backup files on the backup server, so — unlike a real
-    restore — they need no hypervisor URI, NBD endpoint, or SSH key.
+    `verify` checks a chain in place; `dump` reads the sparsestream headers and
+    reports per data file the disk name, `dataSize` and `virtualSize`. Both read
+    local files only, so unlike a restore they need no hypervisor, NBD or SSH.
     """
     prefix = command_template.format(
         backup_dir=backup_dir, ssh_dir=ssh_dir, hostname="", uuid=uuid
@@ -196,21 +193,17 @@ def build_map_argv(
 ) -> list[str]:
     """virtnbdmap argv: map a chain to an NBD block device for read-only browsing.
 
-    `data_files` is the ordered sequence virtnbdmap replays — the base full/copy
-    image first, then the incrementals up to the desired restore point. virtnbdmap
-    takes them as a single **comma-separated** `-f` value (not a `--until` flag)
-    and replays the increments onto an nbdkit copy-on-write overlay, so the backup
-    files on disk are never modified. `device` is the /dev/nbdN to bind (`-d`;
-    virtnbdmap defaults to /dev/nbd0). Point-in-time = pass fewer increments; the
-    whole chain = pass them all.
+    `data_files` is the ordered sequence to replay — base image first, then
+    increments up to the restore point — passed as one comma-separated `-f` value
+    and replayed onto an nbdkit copy-on-write overlay, so the backup files are
+    never modified. Fewer increments = an earlier point in time.
 
-    `listen_port` sets the nbdkit TCP port (`-p`). Each mount MUST get a distinct
-    one: virtnbdmap's nbdkit defaults to the standard NBD port 10809, so two mounts
-    (or a retry after a leftover nbdkit) would fail with "Address already in use".
+    `listen_port` (`-p`) MUST be distinct per mount: nbdkit defaults to the standard
+    NBD port 10809, so a second mount would fail with "Address already in use".
 
-    Purely local — no hypervisor URI, NBD endpoint, or SSH key (like verify). We do
-    NOT pass --readonly: the COW overlay already protects the backup, and a
-    writable overlay lets journaled filesystems mount without `-o norecovery`.
+    Purely local, like verify. `--readonly` is deliberately not passed — the COW
+    overlay already protects the backup, and a writable overlay lets journaled
+    filesystems mount without `-o norecovery`.
     """
     prefix = command_template.format(
         backup_dir=backup_dir, ssh_dir=Path("/"), hostname="", uuid=uuid
@@ -227,13 +220,9 @@ def build_map_argv(
 
 
 def rotation_dir_name(vm: Vm, now: datetime.datetime) -> str:
-    """Rotation-*period* folder name.
-
-    For chained (`auto`) VMs this is the current rotation-period start from the
-    rotation cron; a period groups one or more chains. A `copy` VM has no
-    rotation (`vm.rotation is None`) — each copy is a standalone full that needs
-    its own folder — so its period is just this backup's timestamp.
-    """
+    """Rotation-*period* folder name: for a chained VM the current period start from
+    the rotation cron (a period groups one or more chains); for a `copy`, which is a
+    standalone full needing its own folder, just this backup's timestamp."""
     if vm.rotation is None:
         return chain_dir_name(now)
     it: croniter = croniter(vm.rotation, now, ret_type=datetime.datetime)
@@ -283,11 +272,10 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         # virtnbdbackup --include takes only one disk, so "back up only these"
         # is expressed as excluding the complement (a list --exclude accepts).
         argv += ["--exclude", ",".join(spec.exclude_disks)]
-    # --threshold gates a run that can be incremental: virtnbdbackup skips it
-    # when the data changed since the last checkpoint is below the threshold.
-    # It has no effect on a full/copy (no parent checkpoint) so a full is never
-    # skipped — emit it for inc/diff and auto (which resolves to inc when a chain
-    # exists, else full), but never for an explicit full/copy.
+    # --threshold gates a run that can be incremental: virtnbdbackup skips it when
+    # the data changed since the last checkpoint is below it. Emit it for inc/diff
+    # and auto, never for an explicit full/copy — they have no parent checkpoint, so
+    # a full is never skipped.
     if spec.threshold is not None and spec.level in ("auto", "inc", "diff"):
         argv += ["--threshold", str(spec.threshold)]
     if spec.ssh_user:

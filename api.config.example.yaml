@@ -72,7 +72,9 @@ backup_server:
       # all.read + metrics.read + audit.read, nothing mutating). Each cert's role
       # is fixed (admin → superuser, metrics → the `metrics` role) or, for the gateway,
       # carried in a signed assertion. Override or add roles here (an entry
-      # replaces that role's permission set):
+      # replaces that role's permission set). `admin` is the exception: it always
+      # holds every permission, and an entry narrowing it is rejected — name a
+      # new role instead.
       rbac:
         roles: {}
         # roles:

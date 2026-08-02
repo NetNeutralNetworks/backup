@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 from typing import Any
+from .util import iso_to_epoch
 
 PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -17,13 +18,38 @@ def _esc(value: Any) -> str:
     return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
-def _ts_seconds(iso: str | None) -> float | None:
-    if not iso:
-        return None
-    try:
-        return datetime.datetime.fromisoformat(iso).timestamp()
-    except (TypeError, ValueError):
-        return None
+# Per-VM last-activity metric pairs, one row per kind:
+# (kind, cluster label on the timestamp?, ts help, success help, statuses == success)
+_LAST_ACTIVITY: tuple[tuple[str, bool, str, str, tuple[str, ...]], ...] = (
+    (
+        "backup",
+        True,
+        "When the VM's last backup ended (age = time() - this).",
+        "1 when the VM's last backup succeeded (skipped counts as success).",
+        ("succeeded", "skipped"),
+    ),
+    (
+        "verify",
+        False,
+        "When the VM's last verify (standalone or post-backup) ended.",
+        "1 when the VM's last verify passed.",
+        ("succeeded",),
+    ),
+    (
+        "restore",
+        True,
+        "When the VM's last restore ended.",
+        "1 when the VM's last restore succeeded.",
+        ("succeeded",),
+    ),
+    (
+        "mount",
+        False,
+        "When the VM's last file-restore mount last changed state (open/close).",
+        "1 when the VM's last mount reached ready or closed cleanly.",
+        ("ready", "closed"),
+    ),
+)
 
 
 def _chain_ts_seconds(chain: str | None) -> float | None:
@@ -131,96 +157,36 @@ def render_prometheus(
         ],
     )
 
-    # Per-VM last backup / verify (vm_state read-model).
+    # Per-VM last backup / verify / restore / mount (vm_state read-model).
     states = store.vm_state()
-    exp.metric(
-        "nc_backup_vm_last_backup_timestamp_seconds",
-        "gauge",
-        "When the VM's last backup ended (age = time() - this).",
-        [
-            (
-                {"uuid": r["uuid"], "cluster": r.get("cluster")},
-                _ts_seconds(r.get("last_backup_at")),
-            )
-            for r in states
-        ],
-    )
-    exp.metric(
-        "nc_backup_vm_last_backup_success",
-        "gauge",
-        "1 when the VM's last backup succeeded (skipped counts as success).",
-        [
-            (
-                {"uuid": r["uuid"]},
-                1 if r.get("last_backup_status") in ("succeeded", "skipped") else 0,
-            )
-            for r in states
-            if r.get("last_backup_status") is not None
-        ],
-    )
-    exp.metric(
-        "nc_backup_vm_last_verify_timestamp_seconds",
-        "gauge",
-        "When the VM's last verify (standalone or post-backup) ended.",
-        [({"uuid": r["uuid"]}, _ts_seconds(r.get("last_verify_at"))) for r in states],
-    )
-    exp.metric(
-        "nc_backup_vm_last_verify_success",
-        "gauge",
-        "1 when the VM's last verify passed.",
-        [
-            (
-                {"uuid": r["uuid"]},
-                1 if r.get("last_verify_status") == "succeeded" else 0,
-            )
-            for r in states
-            if r.get("last_verify_status") is not None
-        ],
-    )
-    exp.metric(
-        "nc_backup_vm_last_restore_timestamp_seconds",
-        "gauge",
-        "When the VM's last restore ended.",
-        [
-            (
-                {"uuid": r["uuid"], "cluster": r.get("cluster")},
-                _ts_seconds(r.get("last_restore_at")),
-            )
-            for r in states
-        ],
-    )
-    exp.metric(
-        "nc_backup_vm_last_restore_success",
-        "gauge",
-        "1 when the VM's last restore succeeded.",
-        [
-            (
-                {"uuid": r["uuid"]},
-                1 if r.get("last_restore_status") == "succeeded" else 0,
-            )
-            for r in states
-            if r.get("last_restore_status") is not None
-        ],
-    )
-    exp.metric(
-        "nc_backup_vm_last_mount_timestamp_seconds",
-        "gauge",
-        "When the VM's last file-restore mount last changed state (open/close).",
-        [({"uuid": r["uuid"]}, _ts_seconds(r.get("last_mount_at"))) for r in states],
-    )
-    exp.metric(
-        "nc_backup_vm_last_mount_success",
-        "gauge",
-        "1 when the VM's last mount reached ready or closed cleanly.",
-        [
-            (
-                {"uuid": r["uuid"]},
-                1 if r.get("last_mount_status") in ("ready", "closed") else 0,
-            )
-            for r in states
-            if r.get("last_mount_status") is not None
-        ],
-    )
+    for kind, cluster_label, ts_help, ok_help, ok_values in _LAST_ACTIVITY:
+        exp.metric(
+            f"nc_backup_vm_last_{kind}_timestamp_seconds",
+            "gauge",
+            ts_help,
+            [
+                (
+                    {"uuid": r["uuid"], "cluster": r.get("cluster")}
+                    if cluster_label
+                    else {"uuid": r["uuid"]},
+                    iso_to_epoch(r.get(f"last_{kind}_at")),
+                )
+                for r in states
+            ],
+        )
+        exp.metric(
+            f"nc_backup_vm_last_{kind}_success",
+            "gauge",
+            ok_help,
+            [
+                (
+                    {"uuid": r["uuid"]},
+                    1 if r.get(f"last_{kind}_status") in ok_values else 0,
+                )
+                for r in states
+                if r.get(f"last_{kind}_status") is not None
+            ],
+        )
 
     # Repositories: newest totals + growth forecast.
     repos = store.latest_repository()
