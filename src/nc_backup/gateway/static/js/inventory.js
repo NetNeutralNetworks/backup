@@ -86,7 +86,7 @@ export async function renderServers() {
           ? `<span class="pill pill-running">active</span>`
           : `<span class="pill ${reachable ? "pill-succeeded" : "pill-failed"}">${reachable ? "reachable" : "unreachable"}</span>`;
       return `<tr class="clickable" data-open="${esc(s.id)}">
-        <td><b>${esc(s.label)}</b>${s.default ? ` <span class="small muted">· default</span>` : ""}</td>
+        <td><b>${esc(s.label)}</b></td>
         <td class="mono small muted">${esc(s.url)}</td>
         <td class="small">${reachable ? `v${esc(st.version)}` : "—"}</td>
         <td class="small">${pending
@@ -138,8 +138,6 @@ function serverAddDialog() {
         placeholder="ncbhost1.…" autocomplete="off" spellcheck="false"></textarea></label>
     <label class="field"><span>Name in this UI <span class="muted">(optional)</span></span>
       <input type="text" id="s-label" placeholder="taken from the enrollment string"></label>
-    <label class="check"><input type="checkbox" class="toggle" id="s-default">
-      <span>Preselect this server in the picker</span></label>
     <div class="form-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
@@ -148,7 +146,7 @@ function serverAddDialog() {
   wireForm(backdrop, async () => {
     const token = $("#s-token", backdrop).value.trim();
     if (!token) throw new Error("an enrollment string is required");
-    const body = { token, default: $("#s-default", backdrop).checked };
+    const body = { token };
     const label = $("#s-label", backdrop).value.trim();
     if (label) body.label = label;
     const res = await gateway("/servers", { method: "POST", body });
@@ -172,8 +170,6 @@ function serverEditDialog(server) {
     <div class="form-warning">The host must be one the backup server's own certificate
       names, or every request is rejected. Changing it here is not checked against that
       certificate — re-enroll instead if the server was renamed.</div>
-    <label class="check"><input type="checkbox" class="toggle" id="e-default" ${server.default ? "checked" : ""}>
-      <span>Preselect this server in the picker</span></label>
     <label class="field"><span>Replace credentials <span class="muted">(optional)</span></span>
       <textarea class="json-edit" style="min-height:90px" id="e-token"
         placeholder="paste a new enrollment string to rotate the certificate"
@@ -187,7 +183,6 @@ function serverEditDialog(server) {
     const body = {
       label: $("#e-label", backdrop).value.trim(),
       url: $("#e-url", backdrop).value.trim(),
-      default: $("#e-default", backdrop).checked,
     };
     if (!body.label) throw new Error("name is required");
     if (!body.url) throw new Error("url is required");

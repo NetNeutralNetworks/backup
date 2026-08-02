@@ -102,7 +102,7 @@ gateway:
   servers:
     # written by enrollment; each server's client bundle is derived from its
     # id: <root>/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}
-    - { id: local, label: "Local", url: "https://localhost:8443", default: true }
+    - { id: local, label: "Local", url: "https://localhost:8443" }
 ```
 
 - **`mode: none`** disables the login entirely (dev); every request is granted
@@ -149,8 +149,8 @@ nbctl gateway servers rm hv01
 ```
 
 `add` writes the bundle to `<root>/gateway/mtls/<id>/` (0700, key 0600) and
-appends the `servers[]` entry. `--default` preselects it in the picker,
-`--id`/`--label`/`--url` override the exported values, and `--verify` probes the
+appends the `servers[]` entry. `--id`/`--label`/`--url` override the exported
+values, and `--verify` probes the
 backend over the new bundle — a 403 there is the expected answer, since the
 gateway identity is only authorized when carrying a per-user assertion, which
 only the running gateway mints. **Restart `serve-gateway`** to pick the server
@@ -159,8 +159,8 @@ up; clients and signing keys are built at startup.
 ### …or from the web UI
 
 The **Backup servers** page has the same three actions for signed-in admins:
-paste the enrollment string into "Add backup server…", edit a server's name, URL
-or default flag, and remove one behind a typed confirmation. Editing can also
+paste the enrollment string into "Add backup server…", edit a server's name or
+URL, and remove one behind a typed confirmation. Editing can also
 rotate the credentials — paste a fresh enrollment string — but never exposes the
 certificate paths, which stay derived from the server's id.
 

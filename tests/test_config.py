@@ -617,14 +617,7 @@ def test_gateway_config_roundtrip(tmp_path):
                     "mode": "local",
                     "local": {"users": [{"username": "a", "password": "p"}]},
                 },
-                "servers": [
-                    {
-                        "id": "local",
-                        "label": "L",
-                        "url": "https://x",
-                        "default": True,
-                    }
-                ],
+                "servers": [{"id": "local", "label": "L", "url": "https://x"}],
             },
         }
     )

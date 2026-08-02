@@ -814,7 +814,6 @@ class BackendServer(_Model):
     id: str  # used in /s/{id}/... proxy URLs and as the bundle directory name
     label: str  # shown in the UI picker
     url: HttpUrl  # backend base URL, e.g. https://host:8443
-    default: bool = False  # preselected in the UI picker
 
     @model_validator(mode="before")
     @classmethod
@@ -891,12 +890,10 @@ class GatewayConfig(_Model):
         )
 
     @model_validator(mode="after")
-    def _unique_and_single_default(self) -> GatewayConfig:
+    def _unique_server_ids(self) -> GatewayConfig:
         ids = [s.id for s in self.servers]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate gateway server id")
-        if sum(1 for s in self.servers if s.default) > 1:
-            raise ValueError("at most one gateway server may be default")
         return self
 
 

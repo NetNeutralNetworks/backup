@@ -139,12 +139,12 @@ def test_update_changes_metadata_and_can_replace_credentials(env, token):
 
     resp = client.patch(
         "/gateway/servers/hv01.example.com",
-        json={"label": "Renamed", "default": True},
+        json={"label": "Renamed"},
         headers=ORIGIN,
     )
     assert resp.status_code == 200
     entry = load_gateway_config(cfg).gateway.servers[0]
-    assert entry.label == "Renamed" and entry.default is True
+    assert entry.label == "Renamed"
     assert (
         server_bundle("hv01.example.com").cert.read_text() == before
     )  # untouched without a token

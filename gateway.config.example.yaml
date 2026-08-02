@@ -59,7 +59,6 @@ gateway:
     - id: local
       label: "local backup server"
       url: "https://localhost:8443"
-      default: true               # preselected in the UI picker
 
   # Fleet aggregation cache. A background task mirrors each backend's read-models
   # (jobs, backup summaries, audit, per-VM state) into a local disposable SQLite

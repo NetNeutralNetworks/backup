@@ -43,7 +43,7 @@ _BAD_TOKEN = "not a valid enrollment string"
 
 def _entry_key(s: BackendServer) -> tuple:
     """Everything about an entry that `create_app` bakes in at startup."""
-    return (s.id, s.label, str(s.url), s.default)
+    return (s.id, s.label, str(s.url))
 
 
 def restart_required(
@@ -127,7 +127,6 @@ def make_server_routes(
             "id": entry.id,
             "label": entry.label,
             "url": str(entry.url),
-            "default": entry.default,
             "live": entry.id in live_ids,
         }
 
@@ -182,12 +181,7 @@ def make_server_routes(
                 if value:
                     setattr(payload, field, str(value))
             payload.id = payload.id.lower()
-            entry = enroll.install(
-                payload,
-                config_path,
-                make_default=bool(data.get("default")),
-                force=bool(data.get("force")),
-            )
+            entry = enroll.install(payload, config_path, force=bool(data.get("force")))
         except enroll.EnrollmentError as exc:
             return JSONResponse(
                 {"detail": str(exc)}, status_code=HTTPStatus.BAD_REQUEST
@@ -216,7 +210,6 @@ def make_server_routes(
                 config_path,
                 label=data.get("label"),
                 url=data.get("url"),
-                default=data.get("default"),
                 payload=_token(data),
                 force=bool(data.get("force")),
             )

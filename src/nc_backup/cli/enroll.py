@@ -395,7 +395,6 @@ def install(
     payload: EnrollmentPayload,
     config_path: pathlib.Path | str,
     *,
-    make_default: bool = False,
     force: bool = False,
 ) -> BackendServer:
     """Validate, write the bundle, and add the server to the gateway config."""
@@ -404,12 +403,7 @@ def install(
     service = load_gateway_config(config_path)
     check_duplicate(service.gateway, payload, force=force)
 
-    entry = BackendServer(
-        id=payload.id, label=payload.label, url=payload.url, default=make_default
-    )
-    if make_default:
-        for existing in service.gateway.servers:
-            existing.default = False
+    entry = BackendServer(id=payload.id, label=payload.label, url=payload.url)
     service.gateway.servers.append(entry)
     # Re-validate the whole section before touching disk: a config we'd refuse to
     # load must never be written.
@@ -426,7 +420,6 @@ def update(
     *,
     label: str | None = None,
     url: str | None = None,
-    default: bool | None = None,
     payload: EnrollmentPayload | None = None,
     force: bool = False,
 ) -> BackendServer:
@@ -469,11 +462,6 @@ def update(
         if not label.strip():
             raise EnrollmentError("label must not be empty")
         entry.label = label
-    if default:
-        for other in _others(service.gateway, server_id):
-            other.default = False
-    if default is not None:
-        entry.default = default
     # Re-validate the whole section before touching disk: a config we'd refuse to
     # load must never be written.
     gateway = GatewayConfig.model_validate(service.gateway.model_dump(mode="json"))

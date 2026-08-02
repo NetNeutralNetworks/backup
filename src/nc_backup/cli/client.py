@@ -310,12 +310,7 @@ def _cmd_gateway_add(args: argparse.Namespace) -> int:
             payload.label = args.label
         if args.url_advertise:
             payload.url = args.url_advertise
-        entry = enroll.install(
-            payload,
-            path,
-            make_default=args.default,
-            force=args.force,
-        )
+        entry = enroll.install(payload, path, force=args.force)
     except (enroll.EnrollmentError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -377,13 +372,12 @@ def _cmd_gateway_list(args: argparse.Namespace) -> int:
             "id": s.id,
             "label": s.label,
             "url": str(s.url),
-            "default": s.default,
             "bundle": "ok" if _bundle_ok(s.id) else "MISSING",
         }
         for s in servers
     ]
     if args.table:
-        print(_render_table(rows, ["id", "label", "url", "default", "bundle"]))
+        print(_render_table(rows, ["id", "label", "url", "bundle"]))
     else:
         print(json.dumps(rows, indent=2, sort_keys=True))
     return 0
@@ -1100,9 +1094,6 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     gw_add.add_argument("--id", help="override the server id")
     gw_add.add_argument("--label", help="override the UI label")
     gw_add.add_argument("--url", dest="url_advertise", help="override the backend URL")
-    gw_add.add_argument(
-        "--default", action="store_true", help="preselect this server in the UI picker"
-    )
     gw_add.add_argument(
         "--force",
         action="store_true",

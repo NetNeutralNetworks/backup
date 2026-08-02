@@ -283,18 +283,6 @@ def test_a_second_host_enrolls_cleanly(host, gateway):
     ]
 
 
-def test_default_moves_to_the_newest_and_stays_unique(host, gateway):
-    cfg = gateway
-    enroll.install(_payload(host(root="a")), cfg, make_default=True)
-    enroll.install(
-        _payload(host(root="b", name="hv02.example.com")),
-        cfg,
-        make_default=True,
-    )
-    servers = load_gateway_config(cfg).gateway.servers
-    assert [s.default for s in servers] == [False, True]
-
-
 def test_nothing_is_written_when_the_entry_is_rejected(host, gateway):
     resolved = host()
     cfg = gateway

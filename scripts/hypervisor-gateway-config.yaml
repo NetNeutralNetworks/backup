@@ -32,7 +32,6 @@ gateway:
     - id: local
       label: "lab1"
       url: "https://localhost:8443"
-      default: true                   # preselected in the UI picker
     - id: local2
       label: "lab2"
       url: "https://127.0.0.1:8443"

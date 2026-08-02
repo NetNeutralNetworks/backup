@@ -242,7 +242,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
 tls: { server_names }   # shared server TLS (same cert as the API)
 gateway:                # the gateway (runs when `serve-gateway` starts)
   { host, port, session_secret, session_idle_timeout_minutes,
-    auth: { mode, dev_role, local, oauth }, servers: [{id, label, url, default}] }
+    auth: { mode, dev_role, local, oauth }, servers: [{id, label, url}] }
 ```
 
 **Every path the service owns is fixed** — neither file carries a path setting.
@@ -377,7 +377,6 @@ gateway:
     - id: local                                 # bundle derived: <root>/gateway/mtls/local/
       label: "local backup server"
       url: "https://localhost:8443"
-      default: true                             # preselected in the UI picker
   cache:                                        # fleet aggregation cache (fleet-cache.db) → /fleet/*
     enabled: true                               # false = no ingest; /fleet/* serve whatever is cached
     poll_interval_seconds: 60                   # reconcile poll cadence (jobs/backups/audit)

@@ -326,8 +326,10 @@ async function boot() {
     await renderServers();
     return;
   }
-  // Resolve the persisted scope: keep "__all__" only with >1 server; otherwise
-  // pin to a specific server (the active one). Single-server → no all-scope.
+  // Resolve the view scope: a first visit opens on all servers when several
+  // are enrolled, else on the only one. A persisted choice is kept — "__all__"
+  // only with >1 server, a server id only while it still exists.
+  if (!scope) setScopeState(availableServers.length > 1 ? ALL : currentServer);
   if (scope === ALL && availableServers.length < 2) setScopeState(currentServer);
   if (scope !== ALL && !availableServers.some((s) => s.id === scope)) {
     setScopeState(currentServer);
