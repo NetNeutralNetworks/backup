@@ -71,14 +71,17 @@ _TOKEN_REFRESH_SKEW = 60
 # Drop server-side refresh tokens untouched for this long (dead sessions).
 _TOKEN_RETENTION = timedelta(days=1)
 
-# End-to-end hop-by-hop headers we must not blindly copy through. The user
-# assertion is always stripped from the inbound request and re-minted by the
-# gateway, so a browser can never smuggle one to the backend.
+# Never copied through: the hop-by-hop set, the inbound assertion (always
+# re-minted, so a browser can't smuggle one), and the browser's credentials —
+# the backend authenticates by mTLS plus the assertion, and forwarding our
+# bearer-equivalent session cookie would give every server a replayable login.
 _SKIP_REQUEST_HEADERS = {
     "host",
     "connection",
     "keep-alive",
     "transfer-encoding",
+    "cookie",
+    "authorization",
     ASSERTION_HEADER,
 }
 # Hop-by-hop headers only. Content-Length is END-TO-END and must be forwarded:

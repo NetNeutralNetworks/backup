@@ -479,6 +479,20 @@ def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):
     assert _decode(certs, token)["role"] == "viewer"  # the session's real role
 
 
+def test_browser_credentials_are_not_forwarded(certs, monkeypatch):
+    """The session cookie is bearer-equivalent and the backend never reads one.
+    Forwarding it would give any enrolled server a replayable gateway login."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg_signed(certs, role="viewer"))
+    seen = _capture_headers(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        tc.post("/auth/login", json={"username": "u", "password": "pw"})
+        assert tc.cookies.get("session")  # the login really set one
+        tc.get("/s/a/api/v1/status", headers={"authorization": "Bearer sekrit"})
+    assert "cookie" not in seen["headers"]
+    assert "authorization" not in seen["headers"]
+
+
 def test_local_users_each_get_their_role(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = GatewayConfig.model_validate(
