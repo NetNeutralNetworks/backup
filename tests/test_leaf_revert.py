@@ -194,7 +194,6 @@ def test_revert_fails_closed_when_host_unreachable(tmp_path, monkeypatch):
 
 def _mgr_with_store(tmp_path):
     cfg = AppConfig(
-        config={"system": {"state_dir": str(tmp_path / "state")}},
         repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
     )
     return JobManager(lambda: cfg)

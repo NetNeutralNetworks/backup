@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import hostkeys
-from ..config import Hypervisor
+from ..config import Hypervisor, qemu_ssh_dir
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
 from .common import audit, child_or_404, cluster_or_404
@@ -100,7 +100,7 @@ def _selection(body: SelectRequest) -> dict[str, Any]:
 @router.get("/hostkeys", response_model=TrustedList)
 def list_trusted(request: Request) -> Any:
     """Host keys currently trusted (known_hosts), without the key blobs."""
-    ssh_dir = request.app.state.config.config.system.qemu_ssh
+    ssh_dir = qemu_ssh_dir()
     return {
         "hostkeys": [
             {"host": k.host, "key_type": k.key_type, "fingerprint": k.fingerprint}
@@ -112,7 +112,7 @@ def list_trusted(request: Request) -> Any:
 @router.get("/hostkeys/pending", response_model=PendingList)
 def list_pending(request: Request) -> Any:
     """Scanned keys awaiting review; `status: changed` = possible MITM."""
-    ssh_dir = request.app.state.config.config.system.qemu_ssh
+    ssh_dir = qemu_ssh_dir()
     return {"pending": [asdict(e) for e in hostkeys.list_pending(ssh_dir)]}
 
 
@@ -151,7 +151,7 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     results = await asyncio.to_thread(
         hostkeys.scan,
         hvs,
-        cfg.config.system.qemu_ssh,
+        qemu_ssh_dir(),
         keyscan_command=cfg.config.runner.keyscan_command,
         timeout=cfg.config.runner.discovery_timeout,
         now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
@@ -174,7 +174,7 @@ def _resolve_pending(
 
     Select the entries via the body: exactly one of `fingerprints`, `host` or
     `all`. Both actions need `hostkey.trust`."""
-    ssh_dir = request.app.state.config.config.system.qemu_ssh
+    ssh_dir = qemu_ssh_dir()
     op = hostkeys.confirm if action is HostkeyAction.confirm else hostkeys.reject
     try:
         entries = op(ssh_dir, **_selection(body))

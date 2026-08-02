@@ -125,7 +125,7 @@ def test_put_config_persists_and_reloads(tmp_path):
 def test_config_write_records_an_audit_row(tmp_path):
     # An in-process caller is a superuser; a config write should leave an audit
     # trail readable via /audit (audit.read, held by the superuser).
-    cfg = AppConfig(config={"system": {"state_dir": str(tmp_path / "state")}})
+    cfg = AppConfig()
     app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     client = TestClient(app)
     assert (
@@ -147,7 +147,7 @@ def test_config_write_records_an_audit_row(tmp_path):
 def test_inventory_mutations_are_audited(tmp_path):
     # Cluster/hypervisor/VM and repository writes all leave an `inventory.*`
     # audit row, filterable under the single `inventory` category.
-    cfg = AppConfig(config={"system": {"state_dir": str(tmp_path / "state")}})
+    cfg = AppConfig()
     app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     client = TestClient(app)
     assert client.post("/api/v1/clusters", json={"name": "c1"}).status_code == 201
@@ -2066,13 +2066,12 @@ def test_get_put_config_roundtrip_with_backup_server_config(tmp_path):
 
 
 def _hostkeys_client(tmp_path, clusters=None):
-    """API client whose qemu_ssh is a tmp dir (never the real default)."""
-    cfg = AppConfig(
-        config={"system": {"qemu_ssh": str(tmp_path / "ssh")}},
-        clusters=clusters or [],
-    )
+    """API client; qemu_ssh is the fixed dir under the per-test root."""
+    from nc_backup.config import qemu_ssh_dir
+
+    cfg = AppConfig(clusters=clusters or [])
     client = TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml"))
-    return client, tmp_path / "ssh"
+    return client, qemu_ssh_dir()
 
 
 def _cluster_with_hv():

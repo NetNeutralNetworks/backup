@@ -41,7 +41,6 @@ def _app(tmp_path):
             }
         ],
     )
-    cfg.config.system.state_dir = tmp_path
     app = create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
 
     async def fake_submit(cluster, vm, level, *, requested_by=None):

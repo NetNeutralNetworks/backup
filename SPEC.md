@@ -218,10 +218,10 @@ Complete field shape:
 
 ```yaml
 # ---- API file: /etc/ncubed/nc-backup/api/config.yaml ---------------------------
-tls: { server_names, cert, key, cacert }   # shared server TLS; the CA lives in system.pki
+tls: { server_names }   # shared server TLS (at the fixed tls paths, below)
 backup_server:          # the API service (runs when `serve-api` starts)
   config:                 # tunable settings edited through the /config API
-    system:   { pki, qemu_ssh, qemu_tls, max_workers,
+    system:   { max_workers,
                 max_concurrent_backups_per_hypervisor, repository_refresh_seconds,
                 hypervisor_status_ttl_seconds,
                 metrics_enabled, metrics_sample_seconds,
@@ -239,54 +239,68 @@ backup_server:          # the API service (runs when `serve-api` starts)
                       schedule, rotation, retention, threshold}] } ]
 
 # ---- gateway file: /etc/ncubed/nc-backup/gateway/config.yaml -------------------
-tls: { server_names, cert, key, cacert }   # shared server TLS (same cert as the API)
+tls: { server_names }   # shared server TLS (same cert as the API)
 gateway:                # the gateway (runs when `serve-gateway` starts)
-  { host, port, state_dir, session_secret, session_idle_timeout_minutes,
-    auth: { mode, dev_role, local, oauth }, servers: [{id, label, url, cert, key, cacert, default}] }
+  { host, port, session_secret, session_idle_timeout_minutes,
+    auth: { mode, dev_role, local, oauth }, servers: [{id, label, url, default}] }
 ```
+
+**Every path the service owns is fixed** — neither file carries a path setting.
+The tree hangs off `NC_BACKUP_ROOT` (default `/etc/ncubed/nc-backup`):
+
+```
+<root>/api/config.yaml     API service config
+<root>/api/pki/            CA cert + admin/gateway/metrics client bundles
+<root>/api/qemu-ssh/       libvirt ssh identity + known_hosts
+<root>/api/qemu-tls/       libvirt client certs (?pkipath=)
+<root>/tls/                server.pem, server.key, cacert.pem
+<root>/gateway/config.yaml gateway service config
+<root>/gateway/mtls/       staged gateway bundle; <id>/ per enrolled server
+```
+
+Operational state (job history + logs, metrics DB, gateway sessions, fleet
+cache) lives under `NC_BACKUP_STATE_DIR` (default `/var/lib/nc-backup`). A
+config carrying a removed path key (`tls.cert/key/cacert`, `system.pki`,
+`system.qemu_ssh`, `system.qemu_tls`, `system.state_dir`, `gateway.state_dir`,
+`gateway.mtls_dir`, `servers[].cert/key/cacert`) fails to load with an error
+naming the key and its fixed location. Bring-your-own certs = place files at
+the canonical paths (the generators never overwrite). Deployment choices stay
+configurable: `repositories[].dir`, `system.mount_dir`, `runner.scratch_dir`.
 
 A `servers[]` entry is written by `nbctl gateway servers add <enrollment string>`, which
 also writes that server's client bundle to
-`/etc/ncubed/nc-backup/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}`
-(dir 0700, key 0600) — one directory per enrolled server, alongside the flat
-bundle `nbctl pki init` stages for a co-located backend. The string comes from
+`<root>/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}` (dir 0700, key
+0600) — one directory per enrolled server, derived from the id, alongside the
+flat bundle `nbctl pki init` stages. The string comes from
 `nbctl pki export-gateway` on the backup server. See `src/nc_backup/gateway/README.md`.
 
-The gateway's `tls:` block is the shared server cert when it is co-located with an API.
-On a gateway-only host, `nbctl gateway tls init` issues one from a throwaway CA into the
-paths `tls.cert/key/cacert` name — 397 days by default, since Safari and Chrome reject
-browser-facing certs valid beyond 398, and reissued with `--force`. It refuses, `--force`
-included, to write
-over the API's `cacert.pem`: that file is the API listener's `ssl_ca_certs`, and replacing
-it invalidates every client certificate the API has issued.
+The gateway serves the shared server cert when it is co-located with an API. On
+a gateway-only host, `nbctl gateway tls init` issues one from a throwaway CA
+into the fixed tls paths — 397 days by default, since Safari and Chrome reject
+browser-facing certs valid beyond 398, and reissued with `--force`. It refuses,
+`--force` included, to run on a host carrying the API's PKI: the tls dir's
+`cacert.pem` is the API listener's `ssl_ca_certs`, and replacing it invalidates
+every client certificate the API has issued.
 
 ### Reference configs
 
 Two annotated references, `api.config.example.yaml` and
-`gateway.config.example.yaml` (repo root). Paths shown are the defaults;
-commented fields fall back to those defaults.
+`gateway.config.example.yaml` (repo root).
 
 ```yaml
 # ---- API file (api.config.example.yaml) -------------------------------------
 # ---- shared server TLS ------------------------------------------------------
-# The server cert both listeners present (the API adds mandatory mTLS; the gateway
-# is server-cert only). The same `tls` section appears in the gateway file; with
-# these defaults both point at /etc/ncubed/nc-backup/tls. Generated by `nbctl pki
-# init` (not the server): server.pem/server.key/cacert.pem under
-# /etc/ncubed/nc-backup/tls, and the CA (cacert.pem + cacert.key) under system.pki.
+# The server cert both listeners present (the API adds mandatory mTLS; the
+# gateway is server-cert only), at the fixed <root>/tls/ paths. Generated by
+# `nbctl pki init` (not the server), which also puts the CA cert + client
+# bundles under <root>/api/pki.
 tls:
   server_names: []              # extra SANs for the auto-generated server cert
-  # cert:   /etc/ncubed/nc-backup/tls/server.pem     # uncomment to supply your own
-  # key:    /etc/ncubed/nc-backup/tls/server.key
-  # cacert: /etc/ncubed/nc-backup/tls/cacert.pem
 
 # ---- the backup control-plane API service -----------------------------------
 backup_server:
   config:                                       # tunable settings edited via the /config API
     system:
-      pki:      /etc/ncubed/nc-backup/api/pki      # CA key + admin/gateway/metrics client certs
-      qemu_ssh: /etc/ncubed/nc-backup/api/qemu-ssh # ssh key + known_hosts for qemu+ssh
-      qemu_tls: /etc/ncubed/nc-backup/api/qemu-tls # client certs for qemu+tls (?pkipath=)
       max_workers: 4                            # max simultaneous backups (default: CPU count)
       max_concurrent_backups_per_hypervisor: 2  # per-hv cap; excess backups queue
       repository_refresh_seconds: 900           # background repository-snapshot interval
@@ -349,7 +363,6 @@ tls:                                            # same shared server cert as the
 gateway:
   host: localhost                               # loopback only; "::" = all interfaces
   port: 9443                                    # always HTTPS over the shared tls cert (no plain HTTP)
-  state_dir: /var/lib/nc-backup                 # SQLite: OAuth refresh tokens + gateway sign-in audit (gateway.db) + fleet-cache.db
   session_secret:                               # unset → generated + written back on first start
   session_idle_timeout_minutes: 30              # idle logout (local+oauth); 0 = never
   auth:
@@ -361,12 +374,9 @@ gateway:
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes: [openid, email, profile],
     #          groups_claim, group_roles, default_role }
   servers:                                      # backends the gateway reaches over mTLS
-    - id: local
+    - id: local                                 # bundle derived: <root>/gateway/mtls/local/
       label: "local backup server"
       url: "https://localhost:8443"
-      # cert/key/cacert default to the gateway client bundle (gateway.pem/.key) under
-      # /etc/ncubed/nc-backup/gateway/mtls (staged there by the API from its PKI);
-      # set only to use a different bundle.
       default: true                             # preselected in the UI picker
   cache:                                        # fleet aggregation cache (fleet-cache.db) → /fleet/*
     enabled: true                               # false = no ingest; /fleet/* serve whatever is cached
@@ -412,12 +422,11 @@ gateway:
   three client certs with fixed common names**: `admin` (`nc-backup-admin`),
   `gateway` (`nc-backup-gateway`), and `metrics` (`nc-backup-metrics`, the
   scrape identity), and stages the `gateway` bundle into the gateway dir. The CA
-  (`cacert.pem` + `cacert.key`) and the client bundles (`admin.pem`,
-  `gateway.pem`, `nc-backup-metrics.pem` + keys) live in `system.pki` (default
-  `/etc/ncubed/nc-backup/api/pki`); the server cert (`server.pem`/`server.key`) and a
-  copy of `cacert.pem` land beside the configured `tls.cert` (default
-  `/etc/ncubed/nc-backup/tls`) — the listener's `ssl_ca_certs`. Keys `0600`, dirs
-  `0700`. The **server generates nothing** and refuses to start if the material is
+  cert and the client bundles (`admin.pem`, `gateway.pem`,
+  `nc-backup-metrics.pem` + keys) live in the fixed `<root>/api/pki`; the server
+  cert (`server.pem`/`server.key`) and a copy of `cacert.pem` land in
+  `<root>/tls` — the listener's `ssl_ca_certs`. The CA key is never written.
+  Keys `0600`, dirs `0700`. The **server generates nothing** and refuses to start if the material is
   absent (pointing to `pki init`); in Docker, set `NC_BACKUP_INIT_CERTS=1` to run
   `pki init` from the entrypoint before serving.
 
@@ -522,7 +531,7 @@ losing `history.db` never affects backups (§14).
 
 There is **no server issuance endpoint** and **no arbitrary client-cert
 minting** — the server holds no CA key. The API accepts exactly the three
-fixed-CN client certs that `nbctl pki init` mints from the CA in `system.pki`:
+fixed-CN client certs that `nbctl pki init` mints from the CA in `<root>/api/pki`:
 `admin` (`nc-backup-admin`), `gateway` (`nc-backup-gateway`), and `metrics`
 (`nc-backup-metrics`). An identity's role is fixed by its cert; there is no
 CN→role allow-list to configure.
@@ -530,7 +539,7 @@ CN→role allow-list to configure.
 ### SSH host-key trust (`hostkeys.py`)
 
 Hypervisors are reached over `qemu+ssh://`; every connection verifies the host
-against `{system.qemu_ssh}/known_hosts` (default `/etc/ncubed/nc-backup/api/qemu-ssh`).
+against `<root>/api/qemu-ssh/known_hosts`.
 Trust is **review-then-confirm**:
 
 - `scan` runs `ssh-keyscan` and classifies each key as trusted / **new** /
@@ -547,11 +556,11 @@ Trust is **review-then-confirm**:
 
 The libvirt/virsh connection uses the URI's `keyfile=`, but virtnbdbackup's own
 SSH (paramiko) session ignores it — so nc-backup also passes
-**`--ssh-private-key`** (auto-resolved from `system.qemu_ssh` as
+**`--ssh-private-key`** (auto-resolved from `<root>/api/qemu-ssh` as
 `id_ed25519`/`id_ecdsa`/`id_rsa`) for `*+ssh` backups and restores.
 
 For `qemu+tls://` connections, `resolve_uri` always appends
-`?pkipath=<system.qemu_tls>` (default `/etc/ncubed/nc-backup/api/qemu-tls`) — the
+`?pkipath=<root>/api/qemu-tls` — the
 same augmentation as `known_hosts=` for `*+ssh`, applied to every discovery,
 backup, restore and recovery URI (virsh + virtnbdbackup both read the client
 certs from there). Populate that dir with `clientcert.pem`/`clientkey.pem`/
@@ -604,7 +613,7 @@ and persisted back to the config so they do.
 Authentication state is a `user` + `role` value stored in the session. OAuth
 refresh tokens are **not** kept in the cookie (Starlette signs it but does not
 encrypt it, so the client can read it): they live in a gateway-side SQLite store
-(`{gateway.state_dir}/gateway.db`) keyed by an opaque `sid` the cookie
+(`{state_dir}/gateway.db`) keyed by an opaque `sid` the cookie
 carries, and are evicted on logout and on a failed refresh.
 
 **Idle timeout.** `gateway.session_idle_timeout_minutes` (default 30, 0
@@ -1132,20 +1141,20 @@ behaviour.
   `keyfile=`/`known_hosts=` from the URI (pinned by `augment_uri`), but
   **virtnbdbackup's own paramiko session ignores the URI** — so the ssh login
   user (`--ssh-user`, from the URI's userinfo) and key (`--ssh-private-key`, from
-  `system.qemu_ssh`) are passed explicitly (needs virtnbdbackup ≥ 2.47). Both
+  the qemu-ssh dir) are passed explicitly (needs virtnbdbackup ≥ 2.47). Both
   must line up or the data copy fails while discovery succeeds.
 - **Host keys are refused until confirmed.** A newly added hypervisor's key sits
   in the pending store; every connection to it fails with an actionable
   `HostKeyUnverified` until an admin confirms — this is intended, not a bug.
 - **qemu+tls:** the libvirt **control** channel authenticates by client cert —
-  every `qemu+tls://` URI is auto-given `?pkipath=<system.qemu_tls>`, and that dir
+  every `qemu+tls://` URI is auto-given `?pkipath=<root>/api/qemu-tls`, and that dir
   must contain `clientcert.pem`/`clientkey.pem`/`cacert.pem`. The **data** channel
   is unchanged: virtnbdbackup's paramiko session still uses ssh (key from
-  `system.qemu_ssh`), and since a `+tls` URI's username is a libvirt identity (not
+  the qemu-ssh dir), and since a `+tls` URI's username is a libvirt identity (not
   the ssh login), the ssh user must be given in the URI's userinfo —
   `qemu+tls://root@{fqdn}/system` — to be passed as `--ssh-user`.
 - **Two independent TLS domains** that are easy to conflate: the control-plane
-  mTLS PKI (`system.pki` + `tls/`) secures the API, while `system.qemu_tls`
+  mTLS PKI (`api/pki` + `tls/`) secures the API, while the qemu-tls dir
   secures the libvirt connection to hypervisors. Different CAs, different files.
 
 ### Dirty bitmaps & checkpoints (the "Bitmap already exists" trap)

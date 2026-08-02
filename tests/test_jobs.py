@@ -19,17 +19,17 @@ def _mgr(tmp_path):
     return JobManager(lambda: cfg)
 
 
-# ---- job store lives under system.state_dir (off the backup volumes) --------
+# ---- job store lives under the fixed state dir (off the backup volumes) -----
 
 
-def _repo_cfg(tmp_path, state=None):
+def _repo_cfg(tmp_path):
     return AppConfig(
-        config={"system": {"state_dir": str(state or tmp_path / "state")}},
         repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
     )
 
 
-def test_job_db_lives_under_state_dir(tmp_path):
+def test_job_db_lives_under_state_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path / "state"))
     cfg = _repo_cfg(tmp_path)
     jm = JobManager(lambda: cfg)
     assert jm._job_store() is not None
@@ -37,8 +37,9 @@ def test_job_db_lives_under_state_dir(tmp_path):
     assert not (tmp_path / "repo" / "state").exists()  # nothing under the repo
 
 
-def test_job_store_degrades_when_state_dir_unwritable(tmp_path):
-    cfg = _repo_cfg(tmp_path, state="/proc/nc-backup-nope")
+def test_job_store_degrades_when_state_dir_unwritable(tmp_path, monkeypatch):
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", "/proc/nc-backup-nope")
+    cfg = _repo_cfg(tmp_path)
     jm = JobManager(lambda: cfg)
     assert jm._job_store() is None  # logged + degraded, no crash
 
@@ -365,7 +366,7 @@ def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
     from nc_backup.jobs import Job
 
     cfg = AppConfig(
-        config={"system": {"state_dir": str(tmp_path / "state"), "max_workers": 1}},
+        config={"system": {"max_workers": 1}},
         repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
     )
     jm = JobManager(lambda: cfg)
@@ -761,14 +762,15 @@ def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
 
 
 def test_ssh_credentials_auto_resolve_for_remote_uris(tmp_path):
-    ssh = tmp_path / "ssh"
-    ssh.mkdir()
+    from nc_backup.config import qemu_ssh_dir
+
+    ssh = qemu_ssh_dir()
+    ssh.mkdir(parents=True)
     (ssh / "id_ed25519").write_text("k")
     cfg = AppConfig(
         repositories={
             "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
         },
-        config={"system": {"qemu_ssh": str(ssh)}},
     )
     jm = JobManager(lambda: cfg)
     key = str(ssh / "id_ed25519")
@@ -782,13 +784,13 @@ def test_ssh_credentials_auto_resolve_for_remote_uris(tmp_path):
 
 
 def test_ssh_credentials_no_key_when_none_in_qemu_ssh(tmp_path):
-    ssh = tmp_path / "ssh"
-    ssh.mkdir()  # empty — no id_* key
+    from nc_backup.config import qemu_ssh_dir
+
+    qemu_ssh_dir().mkdir(parents=True)  # empty — no id_* key
     cfg = AppConfig(
         repositories={
             "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
         },
-        config={"system": {"qemu_ssh": str(ssh)}},
     )
     jm = JobManager(lambda: cfg)
     # User still comes from the URI; only the key is absent.

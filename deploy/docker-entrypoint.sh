@@ -7,15 +7,16 @@
 #   docker run <image> api --log-level debug    → extra args pass through
 #   docker run <image> nbctl status   → anything else is exec'd as-is
 #
-# Each service reads its own config file: the API from
-# /etc/ncubed/nc-backup/api/config.yaml (override with NC_BACKUP_API_CONFIG), the
-# gateway from /etc/ncubed/nc-backup/gateway/config.yaml (override with
-# NC_BACKUP_GATEWAY_CONFIG). Set NC_BACKUP_INIT_CERTS=1 to generate the PKI (via
-# `nbctl pki init`, which reads the API file) before serving (api/both modes).
+# Each service reads its own config file from the fixed tree under
+# NC_BACKUP_ROOT (default /etc/ncubed/nc-backup): api/config.yaml for the API
+# (override with NC_BACKUP_API_CONFIG), gateway/config.yaml for the gateway
+# (override with NC_BACKUP_GATEWAY_CONFIG). Set NC_BACKUP_INIT_CERTS=1 to
+# generate the PKI (via `nbctl pki init`) before serving (api/both modes).
 set -euo pipefail
 
-api_config="${NC_BACKUP_API_CONFIG:-/etc/ncubed/nc-backup/api/config.yaml}"
-gateway_config="${NC_BACKUP_GATEWAY_CONFIG:-/etc/ncubed/nc-backup/gateway/config.yaml}"
+ncb_root="${NC_BACKUP_ROOT:-/etc/ncubed/nc-backup}"
+api_config="${NC_BACKUP_API_CONFIG:-${ncb_root}/api/config.yaml}"
+gateway_config="${NC_BACKUP_GATEWAY_CONFIG:-${ncb_root}/gateway/config.yaml}"
 
 # Point ~/.ssh/known_hosts at nc-backup's managed host-key store.
 #
@@ -26,19 +27,8 @@ gateway_config="${NC_BACKUP_GATEWAY_CONFIG:-/etc/ncubed/nc-backup/gateway/config
 # confirmed through the hostkeys API instead of an empty in-container default.
 # (An operator-provided real file at ~/.ssh/known_hosts is left untouched.)
 link_known_hosts() {
-    local ssh_dir home target
-    ssh_dir="$(python3 - "$api_config" <<'PY' 2>/dev/null || true
-import sys, yaml
-try:
-    cfg = yaml.safe_load(open(sys.argv[1])) or {}
-except Exception:
-    cfg = {}
-system = (cfg.get("backup_server") or {}).get("system") or {}
-print(system.get("qemu_ssh") or "/etc/ncubed/nc-backup/api/qemu-ssh")
-PY
-)"
-    target="${ssh_dir:-/etc/ncubed/nc-backup/api/qemu-ssh}"
-    target="${target%/}/known_hosts"
+    local home target
+    target="${ncb_root}/api/qemu-ssh/known_hosts"  # the fixed qemu-ssh dir
     home="${HOME:-/root}"
     mkdir -p "$home/.ssh" && chmod 700 "$home/.ssh"
     if [ ! -e "$home/.ssh/known_hosts" ] || [ -L "$home/.ssh/known_hosts" ]; then

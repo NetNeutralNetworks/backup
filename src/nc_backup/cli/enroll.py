@@ -28,8 +28,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from .. import config
 from ..config import (
-    DEFAULT_GATEWAY_MTLS_DIR,
     GATEWAY_CN,
     BackendServer,
     GatewayConfig,
@@ -227,8 +227,6 @@ def normalized_url(url: str) -> str:
 
 
 def build(
-    pki_dir: pathlib.Path | str,
-    server_cert: pathlib.Path | str,
     *,
     port: int,
     configured_names: list[str] | None = None,
@@ -238,12 +236,13 @@ def build(
 ) -> EnrollmentPayload:
     """Package this host's gateway bundle for export. Raises EnrollmentError.
 
-    The URL defaults to the first configured `tls.server_names` entry — the
-    operator's declared advertised name, already a SAN in the server cert — falling
-    back to the cert's CN. A loopback default is refused: it would be useless to a
-    remote gateway.
+    Reads the fixed PKI dir and server cert. The URL defaults to the first
+    configured `tls.server_names` entry — the operator's declared advertised name,
+    already a SAN in the server cert — falling back to the cert's CN. A loopback
+    default is refused: it would be useless to a remote gateway.
     """
-    pki_dir = pathlib.Path(pki_dir)
+    pki_dir = config.pki_dir()
+    server_cert = config.server_cert()
     material = {
         "cacert": pki_dir / "cacert.pem",
         "cert": pki_dir / "gateway.pem",
@@ -322,42 +321,20 @@ def server_cert_names(cert_path: pathlib.Path | str) -> frozenset[str]:
     return frozenset(names)
 
 
-def bundle_dir(mtls_dir: pathlib.Path | str, server_id: str) -> pathlib.Path:
-    """Where an enrolled server's client bundle lives: one directory per id.
+def write_bundle(payload: EnrollmentPayload) -> None:
+    """Write the client bundle for `payload` to its `server_bundle` paths.
 
-    A subdirectory rather than the flat layout `stage_gateway_bundle` writes, so a
-    co-located install's shared bundle is never touched by an enrollment.
+    One directory per id — a subdirectory rather than the flat layout
+    `stage_gateway_bundle` writes, so a co-located install's shared bundle is
+    never touched by an enrollment.
     """
-    return pathlib.Path(mtls_dir) / server_id
-
-
-def server_entry(
-    payload: EnrollmentPayload,
-    mtls_dir: pathlib.Path | str,
-    *,
-    default: bool = False,
-) -> BackendServer:
-    """The `servers[]` entry for `payload`, pointing at its bundle paths."""
-    target = bundle_dir(mtls_dir, payload.id)
-    return BackendServer(
-        id=payload.id,
-        label=payload.label,
-        url=payload.url,
-        cert=target / "client.pem",
-        key=target / "client.key",
-        cacert=target / "cacert.pem",
-        default=default,
-    )
-
-
-def write_bundle(mtls_dir: pathlib.Path | str, payload: EnrollmentPayload) -> None:
-    """Write the client bundle for `payload` into its own directory."""
-    target = bundle_dir(mtls_dir, payload.id)
+    bundle = config.server_bundle(payload.id)
+    target = bundle.cert.parent
     target.mkdir(parents=True, exist_ok=True)
     target.chmod(0o700)  # holds a private key — not world-traversable
-    write_private(target / "client.pem", payload.cert, 0o644)
-    write_private(target / "client.key", payload.key, 0o600)
-    write_private(target / "cacert.pem", payload.cacert, 0o644)
+    write_private(bundle.cert, payload.cert, 0o644)
+    write_private(bundle.key, payload.key, 0o600)
+    write_private(bundle.cacert, payload.cacert, 0o644)
 
 
 def _others(gateway: GatewayConfig, exclude_id: str | None) -> list[BackendServer]:
@@ -406,7 +383,7 @@ def check_duplicate(
         return
     fingerprint = ca_fingerprint(payload.cacert)
     for existing in _others(gateway, exclude_id):
-        if ca_fingerprint_file(existing.cacert) == fingerprint:
+        if ca_fingerprint_file(config.server_bundle(existing.id).cacert) == fingerprint:
             raise EnrollmentError(
                 f"this backup server's CA is already trusted as {existing.id!r} "
                 f"({existing.url}) — the same host reached by another name. Pass "
@@ -418,7 +395,6 @@ def install(
     payload: EnrollmentPayload,
     config_path: pathlib.Path | str,
     *,
-    mtls_dir: pathlib.Path | str = DEFAULT_GATEWAY_MTLS_DIR,
     make_default: bool = False,
     force: bool = False,
 ) -> BackendServer:
@@ -428,7 +404,9 @@ def install(
     service = load_gateway_config(config_path)
     check_duplicate(service.gateway, payload, force=force)
 
-    entry = server_entry(payload, mtls_dir, default=make_default)
+    entry = BackendServer(
+        id=payload.id, label=payload.label, url=payload.url, default=make_default
+    )
     if make_default:
         for existing in service.gateway.servers:
             existing.default = False
@@ -437,7 +415,7 @@ def install(
     # load must never be written.
     gateway = GatewayConfig.model_validate(service.gateway.model_dump(mode="json"))
 
-    write_bundle(mtls_dir, payload)
+    write_bundle(payload)
     save_service_section(config_path, "gateway", gateway.model_dump(mode="json"))
     return entry
 
@@ -446,7 +424,6 @@ def update(
     server_id: str,
     config_path: pathlib.Path | str,
     *,
-    mtls_dir: pathlib.Path | str = DEFAULT_GATEWAY_MTLS_DIR,
     label: str | None = None,
     url: str | None = None,
     default: bool | None = None,
@@ -497,18 +474,12 @@ def update(
             other.default = False
     if default is not None:
         entry.default = default
-    if payload is not None:
-        # New credentials are managed by us, so the entry follows them into the
-        # bundle directory even if it previously pointed somewhere hand-configured.
-        fresh = server_entry(payload, mtls_dir, default=entry.default)
-        entry.cert, entry.key, entry.cacert = fresh.cert, fresh.key, fresh.cacert
-
     # Re-validate the whole section before touching disk: a config we'd refuse to
     # load must never be written.
     gateway = GatewayConfig.model_validate(service.gateway.model_dump(mode="json"))
 
     if payload is not None:
-        write_bundle(mtls_dir, payload)
+        write_bundle(payload)
     save_service_section(config_path, "gateway", gateway.model_dump(mode="json"))
     return entry
 
@@ -516,14 +487,13 @@ def update(
 def remove(
     server_id: str,
     config_path: pathlib.Path | str,
-    *,
-    mtls_dir: pathlib.Path | str = DEFAULT_GATEWAY_MTLS_DIR,
 ) -> tuple[BackendServer, pathlib.Path | None]:
     """Drop a server from the gateway config; return it and any bundle dir removed.
 
-    The bundle is deleted only when it is one we manage — the entry's cert must
-    resolve inside `mtls_dir/<id>`. A hand-configured or shared bundle path is left
-    alone (reported as None), so this can never delete arbitrary files.
+    The entry's bundle directory (`server_bundle(id)`) is deleted when present.
+    Deletion is gated on the id shape (_ID_RE — enforced at enrollment, but a
+    hand-edited config could carry anything), so it can never traverse out of
+    the mtls dir.
     """
     config_path = pathlib.Path(config_path)
     service = load_gateway_config(config_path)
@@ -537,12 +507,10 @@ def remove(
         config_path, "gateway", service.gateway.model_dump(mode="json")
     )
 
-    managed = bundle_dir(mtls_dir, server_id)
-    try:
-        owned = pathlib.Path(entry.cert).resolve().is_relative_to(managed.resolve())
-    except OSError:
-        owned = False
-    if owned and managed.is_dir():
+    if not _ID_RE.match(server_id) or ".." in server_id:
+        return entry, None  # fail closed: never rmtree outside the mtls dir
+    managed = config.server_bundle(server_id).cert.parent
+    if managed.is_dir():
         shutil.rmtree(managed)
         return entry, managed
     return entry, None

@@ -15,11 +15,6 @@ from nc_backup.config import GatewayConfig
 from nc_backup.gateway import app as gateway_app
 
 
-@pytest.fixture(autouse=True)
-def _tmp_state(tmp_path, monkeypatch):
-    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path))
-
-
 def _cfg():
     return GatewayConfig.model_validate(
         {
@@ -41,17 +36,11 @@ def _cfg():
                     "id": "a",
                     "label": "A",
                     "url": "https://a.example:8443",
-                    "cert": "/c",
-                    "key": "/k",
-                    "cacert": "/ca",
                 },
                 {
                     "id": "b",
                     "label": "B",
                     "url": "https://b.example:8443",
-                    "cert": "/c",
-                    "key": "/k",
-                    "cacert": "/ca",
                 },
             ],
         }

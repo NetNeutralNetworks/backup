@@ -43,7 +43,7 @@ from starlette.staticfiles import StaticFiles
 from joserfc import jwt
 from joserfc.jwk import OKPKey
 
-from ..config import AuthMode, CoreConfig, GatewayConfig
+from ..config import AuthMode, CoreConfig, GatewayConfig, server_bundle, state_dir
 from ..passwords import hash_password, verify_password
 from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from .broker import EventBroker
@@ -240,23 +240,38 @@ def create_app(
 
     # Server-side session state: OAuth refresh tokens live here, keyed by an
     # opaque sid the cookie carries, so the token is never sent to the browser.
-    store = GatewayStore(gateway.state_dir / "gateway.db")
+    store = GatewayStore(state_dir() / "gateway.db")
 
     # Cross-server aggregation cache: a separate, disposable SQLite file mirroring
     # each backend's read-models (jobs/metrics rollups/audit), keyed by server_id.
     # Own file so wiping it never drops OAuth sessions and its churn doesn't
     # contend with the auth write path.
-    cache = FleetCache(gateway.state_dir / "fleet-cache.db")
+    cache = FleetCache(state_dir() / "fleet-cache.db")
 
-    # One mTLS client per configured backend, keyed by id.
-    clients: dict[str, httpx.AsyncClient] = {
-        s.id: httpx.AsyncClient(
+    # One mTLS client per configured backend, keyed by id; each server's bundle
+    # lives at its derived server_bundle(id) paths. A server whose bundle is
+    # missing or unloadable gets no client — it 404s at the proxy and shows as
+    # not live in the UI — rather than taking the whole gateway down.
+    bundles = {s.id: server_bundle(s.id) for s in gateway.servers}
+    clients: dict[str, httpx.AsyncClient] = {}
+    for s in gateway.servers:
+        b = bundles[s.id]
+        try:
+            ctx = _ssl_context(str(b.cert), str(b.key), str(b.cacert))
+        except (OSError, ssl.SSLError) as exc:
+            logger.error(
+                "gateway: server '%s' has no usable mTLS bundle in %s (%s); "
+                "it will not be proxied — enroll it and restart",
+                s.id,
+                b.cert.parent,
+                exc,
+            )
+            continue
+        clients[s.id] = httpx.AsyncClient(
             base_url=s.url.rstrip("/"),
-            verify=_ssl_context(str(s.cert), str(s.key), str(s.cacert)),
+            verify=ctx,
             timeout=httpx.Timeout(30.0, read=None),
         )
-        for s in gateway.servers
-    }
 
     # The gateway private key each backend authenticates us with is also the key
     # we sign that backend's user assertions with (channel binding). A server
@@ -265,7 +280,7 @@ def create_app(
     signing_keys: dict[str, OKPKey] = {}
     for s in gateway.servers:
         try:
-            signing_keys[s.id] = OKPKey.import_key(pathlib.Path(s.key).read_bytes())
+            signing_keys[s.id] = OKPKey.import_key(bundles[s.id].key.read_bytes())
         except (OSError, ValueError) as exc:
             logger.error(
                 "gateway: no signing key for server '%s' (%s); its requests "
@@ -827,7 +842,6 @@ def create_app(
             session_role=_session_role,
             same_origin=same_origin,
             config_path=config_path,
-            mtls_dir=gateway.mtls_dir,
             store=store,
             live_ids=frozenset(clients),
         ),

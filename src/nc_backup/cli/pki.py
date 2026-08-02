@@ -15,10 +15,11 @@ That makes bootstrap all-or-nothing rather than per-file idempotent. A complete 
 a no-op; an absent one is generated whole; a **partial** one is refused, because
 without the key the missing pieces can't be recreated to match the surviving CA.
 
-The material is split across two directories so the client bundles aren't distributed
-alongside the server-facing cert:
+The material is split across two fixed directories (see the path functions in
+nc_backup.config; NC_BACKUP_ROOT moves the tree) so the client bundles aren't
+distributed alongside the server-facing cert:
 
-  ``pki_dir`` (the API's private PKI — ``system.pki``):
+  ``pki_dir()`` (the API's private PKI):
     cacert.pem               the CA cert (verifies server + clients)
     admin.pem / admin.key    the admin client cert (superuser; the only identity
                              allowed to run `pki init`, and only from localhost)
@@ -27,12 +28,12 @@ alongside the server-facing cert:
     nc-backup-metrics.pem / .key  a scrape identity limited to the /metrics/*
                              router
 
-  ``tls_dir`` (server-facing, presented by both listeners):
+  ``tls_dir()`` (server-facing, presented by both listeners):
     server.pem / server.key  the HTTPS server cert (serverAuth; key is 0600)
     cacert.pem               a copy of the CA cert (the listener's ssl_ca_certs)
 
-The admin bundle to hand to the local operator is ``pki_dir/admin.pem`` +
-``pki_dir/admin.key`` + ``pki_dir/cacert.pem``.
+The admin bundle to hand to the local operator is ``admin.pem`` + ``admin.key`` +
+``cacert.pem``, all in the PKI dir.
 
 Revoking a host's certificates means replacing its whole PKI — there is no CRL and no
 OCSP. Each host runs its own CA, so the blast radius is that one host:
@@ -56,6 +57,7 @@ from collections.abc import Iterable
 
 from cryptography import x509
 
+from .. import config
 from ..config import ADMIN_CN, GATEWAY_CN, GATEWAY_LEAF_DAYS, METRICS_CN
 from . import ca
 
@@ -104,24 +106,22 @@ def write_private(path: pathlib.Path, text: str, mode: int = 0o600) -> None:
 
 
 def bootstrap(
-    tls_dir: pathlib.Path | str,
     server_names: list[str] | None = None,
     hostname: str = "localhost",
-    pki_dir: pathlib.Path | str | None = None,
 ) -> ResolvedTls:
     """Ensure the CA, server cert and the three client certs exist; return paths.
 
-    The CA cert lives in `pki_dir` alongside the admin, gateway and metrics client
-    bundles; its key is never written (see the module docstring). Server-facing
-    material (server.pem/key) lands in `tls_dir`, and the CA cert is copied there as
-    cacert.pem so the listener can verify clients. `pki_dir` defaults to `tls_dir`.
+    The CA cert lives in the fixed PKI dir alongside the admin, gateway and metrics
+    client bundles; its key is never written (see the module docstring). Server-
+    facing material (server.pem/key) lands in the fixed tls dir, and the CA cert is
+    copied there as cacert.pem so the listener can verify clients.
 
     All-or-nothing: a complete PKI is left untouched, an absent one is generated
     whole. Anything in between raises PkiIncompleteError — without the CA key the
     gaps can't be filled to match the CA that is still there.
     """
-    tls_dir = pathlib.Path(tls_dir)
-    pki_dir = pathlib.Path(pki_dir) if pki_dir is not None else tls_dir
+    tls_dir = config.tls_dir()
+    pki_dir = config.pki_dir()
     for d in {tls_dir, pki_dir}:
         d.mkdir(parents=True, exist_ok=True)
         d.chmod(0o700)
@@ -221,41 +221,37 @@ class GatewayTls:
 
 
 def bootstrap_gateway_tls(
-    cert: pathlib.Path | str,
-    key: pathlib.Path | str,
-    cacert: pathlib.Path | str,
     *,
     hostname: str = "localhost",
     server_names: list[str] | None = None,
     days: int = GATEWAY_LEAF_DAYS,
     force: bool = False,
-    api_cacert: pathlib.Path | str | None = None,
 ) -> GatewayTls:
     """Issue the gateway's browser-facing server cert from a throwaway CA.
 
-    The gateway listener presents `cert`/`key` and never verifies clients, but
-    `_require_tls_present` demands a loadable `cacert` too — so the CA cert is written
-    alongside as the thing an operator imports to silence browser warnings.
+    For a gateway-only host, at the fixed tls paths. The gateway listener presents
+    cert/key and never verifies clients, but `_require_tls_present` demands a
+    loadable cacert too — so the CA cert is written alongside as the thing an
+    operator imports to silence browser warnings.
 
     Like `bootstrap`, the CA key is never persisted: it signs one leaf and is dropped.
     Reissuing therefore mints a whole new CA, which callers must say out loud. Unlike
     `bootstrap` that is safe here, because nothing pins this cert — no enrolled backend
     depends on it and no client verifies it.
     """
-    cert, key, cacert = pathlib.Path(cert), pathlib.Path(key), pathlib.Path(cacert)
+    cert, key, cacert = config.server_cert(), config.server_key(), config.ca_cert()
 
-    # The gateway's tls paths default to the same dir `pki init` writes. Replacing the
-    # API's cacert.pem there would swap the CA its listener verifies clients against,
-    # rejecting admin, metrics and every enrolled gateway at once. There is no safe
-    # in-place replacement, so --force does not reach this.
-    if api_cacert is not None:
-        api_cacert = pathlib.Path(api_cacert)
-        if api_cacert.exists() and _same_file(cacert, api_cacert):
-            raise GatewayTlsError(
-                f"{cacert} is the backup API's CA certificate. Overwriting it would "
-                "make the API reject every client certificate it has issued. Point the "
-                "gateway config's tls.cert/key/cacert at a gateway-only directory."
-            )
+    # A host running the backup API's PKI shares its server cert with the gateway.
+    # Replacing tls/cacert.pem there would swap the CA the API listener verifies
+    # clients against, rejecting admin, metrics and every enrolled gateway at once.
+    # There is no safe in-place replacement, so --force does not reach this.
+    api_pki_ca = config.pki_dir() / "cacert.pem"
+    if api_pki_ca.exists():
+        raise GatewayTlsError(
+            f"this host runs the backup API's PKI ({api_pki_ca}); the gateway "
+            f"already shares the server certificate in {config.tls_dir()}. "
+            "'gateway tls init' is for gateway-only hosts."
+        )
 
     existing = [p for p in (cert, key, cacert) if p.exists()]
     if existing and not force:
@@ -288,34 +284,22 @@ def bootstrap_gateway_tls(
     return GatewayTls(cert, key, cacert, cn, sans, not_after)
 
 
-def _same_file(a: pathlib.Path, b: pathlib.Path) -> bool:
-    """True when two paths name the same file, following symlinks."""
-    try:
-        return a.resolve() == b.resolve()
-    except OSError:
-        return False
-
-
-def stage_gateway_bundle(
-    pki_dir: pathlib.Path | str,
-    cacert: pathlib.Path | str,
-    gateway_dir: pathlib.Path | str,
-) -> bool:
-    """Copy the non-admin gateway bundle + CA cert into the gateway dir.
+def stage_gateway_bundle() -> bool:
+    """Copy the non-admin gateway bundle + CA cert into the gateway mtls dir.
 
     The gateway authenticates to the API with the gateway client cert but
     must never see the admin cert, so only gateway.pem/.key +
-    cacert.pem are copied into `gateway_dir` (keys 0600). These are managed
-    mirrors of the PKI, so they are refreshed to match it. Returns False if any
-    source is missing (e.g. operator-supplied server TLS with no minted gateway
-    cert).
+    cacert.pem are copied into the gateway mtls dir (keys 0600). These are
+    managed mirrors of the PKI, so they are refreshed to match it. Returns False
+    if any source is missing (e.g. operator-supplied server TLS with no minted
+    gateway cert).
     """
-    pki_dir = pathlib.Path(pki_dir)
-    gateway_dir = pathlib.Path(gateway_dir)
+    pki_dir = config.pki_dir()
+    gateway_dir = config.gateway_mtls_dir()
     sources = {
         "gateway.pem": pki_dir / "gateway.pem",
         "gateway.key": pki_dir / "gateway.key",
-        "cacert.pem": pathlib.Path(cacert),
+        "cacert.pem": config.ca_cert(),
     }
     if not all(src.exists() for src in sources.values()):
         return False

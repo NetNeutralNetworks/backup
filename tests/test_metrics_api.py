@@ -16,7 +16,7 @@ def _app(tmp_path, **system):
             repositories={
                 "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
             },
-            config={"system": {"state_dir": str(tmp_path / "state"), **system}},
+            config={"system": system},
         )
     )
 

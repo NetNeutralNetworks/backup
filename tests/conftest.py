@@ -34,13 +34,15 @@ def fake_locate(
 
 
 @pytest.fixture(autouse=True)
-def _isolated_state_dir(monkeypatch, tmp_path_factory):
-    """Point the job/history DB at a per-test tmp dir.
+def _isolated_paths(monkeypatch, tmp_path_factory):
+    """Point the fixed path tree and the state dir at per-test tmp dirs.
 
-    SystemConfig.state_dir defaults to /var/lib/nc-backup (read via
-    NC_BACKUP_STATE_DIR); tests neither have that writable nor want a DB shared
-    across tests, so each test gets its own isolated state dir.
+    Every service-owned location (PKI, TLS, mtls bundles, qemu dirs, configs)
+    hangs off NC_BACKUP_ROOT; the job/history DB off NC_BACKUP_STATE_DIR. The
+    real defaults (/etc/ncubed/nc-backup, /var/lib/nc-backup) are neither
+    writable in tests nor to be shared across them.
     """
+    monkeypatch.setenv("NC_BACKUP_ROOT", str(tmp_path_factory.mktemp("root")))
     monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path_factory.mktemp("state")))
 
 

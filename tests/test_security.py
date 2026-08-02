@@ -205,13 +205,13 @@ def test_authorize_config_non_admin_noop_ok():
 def test_authorize_config_non_admin_forbidden_fields():
     old = _cfg()
     new = old.model_copy(deep=True)
-    new.config.system.pki = old.config.system.pki.parent / "other-pki"  # admin-only
+    new.config.system.mount_dir = old.config.system.mount_dir / "other"  # admin-only
     new.config.api.expose_commands = False  # whole api is admin-only
     with pytest.raises(HTTPException) as e:
         authorize_config_change(_OPERATOR_IDENT, old, new)
     assert e.value.status_code == 403
     fields = set(e.value.detail["fields"])
-    assert fields == {"system.pki", "api.expose_commands"}
+    assert fields == {"system.mount_dir", "api.expose_commands"}
 
 
 # ---- RBAC: resolve_identity + require_perm ----------------------------------

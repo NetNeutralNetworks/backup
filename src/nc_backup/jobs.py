@@ -31,7 +31,17 @@ from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 from . import catalog, discovery, hostkeys, recovery, resource, storage
-from .config import AppConfig, BackupRepository, BackupType, Cluster, Hypervisor, Vm
+from .config import (
+    AppConfig,
+    BackupRepository,
+    BackupType,
+    Cluster,
+    Hypervisor,
+    Vm,
+    qemu_ssh_dir,
+    qemu_tls_dir,
+    state_dir,
+)
 from .engine import (
     BackupSpec,
     RestoreSpec,
@@ -490,8 +500,7 @@ class JobManager:
         with self._store_init_lock:
             if not self._store_initialized:
                 self._store_initialized = True
-                cfg = self._config()
-                db_path = cfg.config.system.state_dir / "history.db"
+                db_path = state_dir() / "history.db"
                 try:
                     db_path.parent.mkdir(parents=True, exist_ok=True)
                     self._store = JobStore(db_path)
@@ -649,7 +658,7 @@ class JobManager:
         # Logs are operational artifacts kept under state_dir (like the job DB),
         # so a historical read locates them by uuid+job_id without knowing which
         # repository the job wrote to.
-        return self._config().config.system.state_dir / "logs" / uuid / f"{job_id}.log"
+        return state_dir() / "logs" / uuid / f"{job_id}.log"
 
     async def _persist_job(self, job: Job) -> None:
         """Write the job's current state to the store, off the event loop.
@@ -763,8 +772,8 @@ class JobManager:
                 cfg.config.runner.virsh_command,
                 timeout=cfg.config.runner.discovery_timeout,
                 record=probes.append,
-                ssh_dir=cfg.config.system.qemu_ssh,
-                tls_dir=cfg.config.system.qemu_tls,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
             )
             self._record_discovery(cluster.name, vm.uuid, location)
             # "Back up only these disks" → exclude the complement (virtnbdbackup
@@ -778,8 +787,8 @@ class JobManager:
                     cfg.config.runner.virsh_command,
                     timeout=cfg.config.runner.discovery_timeout,
                     record=probes.append,
-                    ssh_dir=cfg.config.system.qemu_ssh,
-                    tls_dir=cfg.config.system.qemu_tls,
+                    ssh_dir=qemu_ssh_dir(),
+                    tls_dir=qemu_tls_dir(),
                 )
                 wanted = set(vm.disks)
                 exclude_disks = [d for d in all_disks if d not in wanted]
@@ -989,8 +998,8 @@ class JobManager:
                 cfg.config.runner.virsh_command,
                 timeout=cfg.config.runner.discovery_timeout,
                 record=probes.append,
-                ssh_dir=cfg.config.system.qemu_ssh,
-                tls_dir=cfg.config.system.qemu_tls,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
             )
             output_dir = pool_path / vm.uuid
             define = mode == "define"
@@ -1005,9 +1014,7 @@ class JobManager:
                         "%Y%m%d_%H%M%S"
                     )
                     name = f"{base}-restored-{stamp}"
-            uri = discovery.resolve_uri(
-                hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls
-            )
+            uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
             restore_ssh_user, restore_ssh_key = self._ssh_credentials(uri)
             allocated_port = self._alloc_port()
             rspec = RestoreSpec(
@@ -1023,7 +1030,7 @@ class JobManager:
                 name=name,
                 raw=vm.raw,
                 backup_dir=src_repo.dir,
-                ssh_dir=cfg.config.system.qemu_ssh,
+                ssh_dir=qemu_ssh_dir(),
                 hostname=platform.node(),
                 uuid=vm.uuid,
                 ssh_user=restore_ssh_user,
@@ -1097,7 +1104,7 @@ class JobManager:
                 cfg.config.runner.restore_command,
                 catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
                 backup_dir=src_repo.dir,
-                ssh_dir=cfg.config.system.qemu_ssh,
+                ssh_dir=qemu_ssh_dir(),
                 uuid=vm.uuid,
             )
         except BaseException:
@@ -1131,8 +1138,8 @@ class JobManager:
             hv,
             cfg.config.runner.virsh_command,
             timeout=cfg.config.runner.discovery_timeout,
-            ssh_dir=cfg.config.system.qemu_ssh,
-            tls_dir=cfg.config.system.qemu_tls,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
         )
 
     async def _restore_target(
@@ -1162,8 +1169,8 @@ class JobManager:
                 cfg.config.runner.virsh_command,
                 timeout=cfg.config.runner.discovery_timeout,
                 record=probes.append,
-                ssh_dir=cfg.config.system.qemu_ssh,
-                tls_dir=cfg.config.system.qemu_tls,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
             )
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
@@ -1341,9 +1348,7 @@ class JobManager:
         # anywhere in this build releases it — see submit_backup. backup_dir is
         # the VM's repository dir (checkpoints/backup_dir template derive from it).
         cfg = self._config()
-        uri = discovery.resolve_uri(
-            hv, cfg.config.system.qemu_ssh, cfg.config.system.qemu_tls
-        )
+        uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
         ssh_user, ssh_key = self._ssh_credentials(uri)
         return BackupSpec(
             command_template=cfg.config.runner.backup_command,
@@ -1370,7 +1375,7 @@ class JobManager:
             start_domain=cfg.config.runner.start_domain,
             scratch_dir=cfg.config.runner.scratch_dir,
             backup_dir=backup_dir,
-            ssh_dir=cfg.config.system.qemu_ssh,
+            ssh_dir=qemu_ssh_dir(),
             hostname=platform.node(),
             uuid=vm.uuid,
             raw=vm.raw,
@@ -1390,12 +1395,12 @@ class JobManager:
         `keyfile=`, so both must be passed as flags. Remote transports only
         (`*+ssh` / `*+tls`); a local `qemu:///` URI needs no ssh. The user comes
         from the URI's userinfo (already validated by `Hypervisor`), omitted
-        when absent; the key is the standard one in `system.qemu_ssh`.
+        when absent; the key is the standard one in the qemu-ssh dir.
         """
         parts = urlsplit(uri)
         if not parts.scheme.endswith(("+ssh", "+tls")):
             return None, None
-        key = hostkeys.private_key(self._config().config.system.qemu_ssh)
+        key = hostkeys.private_key(qemu_ssh_dir())
         return parts.username, (str(key) if key is not None else None)
 
     # ---- recovery & notifications -----------------------------------------
@@ -1452,8 +1457,8 @@ class JobManager:
                 checkpoints=checkpoints,
                 record=probes.append,
                 timeout=cfg.config.runner.discovery_timeout,
-                ssh_dir=cfg.config.system.qemu_ssh,
-                tls_dir=cfg.config.system.qemu_tls,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
             )
         except Exception:  # recovery is best-effort; never mask the real outcome
             logger.exception("job %s: recovery failed", job.id)
@@ -1490,8 +1495,8 @@ class JobManager:
                 output_dir=job.output_dir,
                 record=probes.append,
                 timeout=cfg.config.runner.discovery_timeout,
-                ssh_dir=cfg.config.system.qemu_ssh,
-                tls_dir=cfg.config.system.qemu_tls,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
             )
         except Exception:  # best-effort; a failed revert falls back to a full
             logger.exception("job %s: leaf-checkpoint revert failed", job.id)
@@ -1912,7 +1917,7 @@ class JobManager:
         for job_id in ids:
             # The log path is keyed by uuid+job_id; the row is gone, so glob the
             # per-uuid log dirs for this id and unlink any match.
-            log_root = self._config().config.system.state_dir / "logs"
+            log_root = state_dir() / "logs"
             for path in log_root.glob(f"*/{job_id}.log"):
                 path.unlink(missing_ok=True)
         return len(ids)
@@ -1980,8 +1985,8 @@ class JobManager:
                 cfg.config.runner.virsh_command,
                 record=probes.append,
                 timeout=cfg.config.runner.discovery_timeout,
-                ssh_dir=cfg.config.system.qemu_ssh,
-                tls_dir=cfg.config.system.qemu_tls,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
             )
         except Exception as exc:  # best-effort: never block a backup on estimation
             logger.warning("disk size estimate for %s failed: %s", uuid, exc)
@@ -2193,7 +2198,7 @@ class JobManager:
             cfg.config.runner.restore_command,
             chain_dir,
             backup_dir=job.repository_dir or pathlib.Path("/"),
-            ssh_dir=cfg.config.system.qemu_ssh,
+            ssh_dir=qemu_ssh_dir(),
             uuid=job.uuid,
         )
         # The "verify" command event marks the phase boundary in the stream/UI;

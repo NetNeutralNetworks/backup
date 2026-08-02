@@ -79,13 +79,13 @@ def main(argv: list[str] | None = None) -> int:
     parser_serve = subparsers.add_parser(
         "serve-api", help="Run the backup control-plane API service."
     )
-    _add_serve_args(parser_serve, config_mod.DEFAULT_API_CONFIG_PATH)
+    _add_serve_args(parser_serve, config_mod.api_config_path())
     parser_serve.set_defaults(func=cmd_serve_api)
 
     parser_gateway = subparsers.add_parser(
         "serve-gateway", help="Run the gateway (web UI + API proxy)."
     )
-    _add_serve_args(parser_gateway, config_mod.DEFAULT_GATEWAY_CONFIG_PATH)
+    _add_serve_args(parser_gateway, config_mod.gateway_config_path())
     parser_gateway.set_defaults(func=cmd_serve_gateway)
 
     args = parser.parse_args(argv)

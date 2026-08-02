@@ -16,15 +16,9 @@ from joserfc import jwt
 from joserfc.jwk import OKPKey
 from starlette.testclient import TestClient
 
-from nc_backup.config import GatewayConfig
+from nc_backup.config import GatewayConfig, server_bundle
 from nc_backup.gateway import app as gateway_app
 from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
-
-
-@pytest.fixture(autouse=True)
-def _tmp_state(tmp_path, monkeypatch):
-    # Gateway now opens a SQLite store under state_dir; keep it in a tmp dir.
-    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path))
 
 
 def _cfg(mode="local"):
@@ -42,17 +36,11 @@ def _cfg(mode="local"):
                     "id": "a",
                     "label": "A",
                     "url": "https://a.example:8443",
-                    "cert": "/c",
-                    "key": "/k",
-                    "cacert": "/ca",
                 },
                 {
                     "id": "b",
                     "label": "B",
                     "url": "https://b.example:8443",
-                    "cert": "/c",
-                    "key": "/k",
-                    "cacert": "/ca",
                 },
             ],
         }
@@ -410,6 +398,14 @@ def test_login_works_against_a_hashed_stored_password(monkeypatch):
 
 def _cfg_signed(certs, role="operator"):
     """A gateway config with one server whose gateway key really signs tokens."""
+    bundle = server_bundle("a")
+    bundle.cert.parent.mkdir(parents=True, exist_ok=True)
+    for dst, src in (
+        (bundle.cert, certs["gateway.crt"]),
+        (bundle.key, certs["gateway.key"]),
+        (bundle.cacert, certs["cacert.pem"]),
+    ):
+        dst.write_bytes(pathlib.Path(src).read_bytes())
     return GatewayConfig.model_validate(
         {
             "session_secret": "test-secret",
@@ -421,16 +417,7 @@ def _cfg_signed(certs, role="operator"):
                 "mode": "local",
                 "local": {"users": [{"username": "u", "password": "pw", "role": role}]},
             },
-            "servers": [
-                {
-                    "id": "a",
-                    "label": "A",
-                    "url": "https://a.example:8443",
-                    "cert": certs["gateway.crt"],
-                    "key": certs["gateway.key"],
-                    "cacert": certs["cacert.pem"],
-                }
-            ],
+            "servers": [{"id": "a", "label": "A", "url": "https://a.example:8443"}],
         }
     )
 
@@ -697,3 +684,12 @@ def test_oauth_refresh_failure_forces_relogin(monkeypatch):
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").status_code == 401
+
+
+def test_a_missing_bundle_skips_the_server_instead_of_crashing():
+    """A configured server whose derived bundle doesn't exist must not take the
+    gateway down at startup — it just gets no client (404 at the proxy)."""
+    app = gateway_app.create_app(_cfg())  # no _ssl_context stub: bundles absent
+    with TestClient(app, base_url="https://testserver") as client:
+        client.post("/auth/login", json={"username": "admin", "password": "pw"})
+        assert client.get("/s/a/health").status_code == 404

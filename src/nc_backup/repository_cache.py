@@ -31,7 +31,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import catalog, discovery, resource, storage
-from .config import AppConfig
+from .config import AppConfig, qemu_ssh_dir, qemu_tls_dir
 
 logger = logging.getLogger(__name__)
 
@@ -417,8 +417,8 @@ class DiscoveryCache:
             cluster.hypervisors,
             cfg.config.runner.virsh_command,
             timeout=cfg.config.runner.discovery_timeout,
-            ssh_dir=cfg.config.system.qemu_ssh,
-            tls_dir=cfg.config.system.qemu_tls,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
         )
         return {"as_of": _now(), "hypervisors": statuses}
 
@@ -446,8 +446,8 @@ class DiscoveryCache:
             cluster.hypervisors,
             cfg.config.runner.virsh_command,
             timeout=cfg.config.runner.discovery_timeout,
-            ssh_dir=cfg.config.system.qemu_ssh,
-            tls_dir=cfg.config.system.qemu_tls,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
         )
         found = {d.uuid: d for d in domains}
         rows: list[dict[str, Any]] = []

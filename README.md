@@ -73,14 +73,16 @@ The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
   It creates a CA, a server certificate, and **exactly three client certs** with
   fixed common names — **admin** (`nc-backup-admin`), **gateway**
   (`nc-backup-gateway`), and **metrics** (`nc-backup-metrics`, the Prometheus
-  scrape identity) — and stages the `gateway` bundle for the gateway. The CA (`cacert.pem` +
-  `cacert.key`) and the three client bundles go under `system.pki` (default
-  `/etc/ncubed/nc-backup/api/pki`); the server cert (`server.pem`/`server.key`) plus
-  a copy of `cacert.pem` go under `/etc/ncubed/nc-backup/tls`. Keep the admin bundle
+  scrape identity) — and stages the `gateway` bundle for the gateway. All
+  locations are **fixed** under `/etc/ncubed/nc-backup` (`NC_BACKUP_ROOT` moves
+  the whole tree): the CA cert and the three client bundles under `api/pki/`,
+  the server cert (`server.pem`/`server.key`) plus a copy of `cacert.pem` under
+  `tls/`. The CA *key* is never written. Keep the admin bundle
   (`api/pki/admin.pem` + `.key` + `api/pki/cacert.pem`) safe (keys are `0600`). In
   Docker, set `NC_BACKUP_INIT_CERTS=1` to run this from the entrypoint on first
   boot. The server **refuses to start** if the material is absent. To supply your
-  own PKI, drop the files in place instead of running `pki init`.
+  own PKI, place the files at those fixed paths instead of running `pki init` —
+  the generators never overwrite existing material.
 - **The API accepts only those three certs**, matched by fixed common name; a
   connection without a CA-signed cert is rejected at the TLS handshake, and a
   recognised cert's role is fixed by its identity (admin → superuser, metrics →
@@ -107,13 +109,12 @@ mTLS connection fails. Three requirements:
    `nbctl pki init`. This SAN is required twice over: the gateway's TLS hostname check
    *and* the per-request assertion binding (the API rejects a `server` claim that
    isn't one of its own cert names).
-2. **Share one CA and copy the gateway bundle to the gateway host.** `pki init`
-   mints a single CA that signs both the server cert and the client certs —
-   there is no support for two independent CAs. Copy `gateway.pem`, `gateway.key`
-   and `cacert.pem` from the API host's PKI dir (`system.pki`, default
-   `/etc/ncubed/nc-backup/api/pki`) to where the gateway's
-   `servers[].cert`/`key`/`cacert` point (default
-   `/etc/ncubed/nc-backup/gateway/mtls`; keys stay `0600`).
+2. **Enroll the API host on the gateway.** `nbctl pki export-gateway` on the
+   API host packages its URL, CA cert and gateway client bundle as one string;
+   `nbctl gateway servers add <token>` on the gateway host validates it, writes
+   the bundle to `<root>/gateway/mtls/<id>/` (keys `0600`) and appends the
+   `servers[]` entry. Bundle paths are derived from the id — there is nothing
+   to configure.
 3. **Point `servers[].url` at that exact SAN.** Use the hostname/IP added in
    step 1 — a bare IP works only if it is itself a SAN.
 
@@ -124,7 +125,7 @@ the shared CA (step 2) signed — so the same CA anchors both directions.
 
 Hypervisors are reached over `qemu+ssh://`, and every connection (discovery,
 backups, restores, recovery) verifies the host against
-`{system.qemu_ssh}/known_hosts` — the service appends libvirt's
+`<root>/api/qemu-ssh/known_hosts` — the service appends libvirt's
 `known_hosts=`/`keyfile=` ssh parameters to the URI, so the trust store is
 exactly the one you manage here (an explicit `known_hosts=` param wins, but a
 `no_verify` in the `uri` is stripped — verification is always pinned). Trust is
@@ -144,18 +145,16 @@ nbctl hostkeys list         # what known_hosts currently trusts
 - `confirm`/`reject` require the **`hostkey.trust`** permission (the admin role,
   or the admin certificate) — a trust decision, unlike the open `scan`.
 
-**Client key for authentication.** The private key in `{system.qemu_ssh}`
+**Client key for authentication.** The private key in `<root>/api/qemu-ssh`
 (`id_ed25519`, else `id_ecdsa`/`id_rsa`) authenticates every ssh connection.
 libvirt/virsh pick it up from the URI's `keyfile=`, but `virtnbdbackup`'s own
 ssh session (the data copy) ignores that and must be told explicitly — so
 nc-backup passes it as `--ssh-private-key` on backups and restores (needs
-virtnbdbackup >= 2.47), auto-resolved from `system.qemu_ssh`.
+virtnbdbackup >= 2.47), auto-resolved from that dir.
 - A key that *differs* from the trusted one is flagged `changed` (possible
   MITM) and shows the old fingerprint; confirming it replaces the stale key.
-- Existing deployments: with the default `qemu_ssh` (`/etc/ncubed/nc-backup/api/qemu-ssh`)
-  nothing changes — already-trusted hosts stay trusted. If you point `qemu_ssh`
-  elsewhere, seed it by copying your known_hosts or scan + confirm each host
-  once.
+- To seed the trust store, copy an existing known_hosts into
+  `<root>/api/qemu-ssh/` or scan + confirm each host once.
 
 ## Everyday use (CLI)
 
@@ -201,6 +200,27 @@ Two files, one per service, each with a shared `tls` section:
   `gateway` (the gateway: web UI + API proxy). Read by `serve-gateway`.
 
 Comments in each example describe every field.
+
+**Every path the service owns is fixed** — the config files carry no path
+settings. The tree hangs off `NC_BACKUP_ROOT` (default `/etc/ncubed/nc-backup`):
+
+```
+<root>/api/config.yaml     API service config
+<root>/api/pki/            CA cert + admin/gateway/metrics client bundles
+<root>/api/qemu-ssh/       libvirt ssh identity + known_hosts
+<root>/api/qemu-tls/       libvirt client certs (?pkipath=)
+<root>/tls/                server.pem, server.key, cacert.pem
+<root>/gateway/config.yaml gateway service config
+<root>/gateway/mtls/       gateway client bundle; <id>/ per enrolled server
+```
+
+Operational state (job history, gateway sessions, fleet cache) lives under
+`NC_BACKUP_STATE_DIR` (default `/var/lib/nc-backup`). A config that still
+carries a path key (`tls.cert`, `system.pki`, `gateway.state_dir`,
+`servers[].cert`, …) is refused at startup with an error naming the key and its
+fixed location — delete the key; to relocate, set `NC_BACKUP_ROOT` instead.
+Deployment choices (`repositories[].dir`, `mount_dir`, `scratch_dir`) remain
+configurable.
 
 To run virtnbdbackup from its container instead of a native install, set a
 docker template as the runner (placeholders `{backup_dir}`, `{ssh_dir}`,

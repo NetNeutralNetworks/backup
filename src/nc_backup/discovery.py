@@ -91,7 +91,7 @@ def _augment_tls_uri(uri: str, tls_dir: pathlib.Path | None) -> str:
 
     libvirt (and virtnbdbackup, which connects through it) reads the client
     key/cert + CA from `pkipath` for TLS transports. We always point it at
-    `tls_dir` (`system.qemu_tls`), preserving any other query params already
+    `tls_dir` (the fixed qemu-tls dir), preserving any other query params already
     present — an explicit operator `pkipath` wins. A caller-supplied `no_verify`
     is stripped, never honored, so TLS peer verification is always on. Non-tls
     URIs pass through untouched.

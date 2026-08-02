@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import discovery, hostkeys
-from ..config import Cluster, Hypervisor, Vm
+from ..config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
@@ -130,7 +130,7 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     try:
         result = hostkeys.scan(
             [hv],
-            cfg.config.system.qemu_ssh,
+            qemu_ssh_dir(),
             keyscan_command=cfg.config.runner.keyscan_command,
             timeout=cfg.config.runner.discovery_timeout,
             now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
@@ -548,8 +548,8 @@ async def vm_location(request: Request, uuid: VmUuid) -> Any:
             uuid,
             runner_cfg.virsh_command,
             timeout=runner_cfg.discovery_timeout,
-            ssh_dir=state.config.config.system.qemu_ssh,
-            tls_dir=state.config.config.system.qemu_tls,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
         )
     except discovery.DomainNotFound as exc:
         raise HTTPException(HTTPStatus.NOT_FOUND, str(exc))

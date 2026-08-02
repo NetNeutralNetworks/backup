@@ -5,39 +5,28 @@
 #   /etc/ncubed/nc-backup/api/config.yaml
 
 # ---- shared server TLS ------------------------------------------------------
-# The server cert both listeners present (the API adds mandatory mTLS). The same
-# `tls` section appears in the gateway file; with these defaults both point at
-# the shared /etc/ncubed/nc-backup/tls dir, so there is nothing to duplicate.
-# `nbctl pki init` generates the material (server.pem/server.key/cacert.pem under
-# /etc/ncubed/nc-backup/tls, and the CA + admin/gateway/metrics client certs under
-# backup_server.system.pki); serve-api only consumes it and refuses to start if
-# it's missing. Point cert/key/cacert at existing files to supply your own.
+# The server cert both listeners present (the API adds mandatory mTLS). It lives
+# at the fixed paths <root>/tls/{server.pem,server.key,cacert.pem}, where <root>
+# is /etc/ncubed/nc-backup (NC_BACKUP_ROOT moves the whole tree). `nbctl pki
+# init` generates the material (plus the CA + admin/gateway/metrics client certs
+# under <root>/api/pki); serve-api only consumes it and refuses to start if it's
+# missing. To supply your own, place the files at those paths before pki init.
 tls:
   server_names: []    # extra SANs for the auto-generated cert (add the hostname browsers use)
-  # cert: /etc/ncubed/nc-backup/tls/server.pem
-  # key: /etc/ncubed/nc-backup/tls/server.key
-  # cacert: /etc/ncubed/nc-backup/tls/cacert.pem
 
 # ---- the backup control-plane API service (runs when `serve-api` starts) ----
 backup_server:
   # Tunable settings edited through the `/config` API (admin-enforced). The
   # `repositories` and `clusters` data resources live outside it, below.
   config:
-    # How the backup server runs and connects to hypervisors.
+    # How the backup server runs and connects to hypervisors. The dirs the
+    # server owns are fixed: <root>/api/pki (client certs), <root>/api/qemu-ssh
+    # (SSH identity + known_hosts, populated via the hostkeys API/CLI),
+    # <root>/api/qemu-tls (qemu+tls:// client certs), and the state dir
+    # /var/lib/nc-backup (NC_BACKUP_STATE_DIR moves it).
     system:
-      # The API's private PKI dir: CA key + the admin/ui/metrics client certs are
-      # bootstrapped here on first 'serve-api' (default /etc/ncubed/nc-backup/api/pki).
-      pki: /etc/ncubed/nc-backup/api/pki
-      # SSH identity + trust store for qemu+ssh:// connections (default
-      # /etc/ncubed/nc-backup/api/qemu-ssh). Connections are pinned to
-      # {qemu_ssh}/known_hosts — populate it via the hostkeys API/CLI.
-      qemu_ssh: /etc/ncubed/nc-backup/api/qemu-ssh
-      # Client certs for qemu+tls:// connections (default /etc/ncubed/nc-backup/api/qemu-tls).
-      qemu_tls: /etc/ncubed/nc-backup/api/qemu-tls
       max_workers: 4                             # global cap: max simultaneous backups across all hosts (default: CPU count)
       max_concurrent_backups_per_hypervisor: 2   # per-host cap (default: 2); a hypervisor's own max_concurrent_backups overrides it
-      # Operational state (job/history DB), kept off the backup volumes.
-      state_dir: /var/lib/nc-backup
 
     # How backups behave.
     backup:

@@ -622,9 +622,6 @@ def test_gateway_config_roundtrip(tmp_path):
                         "id": "local",
                         "label": "L",
                         "url": "https://x",
-                        "cert": "/c",
-                        "key": "/k",
-                        "cacert": "/ca",
                         "default": True,
                     }
                 ],
@@ -783,3 +780,107 @@ def test_auth_mode_defaults_to_local():
     svc = GatewayServiceConfig(gateway={})
     assert svc.gateway.auth.mode is AuthMode.LOCAL
     assert svc.gateway.auth.local is None  # no users → every login rejected
+
+
+# ---- fixed paths: removed keys fail loudly, NC_BACKUP_ROOT moves the tree ---
+
+
+@pytest.mark.parametrize(
+    "data, key",
+    [
+        ({"tls": {"cert": "/x"}}, "tls.cert"),
+        ({"tls": {"key": "/x"}}, "tls.key"),
+        ({"tls": {"cacert": "/x"}}, "tls.cacert"),
+        (
+            {"backup_server": {"config": {"system": {"pki": "/x"}}}},
+            "system.pki",
+        ),
+        (
+            {"backup_server": {"config": {"system": {"qemu_ssh": "/x"}}}},
+            "system.qemu_ssh",
+        ),
+        (
+            {"backup_server": {"config": {"system": {"qemu_tls": "/x"}}}},
+            "system.qemu_tls",
+        ),
+        (
+            {"backup_server": {"config": {"system": {"state_dir": "/x"}}}},
+            "system.state_dir",
+        ),
+    ],
+)
+def test_api_config_with_a_removed_path_key_names_it(data, key):
+    with pytest.raises(ValidationError, match=key.replace(".", r"\.")):
+        ApiServiceConfig.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "data, key",
+    [
+        ({"gateway": {"state_dir": "/x"}}, "gateway.state_dir"),
+        ({"gateway": {"mtls_dir": "/x"}}, "gateway.mtls_dir"),
+        (
+            {
+                "gateway": {
+                    "servers": [
+                        {"id": "a", "label": "A", "url": "https://x", "cert": "/c"}
+                    ]
+                }
+            },
+            r"servers\[\].cert",
+        ),
+    ],
+)
+def test_gateway_config_with_a_removed_path_key_names_it(data, key):
+    with pytest.raises(ValidationError, match=key.replace(".", r"\.")):
+        GatewayServiceConfig.model_validate(data)
+
+
+def test_nc_backup_root_moves_the_whole_tree(tmp_path, monkeypatch):
+    """One env var relocates every service-owned path, read at call time."""
+    from nc_backup import config
+
+    monkeypatch.setenv("NC_BACKUP_ROOT", str(tmp_path / "moved"))
+    root = tmp_path / "moved"
+    assert config.root() == root
+    assert config.api_config_path() == root / "api" / "config.yaml"
+    assert config.gateway_config_path() == root / "gateway" / "config.yaml"
+    assert config.server_cert() == root / "tls" / "server.pem"
+    assert config.server_key() == root / "tls" / "server.key"
+    assert config.ca_cert() == root / "tls" / "cacert.pem"
+    assert config.pki_dir() == root / "api" / "pki"
+    assert config.qemu_ssh_dir() == root / "api" / "qemu-ssh"
+    assert config.qemu_tls_dir() == root / "api" / "qemu-tls"
+    assert config.gateway_mtls_dir() == root / "gateway" / "mtls"
+    b = config.server_bundle("hv01")
+    assert b.cert == root / "gateway" / "mtls" / "hv01" / "client.pem"
+    assert b.key == root / "gateway" / "mtls" / "hv01" / "client.key"
+    assert b.cacert == root / "gateway" / "mtls" / "hv01" / "cacert.pem"
+
+
+def test_pki_init_and_enrollment_land_under_the_root(tmp_path, monkeypatch):
+    """pki init → export → enroll: everything stays inside NC_BACKUP_ROOT."""
+    from nc_backup import config
+    from nc_backup.cli import enroll
+    from nc_backup.cli.pki import bootstrap
+
+    host_root = tmp_path / "host"
+    monkeypatch.setenv("NC_BACKUP_ROOT", str(host_root))
+    bootstrap(server_names=["hv01.example.com"], hostname="hv01.example.com")
+    payload = enroll.build(port=8443)
+
+    gw_root = tmp_path / "gw"
+    monkeypatch.setenv("NC_BACKUP_ROOT", str(gw_root))
+    cfg = config.gateway_config_path()
+    cfg.parent.mkdir(parents=True)
+    entry = enroll.install(payload, cfg)
+
+    bundle = config.server_bundle(entry.id)
+    assert bundle.cert.is_relative_to(gw_root)
+    assert bundle.cert.is_file() and bundle.key.is_file() and bundle.cacert.is_file()
+    # nothing about the host escaped its own root
+    assert (host_root / "api" / "pki" / "cacert.pem").is_file()
+    assert (
+        bundle.cacert.read_text()
+        == (host_root / "api" / "pki" / "cacert.pem").read_text()
+    )

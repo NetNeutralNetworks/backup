@@ -21,7 +21,6 @@ def _app():
     tmp = pathlib.Path(tempfile.mkdtemp())
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp / "b")}]},
-        config={"system": {"state_dir": str(tmp)}},
         clusters=[
             {"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}], "vms": []}
         ],

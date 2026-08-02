@@ -683,16 +683,7 @@ def test_normalize_sizes_converts_threshold_string():
 
 def _pki_cfg(tmp_path):
     cfg = tmp_path / "config.yaml"
-    cfg.write_text(
-        f"tls:\n"
-        f"  cert: {tmp_path}/tls/server.pem\n"
-        f"  key: {tmp_path}/tls/server.key\n"
-        f"  cacert: {tmp_path}/tls/cacert.pem\n"
-        f"backup_server:\n"
-        f"  config:\n"
-        f"    system:\n"
-        f"      pki: {tmp_path}/pki\n"
-    )
+    cfg.write_text("tls:\n  server_names: []\n")
     return cfg
 
 
@@ -704,9 +695,11 @@ def _pki_args(cfg, **kw):
     return argparse.Namespace(**base)
 
 
-def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
+def test_pki_init_generates_and_is_idempotent(tmp_path):
+    from nc_backup import config
+
     cfg = _pki_cfg(tmp_path)
-    monkeypatch.setattr(client, "DEFAULT_GATEWAY_MTLS_DIR", tmp_path / "gateway")
+    pki = config.pki_dir()
 
     assert client._cmd_pki_init(_pki_args(cfg)) == 0
     # CA + the three fixed client certs land in the private PKI dir.
@@ -716,27 +709,29 @@ def test_pki_init_generates_and_is_idempotent(tmp_path, monkeypatch):
         "gateway.pem",
         "nc-backup-metrics.pem",
     ):
-        assert (tmp_path / "pki" / f).is_file()
-    assert not (tmp_path / "pki" / "cacert.key").exists()  # issuance key is discarded
+        assert (pki / f).is_file()
+    assert not (pki / "cacert.key").exists()  # issuance key is discarded
     for f in ("server.pem", "server.key", "cacert.pem"):
-        assert (tmp_path / "tls" / f).is_file()
-    assert (tmp_path / "gateway" / "gateway.pem").is_file()
+        assert (config.tls_dir() / f).is_file()
+    assert (config.gateway_mtls_dir() / "gateway.pem").is_file()
 
-    ca_before = (tmp_path / "pki" / "cacert.pem").read_bytes()
+    ca_before = (pki / "cacert.pem").read_bytes()
     assert client._cmd_pki_init(_pki_args(cfg)) == 0  # re-run
-    assert (tmp_path / "pki" / "cacert.pem").read_bytes() == ca_before  # no overwrite
+    assert (pki / "cacert.pem").read_bytes() == ca_before  # no overwrite
 
 
-def test_pki_init_reports_a_partial_pki_without_clobbering_it(tmp_path, monkeypatch):
+def test_pki_init_reports_a_partial_pki_without_clobbering_it(tmp_path):
+    from nc_backup import config
+
     cfg = _pki_cfg(tmp_path)
-    monkeypatch.setattr(client, "DEFAULT_GATEWAY_MTLS_DIR", tmp_path / "gateway")
+    pki = config.pki_dir()
     assert client._cmd_pki_init(_pki_args(cfg)) == 0
 
-    ca_before = (tmp_path / "pki" / "cacert.pem").read_bytes()
-    (tmp_path / "pki" / "admin.pem").unlink()
+    ca_before = (pki / "cacert.pem").read_bytes()
+    (pki / "admin.pem").unlink()
 
     assert client._cmd_pki_init(_pki_args(cfg)) == 1
-    assert (tmp_path / "pki" / "cacert.pem").read_bytes() == ca_before
+    assert (pki / "cacert.pem").read_bytes() == ca_before
 
 
 def test_load_body_reports_malformed_input_cleanly():

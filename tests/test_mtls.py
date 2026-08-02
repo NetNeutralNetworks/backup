@@ -23,6 +23,7 @@ import uvicorn
 from joserfc import jwt
 from joserfc.jwk import OKPKey
 
+from nc_backup import config as config_mod
 from nc_backup.api import create_api_app
 from nc_backup.config import (
     ADMIN_CN,
@@ -31,7 +32,6 @@ from nc_backup.config import (
     BackupRepository,
     CoreConfig,
     RepositoriesConfig,
-    TlsConfig,
 )
 from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from nc_backup.serve import https_config
@@ -114,18 +114,17 @@ def _ctx(certs, who: str | None) -> ssl.SSLContext:
 
 
 def _serve_https(app, certs):
+    # https_config reads the fixed tls paths; stage the throwaway PKI there.
+    tls_dir = config_mod.tls_dir()
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    for dst, src in (
+        (config_mod.server_cert(), certs["server.crt"]),
+        (config_mod.server_key(), certs["server.key"]),
+        (config_mod.ca_cert(), certs["ca.crt"]),
+    ):
+        dst.write_bytes(pathlib.Path(src).read_bytes())
     sock, port = _tcp_socket()
-    cfg = https_config(
-        app,
-        "127.0.0.1",
-        port,
-        TlsConfig(
-            cert=certs["server.crt"],
-            key=certs["server.key"],
-            cacert=certs["ca.crt"],
-        ),
-        log_level="warning",
-    )
+    cfg = https_config(app, "127.0.0.1", port, log_level="warning")
     return _ServerThread(cfg, [sock]), port
 
 
@@ -245,12 +244,12 @@ def test_non_admin_cannot_edit_admin_only_field(certs, tmp_path):
             certs,
             port,
             "/api/v1/config/system",
-            {"pki": "/tmp/other-pki"},
+            {"mount_dir": "/tmp/other-mounts"},
             "gateway",
             _op_headers(certs),
         )
     assert r.status_code == 403
-    assert "system.pki" in r.json()["detail"]["fields"]
+    assert "system.mount_dir" in r.json()["detail"]["fields"]
 
 
 def test_non_admin_cannot_edit_api_section(certs, tmp_path):

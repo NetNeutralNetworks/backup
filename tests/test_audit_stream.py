@@ -17,7 +17,6 @@ def _cfg(tmp_path):
         repositories={
             "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
         },
-        config={"system": {"state_dir": str(tmp_path)}},
         clusters=[],
     )
 

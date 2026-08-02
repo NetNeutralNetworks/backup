@@ -43,15 +43,7 @@ _BAD_TOKEN = "not a valid enrollment string"
 
 def _entry_key(s: BackendServer) -> tuple:
     """Everything about an entry that `create_app` bakes in at startup."""
-    return (
-        s.id,
-        s.label,
-        str(s.url),
-        str(s.cert),
-        str(s.key),
-        str(s.cacert),
-        s.default,
-    )
+    return (s.id, s.label, str(s.url), s.default)
 
 
 def restart_required(
@@ -59,9 +51,11 @@ def restart_required(
 ) -> bool:
     """True when the config file no longer matches what this process is serving.
 
-    Compares the whole of each `servers[]` entry, so a changed URL or a replaced
-    bundle counts as much as an added server. Unreadable or unset config → False:
-    a banner nobody can act on is worse than none.
+    Compares the whole of each `servers[]` entry, so a changed URL counts as much
+    as an added server. Bundle paths are derived from the id, so a re-enrollment
+    that only rewrote the bundle files isn't visible here — the mutation routes
+    report restart_required themselves. Unreadable or unset config → False: a
+    banner nobody can act on is worse than none.
     """
     if config_path is None:
         return False
@@ -81,7 +75,6 @@ def make_server_routes(
     session_role: Callable[[Request], str | None],
     same_origin: Callable[[Request], bool],
     config_path: pathlib.Path | str | None = None,
-    mtls_dir: pathlib.Path | str,
     store: Any = None,
     live_ids: frozenset[str] = frozenset(),
 ) -> list[Route]:
@@ -192,7 +185,6 @@ def make_server_routes(
             entry = enroll.install(
                 payload,
                 config_path,
-                mtls_dir=mtls_dir,
                 make_default=bool(data.get("default")),
                 force=bool(data.get("force")),
             )
@@ -222,7 +214,6 @@ def make_server_routes(
             entry = enroll.update(
                 server_id,
                 config_path,
-                mtls_dir=mtls_dir,
                 label=data.get("label"),
                 url=data.get("url"),
                 default=data.get("default"),
@@ -248,7 +239,7 @@ def make_server_routes(
             return denied
         server_id = request.path_params["server"]
         try:
-            entry, _ = enroll.remove(server_id, config_path, mtls_dir=mtls_dir)
+            entry, _ = enroll.remove(server_id, config_path)
         except enroll.EnrollmentError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=HTTPStatus.NOT_FOUND)
         except OSError as exc:

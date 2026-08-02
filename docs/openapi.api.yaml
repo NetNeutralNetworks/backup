@@ -5953,25 +5953,6 @@ components:
       title: SuccessSeries
     SystemConfig:
       properties:
-        pki:
-          type: string
-          format: path
-          title: Pki
-          default: /etc/ncubed/nc-backup/api/pki
-        qemu_ssh:
-          type: string
-          format: path
-          title: Qemu Ssh
-          default: /etc/ncubed/nc-backup/api/qemu-ssh
-        qemu_tls:
-          type: string
-          format: path
-          title: Qemu Tls
-          default: /etc/ncubed/nc-backup/api/qemu-tls
-        state_dir:
-          type: string
-          format: path
-          title: State Dir
         max_workers:
           anyOf:
           - type: integer
@@ -6044,7 +6025,12 @@ components:
       additionalProperties: false
       type: object
       title: SystemConfig
-      description: How the backup server runs and connects to hypervisors.
+      description: 'How the backup server runs and connects to hypervisors.
+
+
+        The dirs the server owns (PKI, qemu credentials, state) are fixed — see the
+
+        path functions at the top of this module.'
     ThroughputSamples:
       properties:
         samples:

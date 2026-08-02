@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from . import __version__
-from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig
+from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig, state_dir
 from .jobs import JobConflict, JobManager
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
@@ -276,9 +276,7 @@ def create_api_app(
         with _metrics_lock:
             store = _metrics_box.get("store")
             if store is None:
-                store = MetricsStore(
-                    app.state.config.config.system.state_dir / "metrics.db"
-                )
+                store = MetricsStore(state_dir() / "metrics.db")
                 _metrics_box["store"] = store
             return store
 

@@ -2,8 +2,9 @@
 
 The gateway (module `nc_backup.gateway`) serves the web UI and is part of the
 `nc_backup` package. It runs as a **separate process** from the backup API and
-reads its **own config file** (`/etc/ncubed/nc-backup/gateway/config.yaml`) —
-a shared `tls` section plus the `gateway:` section.
+reads its **own config file** (`<root>/gateway/config.yaml`, where `<root>` is
+`/etc/ncubed/nc-backup`; `NC_BACKUP_ROOT` moves the whole tree) — a shared
+`tls` section plus the `gateway:` section.
 
 ## How it works
 
@@ -44,24 +45,22 @@ override the listener.
 
 ### The gateway's certificate
 
-The gateway serves HTTPS from `tls.cert`/`tls.key` and refuses to start unless
-those **and** `tls.cacert` are present and loadable — even though the :9443
-listener is server-cert only and never verifies clients, so `cacert` is required
-but otherwise unused.
+The gateway serves HTTPS from the fixed `<root>/tls/server.pem`/`server.key`
+and refuses to start unless those **and** `<root>/tls/cacert.pem` are present
+and loadable — even though the :9443 listener is server-cert only and never
+verifies clients, so the cacert is required but otherwise unused.
 
-Co-located with a backup API, that is the shared cert `nbctl pki init` writes to
-`/etc/ncubed/nc-backup/tls`. On a **gateway-only host** there is no such PKI, so
-generate one:
+Co-located with a backup API, that is the shared cert `nbctl pki init` writes
+there. On a **gateway-only host** there is no such PKI, so generate one:
 
 ```sh
 nbctl gateway tls init --name gw.example.com
 ```
 
 This mints a throwaway CA, issues the server cert from it, and writes all three
-files to the paths `tls.cert/key/cacert` already name. Names come from `--name`
-(repeatable) plus `tls.server_names`; the first becomes the CN, and loopback is
-always covered. Trust the written `cacert.pem` in the browser or OS store to
-avoid a warning.
+files to the fixed tls paths. Names come from `--name` (repeatable) plus
+`tls.server_names`; the first becomes the CN, and loopback is always covered.
+Trust the written `cacert.pem` in the browser or OS store to avoid a warning.
 
 The CA key is discarded immediately, as `pki init` does — so there is no renewal.
 `--force` reissues, which mints a *new* CA that must be trusted again; that is
@@ -73,16 +72,16 @@ CA/Browser-Forum 398-day cap even on a root you imported yourself. `--days`
 overrides it, at the cost of those browsers refusing the certificate. The CA
 itself lasts 10 years, and `ca._leaf_not_after` clamps any leaf to it.
 
-To use a certificate from a real CA instead, point `tls.cert/key/cacert` at your
-own files and don't run this command — put the issuing chain in `cacert.pem` so
+To use a certificate from a real CA instead, place your own files at the fixed
+tls paths and don't run this command — put the issuing chain in `cacert.pem` so
 the startup check passes. Fronting the gateway with a TLS-terminating proxy works
 too, and is the common production choice.
 
-Refused outright, even with `--force`: writing over the backup API's own
-`cacert.pem`. That file is the API listener's `ssl_ca_certs`, so replacing it
-would make the API reject every client certificate it ever issued — admin,
-metrics and every enrolled gateway at once. Point the gateway's `tls.*` paths at
-a gateway-only directory instead.
+Refused outright, even with `--force`: running this on a host that carries the
+backup API's PKI. There the tls dir holds the shared cert, and its `cacert.pem`
+is the API listener's `ssl_ca_certs` — replacing it would make the API reject
+every client certificate it ever issued (admin, metrics and every enrolled
+gateway at once). A co-located gateway simply serves the shared cert.
 
 ### Config (the `gateway:` section)
 
@@ -101,8 +100,8 @@ gateway:
         - { username: admin, password: "changeme", role: admin }   # plaintext or a pbkdf2_sha256$… hash
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role }
   servers:
-    # cert/key/cacert default to the gateway client bundle (gateway.pem/.key)
-    # under /etc/ncubed/nc-backup/gateway/mtls — set them only to override.
+    # written by enrollment; each server's client bundle is derived from its
+    # id: <root>/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}
     - { id: local, label: "Local", url: "https://localhost:8443", default: true }
 ```
 
@@ -116,10 +115,9 @@ gateway:
   `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`.
 - **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
   at your provider); `group_roles` maps the user's groups to a backend role.
-- A co-located backend is reached with the `gateway` client bundle staged under
-  `/etc/ncubed/nc-backup/gateway/mtls` by `nbctl pki init`; point a server
-  entry's `cert`/`key`/`cacert` elsewhere only to use a different bundle.
-  Remote backup servers are enrolled (below), which fills those paths in.
+- Backup servers — co-located or remote — are enrolled (below); enrollment
+  writes each server's bundle to its derived `<root>/gateway/mtls/<id>/`
+  directory. There are no bundle paths to configure.
 
 ## Adding a backup server
 
@@ -150,8 +148,8 @@ nbctl gateway servers list -t
 nbctl gateway servers rm hv01
 ```
 
-`add` writes the bundle to `/etc/ncubed/nc-backup/gateway/mtls/<id>/` (0700, key
-0600) and appends the `servers[]` entry. `--default` preselects it in the picker,
+`add` writes the bundle to `<root>/gateway/mtls/<id>/` (0700, key 0600) and
+appends the `servers[]` entry. `--default` preselects it in the picker,
 `--id`/`--label`/`--url` override the exported values, and `--verify` probes the
 backend over the new bundle — a 403 there is the expected answer, since the
 gateway identity is only authorized when carrying a per-user assertion, which
@@ -182,8 +180,8 @@ fingerprint — which catches the same host enrolled again under a different nam
 `--force` overrides only the last of these, for two distinct servers that
 genuinely share a CA.
 
-`rm` deletes the bundle directory only when it is one `add` wrote; a
-hand-configured or shared bundle path is left in place.
+`rm` deletes the server's `<root>/gateway/mtls/<id>/` bundle directory along
+with the entry.
 
 Light/dark theme toggle in the sidebar footer (first visit follows the OS
 `prefers-color-scheme`; the choice persists in `localStorage`).

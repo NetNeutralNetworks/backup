@@ -9,6 +9,7 @@ instance, sorts the paths, and writes YAML. The gateway spec
 
 from __future__ import annotations
 
+import os
 import pathlib
 import tempfile
 
@@ -25,9 +26,9 @@ KEY_ORDER = ("openapi", "info", "paths", "components", "servers", "security")
 
 def _app():
     tmp = pathlib.Path(tempfile.mkdtemp())
+    os.environ["NC_BACKUP_STATE_DIR"] = str(tmp)  # keep the throwaway app off /var
     cfg = AppConfig(
         repositories={"repositories": [{"name": "default", "dir": str(tmp / "b")}]},
-        config={"system": {"state_dir": str(tmp)}},
         clusters=[
             {"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}], "vms": []}
         ],

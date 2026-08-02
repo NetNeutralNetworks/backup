@@ -647,8 +647,8 @@ def test_backup_verified_after_success(tmp_path, monkeypatch):
 
 
 def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
-    """A qemu+tls hypervisor's backup command carries ?pkipath=<qemu_tls> on --uri
-    (regression: the backup spec must resolve the URI with system.qemu_tls)."""
+    """A qemu+tls hypervisor's backup command carries ?pkipath=<qemu-tls dir> on
+    --uri (regression: the backup spec must resolve the URI with the fixed dir)."""
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     backup = tmp_path / "vnb"
     backup.write_text(
@@ -666,7 +666,6 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
         },
         config={
             "backup": {"min_free_percent": 0},
-            "system": {"qemu_tls": "/etc/ncubed/nc-backup/api/qemu-tls"},
             "runner": {"backup_command": str(backup), "restore_command": str(verify)},
         },
         clusters=[
@@ -694,9 +693,9 @@ def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     assert backup_cmds, job.commands
     argv = backup_cmds[0]["argv"]
     uri = argv[argv.index("--uri") + 1]
-    assert (
-        uri == "qemu+tls://root@h/system?pkipath=/etc/ncubed/nc-backup/api/qemu-tls"
-    ), uri
+    from nc_backup.config import qemu_tls_dir
+
+    assert uri == f"qemu+tls://root@h/system?pkipath={qemu_tls_dir()}", uri
 
 
 def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):

@@ -27,9 +27,12 @@ from pydantic import ValidationError
 
 from .api import create_api_app
 from .config import (
-    TlsConfig,
+    ca_cert,
     load_api_config,
     load_gateway_config,
+    server_cert,
+    server_key,
+    tls_files_present,
 )
 from .security import ClientCertProtocol, server_cert_names
 
@@ -134,7 +137,6 @@ def https_config(
     app: object,
     host: str,
     port: int,
-    tls: TlsConfig,
     log_level: str = "info",
 ) -> uvicorn.Config:
     """A uvicorn Config for the HTTPS listener with mandatory mTLS."""
@@ -144,9 +146,9 @@ def https_config(
         port=port,
         log_level=log_level,
         loop="auto",  # use uvloop when installed (it is), else fall back to asyncio
-        ssl_certfile=str(tls.cert),
-        ssl_keyfile=str(tls.key),
-        ssl_ca_certs=str(tls.cacert),
+        ssl_certfile=str(server_cert()),
+        ssl_keyfile=str(server_key()),
+        ssl_ca_certs=str(ca_cert()),
         ssl_cert_reqs=ssl.CERT_REQUIRED,  # reject any client without a CA-signed cert
         http=ClientCertProtocol,  # lift the peer cert into the ASGI scope
         server_header=False,  # don't advertise the server software (least disclosure)
@@ -158,7 +160,7 @@ def https_config(
     )
 
 
-def _require_tls_present(tls: TlsConfig) -> None:
+def _require_tls_present() -> None:
     """Fail fast unless the server's TLS material is present AND loadable.
 
     The server only consumes TLS material; it never generates PKI. The CA +
@@ -172,28 +174,28 @@ def _require_tls_present(tls: TlsConfig) -> None:
     listeners do — parse the CA, then load the cert chain (which also verifies
     the key parses and matches the cert) — and fail here with a clear message.
     """
-    if not tls.files_present():
+    if not tls_files_present():
         logger.error(
             "TLS material missing (need cert=%s, key=%s, cacert=%s). "
             "Generate it first with `nbctl pki init`.",
-            tls.cert,
-            tls.key,
-            tls.cacert,
+            server_cert(),
+            server_key(),
+            ca_cert(),
         )
         raise SystemExit(1)
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
-        ctx.load_verify_locations(cafile=str(tls.cacert))
+        ctx.load_verify_locations(cafile=str(ca_cert()))
     except (ssl.SSLError, OSError) as exc:
         logger.error(
             "CA cert '%s' is not loadable (%s). Regenerate it with `nbctl pki init`.",
-            tls.cacert,
+            ca_cert(),
             exc,
         )
         raise SystemExit(1) from exc
     try:
-        ctx.load_cert_chain(certfile=str(tls.cert), keyfile=str(tls.key))
+        ctx.load_cert_chain(certfile=str(server_cert()), keyfile=str(server_key()))
     except (ssl.SSLError, OSError) as exc:
         # Covers empty/truncated/mismatched cert or key and password-protected
         # keys — the material exists but can't serve TLS.
@@ -201,8 +203,8 @@ def _require_tls_present(tls: TlsConfig) -> None:
             "TLS cert/key not loadable (cert=%s, key=%s): %s. The files must be "
             "unencrypted PEM and the key must match the cert; regenerate with "
             "`nbctl pki init`.",
-            tls.cert,
-            tls.key,
+            server_cert(),
+            server_key(),
             exc,
         )
         raise SystemExit(1) from exc
@@ -250,13 +252,13 @@ def serve_api(
         raise SystemExit(1)
 
     config = service.backup_server
-    _require_tls_present(service.tls)
+    _require_tls_present()
 
     app = create_api_app(
         config=config,
         config_path=path,
         # Audience binding for gateway assertions: the names our own TLS cert carries.
-        assertion_servers=server_cert_names(service.tls.cert),
+        assertion_servers=server_cert_names(server_cert()),
     )
 
     bind_host = host or config.config.api.host
@@ -265,11 +267,9 @@ def serve_api(
         "listening on https://%s:%s (mTLS required, CA=%s)",
         bind_host,
         bind_port,
-        service.tls.cacert,
+        ca_cert(),
     )
-    server = uvicorn.Server(
-        https_config(app, bind_host, bind_port, service.tls, log_level)
-    )
+    server = uvicorn.Server(https_config(app, bind_host, bind_port, log_level))
     _quiet_shutdown_cancellations()
     try:
         server.run(sockets=_listen_sockets(bind_host, bind_port))
@@ -299,7 +299,7 @@ def serve_gateway(
         raise SystemExit(1)
 
     config = service.gateway
-    _require_tls_present(service.tls)
+    _require_tls_present()
 
     app = create_app(config, config_path=path)
 
@@ -309,7 +309,7 @@ def serve_gateway(
         "listening on https://%s:%s (CA=%s)",
         bind_host,
         bind_port,
-        service.tls.cacert,
+        ca_cert(),
     )
 
     # Bind through _listen_sockets (as serve_api does), not uvicorn's own
@@ -326,8 +326,8 @@ def serve_gateway(
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
             server_header=False,  # don't advertise the server software (least disclosure)
             proxy_headers=False,  # no proxy in front; don't trust X-Forwarded-*
-            ssl_certfile=str(service.tls.cert),
-            ssl_keyfile=str(service.tls.key),
+            ssl_certfile=str(server_cert()),
+            ssl_keyfile=str(server_key()),
         )
     )
     _quiet_shutdown_cancellations()

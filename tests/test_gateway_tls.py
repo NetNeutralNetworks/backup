@@ -9,15 +9,16 @@ import pytest
 from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from nc_backup import config
 from nc_backup.cli.pki import GatewayTlsError, bootstrap_gateway_tls, bootstrap
-from nc_backup.config import GATEWAY_LEAF_DAYS, TlsConfig
+from nc_backup.config import GATEWAY_LEAF_DAYS
 from nc_backup.serve import _require_tls_present
 
 
 @pytest.fixture
-def paths(tmp_path):
-    d = tmp_path / "gwtls"
-    return d / "server.pem", d / "server.key", d / "cacert.pem"
+def paths():
+    """The fixed tls paths under the ambient (per-test) root."""
+    return config.server_cert(), config.server_key(), config.ca_cert()
 
 
 def _leaf(result):
@@ -27,7 +28,7 @@ def _leaf(result):
 def test_issues_a_server_cert_from_its_own_ca(paths):
     cert, key, cacert = paths
     result = bootstrap_gateway_tls(
-        cert, key, cacert, hostname="gw.example.com", server_names=["ui.example.com"]
+        hostname="gw.example.com", server_names=["ui.example.com"]
     )
 
     leaf = _leaf(result)
@@ -54,13 +55,13 @@ def test_issues_a_server_cert_from_its_own_ca(paths):
 
 def test_common_name_falls_back_to_the_hostname(paths):
     cert, key, cacert = paths
-    result = bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com")
+    result = bootstrap_gateway_tls(hostname="gw.example.com")
     assert result.common_name == "gw.example.com"
 
 
 def test_writes_locked_down_modes_and_leaves_no_ca_key(paths):
     cert, key, cacert = paths
-    bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com")
+    bootstrap_gateway_tls(hostname="gw.example.com")
 
     assert stat.S_IMODE(cert.stat().st_mode) == 0o644
     assert stat.S_IMODE(key.stat().st_mode) == 0o600
@@ -78,7 +79,7 @@ def test_default_lifetime_stays_inside_the_browser_cap(paths):
     cert, key, cacert = paths
     now = datetime.datetime.now(datetime.UTC)
 
-    result = bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com")
+    result = bootstrap_gateway_tls(hostname="gw.example.com")
     assert result.not_after == _leaf(result).not_valid_after_utc
     assert (result.not_after - now).days == pytest.approx(GATEWAY_LEAF_DAYS, abs=1)
     # Safari and Chrome reject a browser-facing cert valid beyond 398 days, even
@@ -88,29 +89,25 @@ def test_default_lifetime_stays_inside_the_browser_cap(paths):
 
 def test_a_leaf_never_outlives_its_ca(paths):
     cert, key, cacert = paths
-    result = bootstrap_gateway_tls(
-        cert, key, cacert, hostname="gw.example.com", days=40000
-    )
+    result = bootstrap_gateway_tls(hostname="gw.example.com", days=40000)
     ca = x509.load_pem_x509_certificate(cacert.read_bytes())
     assert result.not_after == ca.not_valid_after_utc
 
 
 def test_refuses_to_overwrite_without_force(paths):
     cert, key, cacert = paths
-    bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com")
+    bootstrap_gateway_tls(hostname="gw.example.com")
     before = cert.read_bytes()
 
     with pytest.raises(GatewayTlsError, match="--force"):
-        bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com")
+        bootstrap_gateway_tls(hostname="gw.example.com")
     assert cert.read_bytes() == before
 
 
 def test_force_reissues_a_different_cert(paths):
     cert, key, cacert = paths
-    first = _leaf(bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com"))
-    second = _leaf(
-        bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com", force=True)
-    )
+    first = _leaf(bootstrap_gateway_tls(hostname="gw.example.com"))
+    second = _leaf(bootstrap_gateway_tls(hostname="gw.example.com", force=True))
     assert first.serial_number != second.serial_number
     # a new CA too, which is why the caller must tell the operator to re-trust it
     assert (
@@ -125,43 +122,20 @@ def test_force_reissues_a_different_cert(paths):
         )
 
 
-def test_refuses_the_apis_shared_cacert_even_with_force(tmp_path):
-    """The dangerous case: gateway tls paths left pointing at the dir `pki init`
-    writes. Replacing cacert.pem there swaps the CA the API verifies clients
+def test_refuses_a_host_that_runs_the_apis_pki_even_with_force():
+    """The dangerous case: on a co-located host the fixed tls paths ARE the API's
+    shared cert. Replacing cacert.pem there swaps the CA the API verifies clients
     against, rejecting admin, metrics and every enrolled gateway at once."""
-    api = bootstrap(
-        tmp_path / "tls", hostname="api.example.com", pki_dir=tmp_path / "pki"
-    )
+    api = bootstrap(hostname="api.example.com")
     before = {p: p.read_bytes() for p in (api.ca_cert, api.server_cert, api.server_key)}
 
-    with pytest.raises(GatewayTlsError, match="backup API's CA certificate"):
-        bootstrap_gateway_tls(
-            api.server_cert,
-            api.server_key,
-            api.ca_cert,
-            hostname="gw.example.com",
-            force=True,
-            api_cacert=api.ca_cert,
-        )
+    with pytest.raises(GatewayTlsError, match="backup API's PKI"):
+        bootstrap_gateway_tls(hostname="gw.example.com", force=True)
     assert {p: p.read_bytes() for p in before} == before
 
 
-def test_a_gateway_only_dir_is_fine_alongside_an_api_pki(tmp_path, paths):
-    """Same host, separate directories: no collision, so it proceeds."""
-    api = bootstrap(
-        tmp_path / "tls", hostname="api.example.com", pki_dir=tmp_path / "pki"
-    )
-    cert, key, cacert = paths
-    result = bootstrap_gateway_tls(
-        cert, key, cacert, hostname="gw.example.com", api_cacert=api.ca_cert
-    )
-    assert result.cert.is_file()
-    assert api.ca_cert.read_bytes() != cacert.read_bytes()
-
-
-def test_serve_gateway_accepts_the_generated_material(paths):
+def test_serve_gateway_accepts_the_generated_material():
     """The gate this whole feature exists to satisfy: serve_gateway exits 1 unless
     _require_tls_present can load all three files."""
-    cert, key, cacert = paths
-    bootstrap_gateway_tls(cert, key, cacert, hostname="gw.example.com")
-    _require_tls_present(TlsConfig(cert=cert, key=key, cacert=cacert))
+    bootstrap_gateway_tls(hostname="gw.example.com")
+    _require_tls_present()

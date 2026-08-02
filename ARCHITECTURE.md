@@ -284,7 +284,8 @@ internals is a deliberate, test-gated upgrade rather than a silent break.
 
 A deliberate architectural invariant: **the SQLite DB is only operational job
 history — never the source of truth for what backups exist.** The DB lives under
-`system.state_dir` (off the backup volumes); catalog, restore, delete, and
+the state dir (`NC_BACKUP_STATE_DIR`, off the backup volumes); catalog, restore,
+delete, and
 storage are all filesystem-derived (reading `{repository.dir}/{uuid}/…` across
 every configured repository, plus `virtnbdrestore -o dump` and the YAML config),
 so deleting or corrupting `jobs.db` costs only run history and live replay of

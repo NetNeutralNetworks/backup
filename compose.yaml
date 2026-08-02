@@ -24,11 +24,13 @@
 # also persists across a container recreate (else logins/sign-in history reset).
 #
 # The gateway talks to the API over mTLS with the non-admin `gateway` client cert.
-# The API owns the CA, so on start it copies JUST the gateway bundle + cacert.pem
+# The API owns the CA, so on start it stages JUST the gateway bundle + cacert.pem
 # into the `gateway` volume (/etc/ncubed/nc-backup/gateway/mtls) — the gateway
-# reads only that and never sees the API's private PKI (admin cert, CA key). The
-# API therefore mounts `gateway` (to write the bundle); the gateway mounts it (to
-# read the bundle + its own config).
+# never sees the API's private PKI (admin cert). Enroll the API into the gateway
+# ("nbctl pki export-gateway | nbctl gateway servers add -" in the API container,
+# which mounts the gateway volume) to write gateway/mtls/<id>/ and the servers[]
+# entry. The API therefore mounts `gateway` (to write bundles); the gateway
+# mounts it (to read them + its own config).
 #
 # Before the first start, in ../volumes/api/config.yaml:
 #   - repositories: dir /mnt/backup
@@ -38,7 +40,8 @@
 # and in ../volumes/gateway/config.yaml:
 #   - gateway.host: "::"                                   # bind all interfaces
 #   - gateway.servers[].url: "https://nc-backup-api:8443"  # reach the API by
-#         its compose service name (cert/key/cacert default to gateway/mtls)
+#         its compose service name (each server's bundle lives at
+#         gateway/mtls/<id>/, written by enrollment)
 # The API entrypoint generates the PKI on first start (NC_BACKUP_INIT_CERTS, via
 # `nbctl pki init`) and the gateway hashes its password / writes a session
 # secret. The gateway `depends_on` the API's healthcheck, so it won't start until

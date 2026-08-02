@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import stat
 
 import pytest
@@ -10,16 +12,22 @@ from starlette.testclient import TestClient
 
 from nc_backup.cli import enroll
 from nc_backup.cli.pki import bootstrap
-from nc_backup.config import GatewayConfig, load_gateway_config
+from nc_backup.config import GatewayConfig, load_gateway_config, server_bundle
 from nc_backup.gateway import app as gateway_app
 
 ORIGIN = {"Origin": "https://testserver"}
 FOREIGN = {"Origin": "https://evil.example"}
 
 
-@pytest.fixture(autouse=True)
-def _state_dir(tmp_path, monkeypatch):
-    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path / "state"))
+@contextlib.contextmanager
+def _at_root(root):
+    """Run with NC_BACKUP_ROOT pointed at a (simulated) other host's tree."""
+    old = os.environ["NC_BACKUP_ROOT"]
+    os.environ["NC_BACKUP_ROOT"] = str(root)
+    try:
+        yield
+    finally:
+        os.environ["NC_BACKUP_ROOT"] = old
 
 
 @pytest.fixture
@@ -27,25 +35,17 @@ def token(tmp_path):
     """A real enrollment string from a real (throwaway) backup-server PKI."""
 
     def make(name="hv01.example.com", root="host"):
-        base = tmp_path / root
-        resolved = bootstrap(
-            base / "tls",
-            server_names=[name],
-            hostname=name,
-            pki_dir=base / "pki",
-        )
-        return enroll.encode(
-            enroll.build(resolved.pki_dir, resolved.server_cert, port=8443)
-        )
+        with _at_root(tmp_path / root):
+            bootstrap(server_names=[name], hostname=name)
+            return enroll.encode(enroll.build(port=8443))
 
     return make
 
 
-def _cfg(role="admin", servers=(), mtls_dir="/mtls"):
+def _cfg(role="admin", servers=()):
     return GatewayConfig.model_validate(
         {
             "session_secret": "test-secret",
-            "mtls_dir": str(mtls_dir),
             "auth": {
                 "mode": "local",
                 "local": {"users": [{"username": "u", "password": "pw", "role": role}]},
@@ -58,13 +58,12 @@ def _cfg(role="admin", servers=(), mtls_dir="/mtls"):
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """(client, config_path, mtls_dir) for a gateway with nothing enrolled."""
+    """(client, config_path) for a gateway with nothing enrolled."""
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg_path = tmp_path / "gateway.yaml"
-    mtls = tmp_path / "mtls"
 
     def make(role="admin", config_path=cfg_path, servers=()):
-        config = _cfg(role, servers, mtls_dir=mtls)
+        config = _cfg(role, servers)
         if config_path is not None:
             cfg_path.write_text(
                 yaml.safe_dump({"gateway": config.model_dump(mode="json")})
@@ -78,7 +77,7 @@ def env(tmp_path, monkeypatch):
             ).status_code
             == 200
         )
-        return client, cfg_path, mtls
+        return client, cfg_path
 
     return make
 
@@ -90,7 +89,7 @@ def _add(client, token, **body):
 
 
 def test_add_writes_the_config_and_bundle(env, token):
-    client, cfg, mtls = env()
+    client, cfg = env()
     resp = _add(client, token())
     assert resp.status_code == 201
     body = resp.json()
@@ -99,13 +98,14 @@ def test_add_writes_the_config_and_bundle(env, token):
 
     servers = load_gateway_config(cfg).gateway.servers
     assert [s.id for s in servers] == ["hv01.example.com"]
-    assert servers[0].cert.is_file()
-    assert stat.S_IMODE(servers[0].key.stat().st_mode) == 0o600
-    assert stat.S_IMODE(servers[0].cert.parent.stat().st_mode) == 0o700
+    bundle = server_bundle("hv01.example.com")
+    assert bundle.cert.is_file()
+    assert stat.S_IMODE(bundle.key.stat().st_mode) == 0o600
+    assert stat.S_IMODE(bundle.cert.parent.stat().st_mode) == 0o700
 
 
 def test_the_response_never_carries_certificate_material(env, token):
-    client, _, _ = env()
+    client, _ = env()
     raw = _add(client, token()).text
     assert "PRIVATE KEY" not in raw and "BEGIN CERTIFICATE" not in raw
     for field in ("cert", "key", "cacert", "token"):
@@ -113,7 +113,7 @@ def test_the_response_never_carries_certificate_material(env, token):
 
 
 def test_a_malformed_token_is_rejected_without_echoing_it(env):
-    client, cfg, _ = env()
+    client, cfg = env()
     resp = _add(client, "ncbhost1.bm90LXJlYWxseS1hLXRva2Vu")
     assert resp.status_code == 400
     # The input is a private key in the real case, so it must never come back —
@@ -124,7 +124,7 @@ def test_a_malformed_token_is_rejected_without_echoing_it(env):
 
 
 def test_duplicate_reasons_are_still_reported(env, token):
-    client, _, _ = env()
+    client, _ = env()
     t = token()
     assert _add(client, t).status_code == 201
     resp = _add(client, t)
@@ -133,9 +133,9 @@ def test_duplicate_reasons_are_still_reported(env, token):
 
 
 def test_update_changes_metadata_and_can_replace_credentials(env, token):
-    client, cfg, _ = env()
+    client, cfg = env()
     _add(client, token())
-    before = load_gateway_config(cfg).gateway.servers[0].cert.read_text()
+    before = server_bundle("hv01.example.com").cert.read_text()
 
     resp = client.patch(
         "/gateway/servers/hv01.example.com",
@@ -145,7 +145,9 @@ def test_update_changes_metadata_and_can_replace_credentials(env, token):
     assert resp.status_code == 200
     entry = load_gateway_config(cfg).gateway.servers[0]
     assert entry.label == "Renamed" and entry.default is True
-    assert entry.cert.read_text() == before  # untouched without a token
+    assert (
+        server_bundle("hv01.example.com").cert.read_text() == before
+    )  # untouched without a token
 
     # a fresh token for the same host rotates the bundle
     assert (
@@ -156,11 +158,11 @@ def test_update_changes_metadata_and_can_replace_credentials(env, token):
         ).status_code
         == 200
     )
-    assert load_gateway_config(cfg).gateway.servers[0].cert.read_text() != before
+    assert server_bundle("hv01.example.com").cert.read_text() != before
 
 
 def test_update_rejects_a_non_https_url(env, token):
-    client, cfg, _ = env()
+    client, cfg = env()
     _add(client, token())
     resp = client.patch(
         "/gateway/servers/hv01.example.com",
@@ -172,7 +174,7 @@ def test_update_rejects_a_non_https_url(env, token):
 
 
 def test_update_of_an_unknown_server_is_a_400(env):
-    client, _, _ = env()
+    client, _ = env()
     assert (
         client.patch(
             "/gateway/servers/nope", json={"label": "x"}, headers=ORIGIN
@@ -182,9 +184,9 @@ def test_update_of_an_unknown_server_is_a_400(env):
 
 
 def test_remove_drops_the_entry_and_its_bundle(env, token):
-    client, cfg, mtls = env()
+    client, cfg = env()
     _add(client, token())
-    bundle = enroll.bundle_dir(mtls, "hv01.example.com")
+    bundle = server_bundle("hv01.example.com").cert.parent
     assert bundle.is_dir()
 
     resp = client.delete("/gateway/servers/hv01.example.com", headers=ORIGIN)
@@ -199,7 +201,7 @@ def test_remove_drops_the_entry_and_its_bundle(env, token):
 
 
 def test_list_reports_configured_servers_and_liveness(env, token):
-    client, _, _ = env()
+    client, _ = env()
     assert client.get("/gateway/servers").json() == {
         "servers": [],
         "restart_required": False,
@@ -213,20 +215,20 @@ def test_list_reports_configured_servers_and_liveness(env, token):
 
 def test_restart_required_also_catches_an_edit_behind_our_back(env, token, tmp_path):
     """The CLI (or a text editor) writing the same file must raise the banner."""
-    client, cfg, mtls = env()
+    client, cfg = env()
     assert client.get("/auth/me").json()["restart_required"] is False
 
     payload = enroll.decode(token())
-    enroll.install(payload, cfg, mtls_dir=mtls)
+    enroll.install(payload, cfg)
     assert client.get("/auth/me").json()["restart_required"] is True
 
 
 def test_a_server_the_process_started_with_is_live_and_needs_no_restart(env, token):
-    client, cfg, mtls = env()
+    client, cfg = env()
     # Enroll first, then build the app from that same config.
-    enroll.install(enroll.decode(token()), cfg, mtls_dir=mtls)
+    enroll.install(enroll.decode(token()), cfg)
     servers = load_gateway_config(cfg).gateway.servers
-    client, _, _ = env(servers=[s.model_dump(mode="json") for s in servers])
+    client, _ = env(servers=[s.model_dump(mode="json") for s in servers])
 
     body = client.get("/gateway/servers").json()
     assert body["restart_required"] is False
@@ -260,7 +262,7 @@ def test_every_route_requires_a_session(env, method, path, monkeypatch, tmp_path
     ],
 )
 def test_operator_is_not_enough(env, method, path):
-    client, _, _ = env(role="operator")
+    client, _ = env(role="operator")
     resp = getattr(client, method)(path, headers=ORIGIN)
     assert resp.status_code == 403
     assert resp.json()["detail"] == "admin role required"
@@ -277,18 +279,18 @@ def test_operator_is_not_enough(env, method, path):
     ],
 )
 def test_mutations_refuse_a_cross_origin_request(env, method, path, headers):
-    client, _, _ = env()
+    client, _ = env()
     resp = getattr(client, method)(path, headers=headers or {})
     assert resp.status_code == 403
     assert resp.json()["detail"] == "cross-origin request refused"
 
 
 def test_reads_do_not_need_an_origin(env):
-    client, _, _ = env()
+    client, _ = env()
     assert client.get("/gateway/servers").status_code == 200
 
 
 def test_writes_refuse_when_the_config_path_is_unknown(env, token):
-    client, _, _ = env(config_path=None)
+    client, _ = env(config_path=None)
     assert _add(client, token()).status_code == 503
     assert client.get("/auth/me").json()["restart_required"] is False

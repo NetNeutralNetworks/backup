@@ -141,7 +141,6 @@ _U1 = "a1a1a1a1-1111-1111-1111-111111111111"
 
 def _cfg_with_state(tmp_path):
     cfg = _cfg(tmp_path)
-    cfg.config.system.state_dir = tmp_path  # persistent store lives here
     return cfg
 
 

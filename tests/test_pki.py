@@ -10,15 +10,12 @@ from cryptography.x509.oid import NameOID
 
 import pytest
 
+from nc_backup import config
 from nc_backup.cli.pki import PkiIncompleteError, bootstrap, stage_gateway_bundle
 
 
-def test_bootstrap_creates_pki_with_locked_down_keys(tmp_path):
-    r = bootstrap(
-        tmp_path / "tls",
-        server_names=["nc.example"],
-        hostname="thehost",
-    )
+def test_bootstrap_creates_pki_with_locked_down_keys():
+    r = bootstrap(server_names=["nc.example"], hostname="thehost")
 
     for f in (
         r.ca_cert,
@@ -63,9 +60,9 @@ def test_bootstrap_creates_pki_with_locked_down_keys(tmp_path):
     assert x509.ExtendedKeyUsageOID.SERVER_AUTH not in eku
 
 
-def test_bootstrap_never_writes_the_ca_key(tmp_path):
+def test_bootstrap_never_writes_the_ca_key():
     """The issuance key is the one thing that could mint a new admin cert."""
-    r = bootstrap(tmp_path / "tls")
+    r = bootstrap()
 
     assert not (r.pki_dir / "cacert.key").exists()
     # ...nor under any other name: no file on disk is a private key the CA cert's
@@ -85,9 +82,9 @@ def test_bootstrap_never_writes_the_ca_key(tmp_path):
         assert spki != ca_spki, f"{f} is the CA private key"
 
 
-def test_no_leaf_outlives_the_ca(tmp_path):
+def test_no_leaf_outlives_the_ca():
     """Nothing can be reissued once the CA lapses, so a longer leaf is a lie."""
-    r = bootstrap(tmp_path / "tls")
+    r = bootstrap()
     ca_cert = x509.load_pem_x509_certificate(r.pki_ca_cert.read_bytes())
 
     for leaf in (r.server_cert, r.admin_cert, r.gateway_cert, r.metrics_cert):
@@ -95,48 +92,48 @@ def test_no_leaf_outlives_the_ca(tmp_path):
         assert cert.not_valid_after_utc <= ca_cert.not_valid_after_utc
 
 
-def test_bootstrap_refuses_a_partial_pki(tmp_path):
+def test_bootstrap_refuses_a_partial_pki():
     """Half a PKI can't be repaired without the discarded key — fail, don't guess."""
-    r = bootstrap(tmp_path / "tls")
+    r = bootstrap()
     ca_before = r.pki_ca_cert.read_bytes()
     r.gateway_cert.unlink()
 
     with pytest.raises(PkiIncompleteError, match="incomplete"):
-        bootstrap(tmp_path / "tls")
+        bootstrap()
     # crucially, the surviving CA was not silently replaced
     assert r.pki_ca_cert.read_bytes() == ca_before
 
 
-def test_bootstrap_refuses_when_only_the_server_cert_is_gone(tmp_path):
-    r = bootstrap(tmp_path / "tls")
+def test_bootstrap_refuses_when_only_the_server_cert_is_gone():
+    r = bootstrap()
     r.server_cert.unlink()
 
     with pytest.raises(PkiIncompleteError, match="server.pem"):
-        bootstrap(tmp_path / "tls")
+        bootstrap()
 
 
-def test_bootstrap_leaves_operator_supplied_server_tls_alone(tmp_path):
+def test_bootstrap_leaves_operator_supplied_server_tls_alone():
     """A cert the operator manages chains to their CA; it is not ours to replace."""
-    tls_dir = tmp_path / "tls"
+    tls_dir = config.tls_dir()
     tls_dir.mkdir(parents=True)
     (tls_dir / "server.pem").write_text("OPERATOR CERT")
     (tls_dir / "server.key").write_text("OPERATOR KEY")
 
-    r = bootstrap(tls_dir, pki_dir=tmp_path / "pki")
+    r = bootstrap()
 
     assert r.server_cert.read_text() == "OPERATOR CERT"
     assert r.server_key.read_text() == "OPERATOR KEY"
     assert r.admin_cert.is_file() and r.pki_ca_cert.is_file()
 
 
-def test_bootstrap_is_idempotent(tmp_path):
-    r1 = bootstrap(tmp_path / "tls")
+def test_bootstrap_is_idempotent():
+    r1 = bootstrap()
     ca_before = r1.ca_cert.read_bytes()
     admin_before = r1.admin_cert.read_bytes()
     gateway_before = r1.gateway_cert.read_bytes()
     metrics_before = r1.metrics_cert.read_bytes()
 
-    r2 = bootstrap(tmp_path / "tls")
+    r2 = bootstrap()
     # existing material is not regenerated
     assert r2.ca_cert.read_bytes() == ca_before
     assert r2.admin_cert.read_bytes() == admin_before
@@ -144,11 +141,11 @@ def test_bootstrap_is_idempotent(tmp_path):
     assert r2.metrics_cert.read_bytes() == metrics_before
 
 
-def test_bootstrap_splits_server_tls_from_pki(tmp_path):
+def test_bootstrap_splits_server_tls_from_pki():
     """Server-facing material lands in tls_dir; the client bundles land in pki_dir."""
-    tls_dir = tmp_path / "tls"
-    pki_dir = tmp_path / "pki"
-    r = bootstrap(tls_dir, pki_dir=pki_dir)
+    r = bootstrap()
+    tls_dir = config.tls_dir()
+    pki_dir = config.pki_dir()
 
     # server-facing: ca.crt, server cert/key under tls_dir
     for f in (r.ca_cert, r.server_cert, r.server_key):
@@ -166,21 +163,21 @@ def test_bootstrap_splits_server_tls_from_pki(tmp_path):
         assert f.parent == pki_dir and f.is_file()
 
 
-def test_stage_gateway_bundle_copies_only_ui_bundle(tmp_path):
+def test_stage_gateway_bundle_copies_only_ui_bundle():
     """Only the gateway bundle + CA cert are staged; the admin cert and CA key
     never leave the private PKI."""
-    pki = tmp_path / "pki"
-    pki.mkdir()
+    pki = config.pki_dir()
+    pki.mkdir(parents=True)
     (pki / "gateway.pem").write_text("UICERT")
     (pki / "gateway.key").write_text("UIKEY")
     (pki / "admin.pem").write_text("ADMIN")  # must not be copied
     (pki / "cacert.key").write_text("CAKEY")  # must not be copied
-    cacert = tmp_path / "tls" / "cacert.pem"
-    cacert.parent.mkdir()
+    cacert = config.ca_cert()
+    cacert.parent.mkdir(parents=True)
     cacert.write_text("CA")
-    mtls = tmp_path / "gateway" / "mtls"
+    mtls = config.gateway_mtls_dir()
 
-    assert stage_gateway_bundle(pki, cacert, mtls) is True
+    assert stage_gateway_bundle() is True
     assert (mtls / "gateway.pem").read_text() == "UICERT"
     assert (mtls / "gateway.key").read_text() == "UIKEY"
     assert (mtls / "cacert.pem").read_text() == "CA"
@@ -191,9 +188,6 @@ def test_stage_gateway_bundle_copies_only_ui_bundle(tmp_path):
     assert stat.S_IMODE(mtls.stat().st_mode) == 0o700
 
 
-def test_stage_gateway_bundle_skips_when_sources_absent(tmp_path):
-    mtls = tmp_path / "mtls"
-    assert (
-        stage_gateway_bundle(tmp_path / "empty", tmp_path / "nope.pem", mtls) is False
-    )
-    assert not mtls.exists()
+def test_stage_gateway_bundle_skips_when_sources_absent():
+    assert stage_gateway_bundle() is False
+    assert not config.gateway_mtls_dir().exists()

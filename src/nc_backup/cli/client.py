@@ -35,29 +35,24 @@ from urllib.parse import quote
 import httpx2 as httpx
 import yaml
 
-from ..config import (  # from config (not pki) → no cryptography import
-    DEFAULT_API_CONFIG_PATH,
-    DEFAULT_GATEWAY_CONFIG_PATH,
-    DEFAULT_GATEWAY_MTLS_DIR,
-    DEFAULT_PKI_DIR,
-    DEFAULT_TLS_DIR,
-    GATEWAY_LEAF_DAYS,
-)
+from .. import config  # from config (not pki) → no cryptography import
+from ..config import GATEWAY_LEAF_DAYS
 
 DEFAULT_URL = "https://localhost:8443"
-# The admin bundle: cert/key live in the private PKI dir; the CA cert is the
-# public one in the server-facing tls dir.
-_ADMIN_CERT = DEFAULT_PKI_DIR / "admin.pem"
-_ADMIN_KEY = DEFAULT_PKI_DIR / "admin.key"
-_ADMIN_CA = DEFAULT_TLS_DIR / "cacert.pem"
 
 
 def _client_identity(args: argparse.Namespace) -> tuple[str, str] | None:
-    """(cert, key): explicit flags, else the local admin bundle."""
+    """(cert, key): explicit flags, else the local admin bundle.
+
+    The admin bundle: cert/key live in the private PKI dir; the CA cert is the
+    public one in the server-facing tls dir.
+    """
     if args.cert:
         return args.cert, (args.key or args.cert)
-    if _ADMIN_CERT.is_file() and _ADMIN_KEY.is_file():
-        return str(_ADMIN_CERT), str(_ADMIN_KEY)
+    admin_cert = config.pki_dir() / "admin.pem"
+    admin_key = config.pki_dir() / "admin.key"
+    if admin_cert.is_file() and admin_key.is_file():
+        return str(admin_cert), str(admin_key)
     return None
 
 
@@ -72,7 +67,8 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
         ctx = ssl.create_default_context(cafile=args.server_cert)
         ctx.check_hostname = False
     else:
-        cafile = args.cacert or (str(_ADMIN_CA) if _ADMIN_CA.is_file() else None)
+        admin_ca = config.ca_cert()
+        cafile = args.cacert or (str(admin_ca) if admin_ca.is_file() else None)
         ctx = ssl.create_default_context(cafile=cafile)
     identity = _client_identity(args)
     if identity:
@@ -213,22 +209,17 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
 
     cfg_path = pathlib.Path(args.config)
     service = load_api_config(cfg_path) if cfg_path.exists() else ApiServiceConfig()
-    system = service.backup_server.config.system
-    # Server certs land beside the configured server cert (default DEFAULT_TLS_DIR);
-    # the CA + client bundles live in system.pki. Both honor config overrides.
+    # Server certs land in the fixed tls dir; the CA + client bundles in the
+    # fixed PKI dir.
     try:
         resolved = pki.bootstrap(
-            service.tls.cert.parent,
             server_names=service.tls.server_names,
             hostname=socket.gethostname(),
-            pki_dir=system.pki,
         )
     except pki.PkiIncompleteError as exc:
         print(exc, file=sys.stderr)
         return 1
-    staged = pki.stage_gateway_bundle(
-        system.pki, resolved.ca_cert, DEFAULT_GATEWAY_MTLS_DIR
-    )
+    staged = pki.stage_gateway_bundle()
     print(f"CA + admin + gateway + metrics certs under {resolved.pki_dir}")
     print(f"server cert + CA copy under {resolved.tls_dir}")
     print(
@@ -240,7 +231,7 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
         f"{resolved.pki_ca_cert}"
     )
     if staged:
-        print(f"staged gateway client bundle in {DEFAULT_GATEWAY_MTLS_DIR}")
+        print(f"staged gateway client bundle in {config.gateway_mtls_dir()}")
     print(
         "(the CA key was not written to disk — nothing can issue further certs for "
         "this host. To replace them, clear the PKI and server certs, re-run this "
@@ -258,8 +249,6 @@ def _cmd_pki_export_gateway(args: argparse.Namespace) -> int:
     service = load_api_config(cfg_path) if cfg_path.exists() else ApiServiceConfig()
     try:
         payload = enroll.build(
-            service.backup_server.config.system.pki,
-            service.tls.cert,
             port=service.backup_server.config.api.port,
             configured_names=service.tls.server_names,
             url=args.url_advertise,
@@ -303,7 +292,7 @@ def _gateway_config_path(args: argparse.Namespace) -> pathlib.Path:
     would otherwise silently create a config file nothing ever reads.
     """
     path = pathlib.Path(args.gateway_config)
-    if path == DEFAULT_GATEWAY_CONFIG_PATH or path.parent.is_dir():
+    if path == config.gateway_config_path() or path.parent.is_dir():
         return path
     raise SystemExit(f"error: no such directory: {path.parent}")
 
@@ -324,7 +313,6 @@ def _cmd_gateway_add(args: argparse.Namespace) -> int:
         entry = enroll.install(
             payload,
             path,
-            mtls_dir=args.mtls_dir,
             make_default=args.default,
             force=args.force,
         )
@@ -333,7 +321,7 @@ def _cmd_gateway_add(args: argparse.Namespace) -> int:
         return 1
 
     print(f"added {entry.id} ({entry.label}) → {entry.url}")
-    print(f"  bundle: {entry.cert.parent}")
+    print(f"  bundle: {config.server_bundle(entry.id).cert.parent}")
     print(f"  config: {path}")
     # A failed probe is a warning, not a rollback: the server is configured either
     # way, so the restart hint still stands and only the exit code carries it.
@@ -352,8 +340,9 @@ def _verify_backend(entry: Any) -> bool:
     reply means the enrollment is sound; only a transport failure is a problem.
     Never blocks the write: a host that is merely down must still enroll.
     """
-    ctx = ssl.create_default_context(cafile=str(entry.cacert))
-    ctx.load_cert_chain(certfile=str(entry.cert), keyfile=str(entry.key))
+    bundle = config.server_bundle(entry.id)
+    ctx = ssl.create_default_context(cafile=str(bundle.cacert))
+    ctx.load_cert_chain(certfile=str(bundle.cert), keyfile=str(bundle.key))
     try:
         with httpx.Client(verify=ctx, timeout=10.0) as client:
             response = client.get(str(entry.url).rstrip("/") + "/health")
@@ -371,6 +360,11 @@ def _verify_backend(entry: Any) -> bool:
     return True
 
 
+def _bundle_ok(server_id: str) -> bool:
+    b = config.server_bundle(server_id)
+    return all(p.is_file() for p in (b.cert, b.key, b.cacert))
+
+
 def _cmd_gateway_list(args: argparse.Namespace) -> int:
     from ..config import load_gateway_config
 
@@ -384,9 +378,7 @@ def _cmd_gateway_list(args: argparse.Namespace) -> int:
             "label": s.label,
             "url": str(s.url),
             "default": s.default,
-            "bundle": "ok"
-            if all(pathlib.Path(p).is_file() for p in (s.cert, s.key, s.cacert))
-            else "MISSING",
+            "bundle": "ok" if _bundle_ok(s.id) else "MISSING",
         }
         for s in servers
     ]
@@ -402,25 +394,18 @@ def _cmd_gateway_tls_init(args: argparse.Namespace) -> int:
     import socket
 
     from . import ca, pki  # lazy: pulls in cryptography
-    from ..config import load_api_config, load_gateway_config
+    from ..config import load_gateway_config
 
-    # Both loads fall back to defaults when the file is absent, without writing one —
-    # a gateway-only host has neither config yet.
+    # The load falls back to defaults when the file is absent, without writing
+    # one — a gateway-only host has no config yet.
     tls = load_gateway_config(_gateway_config_path(args)).tls
-    # The gateway's tls paths default to the dir `pki init` writes, so hand the
-    # generator the API's CA cert to refuse a collision with.
-    api_cacert = load_api_config(args.config).tls.cacert
 
     try:
         result = pki.bootstrap_gateway_tls(
-            tls.cert,
-            tls.key,
-            tls.cacert,
             hostname=socket.gethostname(),
             server_names=[*args.name, *tls.server_names],
             days=args.days or GATEWAY_LEAF_DAYS,
             force=args.force,
-            api_cacert=api_cacert,
         )
     except (pki.GatewayTlsError, ca.CertIssueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -442,15 +427,13 @@ def _cmd_gateway_rm(args: argparse.Namespace) -> int:
 
     path = _gateway_config_path(args)
     try:
-        entry, removed = enroll.remove(args.id, path, mtls_dir=args.mtls_dir)
+        entry, removed = enroll.remove(args.id, path)
     except (enroll.EnrollmentError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"removed {entry.id} ({entry.url}) from {path}")
     if removed:
         print(f"  deleted bundle {removed}")
-    else:
-        print(f"  left {entry.cert.parent} in place (not a managed enrollment bundle)")
     print("restart serve-gateway to apply")
     return 0
 
@@ -1013,8 +996,8 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     # The API config file the `pki` commands read (tls + backup_server).
     parser.add_argument(
         "--config",
-        default=str(DEFAULT_API_CONFIG_PATH),
-        help=f"API config file for pki commands (default: {DEFAULT_API_CONFIG_PATH})",
+        default=str(config.api_config_path()),
+        help=f"API config file for pki commands (default: {config.api_config_path()})",
     )
     # Client-certificate identity (mTLS). Explicit flags override the admin bundle.
     parser.add_argument(
@@ -1036,8 +1019,8 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     status = subparsers.add_parser("status", help="show service status")
     status.set_defaults(func=_cmd_status)
 
-    config = subparsers.add_parser("config", help="get/replace configuration")
-    config_sub = config.add_subparsers(dest="config_command", required=True)
+    config_p = subparsers.add_parser("config", help="get/replace configuration")
+    config_sub = config_p.add_subparsers(dest="config_command", required=True)
 
     section_help = "config section (e.g. system, backup, runner, notifications, api, scheduler, clusters); omit for the whole config"
     config_get = config_sub.add_parser(
@@ -1098,14 +1081,8 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     gateway_p.add_argument(
         "--gateway-config",
-        default=str(DEFAULT_GATEWAY_CONFIG_PATH),
-        help=f"gateway config file (default: {DEFAULT_GATEWAY_CONFIG_PATH})",
-    )
-    gateway_p.add_argument(
-        "--mtls-dir",
-        default=str(DEFAULT_GATEWAY_MTLS_DIR),
-        help=f"where enrolled client bundles live, one directory per server id "
-        f"(default: {DEFAULT_GATEWAY_MTLS_DIR})",
+        default=str(config.gateway_config_path()),
+        help=f"gateway config file (default: {config.gateway_config_path()})",
     )
     gateway_sub = gateway_p.add_subparsers(dest="gateway_command", required=True)
 
@@ -1150,7 +1127,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     tls_init = tls_sub.add_parser(
         "init",
         help="generate the gateway's server certificate from a throwaway CA, at the "
-        "paths the gateway config's tls section names",
+        "fixed tls paths (gateway-only hosts)",
     )
     tls_init.add_argument(
         "--name",

@@ -50,6 +50,11 @@ set -euo pipefail
 # Directory this script lives in — used to find the config template alongside it
 # (resolved before the sudo re-exec, and again after, since the script reruns).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Python that can import nc_backup: the repo venv when present (sudo strips the
+# venv from PATH, which used to silently skip the pki-init/staging steps), else
+# whatever `python` resolves to.
+NCB_PY="${NCB_PY:-${SCRIPT_DIR}/../.venv/bin/python}"
+[ -x "$NCB_PY" ] || NCB_PY="python"
 
 # name  uuid                                    start  extra-disk
 # guest-off      shut off, no extra disk
@@ -68,18 +73,21 @@ MAN_DISK_SIZE="${MAN_DISK_SIZE:-2G}"           # guest-manual's data disk
 DATA_FILL="${DATA_FILL:-}"
 CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
-API_CONFIG_OUT="${API_CONFIG_OUT:-/etc/ncubed/nc-backup/api/config.yaml}"           # serve-api's default config path
-GATEWAY_CONFIG_OUT="${GATEWAY_CONFIG_OUT:-/etc/ncubed/nc-backup/gateway/config.yaml}"  # serve-gateway's default config path
+API_CONFIG_OUT="${NC_BACKUP_ROOT:-/etc/ncubed/nc-backup}/api/config.yaml"           # serve-api's config path (fixed)
+GATEWAY_CONFIG_OUT="${NC_BACKUP_ROOT:-/etc/ncubed/nc-backup}/gateway/config.yaml"  # serve-gateway's config path (fixed)
 API_CONFIG_SRC="${API_CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-api-config.yaml}"          # copied → API_CONFIG_OUT
 GATEWAY_CONFIG_SRC="${GATEWAY_CONFIG_SRC:-${SCRIPT_DIR}/hypervisor-gateway-config.yaml}" # copied → GATEWAY_CONFIG_OUT
 # Backup storage (matches the default repository's dir in hypervisor-api-config.yaml). Wiped by teardown.
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
 URI="qemu:///system"              # this script's own virsh calls (local root)
-SSH_DIR="${SSH_DIR:-/etc/ncubed/nc-backup/api/qemu-ssh}"   # nc-backup's client key / known_hosts / authorized_keys (system.qemu_ssh)
-PKI_DIR="${PKI_DIR:-/etc/ncubed/nc-backup/api/pki}"        # CA key + admin/gateway client certs (system.pki)
-QEMU_TLS_DIR="${QEMU_TLS_DIR:-/etc/ncubed/nc-backup/api/qemu-tls}"   # client certs for qemu+tls:// (system.qemu_tls)
-TLS_DIR="${TLS_DIR:-/etc/ncubed/nc-backup/tls}"            # server cert/key + CA copy (shared tls)
-GATEWAY_MTLS_DIR="${GATEWAY_MTLS_DIR:-/etc/ncubed/nc-backup/gateway/mtls}"   # gateway's staged mTLS bundle
+# The service-owned tree is fixed; NC_BACKUP_ROOT moves it whole (the services
+# read the same variable, so overriding it here keeps everything in agreement).
+NCB_ROOT="${NC_BACKUP_ROOT:-/etc/ncubed/nc-backup}"
+SSH_DIR="${NCB_ROOT}/api/qemu-ssh"       # nc-backup's client key / known_hosts / authorized_keys
+PKI_DIR="${NCB_ROOT}/api/pki"            # CA cert + admin/gateway/metrics client certs
+QEMU_TLS_DIR="${NCB_ROOT}/api/qemu-tls"  # client certs for qemu+tls://
+TLS_DIR="${NCB_ROOT}/tls"                # server cert/key + CA copy (shared tls)
+GATEWAY_MTLS_DIR="${NCB_ROOT}/gateway/mtls"   # gateway bundles: staged + one dir per enrolled server
 SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/10-nc-backup.conf}"
 IMAGES_DIR="/var/lib/libvirt/images"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
@@ -687,12 +695,27 @@ install_config "$GATEWAY_CONFIG_SRC" "$GATEWAY_CONFIG_OUT"
 # gateway cert/key + CA cert out of the API's private PKI so the gateway never reads
 # the PKI itself. Run it here when nc-backup is importable; otherwise generate the
 # certs manually before starting serve-api (it refuses to start without them).
-if python -c 'import nc_backup' >/dev/null 2>&1; then
+if "$NCB_PY" -c 'import nc_backup' >/dev/null 2>&1; then
   log "Bootstrapping TLS/PKI (nbctl pki init)…"
-  python -m nc_backup.cli --config "${API_CONFIG_OUT}" pki init \
-    || warn "pki init failed — run 'python -m nc_backup.cli --config ${API_CONFIG_OUT} pki init' before serve-api."
+  "$NCB_PY" -m nc_backup.cli --config "${API_CONFIG_OUT}" pki init \
+    || warn "pki init failed — run '${NCB_PY} -m nc_backup.cli --config ${API_CONFIG_OUT} pki init' before serve-api."
+  # The gateway config ships with two servers[] entries (local/local2 — this
+  # same host, so the lab exercises the multi-server picker). Bundle paths are
+  # derived from the id, so stage the pki-init gateway bundle at each entry's
+  # <mtls>/<id>/ directory. Idempotent: plain copies of managed material.
+  for id in local local2; do
+    if [ -f "${GATEWAY_MTLS_DIR}/gateway.pem" ]; then
+      install -d -m 700 "${GATEWAY_MTLS_DIR}/${id}"
+      install -m 644 "${GATEWAY_MTLS_DIR}/gateway.pem" "${GATEWAY_MTLS_DIR}/${id}/client.pem"
+      install -m 600 "${GATEWAY_MTLS_DIR}/gateway.key" "${GATEWAY_MTLS_DIR}/${id}/client.key"
+      install -m 644 "${GATEWAY_MTLS_DIR}/cacert.pem" "${GATEWAY_MTLS_DIR}/${id}/cacert.pem"
+      log "Staged gateway server bundle ${GATEWAY_MTLS_DIR}/${id}/"
+    else
+      warn "no staged gateway bundle in ${GATEWAY_MTLS_DIR} — gateway server '${id}' has no mTLS bundle."
+    fi
+  done
 else
-  warn "nc-backup not importable — run 'python -m nc_backup.cli --config ${API_CONFIG_OUT} pki init' before serve-api to generate the TLS certs."
+  warn "nc-backup not importable (tried ${NCB_PY}) — run 'pki init' before serve-api to generate the TLS certs, then re-run this script so the gateway server bundles are staged."
 fi
 
 cat <<EOF
