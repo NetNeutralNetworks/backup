@@ -71,7 +71,7 @@ def _no_real_keyscan(monkeypatch):
 
         return run
 
-    monkeypatch.setattr(hostkeys, "_make_runner", guard)
+    monkeypatch.setattr(hostkeys, "make_runner", guard)
 
 
 @pytest.fixture(scope="session")

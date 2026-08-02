@@ -26,6 +26,8 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from ..store import open_versioned
+from ..util import escape_like
+from ..util import utcnow_iso as _now
 
 # Mirrored columns per table, origin order + a leading `server_id`. Kept as
 # tuples so upsert SQL is built once and rows map positionally.
@@ -257,15 +259,6 @@ _VERSION = 2
 _BASELINE = 0
 # A fresh DB runs _SCHEMA; deltas adopt pre-existing files (v1 → +schedules).
 _MIGRATIONS: tuple[str, ...] = (_SCHEMA, _MIGRATION_V2)
-
-
-def _now() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat()
-
-
-def _escape_like(value: str) -> str:
-    """Escape LIKE wildcards so user input matches literally (ESCAPE '\\')."""
-    return value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
 
 
 def _iso_to_epoch(s: str | None) -> float | None:
@@ -532,10 +525,10 @@ class FleetCache:
             params += list(actions)
         if actor:
             where += " AND actor LIKE ? ESCAPE '\\'"
-            params.append(f"%{_escape_like(actor)}%")
+            params.append(f"%{escape_like(actor)}%")
         if category:
             where += " AND action LIKE ? ESCAPE '\\'"
-            params.append(f"{_escape_like(category)}.%")
+            params.append(f"{escape_like(category)}.%")
         if since:
             where += " AND ts >= ?"
             params.append(since)

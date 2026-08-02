@@ -4,7 +4,14 @@
  * Classic cron day-of-week numbering (0/7 = Sunday); numeric weekdays get a
  * warning because APScheduler counts 0 = Monday — names are unambiguous. */
 
+import { availableServers, currentServer } from "./state.js";
 import { $, esc, toast } from "./core.js";
+
+/* <option> list of the session's servers, the active one preselected. */
+export function serverOptionsHtml() {
+  return availableServers.map((s) =>
+    `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`).join("");
+}
 
 const CRON_MONTHS = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const CRON_DOWS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

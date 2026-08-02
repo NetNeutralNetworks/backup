@@ -16,16 +16,16 @@ import {
   isAllScope,
   loadVmNames,
   main,
+  repoCapacity,
   serverCtxHtml,
   serverLabel,
   sinceQ,
-  sumRepoBytes,
   usageClass,
   vmCell,
 } from "./core.js";
 import { C_GOLD, C_GREEN, C_TERRA, bySrvSeries, fmtSecs, ncChart, ratePoints } from "./charts.js";
-import { scheduleLiveRedraw } from "./live.js";
-import { fleetBackupsLoader, fleetSuccessLoader } from "./dashboard.js";
+import { connectFleetMetricsStream, scheduleLiveRedraw } from "./live.js";
+import { fleetBackupsLoader, fleetSuccessLoader } from "./charts.js";
 import { onCleanup } from "./main.js";
 
 /* Cross-server metrics: only backup-level series are mirrored to the fleet
@@ -33,10 +33,7 @@ import { onCleanup } from "./main.js";
  * a single server for host/device/repository metrics. */
 /* Fleet capacity summary card row, from the per-server repo `latest` snapshots. */
 function fleetRepoSummaryHtml(repos) {
-  const tot = sumRepoBytes(repos, (r) => r.latest);
-  const pct = tot.total ? Math.round((100 * tot.used) / tot.total) : null;
-  const days = (repos || []).map((r) => r.days_until_full).filter((d) => d != null);
-  const soonest = days.length ? Math.round(Math.min(...days)) : null;
+  const { pct, soonestFull: soonest, ...tot } = repoCapacity(repos);
   const barClass = usageClass(pct);
   return `<div class="cards">
     <div class="card">
@@ -51,24 +48,6 @@ function fleetRepoSummaryHtml(repos) {
       <div class="card-sub">soonest across all repositories</div>
     </div>
   </div>`;
-}
-
-/* Live SSE relay for the all-scope Metrics page: the gateway multiplexes each
- * backend's /metrics/stream. Each event {server_id, type, data} just triggers a
- * (throttled, per-type) redraw of the matching live charts, which re-read via
- * fleetCached — so a 3s host tick doesn't fan out on every sample. */
-export function connectFleetMetricsStream() {
-  const src = new EventSource("/fleet/metrics/stream");
-  const last = {};
-  src.onmessage = (msg) => {
-    let ev;
-    try { ev = JSON.parse(msg.data); } catch { return; }
-    const now = Date.now();
-    if (now - (last[ev.type] || 0) < 8000) return;  // throttle re-fetch triggers
-    last[ev.type] = now;
-    scheduleLiveRedraw(ev.type);
-  };
-  return () => { try { src.close(); } catch { /* ignore */ } };
 }
 
 async function renderMetricsAll() {

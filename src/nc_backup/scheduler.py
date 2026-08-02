@@ -27,8 +27,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from .config import AppConfig
-from .jobs import JobConflict, JobManager
+from .config import AppConfig, Cluster, Vm
+from .jobs import Job, JobConflict, JobManager
 
 logger = logging.getLogger(__name__)
 
@@ -138,32 +138,10 @@ class BackupScheduler:
             )
             self._jobs.set_oneoff_status(oneoff_id, "missed")
             return
-        try:
-            job = await self._jobs.submit_backup(
-                cluster, vm, row.get("level"), requested_by=requested_by
-            )
-            self._jobs.set_oneoff_status(oneoff_id, "fired", job_id=job.id)
-        except JobConflict:
-            logger.info("one-off backup %s skipped: %s busy", oneoff_id, row["uuid"])
-            try:
-                await self._jobs.record_skipped_backup(
-                    cluster,
-                    vm,
-                    "skipped: a backup is already running for this VM",
-                    requested_by=requested_by,
-                )
-            except Exception:  # pragma: no cover - defensive
-                logger.exception("could not record skipped one-off %s", oneoff_id)
-            self._jobs.set_oneoff_status(oneoff_id, "skipped")
-        except Exception as exc:
-            logger.exception("one-off backup %s failed to start", oneoff_id)
-            try:
-                await self._jobs.record_failed_submission(
-                    cluster, vm, exc, requested_by=requested_by
-                )
-            except Exception:  # pragma: no cover - defensive
-                logger.exception("could not record failed one-off %s", oneoff_id)
-            self._jobs.set_oneoff_status(oneoff_id, "missed")
+        outcome, job = await self._submit(
+            cluster, vm, row.get("level"), requested_by, f"one-off backup {oneoff_id}"
+        )
+        self._jobs.set_oneoff_status(oneoff_id, outcome, job_id=job.id if job else None)
 
     async def _fire(self, cluster_name: str, uuid: str) -> None:
         # Re-resolve from current config; the VM may have moved/changed since scheduling.
@@ -172,30 +150,51 @@ class BackupScheduler:
         vm = next((v for v in cluster.vms if v.uuid == uuid), None) if cluster else None
         if cluster is None or vm is None:
             return
+        await self._submit(
+            cluster, vm, None, "scheduler", f"scheduled backup for {uuid}"
+        )
+
+    async def _submit(
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        level: str | None,
+        requested_by: str,
+        what: str,
+    ) -> tuple[str, Job | None]:
+        """Submit a scheduled backup; record a skipped/failed job on refusal.
+
+        A scheduled run that can't even start (e.g. the VM isn't defined on any
+        configured hypervisor) must not fail invisibly: it becomes a failed job
+        so it shows in history and triggers the alert. Returns ("fired", job),
+        ("skipped", None) or ("missed", None).
+        """
         try:
-            await self._jobs.submit_backup(cluster, vm, None, requested_by="scheduler")
+            job = await self._jobs.submit_backup(
+                cluster, vm, level, requested_by=requested_by
+            )
+            return "fired", job
         except JobConflict:
-            logger.info("scheduled backup for %s skipped: already running", uuid)
+            logger.info("%s skipped: a backup is already running for %s", what, vm.uuid)
             try:
                 await self._jobs.record_skipped_backup(
                     cluster,
                     vm,
                     "skipped: a backup is already running for this VM",
-                    requested_by="scheduler",
+                    requested_by=requested_by,
                 )
             except Exception:  # pragma: no cover - defensive
-                logger.exception("could not record skipped backup for %s", uuid)
+                logger.exception("could not record skipped %s", what)
+            return "skipped", None
         except Exception as exc:
-            # A scheduled run that can't even start (e.g. the VM isn't defined
-            # on any configured hypervisor) must not fail invisibly: record it
-            # as a failed job so it shows in history and triggers the alert.
-            logger.exception("scheduled backup for %s failed to start", uuid)
+            logger.exception("%s failed to start", what)
             try:
                 await self._jobs.record_failed_submission(
-                    cluster, vm, exc, requested_by="scheduler"
+                    cluster, vm, exc, requested_by=requested_by
                 )
             except Exception:  # pragma: no cover - defensive
-                logger.exception("could not record failed submission for %s", uuid)
+                logger.exception("could not record failed %s", what)
+            return "missed", None
 
     def next_runs(self) -> dict[str, str | None]:
         runs: dict[str, str | None] = {}

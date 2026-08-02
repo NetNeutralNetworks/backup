@@ -27,12 +27,6 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
-def _ca_sign_algo(ca_key: object) -> hashes.HashAlgorithm | None:
-    """The signature hash for signing with `ca_key`: SHA-256 for ECDSA/RSA CAs,
-    None for an (Ed25519) CA that signs without a hash."""
-    return None if isinstance(ca_key, ed25519.Ed25519PrivateKey) else hashes.SHA256()
-
-
 class CertIssueError(Exception):
     """The CA material is unusable or the request is invalid."""
 
@@ -59,7 +53,6 @@ def issue_client_cert(
     ca_key_pem: bytes,
     cn: str,
     days: int = 3650,
-    now: datetime.datetime | None = None,
 ) -> tuple[str, str]:
     """Return (cert_pem, key_pem) for a new CN-only client cert signed by the CA.
 
@@ -70,7 +63,7 @@ def issue_client_cert(
         raise CertIssueError("a common name (cn) is required")
     if days < 1:
         raise CertIssueError("days must be >= 1")
-    now = now or datetime.datetime.now(datetime.UTC)
+    now = datetime.datetime.now(datetime.UTC)
 
     try:
         ca_cert = x509.load_pem_x509_certificate(ca_cert_pem)
@@ -120,7 +113,7 @@ def issue_client_cert(
             critical=False,
         )
     )
-    cert = builder.sign(ca_key, _ca_sign_algo(ca_key))
+    cert = builder.sign(ca_key, hashes.SHA256())
     return _cert_pem(cert), _key_pem(client_key)
 
 
@@ -220,5 +213,5 @@ def issue_server_cert(
     builder = builder.add_extension(
         x509.SubjectAlternativeName([_san_entry(s) for s in san_values]), critical=False
     )
-    cert = builder.sign(ca_key, _ca_sign_algo(ca_key))
+    cert = builder.sign(ca_key, hashes.SHA256())
     return _cert_pem(cert), _key_pem(server_key)

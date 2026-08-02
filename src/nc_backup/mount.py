@@ -40,7 +40,9 @@ from typing import Any
 
 from . import catalog, engine
 from .config import AppConfig
-from .jobs import _ANSI_RE, _PROGRESS_RE, _iter_output  # reuse job output parsing
+from .engine import ANSI_RE, PROGRESS_RE, iter_output
+from .util import offer_drop_oldest
+from .util import utcnow_iso as _now
 
 logger = logging.getLogger(__name__)
 
@@ -179,10 +181,6 @@ class MountSession:
             "error": self.error,
             "commands": list(self.commands),
         }
-
-
-def _now() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 async def _run(argv: list[str]) -> tuple[int, str]:
@@ -363,17 +361,6 @@ class MountManager:
 
     # ---- live event pub/sub (mirrors JobManager's output stream) ------------
 
-    @staticmethod
-    def _offer(queue: asyncio.Queue[Any], item: Any) -> None:
-        """Non-blocking enqueue; drop the oldest entry on overflow (stalled SSE)."""
-        while True:
-            try:
-                queue.put_nowait(item)
-                return
-            except asyncio.QueueFull:
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-
     def _publish(self, session: MountSession, kind: str, data: Any) -> None:
         """Record + fan out a mount event: 'command' | 'line' | 'progress' | 'status'."""
         if kind == "line":
@@ -383,7 +370,7 @@ class MountManager:
         elif kind == "progress":
             session.progress = data  # overwrite — it's an in-place tqdm redraw
         for queue in list(session.subscribers):
-            self._offer(queue, (kind, data))
+            offer_drop_oldest(queue, (kind, data))
 
     async def stream(self, mount_id: str) -> AsyncIterator[tuple[str, Any]]:
         """Replay a mount's buffered commands/log/progress, then follow live.
@@ -558,7 +545,7 @@ class MountManager:
                 "compressed backups — restore the chain instead of browsing it."
             )
 
-        disks = catalog._chain_disks(p.name for p in chain_dir.iterdir())
+        disks = catalog.chain_disks(p.name for p in chain_dir.iterdir())
         if not disks:
             raise MountNotFound(f"chain {rotation}/{chain} contains no disks")
         disk = disk or disks[0]
@@ -718,9 +705,9 @@ class MountManager:
         if stream is None:
             return
         with contextlib.suppress(Exception):  # ends when the process stdout closes
-            async for text, term in _iter_output(stream):
-                clean = _ANSI_RE.sub("", text)
-                if term == "\r" or _PROGRESS_RE.search(clean):
+            async for text, term in iter_output(stream):
+                clean = ANSI_RE.sub("", text)
+                if term == "\r" or PROGRESS_RE.search(clean):
                     self._publish(session, "progress", clean)
                     continue
                 self._publish(session, "line", clean)

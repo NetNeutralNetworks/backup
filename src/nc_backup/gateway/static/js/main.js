@@ -1,8 +1,8 @@
-/* nc-backup web UI prototype — vanilla JS SPA, hash-routed.
- * Talks to the backup API through the local proxy (server.py), which holds
- * the mTLS client certificates and the auth session. The proxy fronts several
- * backup servers; the SPA carries the selected server id and routes every
- * data call through `/s/{server}/...`. */
+/* nc-backup web UI — vanilla JS SPA, hash-routed.
+ * Talks to the backup API through the gateway, which holds the mTLS client
+ * certificates and the auth session. The gateway fronts several backup
+ * servers; the SPA carries the selected server id and routes every data call
+ * through `/s/{server}/...`. */
 
 import {
   ALL,
@@ -16,7 +16,6 @@ import {
   setAvailableServers,
   setCallerPerms,
   setCurrentServer,
-  setRestartRequired,
   setScopeState,
   viewCleanups,
 } from "./state.js";
@@ -96,12 +95,6 @@ function renderNav() {
   updateAuditNav();
 }
 
-/* GET from a specific backup server (not necessarily the selected one) — used
- * by the Servers overview and cross-server fan-out. */
-export function apiServer(serverId, path) {
-  return apiOn(serverId, path);
-}
-
 export async function route() {
   for (const fn of viewCleanups.splice(0)) { try { fn(); } catch { /* ignore */ } }
   liveCharts.length = 0;  // drop the previous page's chart handles
@@ -115,12 +108,7 @@ export async function route() {
     else if (view === "servers" && arg) await renderServerDetail(decodeURIComponent(arg));
     else if (view === "repositories" && arg) await renderRepositoryDetail(decodeURIComponent(arg));
     else if (view === "jobs" && arg) await renderJobDetail(decodeURIComponent(arg));
-    else if (view === "mounts" && arg && arg2) {
-      // A mount is a job now: keep the old deep link working by redirecting to
-      // the job page (the mount id is the job id).
-      location.hash = `#/jobs/${encodeURIComponent(arg2)}`;
-      return;
-    } else await (routes[view] || renderDashboard)();
+    else await (routes[view] || renderDashboard)();
   } catch (err) {
     main.innerHTML = `<h1>Error</h1><div class="panel">${esc(err.message)}</div>`;
   }
@@ -253,7 +241,6 @@ function showAppChrome(show) {
  * "does my config file still match what I loaded?", so it survives a page reload
  * and clears itself once serve-gateway restarts. */
 export function setRestartPending(pending) {
-  setRestartRequired(pending);
   const banner = $("#global-banner");
   if (!banner) return;
   banner.hidden = !pending;
@@ -304,7 +291,7 @@ async function boot() {
     if (resp.status === 401) { renderLogin(); return; }
     me = await resp.json();
   } catch {
-    main.innerHTML = `<div class="panel">Cannot reach the web UI server.</div>`;
+    main.innerHTML = `<div class="panel">Cannot reach the gateway.</div>`;
     return;
   }
   setAuthMode(me.mode);

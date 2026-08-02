@@ -32,6 +32,7 @@ from typing import Any
 
 from . import catalog, discovery, resource, storage
 from .config import AppConfig, qemu_ssh_dir, qemu_tls_dir
+from .util import utcnow_iso as _now
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +52,6 @@ _DETAIL_SECONDS = 30.0
 
 # Returns the MetricsStore, or None when metrics are disabled/unavailable.
 MetricsGetter = Callable[[], Any]
-
-
-def _now() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 class RepositoryCache:
@@ -112,14 +109,17 @@ class RepositoryCache:
                     (row["uuid"], row["rotation"], row["chain"]),
                     row["mtime"],
                     {
-                        "rotation": row["rotation"],
-                        "chain": row["chain"],
-                        "size_bytes": row["size_bytes"],
-                        "points": row["points"],
-                        "restore_points": row["restore_points"],
-                        "disks": row["disks"],
-                        "modified": row["modified"],
-                        "mtime": row["mtime"],
+                        k: row[k]
+                        for k in (
+                            "rotation",
+                            "chain",
+                            "size_bytes",
+                            "points",
+                            "restore_points",
+                            "disks",
+                            "modified",
+                            "mtime",
+                        )
                     },
                 )
         except Exception:  # a bad rehydrate must never block the first request
@@ -449,19 +449,18 @@ class DiscoveryCache:
             ssh_dir=qemu_ssh_dir(),
             tls_dir=qemu_tls_dir(),
         )
-        found = {d.uuid: d for d in domains}
-        rows: list[dict[str, Any]] = []
-        for d in domains:
-            rows.append(
-                {
-                    "uuid": d.uuid,
-                    "cluster": cluster.name,
-                    "name": d.name,
-                    "hypervisor": d.hypervisor,
-                    "state": d.state,
-                    "discovered_at": ts,
-                }
-            )
+        found = {d.uuid for d in domains}
+        rows: list[dict[str, Any]] = [
+            {
+                "uuid": d.uuid,
+                "cluster": cluster.name,
+                "name": d.name,
+                "hypervisor": d.hypervisor,
+                "state": d.state,
+                "discovered_at": ts,
+            }
+            for d in domains
+        ]
         # Configured VMs not found anywhere → mark absent (keep last-backup cols).
         for vm in cluster.vms:
             if vm.uuid not in found:

@@ -260,19 +260,10 @@ async def list_cluster_discovered_vms(
         errors = await state.discovery_cache.refresh_cluster(cluster)
     snapshot = await state.discovery_cache.get(cluster)
     configured = all_vm_uuids(state.config.clusters)
+    fields = tuple(DiscoveredDomain.model_fields)
     return {
         "domains": [
-            {
-                "uuid": r["uuid"],
-                "name": r["name"],
-                "state": r["state"],
-                "hypervisor": r["hypervisor"],
-                "configured": r["uuid"] in configured,
-                "last_backup_at": r.get("last_backup_at"),
-                "last_backup_status": r.get("last_backup_status"),
-                "last_backup_level": r.get("last_backup_level"),
-                "last_backup_job_id": r.get("last_backup_job_id"),
-            }
+            {**{k: r.get(k) for k in fields}, "configured": r["uuid"] in configured}
             for r in snapshot["domains"]
         ],
         "as_of": snapshot["as_of"],

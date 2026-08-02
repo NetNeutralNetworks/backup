@@ -16,28 +16,18 @@ fixed least-privilege metrics-read identity, re-minted on reconnect.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Callable
 
 import httpx2 as httpx
 
 from ..security import ASSERTION_HEADER
+from ..util import sse_data
 
 logger = logging.getLogger(__name__)
 
 _API = "/api/v1/metrics/stream"
 _BACKOFF = 5.0  # seconds between reconnect attempts
-
-
-def _sse_data(line: str) -> dict | None:
-    """Decode an SSE `data:` line's JSON payload; None for any other line."""
-    if not line.startswith("data:"):
-        return None
-    try:
-        return json.loads(line.removeprefix("data:").strip())
-    except json.JSONDecodeError:
-        return None
 
 
 class MetricsRelay:
@@ -115,7 +105,7 @@ class MetricsRelay:
                 ) as resp:
                     resp.raise_for_status()
                     async for line in resp.aiter_lines():
-                        payload = _sse_data(line)
+                        payload = sse_data(line)
                         if payload is not None:
                             self._publish(
                                 server_id, {"server_id": server_id, **payload}

@@ -34,17 +34,16 @@ import logging
 import shlex
 import subprocess
 import threading
-from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from .config import Hypervisor, _atomic_write
+from .util import Runner, make_runner, probe_map
 
 logger = logging.getLogger(__name__)
 
-Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
 KNOWN_HOSTS_NAME = "known_hosts"
 PENDING_NAME = "known_hosts.pending.json"
@@ -72,9 +71,6 @@ def private_key(ssh_dir: Path) -> Path | None:
 # Per-connection timeout ssh-keyscan applies itself (`-T`); the subprocess
 # timeout (runner.discovery_timeout) bounds the whole probe on top.
 _KEYSCAN_CONNECT_TIMEOUT = 5
-# Concurrent keyscan probes per scan call (mirrors discovery._MAX_PROBES).
-_MAX_PROBES = 8
-
 # Serializes pending/known_hosts read-modify-writes (scan vs confirm/reject).
 _LOCK = threading.Lock()
 
@@ -191,7 +187,7 @@ def is_trusted(hv: Hypervisor, ssh_dir: Path) -> bool:
 # ---- pending store ----------------------------------------------------------
 
 
-def _load_pending(ssh_dir: Path) -> list[PendingEntry]:
+def list_pending(ssh_dir: Path) -> list[PendingEntry]:
     path = ssh_dir / PENDING_NAME
     if not path.exists():
         return []
@@ -208,10 +204,6 @@ def _save_pending(ssh_dir: Path, entries: list[PendingEntry]) -> None:
     path = ssh_dir / PENDING_NAME
     _atomic_write(path, json.dumps([asdict(e) for e in entries], indent=2) + "\n")
     path.chmod(0o600)
-
-
-def list_pending(ssh_dir: Path) -> list[PendingEntry]:
-    return _load_pending(ssh_dir)
 
 
 # ---- scanning ---------------------------------------------------------------
@@ -243,15 +235,6 @@ def _keyscan(
     return keys
 
 
-def _make_runner(timeout: float | None) -> Runner:
-    def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout, check=False
-        )
-
-    return run
-
-
 def scan(
     hypervisors: Sequence[Hypervisor],
     ssh_dir: Path,
@@ -268,7 +251,7 @@ def scan(
     are dropped). An unreachable host yields a ScanResult with `error` instead
     of failing the sweep. `now` is an injectable ISO timestamp for the entries.
     """
-    run = runner if runner is not None else _make_runner(timeout)
+    run = runner if runner is not None else make_runner(timeout)
     # Parse once, not per hypervisor: probe runs concurrently and known_hosts is
     # stable during the sweep (writes happen after, under _LOCK).
     parsed_known = _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
@@ -322,11 +305,7 @@ def scan(
             )
         return result
 
-    if len(hypervisors) <= 1:
-        results = [probe(hv) for hv in hypervisors]
-    else:
-        with ThreadPoolExecutor(max_workers=min(_MAX_PROBES, len(hypervisors))) as pool:
-            results = list(pool.map(probe, hypervisors))
+    results = probe_map(hypervisors, probe)
 
     with _LOCK:
         _merge_pending(ssh_dir, [p for r in results for p in r.pending])
@@ -349,7 +328,7 @@ def _merge_pending(ssh_dir: Path, fresh: list[PendingEntry]) -> None:
             for host_field, kt, key in known
         )
 
-    merged = {(e.host, e.key_type): e for e in _load_pending(ssh_dir)}
+    merged = {(e.host, e.key_type): e for e in list_pending(ssh_dir)}
     for entry in fresh:
         merged[(entry.host, entry.key_type)] = entry
     kept = [e for e in merged.values() if not is_trusted(e)]
@@ -395,7 +374,7 @@ def confirm(
     the stale key of any `changed` entry) and drop them from the pending store.
     Raises ValueError when a requested fingerprint isn't pending."""
     with _LOCK:
-        entries = _load_pending(ssh_dir)
+        entries = list_pending(ssh_dir)
         selected = _select(entries, fingerprints, host, select_all)
         if not selected:
             return []
@@ -422,7 +401,7 @@ def reject(
 ) -> list[PendingEntry]:
     """Drop the selected pending keys without trusting them."""
     with _LOCK:
-        entries = _load_pending(ssh_dir)
+        entries = list_pending(ssh_dir)
         selected = _select(entries, fingerprints, host, select_all)
         if selected:
             _save_pending(ssh_dir, [e for e in entries if e not in selected])

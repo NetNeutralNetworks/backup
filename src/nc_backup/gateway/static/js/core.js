@@ -63,7 +63,7 @@ export function scopeContextHtml(asOf) {
     const times = Object.values(asOf || {}).filter(Boolean).sort();
     const freshest = times.length ? times[times.length - 1] : null;
     const badge = freshest
-      ? `<span class="cache-badge" title="Cross-server views are served from the UI gateway's local cache, reconciled from each server and topped up by live event-stream deltas.">◴ aggregated from UI cache · reconciled ${esc(agoText(freshest))}</span>`
+      ? `<span class="cache-badge" title="Cross-server views are served from the gateway's local cache, reconciled from each server and topped up by live event-stream deltas.">◴ aggregated from gateway cache · reconciled ${esc(agoText(freshest))}</span>`
       : `<span class="cache-badge warn">◴ cache warming…</span>`;
     return `<div class="ctx-line">Showing <span class="srv-tag">all backup servers</span> ${badge}</div>`;
   }
@@ -366,12 +366,28 @@ async function handleResponse(response) {
 
 /* ---------------- shared data ---------------- */
 
-export async function fetchAllVms() {
-  const clusters = (await api("/clusters")).clusters || [];
+/* Aggregate repository `latest` snapshots into a capacity summary:
+ * used/total/free bytes, used pct, and the soonest days-until-full. */
+export function repoCapacity(repos) {
+  const stor = sumRepoBytes(repos, (r) => r.latest);
+  const pct = stor.total ? Math.round((100 * stor.used) / stor.total) : null;
+  const days = (repos || []).map((r) => r.days_until_full).filter((d) => d != null);
+  const soonestFull = days.length ? Math.round(Math.min(...days)) : null;
+  return { ...stor, pct, soonestFull };
+}
+
+/* Flatten a /clusters payload into VM rows tagged with their cluster name. */
+export function flattenClusterVms(clusters) {
   const vms = [];
-  for (const cluster of clusters) {
+  for (const cluster of clusters || []) {
     for (const vm of cluster.vms || []) vms.push({ cluster: cluster.name, ...vm });
   }
+  return vms;
+}
+
+export async function fetchAllVms() {
+  const clusters = (await api("/clusters")).clusters || [];
+  const vms = flattenClusterVms(clusters);
   indexVmNames(vms);
   return { clusters, vms };
 }
@@ -387,14 +403,6 @@ export async function loadFleetVmNames() {
     for (const v of data.vms || []) if (v.uuid && v.name) vmNames[v.uuid] = v.name;
   } catch { /* names are best-effort */ }
 }
-
-/* Open a job's detail on its owning server (from an all-servers list): repoint
- * the active server (scope stays "__all__") so the per-server job-detail view
- * fetches the right backend, then navigate. */
-window.openJob = (server, id) => {
-  focusServer(server);
-  location.hash = `#/jobs/${encodeURIComponent(id)}`;
-};
 
 export async function loadVmNames() {
   try { await fetchAllVms(); } catch { /* keep last-known names on error */ }

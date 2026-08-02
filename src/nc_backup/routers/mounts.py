@@ -32,6 +32,8 @@ from .common import (
     audit,
     find_vm,
     resolve_chain_repo,
+    sse_events,
+    strip_commands_unless_exposed,
 )
 
 router = APIRouter(
@@ -183,10 +185,7 @@ def mount_detail(request: Request, mount_id: str) -> Any:
     executed commands when `api.expose_commands` is set."""
     _mount_or_404(request, mount_id)
     state = request.app.state
-    record = state.mounts.detail(mount_id)
-    if not state.config.config.api.expose_commands:
-        record.pop("commands", None)
-    return record
+    return strip_commands_unless_exposed(state, state.mounts.detail(mount_id))
 
 
 @router.get(
@@ -254,8 +253,5 @@ async def stream_mount(request: Request, mount_id: str) -> Any:
     Each yielded dict is JSON-encoded by FastAPI into a `data:` line;
     ownership/existence is checked by the dependency before streaming."""
     state = request.app.state
-    expose_commands = state.config.config.api.expose_commands
-    async for kind, data in state.mounts.stream(mount_id):
-        if kind == "command" and not expose_commands:
-            continue
-        yield {"type": kind, "data": data}
+    async for event in sse_events(state, state.mounts.stream(mount_id)):
+        yield event

@@ -13,16 +13,15 @@ import {
   indexVmNames,
   isAllScope,
   main,
+  repoCapacity,
   scopeContextHtml,
   serverCtxHtml,
   sinceQ,
-  sumRepoBytes,
   usageClass,
   vmCell,
 } from "./core.js";
-import { bySrvSeries, fmtSecs, ncChart, svgGauge } from "./charts.js";
-import { openFleetStream } from "./live.js";
-import { connectFleetMetricsStream } from "./metrics.js";
+import { fleetBackupsLoader, fleetSuccessLoader, fmtSecs, ncChart, successBucket, svgGauge } from "./charts.js";
+import { connectFleetMetricsStream, openFleetStream, upsertJobEvent } from "./live.js";
 import { srvCell, srvHead } from "./vms.js";
 import { jobsTable } from "./jobs.js";
 import { onCleanup } from "./main.js";
@@ -60,10 +59,8 @@ export async function renderDashboard() {
   const srvClass = stale ? (up === 0 ? "status-err" : "status-warn") : "";
 
   // Storage + days-until-full, from the repo snapshots.
-  const stor = sumRepoBytes(repos, (r) => r.latest);
-  const storPct = stor.total ? Math.round((100 * stor.used) / stor.total) : null;
-  const daysList = repos.map((r) => r.days_until_full).filter((d) => d != null);
-  const soonestFull = daysList.length ? Math.round(Math.min(...daysList)) : null;
+  const cap = repoCapacity(repos);
+  const { pct: storPct, soonestFull } = cap;
   const fullClass = soonestFull != null ? (soonestFull < 30 ? "status-err" : soonestFull < 90 ? "status-warn" : "") : "";
 
   // Backup success over the recent window.
@@ -98,7 +95,7 @@ export async function renderDashboard() {
         <div class="card-label">${all ? "Fleet storage" : "Storage"}</div>
         <div class="card-value">${storPct != null ? `${storPct}% used` : "—"}</div>
         <div class="bar" style="width:180px"><div class="bar-fill ${usageClass(storPct)}" style="width:${storPct || 0}%"></div></div>
-        <div class="card-sub">${stor.total ? `${fmtBytes(stor.free)} free of ${fmtBytes(stor.total)}` : "no repositories reporting"}</div>
+        <div class="card-sub">${cap.total ? `${fmtBytes(cap.free)} free of ${fmtBytes(cap.total)}` : "no repositories reporting"}</div>
       </div>
       <div class="card">
         <div class="card-label">Days until full</div>
@@ -172,14 +169,7 @@ export async function renderDashboard() {
   onCleanup(openFleetStream(`/jobs/stream${q()}`, (ev) => {
     if (!ev.job?.id) return;
     if (ev.job.uuid && ev.job.name) vmNames[ev.job.uuid] = ev.job.name;
-    const j = { ...ev.job, server_id: ev.server_id };
-    const i = rows.findIndex((r) => r.server_id === j.server_id && r.id === j.id);
-    if (i >= 0) rows[i] = { ...rows[i], ...j };
-    else {
-      rows.unshift(j);
-      rows.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-      if (rows.length > RECENT) rows.length = RECENT;
-    }
+    upsertJobEvent(rows, ev, RECENT);
     drawRows();
   }));
 }
@@ -213,7 +203,6 @@ function soonestScheduledRun(sched) {
   return times.length ? times.sort()[0] : null;
 }
 
-/* Live host CPU/memory gauges + aggregate repository totals on the dashboard. */
 /* Host CPU/memory gauges (per-server dashboard), redrawn on each host tick. */
 async function loadDashboardStats() {
   const cpuEl = document.getElementById("g-cpu");
@@ -228,25 +217,6 @@ async function loadDashboardStats() {
     memEl.innerHTML = svgGauge(100 * last.mem_used_bytes / last.mem_total_bytes,
       { center: fmtBytes(last.mem_used_bytes) });
   }
-}
-
-/* Bucket width for success-rate series: ~1 bucket per minute of window, ≥1h. */
-function successBucket(since) {
-  const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
-  return secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
-}
-
-/* All-scope trend loaders (fleet cache), shared by the dashboard and the
- * Metrics page: one series per server. */
-export async function fleetSuccessLoader(since) {
-  const d = await fleet(`/metrics/success?bucket=${successBucket(since)}${sinceQ(since, "&")}`);
-  return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
-}
-export function fleetBackupsLoader(field, limit = 1000) {
-  return async (since) => {
-    const d = await fleet(`/metrics/backups?kind=backup&limit=${limit}${sinceQ(since, "&")}`);
-    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] }));
-  };
 }
 
 /* Dashboard trend charts: backup success rate, repository usage growth, and

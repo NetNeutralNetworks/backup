@@ -1,6 +1,6 @@
 /* ---------------- config (schema-driven) ----------------
- * Forms are generated from the backup package's own pydantic models: the UI
- * server imports nc_backup.config.AppConfig and serves its JSON schema at
+ * Forms are generated from the backup package's own pydantic models: the
+ * gateway imports nc_backup.config.AppConfig and serves its JSON schema at
  * /ui/schema (no schema endpoint on the backup API, no duplicated schema).
  * Types, enums, nullability and the notifications-provider union all come
  * from there, so the forms can't drift from the server's validation. */
@@ -11,7 +11,7 @@ let CONFIG_SCHEMA = null;
 export async function configSchema() {
   if (!CONFIG_SCHEMA) {
     const response = await fetch("/ui/schema");
-    if (!response.ok) throw new Error("cannot load the config schema from the UI server");
+    if (!response.ok) throw new Error("cannot load the config schema from the gateway");
     CONFIG_SCHEMA = await response.json();
   }
   return CONFIG_SCHEMA;

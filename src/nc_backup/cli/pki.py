@@ -141,9 +141,8 @@ def bootstrap(
         metrics_key=pki_dir / "nc-backup-metrics.key",
     )
 
-    # The CA cert and the three client bundles are one unit: issued in a single pass
-    # and unrepairable apart. A set, because pki_ca_cert and ca_cert are the same
-    # file when pki_dir defaults to tls_dir.
+    # The CA cert and the three client bundles are one unit: issued in a single
+    # pass and unrepairable apart.
     group = {
         r.pki_ca_cert,
         r.ca_cert,

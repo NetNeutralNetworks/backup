@@ -7,6 +7,7 @@ are not part of `/config` and are never touched here.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from http import HTTPStatus
 from typing import Any
 
@@ -57,6 +58,34 @@ _SECTION_RESPONSE: dict[int | str, dict[str, Any]] = {
 }
 
 
+def _write_config(
+    request: Request,
+    ident: CallerIdentity,
+    target: str,
+    mutate: Callable[[dict[str, Any]], None],
+) -> Any:
+    """Shared write path for every config mutation: under the config lock,
+    apply `mutate` to a dump of the current config, re-validate the whole
+    thing (so cross-field rules still hold), authorize per-field, persist
+    atomically; then audit. Returns the new validated config."""
+    state = request.app.state
+    with state.config_lock:
+        old = state.config
+        data = old.model_dump(mode="json")
+        mutate(data)
+        new_config = validated_config(state, data)
+        authorize_config_change(ident, old, new_config)
+        persist_config(state, new_config)
+    audit(
+        state,
+        ident,
+        "config.write",
+        target=target,
+        detail=config_change_detail(old, new_config),
+    )
+    return new_config
+
+
 @router.get("/config", responses=_CONFIG_RESPONSE)
 def get_config(request: Request) -> dict[str, Any]:
     """Return the config block (system/backup/runner/…), secrets redacted."""
@@ -75,22 +104,11 @@ def patch_config(
     omitted fields (including secrets) keep their stored values, so no secret is
     ever round-tripped. A null removes a field (it then takes its default).
     """
-    state = request.app.state
-    with state.config_lock:
-        old = state.config
-        data = old.model_dump(mode="json")
+
+    def mutate(data: dict[str, Any]) -> None:
         data["config"] = merge_patch(data["config"], body)
-        new_config = validated_config(state, data)
-        authorize_config_change(ident, old, new_config)
-        persist_config(state, new_config)
-    audit(
-        state,
-        ident,
-        "config.write",
-        target="config",
-        detail=config_change_detail(old, new_config),
-    )
-    return redacted_dict(new_config)["config"]
+
+    return redacted_dict(_write_config(request, ident, "config", mutate))["config"]
 
 
 @router.put("/config", responses=_CONFIG_RESPONSE)
@@ -105,22 +123,11 @@ def put_config(
     mask from `GET /config` (that is rejected with 422). To edit part of the
     config without resupplying secrets, use `PATCH /config`.
     """
-    state = request.app.state
-    with state.config_lock:
-        old = state.config
-        data = old.model_dump(mode="json")
+
+    def mutate(data: dict[str, Any]) -> None:
         data["config"] = body
-        new_config = validated_config(state, data)
-        authorize_config_change(ident, old, new_config)
-        persist_config(state, new_config)
-    audit(
-        state,
-        ident,
-        "config.write",
-        target="config",
-        detail=config_change_detail(old, new_config),
-    )
-    return redacted_dict(new_config)["config"]
+
+    return redacted_dict(_write_config(request, ident, "config", mutate))["config"]
 
 
 @router.get("/config/{section}", responses=_SECTION_RESPONSE)
@@ -141,22 +148,13 @@ def patch_config_section(
     """Merge-patch (RFC 7386) one config section; omitted fields keep their value."""
     if section not in CONFIG_SECTIONS:
         raise HTTPException(HTTPStatus.NOT_FOUND, unknown_section(section))
-    state = request.app.state
-    with state.config_lock:
-        old = state.config
-        data = old.model_dump(mode="json")
+
+    def mutate(data: dict[str, Any]) -> None:
         data["config"][section] = merge_patch(data["config"].get(section), body)
-        new_config = validated_config(state, data)
-        authorize_config_change(ident, old, new_config)
-        persist_config(state, new_config)
-    audit(
-        state,
-        ident,
-        "config.write",
-        target=section,
-        detail=config_change_detail(old, new_config),
-    )
-    return redacted_dict(new_config)["config"][section]
+
+    return redacted_dict(_write_config(request, ident, section, mutate))["config"][
+        section
+    ]
 
 
 @router.put("/config/{section}", responses=_SECTION_RESPONSE)
@@ -169,21 +167,10 @@ def put_config_section(
     """Replace one config section (full write); other sections preserved."""
     if section not in CONFIG_SECTIONS:
         raise HTTPException(HTTPStatus.NOT_FOUND, unknown_section(section))
-    # Full write of the section: splice into the current config and
-    # re-validate the whole thing (so cross-field rules still hold).
-    state = request.app.state
-    with state.config_lock:
-        old = state.config
-        data = old.model_dump(mode="json")
+
+    def mutate(data: dict[str, Any]) -> None:
         data["config"][section] = value
-        new_config = validated_config(state, data)
-        authorize_config_change(ident, old, new_config)
-        persist_config(state, new_config)
-    audit(
-        state,
-        ident,
-        "config.write",
-        target=section,
-        detail=config_change_detail(old, new_config),
-    )
-    return redacted_dict(new_config)["config"][section]
+
+    return redacted_dict(_write_config(request, ident, section, mutate))["config"][
+        section
+    ]

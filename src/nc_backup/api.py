@@ -29,8 +29,8 @@ from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig, state_dir
 from .jobs import JobConflict, JobManager
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
-from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
 from .rbac import Permission
+from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
 from .routers import ALL_ROUTERS
 from .routers.common import CONFIG_SECTIONS, NON_ADMIN_CONFIG_PATHS
 from .scheduler import BackupScheduler
@@ -138,7 +138,6 @@ class HttpsListener(BaseModel):
 
 class Listeners(BaseModel):
     https: HttpsListener
-    mtls: bool
     client_identities: dict[str, str] | None = None  # config.admin callers only
 
 
@@ -352,7 +351,7 @@ def create_api_app(
         broadcast to every client.
         """
         config: AppConfig = app.state.config
-        data = {
+        data: dict[str, Any] = {
             "service": "nc-backup",
             "version": __version__,
             "config_file": str(app.state.config_path)
@@ -375,7 +374,6 @@ def create_api_app(
                     "host": config.config.api.host,
                     "port": config.config.api.port,
                 },
-                "mtls": True,
             },
         }
         # Identity for the UI: role, the permissions it holds, and which config

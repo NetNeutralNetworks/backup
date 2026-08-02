@@ -15,10 +15,10 @@ from __future__ import annotations
 import pathlib
 import sqlite3
 import threading
-from datetime import UTC, datetime
 from typing import Any
 
 from ..store import open_versioned
+from ..util import utcnow_iso as _now
 
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS oauth_tokens (
@@ -58,10 +58,6 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_auth_audit_ts ON auth_audit(ts);
     """,
 )
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 class GatewayStore:

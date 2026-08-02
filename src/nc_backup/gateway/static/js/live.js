@@ -106,3 +106,36 @@ setInterval(() => {
     el.textContent = fmtDuration(el.dataset.elapsedStart, null);
   }
 }, 1000);
+
+/* Live SSE relay for the all-scope Metrics page: the gateway multiplexes each
+ * backend's /metrics/stream. Each event {server_id, type, data} just triggers a
+ * (throttled, per-type) redraw of the matching live charts, which re-read via
+ * fleetCached — so a 3s host tick doesn't fan out on every sample. */
+export function connectFleetMetricsStream() {
+  const src = new EventSource("/fleet/metrics/stream");
+  const last = {};
+  src.onmessage = (msg) => {
+    let ev;
+    try { ev = JSON.parse(msg.data); } catch { return; }
+    const now = Date.now();
+    if (now - (last[ev.type] || 0) < 8000) return;  // throttle re-fetch triggers
+    last[ev.type] = now;
+    scheduleLiveRedraw(ev.type);
+  };
+  return () => { try { src.close(); } catch { /* ignore */ } };
+}
+
+
+/* Upsert one fleet job event into a newest-first rows array keyed by
+ * (server_id, id): merge into the matching row, else insert, re-sort by
+ * created_at desc and trim to `limit`. Mutates `rows`. */
+export function upsertJobEvent(rows, ev, limit) {
+  const j = { ...ev.job, server_id: ev.server_id };
+  const i = rows.findIndex((r) => r.server_id === j.server_id && r.id === j.id);
+  if (i >= 0) rows[i] = { ...rows[i], ...j };
+  else {
+    rows.unshift(j);
+    rows.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+    if (rows.length > limit) rows.length = limit;
+  }
+}

@@ -32,17 +32,7 @@ import {
   vmCell,
 } from "./core.js";
 import { C_GOLD, C_GREEN, C_TERRA, fmtSecs, ncChart } from "./charts.js";
-import {
-  ROTATION_HELP,
-  SCHEDULE_HELP,
-  cronFieldHtml,
-  cronShort,
-  logView,
-  openModal,
-  wireCronField,
-  wireForm,
-  wireTypedConfirm,
-} from "./components.js";
+import { ROTATION_HELP, SCHEDULE_HELP, cronFieldHtml, cronShort, logView, openModal, serverOptionsHtml, wireCronField, wireForm, wireTypedConfirm } from "./components.js";
 import { segmentedHtml, wireViewToggle } from "./inventory.js";
 import { jobsTable, scheduleDialog } from "./jobs.js";
 import { configSchema, schemaDef } from "./config.js";
@@ -208,11 +198,7 @@ async function vmEditDialog(vm) {
   wireCronField(backdrop, "e-schedule", "schedule");
   wireCronField(backdrop, "e-rotation", "rotation");
   wireRetentionField(backdrop, "e");
-  // A copy VM is a standalone full (its own folder per backup) — no rotation.
-  const eType = $("#e-type", backdrop);
-  const eRotToggle = () => { $("#e-rotation-row", backdrop).hidden = eType.value === "copy"; };
-  eType.addEventListener("change", eRotToggle);
-  eRotToggle();
+  wireRotationToggle(backdrop, "e");
   wireCompressToggle(backdrop, "e", vm.compress);
   wireForm(backdrop, async () => {
     const { cluster, ...body } = vm; // model forbids unknown keys
@@ -228,14 +214,27 @@ async function vmEditDialog(vm) {
     body.compress_level = body.compress ? Number($("#e-clevel", backdrop).value) : null;
     body.raw = $("#e-raw", backdrop).checked;
     body.verify = $("#e-verify", backdrop).checked;
-    const threshold = parseSize($("#e-threshold", backdrop).value);
-    if (Number.isNaN(threshold)) throw new Error("invalid incremental threshold (try e.g. 1MB, 2.3GB)");
-    body.threshold = threshold;
+    body.threshold = thresholdValue(backdrop, "e");
     await api(`/clusters/${encodeURIComponent(cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
     backdrop.remove();
     toast(`VM ${body.name || vm.uuid.slice(0, 8)} updated`, "success");
     route();
   });
+}
+
+/* A copy VM is a standalone full (its own folder per backup) — no rotation. */
+function wireRotationToggle(backdrop, prefix) {
+  const typeSel = $(`#${prefix}-type`, backdrop);
+  const toggle = () => { $(`#${prefix}-rotation-row`, backdrop).hidden = typeSel.value === "copy"; };
+  typeSel.addEventListener("change", toggle);
+  toggle();
+}
+
+/* The dialog's incremental-threshold field, parsed; throws on junk. */
+function thresholdValue(backdrop, prefix) {
+  const threshold = parseSize($(`#${prefix}-threshold`, backdrop).value);
+  if (Number.isNaN(threshold)) throw new Error("invalid incremental threshold (try e.g. 1MB, 2.3GB)");
+  return threshold;
 }
 
 /* Add VMs to a cluster: discover the hypervisors' domains, check the ones to
@@ -296,15 +295,10 @@ export async function vmAddDialog(clusterName) {
   wireCronField(backdrop, "a-schedule", "schedule");
   wireCronField(backdrop, "a-rotation", "rotation");
   wireRetentionField(backdrop, "a");
-  // A copy VM is a standalone full (its own folder per backup) — no rotation.
-  const aType = $("#a-type", backdrop);
-  const aRotToggle = () => { $("#a-rotation-row", backdrop).hidden = aType.value === "copy"; };
-  aType.addEventListener("change", aRotToggle);
-  aRotToggle();
+  wireRotationToggle(backdrop, "a");
   wireCompressToggle(backdrop, "a");
   wireForm(backdrop, async () => {
-    const threshold = parseSize($("#a-threshold", backdrop).value);
-    if (Number.isNaN(threshold)) throw new Error("invalid incremental threshold (try e.g. 1MB, 2.3GB)");
+    const threshold = thresholdValue(backdrop, "a");
     const addType = $("#a-type", backdrop).value;
     const shared = {
       type: addType,
@@ -337,8 +331,7 @@ export function clusterAddDialog(opts = {}) {
   const pick = opts.pickServer && availableServers.length > 1;
   const serverField = pick ? `
     <label class="field"><span>Server</span>
-      <select id="c-server">${availableServers.map((s) =>
-    `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`).join("")}</select></label>` : "";
+      <select id="c-server">${serverOptionsHtml()}</select></label>` : "";
   const backdrop = openModal("Add cluster", `
     ${serverField}
     <label class="field"><span>Name</span>
@@ -447,7 +440,7 @@ function lastBackupCell(job) {
  * `server`, live `state`, and the last/next backup hints. Per-server reads the
  * active server; all-scope reads every server through the shared fan-out. The
  * only rendered difference is the leading Server column. */
-export async function loadVms() {
+async function loadVms() {
   if (!isAllScope()) {
     const [{ clusters, vms }, orphans, status] = await Promise.all([
       fetchAllVms(),
@@ -469,7 +462,7 @@ export async function loadVms() {
     fleet("/orphans").then((d) => d.servers || []).catch(() => []),
     fleet("/schedules").catch(() => ({})),
   ]);
-  const key = (server, uuid) => `${server} ${uuid}`;
+  const key = (server, uuid) => `${server}\u0000${uuid}`;
   const cached = new Map((state.vms || []).map((v) => [key(v.server_id, v.uuid), v]));
   const nextRuns = new Map(
     (sched.recurring || []).map((r) => [key(r.server_id, r.uuid), r.next_run])

@@ -285,50 +285,6 @@ def service_stats() -> dict[str, float | int] | None:
     return {"cpu_seconds": stat[0], "rss_bytes": stat[1], "fds": fds}
 
 
-def read_cpu_times() -> tuple[int, int] | None:
-    """Aggregate (total_jiffies, idle_jiffies) from /proc/stat's `cpu` line.
-
-    Host CPU% is derived from the delta between two readings (idle covers
-    idle+iowait). None on any read/parse failure.
-    """
-    try:
-        with open("/proc/stat", encoding="ascii") as f:
-            line = f.readline()
-    except OSError:
-        return None
-    parts = line.split()
-    if not parts or parts[0] != "cpu":
-        return None
-    try:
-        vals = [int(x) for x in parts[1:]]
-    except ValueError:
-        return None
-    if len(vals) < 4:
-        return None
-    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)  # idle + iowait
-    return sum(vals), idle
-
-
-def read_meminfo() -> tuple[int, int] | None:
-    """(mem_total_bytes, mem_used_bytes) from /proc/meminfo (used = total −
-    available), or None on failure."""
-    try:
-        info: dict[str, int] = {}
-        with open("/proc/meminfo", encoding="ascii") as f:
-            for line in f:
-                key, _, val = line.partition(":")
-                parts = val.split()
-                if parts:
-                    info[key.strip()] = int(parts[0]) * 1024  # kB → bytes
-        total = info.get("MemTotal")
-        avail = info.get("MemAvailable")
-        if total is None or avail is None:
-            return None
-        return total, max(0, total - avail)
-    except (OSError, ValueError):
-        return None
-
-
 # ---- inet_diag (SOCK_DIAG) netlink ----------------------------------------
 
 _NETLINK_INET_DIAG = 4

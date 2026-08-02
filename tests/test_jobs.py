@@ -801,12 +801,12 @@ def test_ssh_credentials_no_key_when_none_in_qemu_ssh(tmp_path):
 
 
 async def _collect_output(data: bytes):
-    from nc_backup.jobs import _iter_output
+    from nc_backup.engine import iter_output
 
     reader = asyncio.StreamReader()
     reader.feed_data(data)
     reader.feed_eof()
-    return [seg async for seg in _iter_output(reader)]
+    return [seg async for seg in iter_output(reader)]
 
 
 def test_iter_output_splits_cr_and_lf():
@@ -823,12 +823,12 @@ def test_iter_output_splits_cr_and_lf():
 
 
 def test_iter_output_holds_trailing_cr_across_chunks():
-    from nc_backup.jobs import _iter_output
+    from nc_backup.engine import iter_output
 
     async def scenario():
         reader = asyncio.StreamReader()
         segs = []
-        gen = _iter_output(reader)
+        gen = iter_output(reader)
         reader.feed_data(b"bar 100%\r")  # lone trailing \r — could be \r\n
         reader.feed_data(b"\nINFO next\n")  # ...the \n arrives next chunk
         reader.feed_eof()
@@ -849,22 +849,20 @@ def test_iter_output_flushes_unterminated_tail():
 def test_ansi_escapes_stripped_from_output():
     # tqdm multi-bar emits cursor moves (ESC[A) even with --nocolor; they must
     # be stripped so captured lines aren't littered with literal "[A".
-    from nc_backup.jobs import _ANSI_RE
+    from nc_backup.engine import ANSI_RE
 
-    assert (
-        _ANSI_RE.sub("", "\x1b[Asaving disk vdb: 50%\x1b[A") == "saving disk vdb: 50%"
-    )
-    assert _ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
-    assert _ANSI_RE.sub("", "plain line") == "plain line"  # untouched
-    assert _ANSI_RE.sub("", "\x1b[A") == ""  # escape-only frame
+    assert ANSI_RE.sub("", "\x1b[Asaving disk vdb: 50%\x1b[A") == "saving disk vdb: 50%"
+    assert ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
+    assert ANSI_RE.sub("", "plain line") == "plain line"  # untouched
+    assert ANSI_RE.sub("", "\x1b[A") == ""  # escape-only frame
 
 
 def test_progress_regex_matches_tqdm_bars_only():
     # Bar frames (\r- or \n-terminated) are recognised by the "<pct>%|"
     # signature; ordinary log lines are not.
-    from nc_backup.jobs import _PROGRESS_RE
+    from nc_backup.engine import PROGRESS_RE
 
-    assert _PROGRESS_RE.search("saving disk vdb:   3%|OO   | 64.0M/2.00G")
-    assert _PROGRESS_RE.search("saving disk vda: 100%|OOOOO| 48.4M/48.4M")
-    assert not _PROGRESS_RE.search("[ts] INFO root disk - backup [vdb]: 2.0GiB")
-    assert not _PROGRESS_RE.search("Total saved disk data: [2.0GiB]")
+    assert PROGRESS_RE.search("saving disk vdb:   3%|OO   | 64.0M/2.00G")
+    assert PROGRESS_RE.search("saving disk vda: 100%|OOOOO| 48.4M/48.4M")
+    assert not PROGRESS_RE.search("[ts] INFO root disk - backup [vdb]: 2.0GiB")
+    assert not PROGRESS_RE.search("Total saved disk data: [2.0GiB]")

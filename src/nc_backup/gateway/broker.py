@@ -16,9 +16,7 @@ from __future__ import annotations
 import asyncio
 
 # SSE channel names (also the wire key each event is wrapped under).
-JOBS = "jobs"
-AUDIT = "audit"
-_CHANNELS = (JOBS, AUDIT)
+_CHANNELS = ("jobs", "audit")
 
 
 class EventBroker:

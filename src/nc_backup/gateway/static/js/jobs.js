@@ -16,6 +16,8 @@ import {
   fmtTime,
   gatePerms,
   isAllScope,
+  flattenClusterVms,
+  focusServer,
   loadFleetVmNames,
   loadVmNames,
   main,
@@ -29,10 +31,10 @@ import {
   vmCell,
 } from "./core.js";
 import { C_BLUE, C_GOLD, C_GREEN, C_TERRA, ncChart, ratePoints } from "./charts.js";
-import { describeCron, logView, openModal, parseCron, wireForm } from "./components.js";
-import { openFleetStream } from "./live.js";
-import { loadVms, renderMountJob, srvCell } from "./vms.js";
-import { apiServer, onCleanup } from "./main.js";
+import { describeCron, logView, openModal, parseCron, serverOptionsHtml, wireForm } from "./components.js";
+import { openFleetStream, upsertJobEvent } from "./live.js";
+import { renderMountJob } from "./vms.js";
+import { onCleanup } from "./main.js";
 
 export function jobsTable(jobs, opts = {}) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
@@ -164,14 +166,7 @@ export async function renderJobs() {
   const renderSoon = debounce(renderJobsBody, 250);
   function applyFleetEvent(ev) {
     if ($("#f-status").value || $("#f-type").value) { refreshSoon(); return; }
-    const j = { ...ev.job, server_id: ev.server_id };
-    const i = jobRows.findIndex((r) => r.server_id === j.server_id && r.id === j.id);
-    if (i >= 0) jobRows[i] = { ...jobRows[i], ...j };
-    else {
-      jobRows.unshift(j);
-      jobRows.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-      if (jobRows.length > 100) jobRows.length = 100;
-    }
+    upsertJobEvent(jobRows, ev, 100);
     renderSoon();
   }
 
@@ -236,8 +231,13 @@ export async function renderSchedules() {
       // re-pulls a server's schedules on its job events, so this stays fresh
       // without fanning out to every backend.
       const d = await fleet("/schedules");
+      // A server with no reconciled cache yet contributes nothing to the rows —
+      // flag it rather than silently showing partial data.
+      const errors = Object.entries(d.as_of || {})
+        .filter(([, t]) => !t)
+        .map(([server]) => ({ server, error: "no cached data yet" }));
       return { recurring: d.recurring || [], oneoff: d.oneoff || [],
-               asOf: d.as_of, errors: [], showServer: true };
+               asOf: d.as_of, errors, showServer: true };
     }
     const t = tagSchedules(currentServer, await api("/schedules"));
     return { ...t, errors: [], showServer: false };
@@ -347,8 +347,7 @@ export async function scheduleDialog(opts = {}) {
   const multi = availableServers.length > 1 && !fixedUuid;  // choose across servers
   const serverField = multi ? `
     <label class="field"><span>Server</span>
-      <select id="sd-server">${availableServers.map((s) =>
-        `<option value="${esc(s.id)}" ${s.id === currentServer ? "selected" : ""}>${esc(s.label)}</option>`).join("")}</select>
+      <select id="sd-server">${serverOptionsHtml()}</select>
     </label>` : "";
   const vmField = fixedUuid
     ? `<label class="field"><span>VM</span><span class="mono">${esc(vmNames[fixedUuid] || fixedUuid)}</span></label>`
@@ -382,7 +381,7 @@ export async function scheduleDialog(opts = {}) {
   async function loadVms() {
     vmSel.innerHTML = `<option value="">loading…</option>`;
     try {
-      const clusters = (await apiServer(serverOf(), "/clusters")).clusters || [];
+      const clusters = (await apiOn(serverOf(), "/clusters")).clusters || [];
       const vms = [];
       for (const c of clusters) for (const v of c.vms || []) vms.push({ cluster: c.name, ...v });
       vms.sort((a, b) => (a.name || a.uuid).localeCompare(b.name || b.uuid));
@@ -604,3 +603,11 @@ function loadJobCharts(job) {
     ...(verify.length ? [{ label: "rss (verify)", color: C_GREEN, points: rss(verify) }] : [])];
   }, { ...opts, title: "Memory (RSS)", fmtY: fmtBytes });
 }
+
+/* Open a job's detail on its owning server (from an all-servers list): repoint
+ * the active server (scope stays "__all__") so the per-server job-detail view
+ * fetches the right backend, then navigate. */
+window.openJob = (server, id) => {
+  focusServer(server);
+  location.hash = `#/jobs/${encodeURIComponent(id)}`;
+};

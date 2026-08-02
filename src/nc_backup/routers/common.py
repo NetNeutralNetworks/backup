@@ -210,24 +210,30 @@ def find_vm(config: AppConfig, uuid: str) -> tuple[Cluster, Vm] | None:
     return None
 
 
-def _repositories_or_400(state: State) -> list:
+def strip_commands_unless_exposed(state: State, record: dict) -> dict:
+    """Drop the `commands` key unless `api.expose_commands` is on."""
+    if not state.config.config.api.expose_commands:
+        record.pop("commands", None)
+    return record
+
+
+async def sse_events(state: State, source: Any) -> Any:
+    """SSE event dicts from a `(kind, data)` stream, `command` events dropped
+    unless `api.expose_commands` is on."""
+    expose_commands = state.config.config.api.expose_commands
+    async for kind, data in source:
+        if kind == "command" and not expose_commands:
+            continue
+        yield {"type": kind, "data": data}
+
+
+def repositories_or_400(state: State) -> list:
     repos = state.config.repositories.repositories
     if not repos:
         raise HTTPException(
             HTTPStatus.BAD_REQUEST, "no backup repository is configured"
         )
     return repos
-
-
-def repository_dir_or_400(state: State, vm: Vm) -> pathlib.Path:
-    """The dir a VM's NEW backups write to (its repository, else the default)."""
-    _repositories_or_400(state)
-    d = state.config.repository_dir(vm)
-    if d is None:  # no default repository (shouldn't happen once configured)
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "no default backup repository is configured"
-        )
-    return d
 
 
 def repositories_for_uuid(state: State, uuid: str) -> list[tuple[str, pathlib.Path]]:
@@ -237,7 +243,7 @@ def repositories_for_uuid(state: State, uuid: str) -> list[tuple[str, pathlib.Pa
     repositories (a VM's repository can change over time). Empty if the uuid has
     no chains anywhere; raises 400 if no repositories are configured at all.
     """
-    repos = _repositories_or_400(state)
+    repos = repositories_or_400(state)
     if not catalog._components_safe(uuid):
         return []
     return [(r.name, r.dir) for r in repos if (r.dir / uuid).is_dir()]
@@ -256,7 +262,7 @@ def resolve_chain_repo(
     find the unique repository that has the chain: 404 if none, 409 if more than
     one (the caller must disambiguate with `?repository=`).
     """
-    repos = _repositories_or_400(state)
+    repos = repositories_or_400(state)
     if not catalog._components_safe(uuid, rotation, chain):
         raise HTTPException(
             HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"

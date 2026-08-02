@@ -109,6 +109,14 @@ async def _usage_buckets(
 
 
 # exclude_unset on the usage reads: `vms`/`vms_as_of` appear only when asked for.
+def _repo_index_or_404(current: Any, repository: str) -> int:
+    """Index of `repository` in the configured list; 404 if absent."""
+    idx = index_by(current.repositories, "name", repository)
+    if idx < 0:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'")
+    return idx
+
+
 @router.get(
     "/repositories", response_model=RepositoryList, response_model_exclude_unset=True
 )
@@ -173,11 +181,7 @@ def delete_repository(
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
-        idx = index_by(current.repositories, "name", repository)
-        if idx < 0:
-            raise HTTPException(
-                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
-            )
+        _repo_index_or_404(current, repository)
         using = [
             v.uuid
             for c in state.config.clusters
@@ -236,11 +240,7 @@ def put_repository(
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
-        idx = index_by(current.repositories, "name", repository)
-        if idx < 0:
-            raise HTTPException(
-                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
-            )
+        idx = _repo_index_or_404(current, repository)
         repos = list(current.repositories)
         repos[idx] = body
         save_repositories(state, repos, current.default_repository)
@@ -268,10 +268,7 @@ def set_default_repository(
     state = request.app.state
     with state.config_lock:
         current = state.config.repositories
-        if index_by(current.repositories, "name", repository) < 0:
-            raise HTTPException(
-                HTTPStatus.NOT_FOUND, f"unknown repository '{repository}'"
-            )
+        _repo_index_or_404(current, repository)
         save_repositories(state, list(current.repositories), repository)
     audit(state, ident, "inventory.repository.set-default", target=repository)
     return {"default_repository": repository}

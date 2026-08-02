@@ -28,7 +28,7 @@ def test_restore_points_full_plus_increments():
         "vdb.inc.virtnbdbackup.2.data",
         "vmconfig.virtnbdbackup.2.xml",  # non-.data ignored
     ]
-    assert catalog._restore_points(names) == [
+    assert catalog._points_from_matches(catalog._parse_data_files(names)) == [
         "virtnbdbackup.0",
         "virtnbdbackup.1",
         "virtnbdbackup.2",
@@ -43,7 +43,7 @@ def test_chain_disks_from_data_files():
         "vdb.inc.virtnbdbackup.1.data",
         "vmconfig.full.xml",  # non-.data ignored
     ]
-    assert catalog._chain_disks(names) == ["vda", "vdb"]
+    assert catalog.chain_disks(names) == ["vda", "vdb"]
 
 
 def test_chain_data_files_ordered_and_point_in_time(tmp_path):
@@ -94,8 +94,15 @@ def test_chain_data_files_copy_base_and_missing(tmp_path):
 
 def test_restore_points_single_backup_has_none():
     # A full-only chain (or copy) has no intermediate point to pick.
-    assert catalog._restore_points(["vda.full.data", "vmconfig.full.xml"]) == []
-    assert catalog._restore_points(["vda.copy.data"]) == []
+    assert (
+        catalog._points_from_matches(
+            catalog._parse_data_files(["vda.full.data", "vmconfig.full.xml"])
+        )
+        == []
+    )
+    assert (
+        catalog._points_from_matches(catalog._parse_data_files(["vda.copy.data"])) == []
+    )
 
 
 def test_restore_points_in_chain_detail_and_list(tmp_path):
@@ -266,10 +273,10 @@ def test_vm_report_single_walk_summary(tmp_path):
 # ---- retention --------------------------------------------------------------
 
 
-def test_apply_retention_rotations_keeps_newest_n(tmp_path):
+def test_retention_rotations_keeps_newest_n(tmp_path):
     for name in ("20240101_000000", "20240201_000000", "20240301_000000"):
         _seed(tmp_path, "u1", "r", name)
-    victims = catalog.apply_retention(tmp_path, "u1", 2, "rotations")
+    victims = catalog.apply_retention_all([("r", tmp_path)], "u1", 2, "rotations")
     assert [v["chain"] for v in victims] == ["20240101_000000"]
     assert [c["chain"] for c in catalog.list_chains(tmp_path, "u1")] == [
         "20240301_000000",
@@ -277,33 +284,33 @@ def test_apply_retention_rotations_keeps_newest_n(tmp_path):
     ]
 
 
-def test_apply_retention_age_units_and_dry_run(tmp_path):
+def test_retention_age_units_and_dry_run(tmp_path):
     now = datetime.datetime(2024, 7, 15, tzinfo=UTC)
     _seed(tmp_path, "u1", "r", "20240101_000000")  # ~6.5 months old
     _seed(tmp_path, "u1", "r", "20240710_000000")  # 5 days old
 
     # dry run: reports the victim, deletes nothing
-    victims = catalog.apply_retention(
-        tmp_path, "u1", 2, "months", now=now, delete=False
+    victims = catalog.apply_retention_all(
+        [("r", tmp_path)], "u1", 2, "months", now=now, delete=False
     )
     assert [v["chain"] for v in victims] == ["20240101_000000"]
     assert len(catalog.list_chains(tmp_path, "u1")) == 2
 
     # days unit: both chains are older than 3 days, but the newest functional
     # chain always survives
-    victims = catalog.apply_retention(tmp_path, "u1", 3, "days", now=now)
+    victims = catalog.apply_retention_all([("r", tmp_path)], "u1", 3, "days", now=now)
     assert [v["chain"] for v in victims] == ["20240101_000000"]
     assert [c["chain"] for c in catalog.list_chains(tmp_path, "u1")] == [
         "20240710_000000"
     ]
 
 
-def test_apply_retention_never_deletes_newest_functional(tmp_path):
+def test_retention_never_deletes_newest_functional(tmp_path):
     # ancient but functional chain; newer chain that never completed a backup
     _seed(tmp_path, "u1", "r", "20200101_000000")
     _seed(tmp_path, "u1", "r", "20240701_000000", files=("backup.full.log",))
     now = datetime.datetime(2024, 7, 15, tzinfo=UTC)
-    victims = catalog.apply_retention(tmp_path, "u1", 1, "days", now=now)
+    victims = catalog.apply_retention_all([("r", tmp_path)], "u1", 1, "days", now=now)
     # the broken newer chain goes; the only restorable backup stays, however old
     assert [v["chain"] for v in victims] == ["20240701_000000"]
     assert [c["chain"] for c in catalog.list_chains(tmp_path, "u1")] == [
@@ -311,13 +318,13 @@ def test_apply_retention_never_deletes_newest_functional(tmp_path):
     ]
 
 
-def test_apply_retention_mtime_fallback_for_odd_chain_names(tmp_path):
+def test_retention_mtime_fallback_for_odd_chain_names(tmp_path):
     odd = _seed(tmp_path, "u1", "r", "not-a-timestamp", files=("backup.full.log",))
     _seed(tmp_path, "u1", "r", "20240714_000000")
     ancient = datetime.datetime(2020, 1, 1, tzinfo=UTC).timestamp()
     os.utime(odd, (ancient, ancient))
     now = datetime.datetime(2024, 7, 15, tzinfo=UTC)
-    victims = catalog.apply_retention(tmp_path, "u1", 6, "months", now=now)
+    victims = catalog.apply_retention_all([("r", tmp_path)], "u1", 6, "months", now=now)
     assert [v["chain"] for v in victims] == ["not-a-timestamp"]
 
 
@@ -503,7 +510,7 @@ def test_list_chains_all_tags_repository_and_sorts(tmp_path):
     ]
 
 
-def test_apply_retention_all_keeps_overall_newest_functional(tmp_path):
+def test_retention_all_keeps_overall_newest_functional(tmp_path):
     a, b = tmp_path / "A", tmp_path / "B"
     _seed(a, "u1", "r", "20240101_000000")  # older, in A
     _seed(b, "u1", "r", "20240201_000000")  # newest functional, in B
@@ -576,7 +583,7 @@ def test_chain_meta_excluded_from_chain_listing_and_parsing(tmp_path):
     catalog.write_chain_meta(d, compress=True, compress_level=None)
     # The marker is a non-.data file: ignored by disk/restore-point parsing…
     names = [f.name for f in d.iterdir()]
-    assert catalog._chain_disks(names) == ["vda"]
+    assert catalog.chain_disks(names) == ["vda"]
     # …counts for zero stored bytes…
     assert catalog.chain_stored_bytes(d) == 10  # only the one .data file
     # …and never appears in the user-facing chain detail file listing.

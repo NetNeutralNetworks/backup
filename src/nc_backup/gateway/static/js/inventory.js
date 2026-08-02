@@ -12,6 +12,7 @@ import {
 import {
   $,
   api,
+  apiOn,
   currentServerInfo,
   esc,
   fanoutCtxHtml,
@@ -43,7 +44,7 @@ import {
 } from "./vms.js";
 import { openModal, wireForm, wireTypedConfirm } from "./components.js";
 import { renderConfig } from "./config.js";
-import { apiServer, populateServerPicker, route, setRestartPending } from "./main.js";
+import { populateServerPicker, route, setRestartPending } from "./main.js";
 
 export async function renderServers() {
   const admin = authRole === "admin";
@@ -65,7 +66,7 @@ export async function renderServers() {
 
   const statuses = await Promise.all(
     rows.map((s) => (liveOf(s.id)
-      ? apiServer(s.id, "/status").catch((err) => ({ _error: err.message }))
+      ? apiOn(s.id, "/status").catch((err) => ({ _error: err.message }))
       : Promise.resolve({ _pending: true })))
   );
 
@@ -276,8 +277,6 @@ export async function renderServerDetail(id) {
 
 /* ---------------- clusters ---------------- */
 
-/* A one-line "which backend am I looking at" banner for cluster/VM views. */
-
 /* Pending SSH host keys: keys a scan collected that no one has confirmed yet.
  * Backups to those hosts fail until an admin confirms (or rejects) each
  * fingerprint, so surface them loudly on the clusters page. */
@@ -428,7 +427,7 @@ async function loadClusters() {
 async function loadPendingKeys(groups) {
   const lists = await Promise.all(
     groups.map((g) =>
-      apiServer(g.server || currentServer, "/hostkeys/pending")
+      apiOn(g.server || currentServer, "/hostkeys/pending")
         .then((d) => (d.pending || []).map((k) => ({ server: g.server, ...k })))
         .catch(() => [])
     )
@@ -445,7 +444,7 @@ async function loadHvStatus(groups) {
       g.clusters.filter((c) => c.hypervisors?.length).map(async (c) => {
         const key = `${g.server || ""}|${c.name}`;
         try {
-          const d = await apiServer(g.server || currentServer, `/clusters/${encodeURIComponent(c.name)}/status`);
+          const d = await apiOn(g.server || currentServer, `/clusters/${encodeURIComponent(c.name)}/status`);
           byKey[key] = d.hypervisors || {};
         } catch {
           byKey[key] = {};

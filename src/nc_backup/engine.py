@@ -8,9 +8,12 @@ VM UUID. Running the argv lives in `jobs.py`.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import enum
+import re
 import shlex
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -158,43 +161,28 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
     return argv
 
 
-def build_verify_argv(
+def build_local_chain_argv(
     command_template: str,
     chain_dir: Path,
+    op: str,
     *,
     backup_dir: Path = Path("/"),
     ssh_dir: Path = Path("/"),
     uuid: str = "",
 ) -> list[str]:
-    """virtnbdrestore argv that verifies a chain in place (`-o verify`).
+    """virtnbdrestore argv for a local chain operation (`-o verify` / `-o dump`).
 
-    Verify reads the local backup files on the backup server, so — unlike a real
-    restore — it needs no hypervisor URI, NBD endpoint, or SSH key.
+    - `verify` checks a chain in place.
+    - `dump` reads the local sparsestream headers and reports, per data file,
+      the disk name, `dataSize` (logical backed-up bytes) and `virtualSize`.
+
+    Both read the local backup files on the backup server, so — unlike a real
+    restore — they need no hypervisor URI, NBD endpoint, or SSH key.
     """
     prefix = command_template.format(
         backup_dir=backup_dir, ssh_dir=ssh_dir, hostname="", uuid=uuid
     )
-    return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", "verify"]
-
-
-def build_dump_argv(
-    command_template: str,
-    chain_dir: Path,
-    *,
-    backup_dir: Path = Path("/"),
-    ssh_dir: Path = Path("/"),
-    uuid: str = "",
-) -> list[str]:
-    """virtnbdrestore argv that dumps a chain's stream metadata (`-o dump`).
-
-    Dump reads the local sparsestream headers and reports, per data file, the
-    disk name, `dataSize` (logical backed-up bytes) and `virtualSize`. Local
-    like verify — no hypervisor URI, NBD endpoint, or SSH key.
-    """
-    prefix = command_template.format(
-        backup_dir=backup_dir, ssh_dir=ssh_dir, hostname="", uuid=uuid
-    )
-    return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", "dump"]
+    return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", op]
 
 
 def build_map_argv(
@@ -307,3 +295,51 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
     if spec.ssh_private_key:
         argv += ["--ssh-private-key", spec.ssh_private_key]
     return argv
+
+
+# ---- subprocess output parsing (virtnbdbackup/virtnbdrestore/virtnbdmap) ----
+
+# Read size for draining a subprocess pipe (see iter_output).
+_READ_CHUNK = 65536
+
+# ANSI CSI escape sequences (cursor moves, line clears, colors). tqdm emits
+# cursor-up (ESC[A) between concurrent progress bars even with --nocolor;
+# stripped from captured output so they don't render as literal "[A".
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+# A tqdm progress-bar frame, by its "<pct>%|" signature (e.g. "  3%|▎   |").
+# Matches whether the frame is \r- or \n-terminated, so positioned multi-disk
+# bars (which end each frame with \n) are still treated as in-place progress.
+PROGRESS_RE = re.compile(r"\d{1,3}%\|")
+
+# Output line/redraw separators. "\r\n" first so it matches as one unit.
+_SEP_RE = re.compile(r"\r\n|\n|\r")
+
+
+async def iter_output(stream: asyncio.StreamReader) -> AsyncIterator[tuple[str, str]]:
+    """Yield (text, terminator) output segments, splitting on both \\n and \\r.
+
+    The default `async for line in stream` splits on \\n only, so a progress
+    bar that redraws with carriage returns (tqdm, as virtnbdbackup uses) would
+    pile up as one giant line — or a flood of separate ones. Splitting on \\r
+    too makes each redraw a discrete segment tagged with its terminator:
+    "\\n" = a committed line, "\\r" = an in-place progress redraw. "\\r\\n" is
+    treated as a single "\\n". A lone trailing "\\r" is held back in case the
+    "\\n" of a "\\r\\n" lands in the next read.
+    """
+    buf = ""
+    while True:
+        chunk = await stream.read(_READ_CHUNK)
+        if not chunk:
+            break
+        buf += chunk.decode(errors="replace")
+        # A trailing "\r" might be the first half of "\r\n" — keep it buffered.
+        limit = len(buf) - 1 if buf.endswith("\r") else len(buf)
+        start = 0
+        for m in _SEP_RE.finditer(buf, 0, limit):
+            # "\r\n" and "\n" → committed line; lone "\r" → in-place redraw.
+            yield buf[start : m.start()], ("\r" if m.group() == "\r" else "\n")
+            start = m.end()
+        buf = buf[start:]
+    if buf:  # trailing partial with no terminator at EOF
+        yield buf, "\n"

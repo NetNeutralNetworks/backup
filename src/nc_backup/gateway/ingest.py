@@ -36,6 +36,8 @@ import httpx2 as httpx
 
 from ..security import ASSERTION_HEADER
 from .cache import FleetCache
+from ..util import sse_data
+from ..util import utcnow_iso as _now
 
 logger = logging.getLogger(__name__)
 
@@ -56,20 +58,6 @@ def _norm_job(row: dict) -> dict:
     if isinstance(cmds, (list, dict)):
         row = {**row, "commands": json.dumps(cmds)}
     return row
-
-
-def _sse_data(line: str) -> dict | None:
-    """Decode an SSE `data:` line's JSON payload; None for any other line."""
-    if not line.startswith("data:"):
-        return None
-    try:
-        return json.loads(line.removeprefix("data:").strip())
-    except json.JSONDecodeError:
-        return None
-
-
-def _now() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 class FleetIngest:
@@ -239,7 +227,7 @@ class FleetIngest:
             data.get("recurring", []),
             data.get("oneoff", []),
         )
-        now = datetime.datetime.now(datetime.UTC).isoformat()
+        now = _now()
         await asyncio.to_thread(
             self._cache.mark_reconciled, server_id, "schedules", now
         )
@@ -266,7 +254,7 @@ class FleetIngest:
         chains = data.get("chains", [])
         if chains:
             await asyncio.to_thread(self._cache.upsert_chain_stats, server_id, chains)
-        now = datetime.datetime.now(datetime.UTC).isoformat()
+        now = _now()
         for stream in ("vm_state", "chain_stats"):
             await asyncio.to_thread(self._cache.mark_reconciled, server_id, stream, now)
         return bool(states)
@@ -362,7 +350,7 @@ class FleetIngest:
         BEFORE the broker publish — a browser refresh triggered by this same
         event then reads fresh cache rows. Coalesced per server; a failure only
         costs freshness (the reconcile poll backfills)."""
-        payload = _sse_data(line)
+        payload = sse_data(line)
         job = payload.get("job") if payload else None
         if job and job.get("id"):
             await asyncio.to_thread(
@@ -386,7 +374,7 @@ class FleetIngest:
 
     async def _consume_audit_event(self, server_id: str, line: str) -> None:
         """Parse one audit-SSE `data:` line and upsert its row (idempotent)."""
-        payload = _sse_data(line)
+        payload = sse_data(line)
         row = payload.get("row") if payload else None
         if row and row.get("id") is not None:
             await asyncio.to_thread(self._cache.upsert_audit, server_id, [row])

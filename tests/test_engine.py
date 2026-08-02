@@ -155,11 +155,12 @@ def test_argv_no_threshold_by_default():
 
 
 def test_verify_argv():
-    from nc_backup.engine import build_verify_argv
+    from nc_backup.engine import build_local_chain_argv
 
-    argv = build_verify_argv(
+    argv = build_local_chain_argv(
         "virtnbdrestore",
         Path("/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain"),
+        "verify",
         uuid="a1a1a1a1-1111-1111-1111-111111111111",
     )
     assert argv == [
@@ -173,12 +174,13 @@ def test_verify_argv():
 
 
 def test_verify_argv_template_placeholders():
-    from nc_backup.engine import build_verify_argv
+    from nc_backup.engine import build_local_chain_argv
 
     tmpl = "docker run -v {backup_dir}:{backup_dir} img virtnbdrestore"
-    argv = build_verify_argv(
+    argv = build_local_chain_argv(
         tmpl,
         Path("/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain"),
+        "verify",
         backup_dir=Path("/b"),
         uuid="a1a1a1a1-1111-1111-1111-111111111111",
     )

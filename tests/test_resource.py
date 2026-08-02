@@ -35,20 +35,6 @@ def test_read_proc_stat_self_and_vanished():
     assert resource.read_proc_stat(2**30) is None
 
 
-def test_read_cpu_times():
-    cpu = resource.read_cpu_times()
-    assert cpu is not None
-    total, idle = cpu
-    assert total >= idle >= 0 and total > 0
-
-
-def test_read_meminfo():
-    mem = resource.read_meminfo()
-    assert mem is not None
-    total, used = mem
-    assert total > 0 and 0 <= used <= total
-
-
 def test_sample_includes_cpu_and_rss():
     s = resource.sample(os.getpid())
     assert s is not None and s.cpu_seconds >= 0.0 and s.rss_bytes > 0

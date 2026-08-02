@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import catalog, storage
-from ..config import AppConfig, RetentionPolicy
+from ..config import RetentionPolicy
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm, resolve_identity
 from .common import (
@@ -26,6 +26,7 @@ from .common import (
     audit,
     find_vm,
     repositories_for_uuid,
+    repositories_or_400,
     resolve_chain_repo,
 )
 
@@ -140,12 +141,8 @@ def run_cleanup(
     delete = force
     if delete:
         ident.require(Permission.CATALOG_DELETE)
-    cfg: AppConfig = state.config
-    if not cfg.repositories.repositories:
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
-        )
-    repos = [(r.name, r.dir) for r in cfg.repositories.repositories]
+    cfg = state.config
+    repos = [(r.name, r.dir) for r in repositories_or_400(state)]
     now = datetime.datetime.now(datetime.UTC)
     report: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -201,11 +198,7 @@ def list_orphans(request: Request) -> dict[str, Any]:
     """
     state = request.app.state
     configured = all_vm_uuids(state.config.clusters)
-    repos = state.config.repositories.repositories
-    if not repos:
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
-        )
+    repos = repositories_or_400(state)
     orphans: list[Any] = []
     for r in repos:
         orphans.extend(catalog.list_orphans(r.dir, configured, repository=r.name))
@@ -241,11 +234,7 @@ def prune_vm_backups(
         )
     if state.jobs.is_active(uuid):
         raise HTTPException(HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'")
-    repos = state.config.repositories.repositories
-    if not repos:
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
-        )
+    repos = repositories_or_400(state)
     if (
         repository is not None
         and state.config.repositories.repository_by_name(repository) is None
@@ -279,11 +268,7 @@ def list_backups(
             pairs = [(n, d) for n, d in pairs if n == repository]
         rows = catalog.list_chains_all(pairs, uuid)
         return {"backups": [{"uuid": uuid, **r} for r in rows]}
-    repos = state.config.repositories.repositories
-    if not repos:
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
-        )
+    repos = repositories_or_400(state)
     targets = [r for r in repos if repository is None or r.name == repository]
     backups: list[dict[str, Any]] = []
     for r in targets:
@@ -371,11 +356,7 @@ def backup_detail(
 def vm_storage_usage(request: Request, uuid: VmUuid) -> Any:
     """A VM's backup usage: total across repositories + a per-repository breakdown."""
     state = request.app.state
-    repos = state.config.repositories.repositories
-    if not repos:
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "no backup repository is configured"
-        )
+    repos = repositories_or_400(state)
     per_repo: list[dict[str, Any]] = []
     total = 0
     for r in repos:

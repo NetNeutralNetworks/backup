@@ -15,6 +15,8 @@ import pathlib
 import sqlite3
 import threading
 from typing import Any
+from .util import escape_like
+from .util import utcnow_iso as _now
 
 logger = logging.getLogger(__name__)
 
@@ -147,15 +149,6 @@ _MIGRATIONS: tuple[str, ...] = (
 # orphan (recover_orphans marks it interrupted). Mounts add "mapping"/"ready" —
 # a mount is a job whose live device can't survive a restart.
 _ACTIVE = ("queued", "running", "cancelling", "mapping", "ready")
-
-
-def _now() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat()
-
-
-def _escape_like(value: str) -> str:
-    """Escape LIKE wildcards so user input matches literally (ESCAPE '\\')."""
-    return value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
 
 
 def open_versioned(
@@ -313,13 +306,13 @@ class JobStore:
         params: list[Any] = []
         if actor is not None:
             clauses.append("actor LIKE ? ESCAPE '\\'")
-            params.append(f"%{_escape_like(actor)}%")
+            params.append(f"%{escape_like(actor)}%")
         if action is not None:
             clauses.append("action = ?")
             params.append(action)
         if category is not None:
             clauses.append("action LIKE ? ESCAPE '\\'")
-            params.append(f"{_escape_like(category)}.%")
+            params.append(f"{escape_like(category)}.%")
         if since is not None:
             clauses.append("ts >= ?")
             params.append(since)

@@ -91,9 +91,6 @@ def test_vm_usage_sums_tree(tmp_path):
     (chain / "vda.full.data").write_bytes(b"x" * 100)
     assert storage.vm_usage(tmp_path, "u1") == 100
     assert storage.vm_usage(tmp_path, "nope") == 0
-    # vm_storage wraps vm_usage as {uuid, used_bytes}.
-    assert storage.vm_storage(tmp_path, "u1") == {"uuid": "u1", "used_bytes": 100}
-    assert storage.vm_storage(tmp_path, "nope") == {"uuid": "nope", "used_bytes": 0}
 
 
 def test_dir_size_skips_entry_that_vanishes_mid_walk(tmp_path, monkeypatch):

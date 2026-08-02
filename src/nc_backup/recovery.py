@@ -184,7 +184,7 @@ def recover(
 
     # 7. Stale scratch/socket files on the backup server.
     if scratch_dir is not None:
-        _clear_scratch(scratch_dir, uuid, result)
+        _clear_scratch(scratch_dir, result)
 
     return result
 
@@ -613,7 +613,7 @@ def _clear_bitmaps_offline(
                 result.steps.append(f"removed dangling bitmap {name} from {path}")
 
 
-def _clear_scratch(scratch_dir: Path, uuid: str, result: RecoveryResult) -> None:
+def _clear_scratch(scratch_dir: Path, result: RecoveryResult) -> None:
     try:
         stale = list(scratch_dir.glob(f"{_CHECKPOINT_PREFIX}.*"))
     except OSError:  # pragma: no cover - defensive

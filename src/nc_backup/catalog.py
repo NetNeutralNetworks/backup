@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from . import storage
+from .util import make_runner
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +71,11 @@ def _components_safe(*names: str) -> bool:
     return True
 
 
-def _default_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+_default_runner = make_runner(60)
 
 
 def _iso(mtime: float) -> str:
     return datetime.datetime.fromtimestamp(mtime, datetime.UTC).isoformat()
-
-
-def _dir_size(path: pathlib.Path) -> int:
-    return storage.dir_size(path)
 
 
 def _entry_is_dir(entry: os.DirEntry[str]) -> bool:
@@ -235,7 +231,7 @@ def _disks_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
     return sorted({m.group("disk") for m in matches})
 
 
-def _chain_disks(names: Iterable[str]) -> list[str]:
+def chain_disks(names: Iterable[str]) -> list[str]:
     """Target dev names present in a chain, from its .data filenames (sorted)."""
     return _disks_from_matches(_parse_data_files(names))
 
@@ -315,21 +311,18 @@ def _point_count_from_matches(matches: Iterable[re.Match[str]]) -> int:
     return 1 + len(cpts) if has_base else 0
 
 
-def _restore_points(names: Iterable[str]) -> list[str]:
-    """`_points_from_matches` for raw `.data` filenames (parses them first)."""
-    return _points_from_matches(_parse_data_files(names))
-
-
 def restore_points(
     backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str
 ) -> list[str]:
-    """`_restore_points` for a chain on disk (empty if it doesn't exist)."""
+    """Restore points of a chain on disk (empty if it doesn't exist)."""
     if not _components_safe(uuid, rotation, chain):
         return []
     cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return []
-    return _restore_points(f.name for f in cdir.iterdir() if f.is_file())
+    return _points_from_matches(
+        _parse_data_files(f.name for f in cdir.iterdir() if f.is_file())
+    )
 
 
 def chain_data_files(
@@ -623,7 +616,7 @@ def vm_report(
     for name in _RESERVED:
         sub = root / name
         if sub.is_dir():
-            used += _dir_size(sub)
+            used += storage.dir_size(sub)
     meta = root / _META
     if meta.is_file():
         used += meta.stat().st_size
@@ -674,34 +667,6 @@ def _age_cutoff(now: datetime.datetime, count: int, unit: str) -> datetime.datet
     raise ValueError(f"unknown retention unit '{unit}'")
 
 
-def apply_retention(
-    backup_dir: pathlib.Path,
-    uuid: str,
-    count: int,
-    unit: str,
-    *,
-    now: datetime.datetime | None = None,
-    delete: bool = True,
-) -> list[dict[str, Any]]:
-    """Apply a retention policy to one VM's chains; returns what was deleted.
-
-    Whole chains only (each is self-contained, so nothing is orphaned):
-    - `unit=rotations` — keep the newest `count` chains, delete older ones.
-    - `unit=days|weeks|months` — delete chains that started before
-      `now − count·unit` (months are calendar months).
-
-    Safety invariant: the newest *functional* chain (at least one completed
-    `.data` file — see `trim_to_newest_chain`) is never deleted, however old,
-    so a VM always keeps one restorable backup. With `delete=False` nothing is
-    removed — the would-be victims are returned (dry run).
-    """
-    victims = select_retention_victims(backup_dir, uuid, count, unit, now=now)
-    if delete:
-        for chain in victims:
-            delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
-    return victims
-
-
 def _select_victims(
     chains: list[dict[str, Any]], count: int, unit: str, now: datetime.datetime | None
 ) -> list[dict[str, Any]]:
@@ -721,18 +686,6 @@ def _select_victims(
     # even if the victim dicts are ever re-materialized.
     newest_functional = _chain_key(next((c for c in chains if c["points"] > 0), None))
     return [c for c in victims if _chain_key(c) != newest_functional]
-
-
-def select_retention_victims(
-    backup_dir: pathlib.Path,
-    uuid: str,
-    count: int,
-    unit: str,
-    *,
-    now: datetime.datetime | None = None,
-) -> list[dict[str, Any]]:
-    """Pure victim selection for `apply_retention` (deletes nothing)."""
-    return _select_victims(list_chains(backup_dir, uuid), count, unit, now)
 
 
 def apply_retention_all(

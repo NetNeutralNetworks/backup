@@ -2842,11 +2842,13 @@ paths:
 
         hypervisor — never an arbitrary caller-supplied path. `pool` must be one of
 
-        `GET /vms/{uuid}/restore-pools`. `target_cluster` restores onto a cluster
+        `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools`. `target_cluster`
 
-        other than the VM''s own (default: its own). Also restores *orphans* (backups
+        restores onto a cluster other than the VM''s own (default: its own). Also
 
-        on disk whose VM was deleted from config), which require an explicit
+        restores *orphans* (backups on disk whose VM was deleted from config),
+
+        which require an explicit
 
         `target_cluster` or `target_hypervisor`. The restored domain is isolated by
 
@@ -4578,9 +4580,6 @@ components:
       properties:
         https:
           $ref: '#/components/schemas/HttpsListener'
-        mtls:
-          type: boolean
-          title: Mtls
         client_identities:
           anyOf:
           - additionalProperties:
@@ -4591,7 +4590,6 @@ components:
       type: object
       required:
       - https
-      - mtls
       title: Listeners
     LsEntry:
       properties:

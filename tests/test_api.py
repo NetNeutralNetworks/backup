@@ -28,7 +28,6 @@ def test_status_defaults():
     assert data["backup_dir"] is None
     assert data["scheduler"] == {"running": False, "next_runs": {}}
     # Single transport: HTTPS with mandatory mTLS.
-    assert data["listeners"]["mtls"] is True
     assert data["listeners"]["https"] == {"host": "localhost", "port": 8443}
     # In-process TestClient caller is a superuser (config.admin), so the fixed
     # client identities are reported.

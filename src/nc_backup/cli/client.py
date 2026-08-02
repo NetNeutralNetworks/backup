@@ -11,9 +11,9 @@ expose the wire:
 
 Single transport — **HTTPS with mTLS**:
   * `--url` (default https://localhost:8443).
-  * Client identity: `--cert`/`--key`. If omitted, the admin bundle under the
-    default TLS dir is auto-loaded (local admin convenience).
-  * Server trust: `--cacert` (default: the admin bundle's ca.crt);
+  * Client identity: `--cert`/`--key`. If omitted, the admin bundle in the
+    PKI dir is auto-loaded (local admin convenience).
+  * Server trust: `--cacert` (default: cacert.pem in the TLS dir);
     `--server-cert PATH` pins a specific server cert; `--insecure` skips server
     verification entirely (MITM risk — mTLS still authenticates the client).
 """
@@ -85,10 +85,6 @@ def _transport(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     return _base_url(args), {"verify": _ssl_context(args)}
 
 
-def _where(args: argparse.Namespace) -> str:
-    return _base_url(args)
-
-
 def _api_request(
     args: argparse.Namespace, method: str, path: str, **kwargs: Any
 ) -> httpx.Response:
@@ -101,7 +97,7 @@ def _api_request(
         elapsed_ms = (time.monotonic() - started) * 1000
 
     if args.verbose:
-        print(f"→ {method} {path}  [{_where(args)}]", file=sys.stderr)
+        print(f"→ {method} {path}  [{_base_url(args)}]", file=sys.stderr)
         if request.content:
             print(
                 f"  body: {request.content.decode(errors='replace')}", file=sys.stderr
@@ -200,15 +196,21 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return _emit(args, response)
 
 
+def _service_config(args: argparse.Namespace):
+    """The service config if the file exists, else defaults (pki commands)."""
+    from ..config import ApiServiceConfig, load_api_config
+
+    cfg_path = pathlib.Path(args.config)
+    return load_api_config(cfg_path) if cfg_path.exists() else ApiServiceConfig()
+
+
 def _cmd_pki_init(args: argparse.Namespace) -> int:
     """Generate the CA + server + admin/gateway/metrics client certs (once)."""
     import socket
 
     from . import pki  # lazy: pulls in cryptography only for pki commands
-    from ..config import ApiServiceConfig, load_api_config
 
-    cfg_path = pathlib.Path(args.config)
-    service = load_api_config(cfg_path) if cfg_path.exists() else ApiServiceConfig()
+    service = _service_config(args)
     # Server certs land in the fixed tls dir; the CA + client bundles in the
     # fixed PKI dir.
     try:
@@ -243,10 +245,8 @@ def _cmd_pki_init(args: argparse.Namespace) -> int:
 def _cmd_pki_export_gateway(args: argparse.Namespace) -> int:
     """Package this host's URL + CA + gateway bundle as one enrollment string."""
     from . import enroll, pki  # lazy: pulls in cryptography only for pki commands
-    from ..config import ApiServiceConfig, load_api_config
 
-    cfg_path = pathlib.Path(args.config)
-    service = load_api_config(cfg_path) if cfg_path.exists() else ApiServiceConfig()
+    service = _service_config(args)
     try:
         payload = enroll.build(
             port=service.backup_server.config.api.port,
@@ -644,7 +644,7 @@ def _cmd_backups_list(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "GET", "/api/v1/backups", params=params))
 
 
-def _cmd_backups_show(args: argparse.Namespace) -> int:
+def _cmd_backups_get(args: argparse.Namespace) -> int:
     path = f"/api/v1/vms/{args.uuid}/backups/{args.rotation}/{args.chain}"
     params = (
         {"repository": args.repository} if getattr(args, "repository", None) else {}
@@ -1027,11 +1027,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "set", help="replace config, or one section (full write)"
     )
     config_set.add_argument("section", nargs="?", help=section_help)
-    source = config_set.add_mutually_exclusive_group()
-    source.add_argument("--json", help="inline JSON value to write")
-    source.add_argument(
-        "--file", help="YAML/JSON file to write, or - for stdin (the default)"
-    )
+    _add_body_args(config_set)
     config_set.set_defaults(func=_cmd_config_set)
 
     pki_p = subparsers.add_parser(
@@ -1326,14 +1322,12 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
             "modified",
         ],
     )
-    # `get`, matching the other groups' list/get/add/update/rm verbs;
-    # `show` kept as an alias for existing muscle memory.
-    p = b_sub.add_parser("get", aliases=["show"], help="detail of one chain")
+    p = b_sub.add_parser("get", help="detail of one chain")
     p.add_argument("uuid")
     p.add_argument("rotation")
     p.add_argument("chain")
     p.add_argument("--repository", help="disambiguate a chain present in several repos")
-    p.set_defaults(func=_cmd_backups_show)
+    p.set_defaults(func=_cmd_backups_get)
     p = b_sub.add_parser("rm", help="delete a whole chain (requires --force)")
     p.add_argument("uuid")
     p.add_argument("rotation")
@@ -1562,7 +1556,7 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except httpx.ConnectError:
         print(
-            f"Error: could not connect to the nc-backup API at {_where(args)}.",
+            f"Error: could not connect to the nc-backup API at {_base_url(args)}.",
             file=sys.stderr,
         )
         print(
@@ -1571,10 +1565,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     except httpx.TimeoutException:
-        print(f"Error: request to {_where(args)} timed out.", file=sys.stderr)
+        print(f"Error: request to {_base_url(args)} timed out.", file=sys.stderr)
         return 2
     except httpx.RequestError as exc:
-        print(f"Error: failed to reach {_where(args)}: {exc}", file=sys.stderr)
+        print(f"Error: failed to reach {_base_url(args)}: {exc}", file=sys.stderr)
         return 2
 
 

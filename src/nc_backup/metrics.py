@@ -23,7 +23,6 @@ Tables:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import datetime
 import json
 import logging
@@ -35,6 +34,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from .store import open_versioned
+from .util import offer_drop_oldest
 
 logger = logging.getLogger(__name__)
 
@@ -466,11 +466,29 @@ _CHAIN_SIZE_COLS = (
 # JSON-encoded list columns on chain_stats (decoded on read).
 _CHAIN_JSON_COLS = ("restore_points", "disks")
 
+
+def _decode_chain_json(d: dict[str, Any]) -> dict[str, Any]:
+    """Decode a chain_stats row's JSON list columns in place ([] when unreadable)."""
+    for c in _CHAIN_JSON_COLS:
+        try:
+            d[c] = json.loads(d[c]) if d[c] else []
+        except (TypeError, ValueError):
+            d[c] = []
+    return d
+
+
+def _decode_core_percents(d: dict[str, Any]) -> dict[str, Any]:
+    """Decode a host row's core_percents JSON in place (None when unreadable)."""
+    try:
+        d["core_percents"] = (
+            json.loads(d["core_percents"]) if d.get("core_percents") else None
+        )
+    except (TypeError, ValueError):
+        d["core_percents"] = None
+    return d
+
+
 _MAX_SERIES = 5000  # cap any single series query
-
-
-def _now() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 class MetricsBus:
@@ -488,13 +506,7 @@ class MetricsBus:
     def publish(self, kind: str, data: dict[str, Any]) -> None:
         event = {"type": kind, "data": data}
         for queue in list(self._subs):
-            try:
-                queue.put_nowait(event)
-            except asyncio.QueueFull:
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()  # drop oldest
-                with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(event)
+            offer_drop_oldest(queue, event)
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._maxsize)
@@ -548,73 +560,36 @@ class MetricsStore:
             self._conn.executemany(sql, [[r.get(c) for c in cols] for r in rows])
             self._conn.commit()
 
-    def upsert_last_backup(self, row: dict[str, Any]) -> None:
-        """Upsert last-backup columns for one VM (keyed by uuid).
+    def _upsert_vm_cols(
+        self, row: dict[str, Any], update_cols: tuple[str, ...]
+    ) -> None:
+        """Upsert `update_cols` for one VM (keyed by uuid).
 
         Identity columns (cluster/name) are set on insert but not overwritten on
         conflict — discovery owns them.
         """
-        cols = ("uuid", "cluster", "name", *_LAST_BACKUP_COLS)
+        cols = ("uuid", "cluster", "name", *update_cols)
         sql = (
             f"INSERT INTO vm_state ({', '.join(cols)}) "
             f"VALUES ({', '.join('?' * len(cols))}) "
             "ON CONFLICT(uuid) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _LAST_BACKUP_COLS)
+            + ", ".join(f"{c}=excluded.{c}" for c in update_cols)
         )
         with self._lock:
             self._conn.execute(sql, [row.get(c) for c in cols])
             self._conn.commit()
+
+    def upsert_last_backup(self, row: dict[str, Any]) -> None:
+        self._upsert_vm_cols(row, _LAST_BACKUP_COLS)
 
     def upsert_last_verify(self, row: dict[str, Any]) -> None:
-        """Upsert last-verify columns for one VM (keyed by uuid).
-
-        Same disjoint-ownership discipline as `upsert_last_backup`: identity
-        columns are set on insert only.
-        """
-        cols = ("uuid", "cluster", "name", *_LAST_VERIFY_COLS)
-        sql = (
-            f"INSERT INTO vm_state ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            "ON CONFLICT(uuid) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _LAST_VERIFY_COLS)
-        )
-        with self._lock:
-            self._conn.execute(sql, [row.get(c) for c in cols])
-            self._conn.commit()
+        self._upsert_vm_cols(row, _LAST_VERIFY_COLS)
 
     def upsert_last_restore(self, row: dict[str, Any]) -> None:
-        """Upsert last-restore columns for one VM (keyed by uuid).
-
-        Same disjoint-ownership discipline as `upsert_last_backup`: identity
-        columns are set on insert only.
-        """
-        cols = ("uuid", "cluster", "name", *_LAST_RESTORE_COLS)
-        sql = (
-            f"INSERT INTO vm_state ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            "ON CONFLICT(uuid) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _LAST_RESTORE_COLS)
-        )
-        with self._lock:
-            self._conn.execute(sql, [row.get(c) for c in cols])
-            self._conn.commit()
+        self._upsert_vm_cols(row, _LAST_RESTORE_COLS)
 
     def upsert_last_mount(self, row: dict[str, Any]) -> None:
-        """Upsert last-mount columns for one VM (keyed by uuid).
-
-        Same disjoint-ownership discipline as `upsert_last_backup`: identity
-        columns are set on insert only.
-        """
-        cols = ("uuid", "cluster", "name", *_LAST_MOUNT_COLS)
-        sql = (
-            f"INSERT INTO vm_state ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            "ON CONFLICT(uuid) DO UPDATE SET "
-            + ", ".join(f"{c}=excluded.{c}" for c in _LAST_MOUNT_COLS)
-        )
-        with self._lock:
-            self._conn.execute(sql, [row.get(c) for c in cols])
-            self._conn.commit()
+        self._upsert_vm_cols(row, _LAST_MOUNT_COLS)
 
     def vm_state(
         self, cluster: str | None = None, uuid: str | None = None
@@ -867,14 +842,7 @@ class MetricsStore:
         )
         if cores:
             for d in rows:
-                try:
-                    d["core_percents"] = (
-                        json.loads(d["core_percents"])
-                        if d.get("core_percents")
-                        else None
-                    )
-                except (TypeError, ValueError):
-                    d["core_percents"] = None
+                _decode_core_percents(d)
         return rows
 
     # ---- backup_summary ----------------------------------------------------
@@ -1043,16 +1011,7 @@ class MetricsStore:
                 repository,
             )
             rows = rows[:_MAX_SERIES]
-        out = []
-        for r in rows:
-            d = dict(r)
-            for c in _CHAIN_JSON_COLS:
-                try:
-                    d[c] = json.loads(d[c]) if d[c] else []
-                except (TypeError, ValueError):
-                    d[c] = []
-            out.append(d)
-        return out, truncated
+        return [_decode_chain_json(dict(r)) for r in rows], truncated
 
     def get_chain(
         self, repository: str, uuid: str, rotation: str, chain: str
@@ -1066,13 +1025,7 @@ class MetricsStore:
             ).fetchone()
         if row is None:
             return None
-        d = dict(row)
-        for c in _CHAIN_JSON_COLS:
-            try:
-                d[c] = json.loads(d[c]) if d[c] else []
-            except (TypeError, ValueError):
-                d[c] = []
-        return d
+        return _decode_chain_json(dict(row))
 
     def chain_rollup(self, uuid: str | None = None) -> list[dict[str, Any]]:
         """Per-(repository, uuid) chain aggregates for tiles/exposition.
@@ -1178,14 +1131,7 @@ class MetricsStore:
             ).fetchone()
         if row is None:
             return None
-        d = dict(row)
-        try:
-            d["core_percents"] = (
-                json.loads(d["core_percents"]) if d.get("core_percents") else None
-            )
-        except (TypeError, ValueError):
-            d["core_percents"] = None
-        return d
+        return _decode_core_percents(dict(row))
 
     def latest_host_detail(self) -> dict[str, list[dict[str, Any]]]:
         """Newest row per device/iface/mount from the detail tables."""

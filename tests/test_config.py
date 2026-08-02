@@ -140,7 +140,8 @@ def test_repository_for_resolves_named_else_default():
         c.repository_for(vms["11111111-1111-1111-1111-111111111111"]).name == "primary"
     )  # default
     assert (
-        str(c.repository_dir(vms["22222222-2222-2222-2222-222222222222"])) == "/mnt/b"
+        str(c.repository_for(vms["22222222-2222-2222-2222-222222222222"]).dir)
+        == "/mnt/b"
     )
 
 

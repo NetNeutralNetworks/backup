@@ -276,7 +276,7 @@ def create_app(
     # The gateway private key each backend authenticates us with is also the key
     # we sign that backend's user assertions with (channel binding). A server
     # whose key can't be loaded proxies without an assertion — the backend then
-    # rejects those requests (403), since a ui cert must carry an assertion.
+    # rejects those requests (403), since a gateway cert must carry an assertion.
     signing_keys: dict[str, OKPKey] = {}
     for s in gateway.servers:
         try:
@@ -503,10 +503,7 @@ def create_app(
         # (mode=none has no session → the dev user/role). The backend honors it
         # only over our gateway channel, and any inbound header was stripped above.
         server_id = request.path_params["server"]
-        user = request.session.get("user")
-        role = request.session.get("role")
-        if mode == AuthMode.NONE and not user:
-            user, role = "dev", dev_role
+        user, role = _session_identity(request)
         if not user or not role:
             # Unreachable behind _authed (login always sets both); fail closed.
             return JSONResponse(
@@ -605,7 +602,7 @@ def create_app(
 
     async def proxy(request: Request) -> Response:
         client, err = await _gated_client(request)
-        if err or client is None:
+        if err is not None or client is None:  # client None never happens without err
             return err or Response(status_code=HTTPStatus.UNAUTHORIZED)
         rest = request.path_params.get("path")
         upstream_path = "/health" if rest is None else f"/api/{rest}"
@@ -613,7 +610,7 @@ def create_app(
 
     async def proxy_openapi(request: Request) -> Response:
         client, err = await _gated_client(request)
-        if err or client is None:
+        if err is not None or client is None:
             return err or Response(status_code=HTTPStatus.UNAUTHORIZED)
         return await proxy_to(client, "/openapi.json", request)
 
@@ -797,8 +794,7 @@ def create_app(
             return JSONResponse(
                 {"detail": "admin role required"}, status_code=HTTPStatus.FORBIDDEN
             )
-        limit = 200
-        return JSONResponse(store.list_auth_audit(limit=limit))
+        return JSONResponse(store.list_auth_audit(limit=200))
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
@@ -844,6 +840,7 @@ def create_app(
             config_path=config_path,
             store=store,
             live_ids=frozenset(clients),
+            fleet_cache=cache,
         ),
         Route("/s/{server}/health", proxy, methods=["GET"]),
         Route("/s/{server}/docs", api_docs, methods=["GET"]),

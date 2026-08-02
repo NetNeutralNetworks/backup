@@ -43,19 +43,23 @@ from .config import (
     state_dir,
 )
 from .engine import (
+    ANSI_RE,
+    PROGRESS_RE,
     BackupSpec,
     RestoreSpec,
     build_backup_argv,
-    build_dump_argv,
+    build_local_chain_argv,
     build_restore_argv,
-    build_verify_argv,
     chain_dir_name,
+    iter_output,
     redact_argv,
     rotation_dir_name,
 )
 from .metrics import MetricsStore
 from .notifications import Notifier
 from .store import JobStore
+from .util import offer_drop_oldest
+from .util import utcnow_iso as _now
 
 logger = logging.getLogger(__name__)
 
@@ -189,59 +193,9 @@ _FINISHED_JOBS_KEPT = 100
 _SUBSCRIBER_BUFFER = 2048
 _EVENT_BUFFER = 256
 
-# Read size for draining a subprocess pipe (see _iter_output).
-_READ_CHUNK = 65536
-
-# ANSI CSI escape sequences (cursor moves, line clears, colors). tqdm emits
-# cursor-up (ESC[A) between concurrent progress bars even with --nocolor;
-# stripped from captured output so they don't render as literal "[A".
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-
-# A tqdm progress-bar frame, by its "<pct>%|" signature (e.g. "  3%|▎   |").
-# Matches whether the frame is \r- or \n-terminated, so positioned multi-disk
-# bars (which end each frame with \n) are still treated as in-place progress.
-_PROGRESS_RE = re.compile(r"\d{1,3}%\|")
-
-# Output line/redraw separators. "\r\n" first so it matches as one unit.
-_SEP_RE = re.compile(r"\r\n|\n|\r")
-
-
-async def _iter_output(stream: asyncio.StreamReader) -> AsyncIterator[tuple[str, str]]:
-    """Yield (text, terminator) output segments, splitting on both \\n and \\r.
-
-    The default `async for line in stream` splits on \\n only, so a progress
-    bar that redraws with carriage returns (tqdm, as virtnbdbackup uses) would
-    pile up as one giant line — or a flood of separate ones. Splitting on \\r
-    too makes each redraw a discrete segment tagged with its terminator:
-    "\\n" = a committed line, "\\r" = an in-place progress redraw. "\\r\\n" is
-    treated as a single "\\n". A lone trailing "\\r" is held back in case the
-    "\\n" of a "\\r\\n" lands in the next read.
-    """
-    buf = ""
-    while True:
-        chunk = await stream.read(_READ_CHUNK)
-        if not chunk:
-            break
-        buf += chunk.decode(errors="replace")
-        # A trailing "\r" might be the first half of "\r\n" — keep it buffered.
-        limit = len(buf) - 1 if buf.endswith("\r") else len(buf)
-        start = 0
-        for m in _SEP_RE.finditer(buf, 0, limit):
-            # "\r\n" and "\n" → committed line; lone "\r" → in-place redraw.
-            yield buf[start : m.start()], ("\r" if m.group() == "\r" else "\n")
-            start = m.end()
-        buf = buf[start:]
-    if buf:  # trailing partial with no terminator at EOF
-        yield buf, "\n"
-
-
 # (kind, data) event; kind is "line" | "status" (data: str), "command"
 # (data: {"phase", "argv"}), or "progress" (data: str — a redraw frame).
 Event = tuple[str, Any]
-
-
-def _now() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 class JobConflict(Exception):
@@ -667,16 +621,7 @@ class JobManager:
         concurrent persists interleave, the last write carries the job's
         latest state — a stale snapshot can never overwrite a newer one.
         """
-
-        def write() -> None:
-            store = self._job_store()
-            if store is None:
-                return
-            row = job.summary()
-            row["commands"] = json.dumps(row.get("commands") or [])
-            store.upsert(row)
-
-        await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
+        await self.persist_row(job.summary)
 
     async def persist_row(self, snapshot: Callable[[], dict[str, Any]]) -> None:
         """Persist an arbitrary history row (e.g. a mount) via the same single
@@ -728,7 +673,7 @@ class JobManager:
     def _emit_event(self, event_type: str, job: Job) -> None:
         payload = {"type": event_type, "job": job.summary()}
         for queue in list(self._events):
-            self._offer(queue, payload)
+            offer_drop_oldest(queue, payload)
 
     def _emit_audit(self, row: dict[str, Any]) -> None:
         """Fan an audit row out to /audit/stream subscribers (thread-safe).
@@ -744,7 +689,7 @@ class JobManager:
 
     def _fanout_audit(self, payload: dict[str, Any]) -> None:
         for queue in list(self._audit_events):
-            self._offer(queue, payload)
+            offer_drop_oldest(queue, payload)
 
     # ---- submission --------------------------------------------------------
 
@@ -893,28 +838,14 @@ class JobManager:
         and no failure alert. Manual API submissions surface the same error as
         an HTTP response instead and don't go through here.
         """
-        job = Job(
-            id=uuidlib.uuid4().hex[:12],
-            uuid=vm.uuid,
-            name=vm.name,
-            cluster=cluster.name,
-            kind="backup",
-            level=str(vm.type),
+        return await self._record_unstarted(
+            cluster,
+            vm,
             status="failed",
-            requested_by=requested_by,
-            ended_at=_now(),  # never started; created_at/ended_at bound it
             error=f"failed to start: {error}",
+            requested_by=requested_by,
+            notify=True,
         )
-        self._jobs[job.id] = job
-        try:
-            await self._persist_job(job)
-        except Exception:  # pragma: no cover - defensive
-            logger.exception("job %s: could not persist failed submission", job.id)
-        self._emit_event("job.finished", job)
-        await self._notify_failure(job)
-        job.done.set()
-        self._evict_finished()
-        return job
 
     async def record_skipped_backup(
         self,
@@ -931,6 +862,21 @@ class JobManager:
         invisible in history. Unlike a failure it sends no alert — nothing went
         wrong. Manual API submissions get a 409 instead and don't come here.
         """
+        return await self._record_unstarted(
+            cluster, vm, status="skipped", error=reason, requested_by=requested_by
+        )
+
+    async def _record_unstarted(
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        *,
+        status: str,
+        error: str,
+        requested_by: str | None,
+        notify: bool = False,
+    ) -> Job:
+        """A terminal job row for a backup that never ran (failed/skipped)."""
         job = Job(
             id=uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
@@ -938,17 +884,19 @@ class JobManager:
             cluster=cluster.name,
             kind="backup",
             level=str(vm.type),
-            status="skipped",
+            status=status,
             requested_by=requested_by,
             ended_at=_now(),  # never started; created_at/ended_at bound it
-            error=reason,
+            error=error,
         )
         self._jobs[job.id] = job
         try:
             await self._persist_job(job)
         except Exception:  # pragma: no cover - defensive
-            logger.exception("job %s: could not persist skipped backup", job.id)
+            logger.exception("job %s: could not persist %s backup", job.id, status)
         self._emit_event("job.finished", job)
+        if notify:
+            await self._notify_failure(job)
         job.done.set()
         self._evict_finished()
         return job
@@ -1100,9 +1048,10 @@ class JobManager:
             src_repo, rot, ch = await asyncio.to_thread(
                 self._resolve_restore_target, vm.uuid, rotation, chain, repository
             )
-            argv = build_verify_argv(
+            argv = build_local_chain_argv(
                 cfg.config.runner.restore_command,
                 catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
+                "verify",
                 backup_dir=src_repo.dir,
                 ssh_dir=qemu_ssh_dir(),
                 uuid=vm.uuid,
@@ -1175,26 +1124,6 @@ class JobManager:
             return location.hypervisor
         except (discovery.DomainNotFound, discovery.DomainAmbiguous):
             return cluster.hypervisors[0]
-
-    def _resolve_restore_chain(
-        self,
-        backup_dir: pathlib.Path,
-        uuid: str,
-        rotation: str | None,
-        chain: str | None,
-    ) -> tuple[str, str]:
-        if rotation and chain:
-            if not catalog.chain_path(backup_dir, uuid, rotation, chain).is_dir():
-                raise ValueError(
-                    f"no such backup chain {rotation}/{chain} for VM '{uuid}'"
-                )
-            return rotation, chain
-        if rotation or chain:
-            raise ValueError("specify both 'rotation' and 'chain', or neither (latest)")
-        chains = catalog.list_chains(backup_dir, uuid)  # newest first
-        if not chains:
-            raise ValueError(f"no backups found for VM '{uuid}'")
-        return chains[0]["rotation"], chains[0]["chain"]
 
     def _resolve_restore_target(
         self,
@@ -1741,9 +1670,10 @@ class JobManager:
             return None
         rotation, chain = out_dir.parent.name, out_dir.name
         cfg = self._config()
-        argv = build_dump_argv(
+        argv = build_local_chain_argv(
             cfg.config.runner.restore_command,
             out_dir,
+            "dump",
             backup_dir=job.repository_dir or pathlib.Path("/"),
             uuid=job.uuid,
         )
@@ -2075,12 +2005,12 @@ class JobManager:
             # line (matched by its "<pct>%|" signature): virtnbdbackup's
             # positioned multi-disk bars end each frame with \n, not \r, so the
             # terminator alone isn't enough.
-            async for text, term in _iter_output(proc.stdout):
+            async for text, term in iter_output(proc.stdout):
                 # Strip ANSI control sequences (tqdm multi-bar emits cursor-move
                 # escapes like ESC[A even with --nocolor); left in, they show up
                 # as literal "[A" in the log/stream.
-                text = _ANSI_RE.sub("", text)
-                if term == "\r" or _PROGRESS_RE.search(text):
+                text = ANSI_RE.sub("", text)
+                if term == "\r" or PROGRESS_RE.search(text):
                     if text.strip():  # skip empty / escape-only frames
                         self._publish(job, "progress", text)
                     continue
@@ -2194,9 +2124,10 @@ class JobManager:
         if chain_dir is None:
             return
         cfg = self._config()
-        argv = build_verify_argv(
+        argv = build_local_chain_argv(
             cfg.config.runner.restore_command,
             chain_dir,
+            "verify",
             backup_dir=job.repository_dir or pathlib.Path("/"),
             ssh_dir=qemu_ssh_dir(),
             uuid=job.uuid,
@@ -2602,23 +2533,6 @@ class JobManager:
 
     # ---- pub/sub -----------------------------------------------------------
 
-    @staticmethod
-    def _offer(queue: asyncio.Queue[Any], item: Any) -> None:
-        """Non-blocking enqueue; on overflow drop the oldest entry.
-
-        A subscriber that stops draining (stalled SSE client) loses its
-        oldest events instead of growing its queue without bound.
-        """
-        while True:
-            try:
-                queue.put_nowait(item)
-                return
-            except asyncio.QueueFull:
-                try:
-                    queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    continue
-
     def _publish(self, job: Job, kind: str, data: Any) -> None:
         if kind == "line":
             job.lines.append(data)
@@ -2628,7 +2542,7 @@ class JobManager:
             # Overwrite, don't accumulate — it's an in-place redraw.
             job.progress = data
         for queue in list(job.subscribers):
-            self._offer(queue, (kind, data))
+            offer_drop_oldest(queue, (kind, data))
 
     async def event_stream(self, job: Job) -> AsyncIterator[Event]:
         """Replay the buffered lines then follow live until terminal.

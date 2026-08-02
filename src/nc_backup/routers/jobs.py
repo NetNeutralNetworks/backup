@@ -24,6 +24,8 @@ from .common import (
     find_vm,
     index_by,
     repositories_for_uuid,
+    sse_events,
+    strip_commands_unless_exposed,
 )
 
 router = APIRouter(
@@ -239,9 +241,7 @@ def get_job(request: Request, job_id: str) -> Any:
     record = state.jobs.record(job_id)
     if record is None:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown job '{job_id}'")
-    if not state.config.config.api.expose_commands:
-        record.pop("commands", None)
-    return record
+    return strip_commands_unless_exposed(state, record)
 
 
 @router.post(
@@ -291,14 +291,11 @@ async def stream_job(request: Request, job_id: str) -> Any:
     """
     state = request.app.state
     job = state.jobs.get(job_id)
-    expose_commands = state.config.config.api.expose_commands
     source = (
         state.jobs.event_stream(job) if job is not None else state.jobs.replay(job_id)
     )
-    async for kind, data in source:
-        if kind == "command" and not expose_commands:
-            continue
-        yield {"type": kind, "data": data}
+    async for event in sse_events(state, source):
+        yield event
 
 
 @router.post(
@@ -314,9 +311,10 @@ async def trigger_restore(
 
     Images are reconstructed under `<pool target path>/<uuid>` on the target
     hypervisor — never an arbitrary caller-supplied path. `pool` must be one of
-    `GET /vms/{uuid}/restore-pools`. `target_cluster` restores onto a cluster
-    other than the VM's own (default: its own). Also restores *orphans* (backups
-    on disk whose VM was deleted from config), which require an explicit
+    `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools`. `target_cluster`
+    restores onto a cluster other than the VM's own (default: its own). Also
+    restores *orphans* (backups on disk whose VM was deleted from config),
+    which require an explicit
     `target_cluster` or `target_hypervisor`. The restored domain is isolated by
     default: it is defined under a unique `<name>-restored-<timestamp>` name so
     repeated restores don't clash. `redefine` overwrites the original name.
@@ -380,15 +378,7 @@ async def trigger_verify(
     if found is not None:
         cluster, vm = found
     else:
-        repos = repositories_for_uuid(state, uuid)
-        if not repos:
-            raise HTTPException(
-                HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}' and no backups on disk"
-            )
-        meta = catalog.read_meta(repos[0][1], uuid) or {}
-        last_name = meta.get("name")
-        cluster = Cluster(name="(orphan)")
-        vm = Vm(uuid=uuid, name=last_name if isinstance(last_name, str) else None)
+        cluster, vm = Cluster(name="(orphan)"), _orphan_vm(state, uuid)
     try:
         job = await state.jobs.submit_verify(
             cluster,

@@ -353,6 +353,17 @@ def url_collision(
     return None
 
 
+def _ensure_url_free(
+    gateway: GatewayConfig, url: str, *, exclude_id: str | None = None
+) -> None:
+    clash = url_collision(gateway, url, exclude_id=exclude_id)
+    if clash is not None:
+        raise EnrollmentError(
+            f"{clash.url} is already configured as {clash.id!r} — the same "
+            "backup server, added twice"
+        )
+
+
 def check_duplicate(
     gateway: GatewayConfig,
     payload: EnrollmentPayload,
@@ -373,12 +384,7 @@ def check_duplicate(
                 f"server id {payload.id!r} is already configured ({existing.url}); "
                 "pass --id to name it differently, or 'nbctl gateway servers rm' first"
             )
-    clash = url_collision(gateway, payload.url, exclude_id=exclude_id)
-    if clash is not None:
-        raise EnrollmentError(
-            f"{clash.url} is already configured as {clash.id!r} — the same "
-            "backup server, added twice"
-        )
+    _ensure_url_free(gateway, payload.url, exclude_id=exclude_id)
     if force:
         return
     fingerprint = ca_fingerprint(payload.cacert)
@@ -451,12 +457,7 @@ def update(
     if url is not None:
         if urlsplit(url).scheme != "https":
             raise EnrollmentError(f"url must be https, got {url!r}")
-        clash = url_collision(service.gateway, url, exclude_id=server_id)
-        if clash is not None:
-            raise EnrollmentError(
-                f"{clash.url} is already configured as {clash.id!r} — the same "
-                "backup server, added twice"
-            )
+        _ensure_url_free(service.gateway, url, exclude_id=server_id)
         entry.url = url
     if label is not None:
         if not label.strip():

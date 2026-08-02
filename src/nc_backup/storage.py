@@ -9,7 +9,6 @@ import re
 import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
 
 # Filesystem types whose I/O never reaches the local block layer, so
 # /proc/<pid>/io read_bytes/write_bytes stay ~0 for them (see filesystem_info).
@@ -213,7 +212,3 @@ def vm_usage(backup_dir: pathlib.Path, uuid: str) -> int:
     if not root.is_dir():
         return 0
     return dir_size(root)
-
-
-def vm_storage(backup_dir: pathlib.Path, uuid: str) -> dict[str, Any]:
-    return {"uuid": uuid, "used_bytes": vm_usage(backup_dir, uuid)}

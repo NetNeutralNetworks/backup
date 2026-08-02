@@ -15,17 +15,16 @@ import shlex
 import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from . import hostkeys
 from .config import Hypervisor
+from .util import Runner, make_runner, probe_map
 
 logger = logging.getLogger(__name__)
 
-Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
 # ssh's stderr when the hypervisor's host key isn't trusted (or worse, has
 # changed). Matched to turn a misleading "domain not found" into an
@@ -125,22 +124,13 @@ def resolve_uri(
     return _augment_tls_uri(uri, tls_dir)
 
 
-def _make_runner(timeout: float) -> Runner:
-    def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout, check=False
-        )
-
-    return run
-
-
-_default_runner = _make_runner(DEFAULT_TIMEOUT)
+_default_runner = make_runner(DEFAULT_TIMEOUT)
 
 
 def _resolve_runner(runner: Runner | None, timeout: float | None) -> Runner:
     if runner is not None:
         return runner
-    return _make_runner(timeout) if timeout is not None else _default_runner
+    return make_runner(timeout) if timeout is not None else _default_runner
 
 
 Recorder = Callable[[list[str]], None]
@@ -188,21 +178,6 @@ def _safe_field(
     return result.stdout.strip() if result.returncode == 0 else "unknown"
 
 
-def _probe_map(
-    hypervisors: Sequence[Hypervisor], probe: Callable[[Hypervisor], Any]
-) -> list[Any]:
-    """Run `probe` for every hypervisor concurrently, results in input order.
-
-    Each probe spawns (slow, possibly timing-out) virsh subprocesses, so one
-    unreachable host costs one timeout for the whole sweep instead of
-    serializing behind every reachable one.
-    """
-    if len(hypervisors) <= 1:
-        return [probe(hv) for hv in hypervisors]
-    with ThreadPoolExecutor(max_workers=min(_MAX_PROBES, len(hypervisors))) as pool:
-        return list(pool.map(probe, hypervisors))
-
-
 def locate(
     hypervisors: Sequence[Hypervisor],
     uuid: str,
@@ -246,7 +221,7 @@ def locate(
             state=_safe_field(virsh_command, uri, "domstate", uuid, run, record),
         )
 
-    matches = [m for m in _probe_map(hypervisors, probe) if m is not None]
+    matches = [m for m in probe_map(hypervisors, probe) if m is not None]
     if not matches:
         if hostkey_failures:
             raise HostKeyUnverified(sorted(hostkey_failures))
@@ -301,7 +276,7 @@ def probe_reachability(
             "error": (result.stderr or "").strip()[:200] or "unreachable",
         }
 
-    return dict(_probe_map(hypervisors, probe))
+    return dict(probe_map(hypervisors, probe))
 
 
 @dataclass
@@ -373,7 +348,7 @@ def list_domains(
     # Merge in hypervisor order so a duplicate uuid keeps the first host's entry.
     seen: dict[str, DomainInfo] = {}
     errors: list[str] = []
-    for found, error in _probe_map(hypervisors, probe):
+    for found, error in probe_map(hypervisors, probe):
         if error is not None:
             errors.append(error)
         for info in found:

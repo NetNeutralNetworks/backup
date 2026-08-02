@@ -1,7 +1,7 @@
 /* Chart series colors — the single source for every hardcoded series color. */
 
 import { liveCharts } from "./state.js";
-import { esc, serverLabel } from "./core.js";
+import { esc, fleet, serverLabel, sinceQ } from "./core.js";
 export const C_BLUE = "#4a90d9", C_TERRA = "#e2725b", C_GREEN = "#5cb85c", C_GOLD = "#c9a227";
 const C_RED = "#e05a4e";  // matches --err (dark)
 const _CHART_PALETTE = [C_BLUE, C_TERRA, C_GREEN, C_GOLD];
@@ -13,6 +13,25 @@ function _alpha(hex, a) {
   const n = parseInt(h, 16);
   if (!Number.isFinite(n) || h.length !== 6) return hex;
   return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+/* Bucket width for success-rate series: ~1 bucket per minute of window, ≥1h. */
+export function successBucket(since) {
+  const secs = since ? Math.round((Date.now() - Date.parse(since)) / 1000) : null;
+  return secs ? Math.max(3600, Math.round(secs / 60)) : 86400;
+}
+
+/* All-scope trend loaders (fleet cache), shared by the dashboard and the
+ * Metrics page: one series per server. */
+export async function fleetSuccessLoader(since) {
+  const d = await fleet(`/metrics/success?bucket=${successBucket(since)}${sinceQ(since, "&")}`);
+  return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
+}
+export function fleetBackupsLoader(field, limit = 1000) {
+  return async (since) => {
+    const d = await fleet(`/metrics/backups?kind=backup&limit=${limit}${sinceQ(since, "&")}`);
+    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] }));
+  };
 }
 
 /* Split fleet-metrics samples (each carrying `server_id`) into one chart series

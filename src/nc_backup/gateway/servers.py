@@ -19,6 +19,7 @@ catches CLI and hand edits too.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import pathlib
 from http import HTTPStatus
@@ -77,6 +78,7 @@ def make_server_routes(
     config_path: pathlib.Path | str | None = None,
     store: Any = None,
     live_ids: frozenset[str] = frozenset(),
+    fleet_cache: Any = None,
 ) -> list[Route]:
     """Routes for reading and editing `gateway.servers`.
 
@@ -150,7 +152,7 @@ def make_server_routes(
             # Deliberately not `from exc` in the message: it can quote the key.
             raise enroll.EnrollmentError(_BAD_TOKEN)
 
-    def _current(request: Request) -> GatewayConfig:
+    def _current() -> GatewayConfig:
         """The config as it is on disk, which is what a mutation edits."""
         if config_path is None:
             return gateway
@@ -162,7 +164,7 @@ def make_server_routes(
             return denied
         return JSONResponse(
             {
-                "servers": [_public(s) for s in _current(request).servers],
+                "servers": [_public(s) for s in _current().servers],
                 "restart_required": restart_required(gateway, config_path),
             }
         )
@@ -241,6 +243,15 @@ def make_server_routes(
                 {"detail": "could not remove the server's files"},
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
+        if fleet_cache is not None:
+            # Drop the server's mirrored rows now; nothing refreshes them once
+            # the enrollment is gone. Best-effort — the removal itself is done.
+            try:
+                await asyncio.to_thread(fleet_cache.purge_server, entry.id)
+            except Exception:  # pragma: no cover - defensive
+                logger.exception(
+                    "gateway: could not purge cached rows for '%s'", entry.id
+                )
         _audit(request, "remove", entry.id)
         return JSONResponse({"server": _public(entry), "restart_required": True})
 

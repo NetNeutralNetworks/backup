@@ -723,10 +723,6 @@ class AppConfig(_Model):
             return self.repositories.repository_by_name(vm.repository)
         return self.repositories.default_repo()
 
-    def repository_dir(self, vm: Vm) -> pathlib.Path | None:
-        repo = self.repository_for(vm)
-        return repo.dir if repo is not None else None
-
 
 # ---- service-level config (one file per service, in its own folder) ----------
 

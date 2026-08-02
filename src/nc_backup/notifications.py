@@ -99,7 +99,6 @@ class Notifier:
         priority: str,
         alias: str | None,
     ) -> bool:
-        url = _JSM_ALERTS_URL
         payload: dict[str, str] = {"message": message, "priority": priority}
         if description is not None:
             payload["description"] = description
@@ -107,7 +106,7 @@ class Notifier:
             payload["alias"] = alias
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(
-                url,
+                _JSM_ALERTS_URL,
                 headers={"Authorization": f"GenieKey {provider.api_key}"},
                 json=payload,
             )

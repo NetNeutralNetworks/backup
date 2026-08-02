@@ -21,6 +21,7 @@ import pathlib
 import socket
 import ssl
 import tempfile
+from typing import Any
 
 import uvicorn
 from pydantic import ValidationError
@@ -36,14 +37,13 @@ from .config import (
 )
 from .security import ClientCertProtocol, server_cert_names
 
-# Handler/format/level setup is central (log.configure_logging, called once by
-# __main__); modules — this one included — only ever name themselves.
+# Handler/format/level setup is central (__main__.configure_logging, called
+# once at startup); modules — this one included — only ever name themselves.
 logger = logging.getLogger(__name__)
 
 
 # How long a Ctrl+C / SIGTERM waits for in-flight requests before force-closing
-# the stragglers. Long-lived SSE streams (job/event streams, and the UI's
-# dashboard stream through the proxy) never end on their own, so without a
+# the stragglers. Long-lived SSE streams never end on their own, so without a
 # ceiling uvicorn would wait forever.
 _GRACEFUL_SHUTDOWN_SECONDS = 3
 
@@ -51,9 +51,8 @@ _GRACEFUL_SHUTDOWN_SECONDS = 3
 class _ShutdownCancelledFilter(logging.Filter):
     """Silence uvicorn's graceful-shutdown-timeout noise on `uvicorn.error`.
 
-    When a long-lived SSE stream (job/event/mount stream, or the UI's dashboard
-    stream through the proxy) is still open on Ctrl+C/SIGTERM, it outlives the
-    graceful-shutdown window and uvicorn force-cancels it. That is expected
+    An SSE stream still open on Ctrl+C/SIGTERM outlives the graceful-shutdown
+    window and uvicorn force-cancels it. That is expected
     teardown, not an error, but uvicorn logs it at ERROR twice:
 
     - a one-line "Cancel N running task(s), timeout graceful shutdown exceeded", and
@@ -138,8 +137,23 @@ def https_config(
     host: str,
     port: int,
     log_level: str = "info",
+    *,
+    mtls: bool = True,
 ) -> uvicorn.Config:
-    """A uvicorn Config for the HTTPS listener with mandatory mTLS."""
+    """A uvicorn Config for an HTTPS listener; mandatory mTLS by default.
+
+    `mtls=False` (the gateway) still serves HTTPS from the same cert/key but
+    lets clients in without a certificate — browsers authenticate per-session
+    instead."""
+    mtls_kwargs: dict[str, object] = (
+        {
+            "ssl_ca_certs": str(ca_cert()),
+            "ssl_cert_reqs": ssl.CERT_REQUIRED,  # reject clients without a CA-signed cert
+            "http": ClientCertProtocol,  # lift the peer cert into the ASGI scope
+        }
+        if mtls
+        else {}
+    )
     return uvicorn.Config(
         app,
         host=host,
@@ -148,15 +162,13 @@ def https_config(
         loop="auto",  # use uvloop when installed (it is), else fall back to asyncio
         ssl_certfile=str(server_cert()),
         ssl_keyfile=str(server_key()),
-        ssl_ca_certs=str(ca_cert()),
-        ssl_cert_reqs=ssl.CERT_REQUIRED,  # reject any client without a CA-signed cert
-        http=ClientCertProtocol,  # lift the peer cert into the ASGI scope
         server_header=False,  # don't advertise the server software (least disclosure)
-        # No reverse proxy fronts this listener (it terminates mTLS directly), so
-        # never trust X-Forwarded-* — a client could otherwise spoof request.client.
+        # No reverse proxy fronts these listeners, so never trust X-Forwarded-* —
+        # a client could otherwise spoof request.client.
         proxy_headers=False,
         # Open SSE streams would otherwise make a Ctrl+C/SIGTERM wait forever.
         timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
+        **mtls_kwargs,
     )
 
 
@@ -236,6 +248,35 @@ def _require_config_dir(config_path: pathlib.Path) -> None:
         raise SystemExit(1)
 
 
+def _load_service(config_path: pathlib.Path, loader: Any) -> Any:
+    """Load a service config with `loader`, exiting on an invalid file."""
+    _require_config_dir(config_path)  # both services persist config here
+    try:
+        return loader(config_path, initialize=True)
+    except ValidationError as exc:
+        logger.error("Invalid configuration in '%s':\n%s", config_path, exc)
+        raise SystemExit(1)
+
+
+def _run(config: uvicorn.Config, host: str, port: int) -> None:
+    """Serve on explicitly bound sockets; exit quietly on Ctrl+C.
+
+    Bind through _listen_sockets, not uvicorn's own host binding: an IPv6
+    wildcard ("::") is then created with IPV6_V6ONLY=0 so it also accepts
+    IPv4. uvicorn.run(host="::") binds IPv6-only, which silently refuses
+    (RSTs) IPv4 clients."""
+    _quiet_shutdown_cancellations()
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=_listen_sockets(host, port))
+    except KeyboardInterrupt:
+        # Ctrl+C: uvicorn has already run its graceful shutdown; Python 3.14's
+        # asyncio.run re-raises the SIGINT as KeyboardInterrupt. Swallow it so we
+        # exit cleanly instead of dumping a traceback. (systemd stops send
+        # SIGTERM, which uvicorn handles without raising.)
+        logger.info("shutting down")
+
+
 def serve_api(
     config_path: pathlib.Path | str,
     host: str | None = None,
@@ -244,13 +285,7 @@ def serve_api(
 ) -> None:
     """Run the backup control-plane API (a separate process from the gateway)."""
     path = pathlib.Path(config_path)
-    _require_config_dir(path)  # API persists config here; must be writable
-    try:
-        service = load_api_config(path, initialize=True)
-    except ValidationError as exc:
-        logger.error("Invalid configuration in '%s':\n%s", path, exc)
-        raise SystemExit(1)
-
+    service = _load_service(path, load_api_config)
     config = service.backup_server
     _require_tls_present()
 
@@ -269,16 +304,7 @@ def serve_api(
         bind_port,
         ca_cert(),
     )
-    server = uvicorn.Server(https_config(app, bind_host, bind_port, log_level))
-    _quiet_shutdown_cancellations()
-    try:
-        server.run(sockets=_listen_sockets(bind_host, bind_port))
-    except KeyboardInterrupt:
-        # Ctrl+C: uvicorn has already run its graceful shutdown; Python 3.14's
-        # asyncio.run re-raises the SIGINT as KeyboardInterrupt. Swallow it so we
-        # exit cleanly instead of dumping a traceback. (systemd stops send
-        # SIGTERM, which uvicorn handles without raising.)
-        logger.info("shutting down")
+    _run(https_config(app, bind_host, bind_port, log_level), bind_host, bind_port)
 
 
 def serve_gateway(
@@ -291,13 +317,7 @@ def serve_gateway(
     from .gateway.app import create_app
 
     path = pathlib.Path(config_path)
-    _require_config_dir(path)  # generates + hardens the config here
-    try:
-        service = load_gateway_config(path, initialize=True)
-    except ValidationError as exc:
-        logger.error("Invalid configuration in '%s':\n%s", path, exc)
-        raise SystemExit(1)
-
+    service = _load_service(path, load_gateway_config)
     config = service.gateway
     _require_tls_present()
 
@@ -311,30 +331,8 @@ def serve_gateway(
         bind_port,
         ca_cert(),
     )
-
-    # Bind through _listen_sockets (as serve_api does), not uvicorn's own
-    # host binding: an IPv6 wildcard ("::") is then created with IPV6_V6ONLY=0
-    # so it also accepts IPv4. uvicorn.run(host="::") binds IPv6-only, which
-    # silently refuses (RSTs) IPv4 clients reaching the gateway remotely.
-    server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            host=bind_host,
-            port=bind_port,
-            log_level=log_level,
-            loop="auto",  # use uvloop when installed (it is), else fall back to asyncio
-            timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
-            server_header=False,  # don't advertise the server software (least disclosure)
-            proxy_headers=False,  # no proxy in front; don't trust X-Forwarded-*
-            ssl_certfile=str(server_cert()),
-            ssl_keyfile=str(server_key()),
-        )
+    _run(
+        https_config(app, bind_host, bind_port, log_level, mtls=False),
+        bind_host,
+        bind_port,
     )
-    _quiet_shutdown_cancellations()
-    try:
-        server.run(sockets=_listen_sockets(bind_host, bind_port))
-    except KeyboardInterrupt:
-        # Ctrl+C: uvicorn has already run its graceful shutdown; Python 3.14's
-        # asyncio.run re-raises the SIGINT as KeyboardInterrupt. Swallow it so
-        # we exit cleanly instead of dumping a traceback.
-        logger.info("shutting down")

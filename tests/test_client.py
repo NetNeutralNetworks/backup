@@ -281,8 +281,8 @@ def test_parser_wires_backups_restore_storage():
 
     a = parser.parse_args(["backups", "list", "u-1"])
     assert a.func is client._cmd_backups_list and a.uuid == "u-1"
-    a = parser.parse_args(["backups", "show", "u-1", "r", "c"])
-    assert a.func is client._cmd_backups_show and (a.rotation, a.chain) == ("r", "c")
+    a = parser.parse_args(["backups", "get", "u-1", "r", "c"])
+    assert a.func is client._cmd_backups_get and (a.rotation, a.chain) == ("r", "c")
     a = parser.parse_args(["backups", "rm", "u-1", "r", "c", "--force"])
     assert a.func is client._cmd_backups_rm and a.force is True
 
