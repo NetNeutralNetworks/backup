@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nc-backup</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#128190;</text></svg>">
+  <script>
+    // Set the theme before first paint to avoid a flash of the wrong mode.
+    // Default (no stored value) = follow system: leave data-theme unset so the
+    // CSS `prefers-color-scheme` rules apply. Only an explicit choice pins it.
+    (function () {
+      try {
+        var stored = localStorage.getItem("nc-theme"); // "light" | "dark" | null(=system)
+        if (stored === "light" || stored === "dark") {
+          document.documentElement.dataset.theme = stored;
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <div class="layout">
+    <nav class="sidebar" style="display:none">
+      <div class="brand">
+        <span class="brand-mark">nc</span>
+        <span class="brand-name">backup</span>
+      </div>
+      <div id="scope-wrap" class="scope-wrap" style="display:none">
+        <label class="scope-label" for="scope">Backup server scope</label>
+        <select id="scope"></select>
+      </div>
+      <div id="nav" class="nav-scroll"></div>
+      <div id="user-area" class="user-area" style="display:none">
+        <div id="user-menu" class="user-menu" hidden></div>
+        <button id="user-chip" class="user-chip" type="button" aria-haspopup="true" aria-expanded="false"></button>
+      </div>
+      <div class="sidebar-footer">
+        <span id="conn-dot" class="dot dot-unknown"></span>
+        <div class="footer-lines">
+          <span id="conn-text">connecting…</span>
+          <span id="footer-version" class="footer-version"></span>
+        </div>
+      </div>
+    </nav>
+    <div class="content">
+      <!-- Outside #main: route() replaces #main on every navigation. -->
+      <div id="global-banner" class="global-banner" hidden></div>
+      <main id="main" class="main"></main>
+    </div>
+  </div>
+  <div id="toasts" class="toasts"></div>
+  <div id="modal-root"></div>
+  <!-- Apache ECharts 5.5.1 (common dist), vendored — no CDN, no build step. -->
+  <script src="vendor/echarts.common.min.js"></script>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

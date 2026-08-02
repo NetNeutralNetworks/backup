@@ -1,0 +1,340 @@
+import datetime
+from pathlib import Path
+
+from nc_backup.config import Vm
+from nc_backup.engine import (
+    BackupSpec,
+    RestoreSpec,
+    build_backup_argv,
+    build_map_argv,
+    build_restore_argv,
+    chain_dir_name,
+    redact_argv,
+    rotation_dir_name,
+)
+
+
+def test_build_map_argv_joins_files_and_has_no_until_flag():
+    files = [
+        Path("/b/u/r/c/vda.full.data"),
+        Path("/b/u/r/c/vda.inc.virtnbdbackup.1.data"),
+    ]
+    argv = build_map_argv("virtnbdmap", files, "/dev/nbd8")
+    # virtnbdmap takes the chain as one comma-separated -f value (no -u flag).
+    assert argv == [
+        "virtnbdmap",
+        "-f",
+        "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
+        "-d",
+        "/dev/nbd8",
+    ]
+    assert "-u" not in argv and "--until" not in argv
+    # A single (full-only) map is just the one file.
+    assert build_map_argv("virtnbdmap", [Path("/x/vda.full.data")], "/dev/nbd9") == [
+        "virtnbdmap",
+        "-f",
+        "/x/vda.full.data",
+        "-d",
+        "/dev/nbd9",
+    ]
+
+
+def test_redact_argv_masks_password():
+    assert redact_argv(["virtnbdbackup", "--password", "s", "-d", "vm"]) == [
+        "virtnbdbackup",
+        "--password",
+        "***",
+        "-d",
+        "vm",
+    ]
+    assert redact_argv(["x", "--password=s"]) == ["x", "--password=***"]
+    assert redact_argv(["x", "--uri", "qemu:///system"]) == [
+        "x",
+        "--uri",
+        "qemu:///system",
+    ]
+
+
+def _spec(**over):
+    base = dict(
+        command_template="virtnbdbackup",
+        uri="qemu+ssh://root@hv/system",
+        domain="FW02",
+        level="full",
+        nbd_ip="10.0.0.1",
+        nbd_port=20001,
+        nbd_tls=False,
+        output_dir=Path("/b/a1a1a1a1-1111-1111-1111-111111111111/2024"),
+        checkpoint_dir=Path("/b/a1a1a1a1-1111-1111-1111-111111111111/checkpoints"),
+        compress=False,
+        start_domain=False,
+        scratch_dir=Path("/var/tmp"),
+        backup_dir=Path("/b"),
+        ssh_dir=Path("/ssh"),
+        hostname="host",
+        uuid="a1a1a1a1-1111-1111-1111-111111111111",
+    )
+    base.update(over)
+    return BackupSpec(**base)
+
+
+def test_argv_standard_args():
+    argv = build_backup_argv(_spec())
+    assert argv[0] == "virtnbdbackup"
+    assert argv[argv.index("--uri") + 1] == "qemu+ssh://root@hv/system"
+    assert argv[argv.index("--level") + 1] == "full"
+    assert argv[argv.index("--domain") + 1] == "FW02"
+    assert (
+        argv[argv.index("--output") + 1]
+        == "/b/a1a1a1a1-1111-1111-1111-111111111111/2024"
+    )
+    assert (
+        argv[argv.index("--checkpointdir") + 1]
+        == "/b/a1a1a1a1-1111-1111-1111-111111111111/checkpoints"
+    )
+    assert argv[argv.index("--nbd-ip") + 1] == "10.0.0.1"
+    assert argv[argv.index("--nbd-port") + 1] == "20001"
+    assert not {"--compress=8", "--tls", "--start-domain"} & set(argv)
+
+
+def test_argv_omits_empty_nbd_ip():
+    # Local qemu:///system backups have no nbd_ip (unix socket) — the flag must
+    # be omitted entirely, not emitted with an empty value ("--nbd-ip  --nbd-port").
+    for ip in ("", None):
+        argv = build_backup_argv(_spec(nbd_ip=ip))
+        assert "--nbd-ip" not in argv
+        assert argv[argv.index("--nbd-port") + 1] == "20001"  # port still passed
+    argv = build_restore_argv(_rspec(nbd_ip=""))
+    assert "--nbd-ip" not in argv
+
+
+def test_argv_optional_flags():
+    argv = build_backup_argv(_spec(compress=True, nbd_tls=True, start_domain=True))
+    assert "--compress=8" in argv and "--tls" in argv and "--start-domain" in argv
+
+
+def test_argv_compress_level():
+    # An explicit per-VM level overrides the default (8)...
+    argv = build_backup_argv(_spec(compress=True, compress_level=3))
+    assert "--compress=3" in argv and "--compress=8" not in argv
+    # ...and a level with compress off emits nothing.
+    assert not any(
+        a.startswith("--compress") for a in build_backup_argv(_spec(compress_level=3))
+    )
+
+
+def test_argv_raw_and_disk_selection():
+    argv = build_backup_argv(_spec(raw=True, exclude_disks=["vdb", "vdc"]))
+    assert "--raw" in argv
+    assert argv[argv.index("--exclude") + 1] == "vdb,vdc"
+
+
+def test_argv_no_disk_filter_by_default():
+    argv = build_backup_argv(_spec())
+    assert "--raw" not in argv and "--exclude" not in argv
+
+
+def test_argv_threshold_for_inc_diff_and_auto():
+    # threshold gates runs that can be incremental (auto resolves to inc)...
+    for level in ("inc", "diff", "auto"):
+        argv = build_backup_argv(_spec(level=level, threshold=3311264))
+        assert argv[argv.index("--threshold") + 1] == "3311264"
+    # 0 is a valid explicit threshold (not the same as "unset")
+    assert "--threshold" in build_backup_argv(_spec(level="inc", threshold=0))
+
+
+def test_argv_threshold_never_skips_full_or_copy():
+    # ...but a full/copy has no parent checkpoint, so --threshold must not be
+    # passed — a full is never skipped for being smaller than the threshold.
+    for level in ("full", "copy"):
+        assert "--threshold" not in build_backup_argv(_spec(level=level, threshold=10))
+
+
+def test_argv_no_threshold_by_default():
+    assert "--threshold" not in build_backup_argv(_spec(level="inc"))
+
+
+def test_verify_argv():
+    from nc_backup.engine import build_local_chain_argv
+
+    argv = build_local_chain_argv(
+        "virtnbdrestore",
+        Path("/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain"),
+        "verify",
+        uuid="a1a1a1a1-1111-1111-1111-111111111111",
+    )
+    assert argv == [
+        "virtnbdrestore",
+        "--nocolor",
+        "-i",
+        "/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain",
+        "-o",
+        "verify",
+    ]
+
+
+def test_verify_argv_template_placeholders():
+    from nc_backup.engine import build_local_chain_argv
+
+    tmpl = "docker run -v {backup_dir}:{backup_dir} img virtnbdrestore"
+    argv = build_local_chain_argv(
+        tmpl,
+        Path("/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain"),
+        "verify",
+        backup_dir=Path("/b"),
+        uuid="a1a1a1a1-1111-1111-1111-111111111111",
+    )
+    assert "/b:/b" in argv
+    assert argv[-4:] == [
+        "-i",
+        "/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain",
+        "-o",
+        "verify",
+    ]
+
+
+def test_argv_ssh_private_key():
+    # virtnbdbackup's own SSH session ignores the URI keyfile=, so the key is
+    # passed explicitly as --ssh-private-key (v2.47+).
+    argv = build_backup_argv(_spec(ssh_private_key="/ssh/id_ed25519"))
+    assert argv[argv.index("--ssh-private-key") + 1] == "/ssh/id_ed25519"
+
+
+def test_argv_no_ssh_private_key_by_default():
+    assert "--ssh-private-key" not in build_backup_argv(_spec())
+
+
+def test_argv_ssh_user():
+    # virtnbdbackup's own SSH session doesn't read the URI userinfo (a +tls
+    # URI's username is a libvirt identity), so the ssh login user is passed.
+    argv = build_backup_argv(_spec(ssh_user="root"))
+    assert argv[argv.index("--ssh-user") + 1] == "root"
+
+
+def test_argv_no_ssh_user_by_default():
+    assert "--ssh-user" not in build_backup_argv(_spec())
+
+
+def test_argv_docker_template_placeholders():
+    tmpl = (
+        "docker run --rm -v {backup_dir}:{backup_dir} "
+        "--name nc-backup-{uuid} img virtnbdbackup"
+    )
+    argv = build_backup_argv(
+        _spec(command_template=tmpl, backup_dir=Path("/data"), uuid="abc")
+    )
+    assert argv[:3] == ["docker", "run", "--rm"]
+    assert "/data:/data" in argv
+    assert "nc-backup-abc" in argv
+    assert argv[argv.index("img") + 1] == "virtnbdbackup"
+
+
+def _rspec(**over):
+    base = dict(
+        command_template="virtnbdrestore",
+        uri="qemu:///system",
+        input_dir=Path("/b/u/r/c"),
+        output_dir=Path("/out"),
+        nbd_ip="127.0.0.1",
+        nbd_port=10809,
+        nbd_tls=False,
+    )
+    base.update(over)
+    return RestoreSpec(**base)
+
+
+def test_restore_argv_files_only():
+    argv = build_restore_argv(_rspec())
+    assert argv[0] == "virtnbdrestore"
+    assert argv[argv.index("-i") + 1] == "/b/u/r/c"
+    assert argv[argv.index("-o") + 1] == "/out"
+    assert argv[argv.index("--uri") + 1] == "qemu:///system"
+    assert not {
+        "-c",
+        "-D",
+        "-N",
+        "-r",
+        "-u",
+        "-d",
+        "--tls",
+        "--ssh-user",
+        "--ssh-private-key",
+    } & set(argv)
+
+
+def test_restore_argv_single_disk():
+    argv = build_restore_argv(_rspec(disk="vdb"))
+    assert argv[argv.index("-d") + 1] == "vdb"
+
+
+def test_restore_argv_ssh_private_key():
+    argv = build_restore_argv(_rspec(ssh_private_key="/ssh/id_ed25519"))
+    assert argv[argv.index("--ssh-private-key") + 1] == "/ssh/id_ed25519"
+
+
+def test_restore_argv_ssh_user():
+    argv = build_restore_argv(_rspec(ssh_user="root"))
+    assert argv[argv.index("--ssh-user") + 1] == "root"
+
+
+def test_restore_argv_define_with_name_until_raw_tls():
+    argv = build_restore_argv(
+        _rspec(
+            define=True,
+            name="vm-restored",
+            until="virtnbdbackup.2",
+            raw=True,
+            nbd_tls=True,
+        )
+    )
+    assert "-c" in argv and "-D" in argv
+    assert argv[argv.index("-N") + 1] == "vm-restored"
+    assert argv[argv.index("-u") + 1] == "virtnbdbackup.2"
+    assert "-r" in argv and "--tls" in argv
+
+
+def test_rotation_dir_name_auto_is_cron_period():
+    now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
+    # Monthly rotation → the period start for a chained (auto) VM.
+    assert (
+        rotation_dir_name(
+            Vm(
+                uuid="00000000-0000-0000-0000-000000000000",
+                type="auto",
+                rotation="0 0 1 * *",
+            ),
+            now,
+        )
+        == "20240701_000000"
+    )
+
+
+def test_rotation_dir_name_copy_is_per_backup():
+    now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
+    vm = Vm(
+        uuid="00000000-0000-0000-0000-000000000000", type="copy"
+    )  # a copy has no rotation
+    assert vm.rotation is None
+    # Each copy gets its own folder → the period is this backup's timestamp.
+    assert rotation_dir_name(vm, now) == "20240715_120000"
+
+
+def test_chain_dir_name_is_parseable_timestamp():
+    now = datetime.datetime(2024, 7, 5, 9, 8, 7, tzinfo=datetime.UTC)
+    name = chain_dir_name(now)
+    assert name == "20240705_090807"
+    datetime.datetime.strptime(name, "%Y%m%d_%H%M%S")  # round-trips
+
+
+def test_redact_argv_masks_secretish_flags_generically():
+    # Commands are stored/streamed; any secret-looking flag is masked, not
+    # just --password (a custom runner template may carry its own creds).
+    assert redact_argv(["x", "--api-key", "k"]) == ["x", "--api-key", "***"]
+    assert redact_argv(["x", "--auth-token=t"]) == ["x", "--auth-token=***"]
+    assert redact_argv(["x", "--client-secret", "s"]) == ["x", "--client-secret", "***"]
+    # Non-flag tokens containing marker words are left alone.
+    assert redact_argv(["backup-password-tool", "-d", "vm"]) == [
+        "backup-password-tool",
+        "-d",
+        "vm",
+    ]

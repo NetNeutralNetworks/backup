@@ -1,0 +1,615 @@
+openapi: 3.1.0
+info:
+  title: nc-backup gateway
+  version: 0.1.0
+  description: |
+    Browser-facing gateway (Starlette). HTTPS-only. Authentication is a
+    signed session cookie established via `/auth/login` (mode `local`, `oauth`, or
+    `none`). The gateway holds the mTLS client bundles and per-backend user-assertion
+    signing keys; the browser never sees certificates or assertions.
+
+    Three surfaces:
+      * `/auth/*`, `/ui/schema` — gateway-local session + config schema.
+      * `/fleet/*` — cross-server aggregation served from a local cache or live
+        fan-out over the managed backends.
+      * `/s/{server}/api/*` — authenticated reverse proxy to a single backend API.
+        The gateway strips any inbound assertion header and re-mints a signed
+        Ed25519 user assertion for the session's (user, role) before forwarding
+        over that backend's mTLS client. The entire control-plane API surface
+        (see openapi.api.yaml) is reachable through this prefix.
+
+    Authorization: fleet routes gate the session role against the built-in RBAC
+    roles (fail-closed for custom roles). Auth failures return 401
+    `{"detail":"authentication required"}`; permission failures return 403.
+    SSE routes emit raw `text/event-stream` (`data: {json}\n\n`) with a `: keepalive`
+    heartbeat every 15s and return 503 when the broker/relay is unavailable.
+
+servers:
+  - url: https://{host}:{port}/
+    variables:
+      host: { default: localhost }
+      port: { default: "8443" }
+
+security:
+  - sessionCookie: []
+
+tags:
+  - name: auth
+  - name: ui
+  - name: fleet
+  - name: proxy
+
+paths:
+  /:
+    get:
+      tags: [ui]
+      summary: Single-page web UI (static assets)
+      security: []
+      responses:
+        "200":
+          description: SPA
+          content:
+            text/html: { schema: { type: string } }
+
+  /auth/audit:
+    get:
+      tags: [auth]
+      summary: Gateway auth-audit log (admin only)
+      responses:
+        "200":
+          description: Up to 200 rows, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: object }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /auth/callback:
+    get:
+      tags: [auth]
+      summary: OIDC redirect callback
+      security: []
+      responses:
+        "302": { description: Session established; redirect to / }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/login:
+    get:
+      tags: [auth]
+      summary: Begin login (oauth mode redirects to the IdP)
+      security: []
+      responses:
+        "302": { description: Redirect to OIDC provider (oauth mode) }
+        "200":
+          description: Login form context (local mode)
+          content:
+            application/json: { schema: { type: object } }
+    post:
+      tags: [auth]
+      summary: Submit credentials (local mode)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: Authenticated; session cookie set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { type: string }
+                  role: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Destroy the session
+      responses:
+        "200":
+          description: Logged out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean, example: true } }
+
+  /auth/me:
+    get:
+      tags: [auth]
+      summary: Current session identity and available servers
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { type: string }
+                  role: { type: string }
+                  mode: { $ref: "#/components/schemas/AuthMode" }
+                  servers:
+                    type: array
+                    items: { $ref: "#/components/schemas/ServerRef" }
+        "401":
+          description: Not authenticated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail: { type: string, example: not authenticated }
+                  mode: { $ref: "#/components/schemas/AuthMode" }
+
+  /fleet/audit:
+    get:
+      tags: [fleet]
+      summary: Cross-server audit log (cached)
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: actions, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  audit: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+        "400": { $ref: "#/components/responses/BadServers" }
+
+  /fleet/audit/stream:
+    get:
+      tags: [fleet]
+      summary: SSE — audit rows across servers
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: "SSE; frames: data: {\"server_id\":..,\"row\":{..}}"
+          content:
+            text/event-stream: { schema: { type: string } }
+        "503": { $ref: "#/components/responses/BrokerUnavailable" }
+
+  /fleet/clusters:
+    get:
+      tags: [fleet]
+      summary: Cross-server cluster inventory (live fan-out, shared)
+      description: >
+        Config-derived, so never mirrored: fanned out live to each scoped
+        backend, shared across viewers for ~10s, and invalidated after any
+        mutating proxy call so a post-edit read is never stale.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        server_id: { type: string }
+                        clusters: { type: array, items: { type: object } }
+                        error: { type: string }
+        "400": { $ref: "#/components/responses/BadServers" }
+
+  /fleet/jobs:
+    get:
+      tags: [fleet]
+      summary: Cross-server job list (cached), keyset-paginated newest-first
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: kind, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs: { type: array, items: { type: object } }
+                  next_cursor: { type: [string, "null"] }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+        "400": { $ref: "#/components/responses/BadServers" }
+
+  /fleet/jobs/stream:
+    get:
+      tags: [fleet]
+      summary: SSE — job lifecycle across servers
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: "SSE stream; frames: data: {\"server_id\":..,\"job\":{..}}"
+          content:
+            text/event-stream: { schema: { type: string } }
+        "503": { $ref: "#/components/responses/BrokerUnavailable" }
+
+  /fleet/metrics/backups:
+    get:
+      tags: [fleet]
+      summary: Cross-server backup metric samples (cached)
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: kind, in: query, schema: { type: string } }
+        - { name: since, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  samples: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+
+  /fleet/metrics/host:
+    get:
+      tags: [fleet]
+      summary: Cross-server host metrics (live fan-out)
+      description: >
+        Fanned out live to each scoped backend. Identical requests share one
+        upstream sweep for ~10s (since/until are time-bucketed in the share
+        key), so concurrent viewers don't multiply backend load.
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: since, in: query, schema: { type: string } }
+        - { name: until, in: query, schema: { type: string } }
+        - { name: cores, in: query, schema: { type: boolean } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  samples:
+                    type: array
+                    items:
+                      type: object
+                      properties: { server_id: { type: string } }
+                  errors:
+                    type: object
+                    additionalProperties: { type: string }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+
+  /fleet/metrics/repositories:
+    get:
+      tags: [fleet]
+      summary: Cross-server repository metrics (live fan-out)
+      description: >
+        Fanned out live to each scoped backend (one batched
+        /metrics/repositories/series call per server). Identical requests share
+        one upstream sweep for ~10s, as on /fleet/metrics/host.
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: since, in: query, schema: { type: string } }
+        - { name: until, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  repos:
+                    type: array
+                    items:
+                      type: object
+                      properties: { server_id: { type: string } }
+                  errors:
+                    type: object
+                    additionalProperties: { type: string }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+
+  /fleet/metrics/stream:
+    get:
+      tags: [fleet]
+      summary: SSE — relayed host/repository samples across servers
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: SSE stream
+          content:
+            text/event-stream: { schema: { type: string } }
+        "503": { $ref: "#/components/responses/BrokerUnavailable" }
+
+  /fleet/metrics/success:
+    get:
+      tags: [fleet]
+      summary: Cross-server success-rate series (cached)
+      parameters:
+        - $ref: "#/components/parameters/Servers"
+        - { name: since, in: query, schema: { type: string } }
+        - { name: bucket, in: query, schema: { type: integer, default: 86400 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bucket: { type: integer }
+                  samples: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+
+  /fleet/repositories:
+    get:
+      tags: [fleet]
+      summary: Cross-server repository inventory + usage (live fan-out, shared)
+      description: >
+        Same freshness contract as /fleet/clusters — live shared fan-out,
+        invalidated on writes through the proxy.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        server_id: { type: string }
+                        repositories: { type: array, items: { type: object } }
+                        error: { type: string }
+
+  /fleet/orphans:
+    get:
+      tags: [fleet]
+      summary: Cross-server orphaned backups (live fan-out, shared)
+      description: >
+        Same freshness contract as /fleet/clusters — live shared fan-out,
+        invalidated on writes through the proxy.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        server_id: { type: string }
+                        orphans: { type: array, items: { type: object } }
+                        error: { type: string }
+        "400": { $ref: "#/components/responses/BadServers" }
+
+  /fleet/schedules:
+    get:
+      tags: [fleet]
+      summary: Cross-server recurring + one-off schedules (cached)
+      description: >
+        Snapshot-mirrored from each backend's /schedules; a server's backup job
+        events trigger an immediate re-pull, so a one-off firing is visible
+        without waiting for the reconcile poll.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recurring: { type: array, items: { type: object } }
+                  oneoff: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+        "400": { $ref: "#/components/responses/BadServers" }
+
+  /fleet/servers:
+    get:
+      tags: [fleet]
+      summary: Managed servers with reconciliation/stream health
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        label: { type: string }
+                        url: { type: string }
+                        reconciled_at: { type: [string, "null"], format: date-time }
+                        streams: { type: object }
+                        reconcile_ok: { type: boolean }
+                        reconcile_error: { type: [string, "null"] }
+                        jobs_stream: {}
+                        audit_stream: {}
+                        ingest: {}
+
+  /fleet/vms:
+    get:
+      tags: [fleet]
+      summary: Cross-server VM inventory (cached)
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vms: { type: array, items: { type: object } }
+                  as_of: { $ref: "#/components/schemas/AsOf" }
+        "400": { $ref: "#/components/responses/BadServers" }
+
+  /s/{server}/api/{path}:
+    parameters:
+      - $ref: "#/components/parameters/Server"
+      - name: path
+        in: path
+        required: true
+        description: Remainder of the backend API path (matches /api/v1/... on the backend)
+        schema: { type: string }
+    get:    { tags: [proxy], summary: Proxy GET to backend API,    responses: { "200": { $ref: "#/components/responses/Proxied" } } }
+    post:   { tags: [proxy], summary: Proxy POST to backend API,   responses: { "200": { $ref: "#/components/responses/Proxied" } } }
+    put:    { tags: [proxy], summary: Proxy PUT to backend API,    responses: { "200": { $ref: "#/components/responses/Proxied" } } }
+    delete: { tags: [proxy], summary: Proxy DELETE to backend API, responses: { "200": { $ref: "#/components/responses/Proxied" } } }
+    patch:  { tags: [proxy], summary: Proxy PATCH to backend API,  responses: { "200": { $ref: "#/components/responses/Proxied" } } }
+
+  /s/{server}/docs:
+    get:
+      tags: [proxy]
+      summary: API reference viewer for a backend (ReDoc)
+      description: |
+        HTML shell rendering the backend's schema (fetched same-origin from
+        /s/{server}/openapi.json) with a locally served ReDoc bundle. Carries a
+        page-specific CSP allowing ReDoc's blob: search worker.
+      parameters: [ { $ref: "#/components/parameters/Server" } ]
+      responses:
+        "200":
+          description: Viewer page
+          content:
+            text/html: { schema: { type: string } }
+        "401": { description: No session }
+        "404": { description: Unknown server }
+
+  /s/{server}/health:
+    get:
+      tags: [proxy]
+      summary: Proxy to a backend's /health
+      parameters: [ { $ref: "#/components/parameters/Server" } ]
+      responses:
+        "200": { description: Backend health passthrough }
+        "404": { description: Unknown server }
+        "502": { description: Backend unreachable }
+
+  /s/{server}/openapi.json:
+    get:
+      tags: [proxy]
+      summary: Proxy to a backend's /openapi.json
+      description: The backend control-plane API's own OpenAPI schema (see openapi.api.yaml).
+      parameters: [ { $ref: "#/components/parameters/Server" } ]
+      responses:
+        "200":
+          description: Backend schema passthrough
+          content:
+            application/json: { schema: { type: object } }
+        "401": { description: No session }
+        "404": { description: Unknown server }
+        "502": { description: Backend unreachable }
+
+  /ui/schema:
+    get:
+      tags: [ui]
+      summary: JSON Schema of the backend CoreConfig (drives the settings UI)
+      responses:
+        "200":
+          description: CoreConfig.model_json_schema()
+          content:
+            application/json: { schema: { type: object } }
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+      description: Signed session cookie (SameSite=Lax, Secure) issued by /auth/login.
+
+  parameters:
+    Server:
+      name: server
+      in: path
+      required: true
+      description: Managed-server id.
+      schema: { type: string }
+    Servers:
+      name: servers
+      in: query
+      description: Repeated or comma-joined server ids to scope the query. Unknown id -> 400.
+      schema: { type: string }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+
+  responses:
+    Unauthorized:
+      description: Authentication required
+      content:
+        application/json:
+          schema:
+            type: object
+            properties: { detail: { type: string, example: authentication required } }
+    Forbidden:
+      description: Insufficient permissions
+      content:
+        application/json:
+          schema:
+            type: object
+            properties: { detail: { type: string, example: insufficient permissions } }
+    BadServers:
+      description: Unknown server id(s)
+      content:
+        application/json:
+          schema:
+            type: object
+            properties: { detail: { type: string, example: "unknown server(s): x" } }
+    BrokerUnavailable:
+      description: Stream broker/relay unavailable
+    Proxied:
+      description: |
+        Response proxied verbatim from the backend control-plane API, including
+        status code, body, and streaming (SSE / downloads). See openapi.api.yaml
+        for the actual per-endpoint schemas. 401 if no session identity; 404
+        unknown server; 502 backend unreachable.
+
+  schemas:
+    AuthMode:
+      type: string
+      enum: [local, oauth, none]
+    ServerRef:
+      type: object
+      properties:
+        id: { type: string }
+        label: { type: string }
+        url: { type: string }
+    AsOf:
+      description: Per-server freshness map (server id -> ISO timestamp or null).
+      type: object
+      additionalProperties: { type: [string, "null"], format: date-time }

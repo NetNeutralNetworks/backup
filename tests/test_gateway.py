@@ -1,0 +1,748 @@
+"""Tests for the gateway: multi-server routing + auth gate.
+
+Each per-server httpx client's `send` is monkeypatched, so no live backend is
+needed — the tests observe which client handled a request and the upstream path
+it was handed (proving the `/s/{id}` prefix is stripped).
+"""
+
+from __future__ import annotations
+
+import pathlib
+import time
+
+import httpx2 as httpx
+import pytest
+from joserfc import jwt
+from joserfc.jwk import OKPKey
+from starlette.testclient import TestClient
+
+from nc_backup.config import GatewayConfig, server_bundle
+from nc_backup.gateway import app as gateway_app
+from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+
+
+_LOOPBACK = ("127.0.0.1", 40000)  # mode=none is granted to loopback peers only
+
+
+def _cfg(mode="local"):
+    return GatewayConfig.model_validate(
+        {
+            "session_secret": "test-secret",
+            "auth": {
+                "mode": mode,
+                "local": {
+                    "users": [{"username": "admin", "password": "pw", "role": "admin"}]
+                },
+            },
+            "servers": [
+                {
+                    "id": "a",
+                    "label": "A",
+                    "url": "https://a.example:8443",
+                },
+                {
+                    "id": "b",
+                    "label": "B",
+                    "url": "https://b.example:8443",
+                },
+            ],
+        }
+    )
+
+
+@pytest.fixture
+def app(monkeypatch):
+    # Don't build real SSL contexts from fake cert paths.
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    return gateway_app.create_app(_cfg())
+
+
+class _ByteStream(httpx.AsyncByteStream):
+    """A one-shot response body so the proxy's `aiter_raw()` can stream it
+    (a MockTransport response built with json=/content= is pre-consumed)."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def __aiter__(self):
+        yield self._data
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _stub_upstreams(app):
+    """Swap each backend client for a MockTransport-backed one that records the
+    (server_id, upstream_path) it was asked for. The routes close over the same
+    `clients` dict, so replacing entries in place is visible to the proxy."""
+    calls: list[tuple[str, str]] = []
+
+    def make(server_id, base_url):
+        def handler(request):
+            calls.append((server_id, request.url.path))
+            return httpx.Response(
+                200,
+                stream=_ByteStream(b'{"ok": "%s"}' % server_id.encode()),
+                headers={"content-type": "application/json"},
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    for server_id, client in list(app.state.clients.items()):
+        app.state.clients[server_id] = make(server_id, client.base_url)
+    return calls
+
+
+# Gateway-local mutations require a same-origin Origin header, as a browser sends.
+_ORIGIN = {"Origin": "https://testserver"}
+
+
+def _login(client):
+    return client.post("/auth/login", json={"username": "admin", "password": "pw"})
+
+
+def test_auth_gate_blocks_before_login(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get("/auth/me").status_code == 401
+        assert client.get("/ui/schema").status_code == 401
+        assert client.get("/s/a/api/v1/status").status_code == 401
+        assert client.get("/s/a/openapi.json").status_code == 401
+        assert client.get("/s/a/docs").status_code == 401
+
+
+def test_local_login_logout_flow(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        assert (
+            client.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )
+        assert _login(client).status_code == 200
+        body = client.get("/auth/me").json()
+        assert body["user"] == "admin" and body["mode"] == "local"
+        # The SPA gets the server list from /auth/me (no separate endpoint).
+        assert body["servers"] == [
+            {"id": "a", "label": "A", "url": "https://a.example:8443"},
+            {"id": "b", "label": "B", "url": "https://b.example:8443"},
+        ]
+        assert client.post("/auth/logout", headers=_ORIGIN).status_code == 200
+        assert client.get("/auth/me").status_code == 401
+
+
+def test_proxy_routes_to_selected_server_and_strips_prefix(app):
+    calls = _stub_upstreams(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        assert tc.get("/s/b/api/v1/status").json()["ok"] == "b"
+        assert calls[-1] == ("b", "/api/v1/status")  # prefix stripped
+        tc.get("/s/a/health")
+        assert calls[-1] == ("a", "/health")
+
+
+def test_unknown_server_404(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        _login(client)
+        assert client.get("/s/nope/api/v1/status").status_code == 404
+        assert client.get("/s/nope/openapi.json").status_code == 404
+        assert client.get("/s/nope/docs").status_code == 404
+
+
+def test_api_docs_page_and_schema_proxy(app):
+    calls = _stub_upstreams(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        assert tc.get("/s/a/openapi.json").status_code == 200
+        assert calls[-1] == ("a", "/openapi.json")  # root path, not /api-prefixed
+        page = tc.get("/s/a/docs")
+        assert page.status_code == 200
+        assert page.headers["content-type"].startswith("text/html")
+        # The docs page carries its own CSP (ReDoc worker); global CSP elsewhere.
+        assert "worker-src blob:" in page.headers["content-security-policy"]
+        assert "worker-src" not in tc.get("/auth/me").headers["content-security-policy"]
+        # The assets the shell references resolve through the static mount.
+        for asset in ("/vendor/redoc.standalone.js", "/js/docs.js"):
+            assert tc.get(asset).status_code == 200, asset
+
+
+def test_proxy_forwards_content_length_and_disposition(app):
+    """A file download must keep its Content-Length + Content-Disposition so the
+    browser gets a definite-length, correctly-named download; the headers must
+    survive the proxy so framing stays definite-length."""
+    body = b"file-body-contents"
+
+    def make(server_id, base_url):
+        def handler(request):
+            return httpx.Response(
+                200,
+                stream=_ByteStream(body),
+                headers={
+                    "content-type": "application/octet-stream",
+                    "content-length": str(len(body)),
+                    "content-disposition": 'attachment; filename="report.bin"',
+                },
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    for server_id, client in list(app.state.clients.items()):
+        app.state.clients[server_id] = make(server_id, client.base_url)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        r = tc.get("/s/a/api/v1/vms/x/mounts/m/download?path=report.bin")
+        assert r.status_code == 200
+        assert r.content == body
+        assert r.headers["content-length"] == str(len(body))
+        assert r.headers["content-disposition"] == 'attachment; filename="report.bin"'
+
+
+def test_proxy_retries_idempotent_request_on_stale_connection(app):
+    """A pooled upstream connection the backend already closed fails on reuse
+    before any bytes are sent; a body-less request must transparently retry once
+    on a fresh connection instead of surfacing a spurious 502."""
+    calls: list[int] = []
+
+    def make(base_url):
+        def handler(request):
+            calls.append(1)
+            if len(calls) == 1:  # first (reused) connection is dead
+                raise httpx.RemoteProtocolError(
+                    "Server disconnected without sending a response."
+                )
+            return httpx.Response(
+                200,
+                stream=_ByteStream(b'{"ok": 1}'),
+                headers={"content-type": "application/json"},
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    app.state.clients["a"] = make(app.state.clients["a"].base_url)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        r = tc.get("/s/a/api/v1/status")
+        assert r.status_code == 200
+        assert r.json()["ok"] == 1
+        assert len(calls) == 2  # failed once, retried, succeeded
+
+
+def test_proxy_does_not_retry_request_with_body(app):
+    """A request carrying a body streams it straight through (consumed once), so
+    it must NOT be retried — the stale-connection error surfaces as a 502."""
+    calls: list[int] = []
+
+    def make(base_url):
+        def handler(request):
+            calls.append(1)
+            raise httpx.RemoteProtocolError(
+                "Server disconnected without sending a response."
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    app.state.clients["a"] = make(app.state.clients["a"].base_url)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        r = tc.post("/s/a/api/v1/schedules/oneoff", json={"uuid": "x", "level": "full"})
+        assert r.status_code == 502
+        assert len(calls) == 1  # no retry for a body-carrying request
+
+
+def test_session_cookie_is_secure(monkeypatch):
+    """The gateway is HTTPS-only, so the session cookie must be marked Secure —
+    the browser never sends it over a plaintext channel."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    with TestClient(
+        gateway_app.create_app(_cfg()), base_url="https://testserver"
+    ) as client:
+        resp = _login(client)
+        assert resp.status_code == 200
+        set_cookie = resp.headers.get("set-cookie", "").lower()
+        assert "session=" in set_cookie
+        assert "secure" in set_cookie
+
+
+def test_mode_none_authes_loopback_but_rejects_remote(monkeypatch):
+    # `none` (dev only) grants access without a session, but only when the
+    # connection peer is loopback — a wide bind must not expose it to the network.
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg(mode="none"))
+    with TestClient(
+        app, base_url="https://testserver", client=("127.0.0.1", 40000)
+    ) as local:
+        assert local.get("/auth/me").status_code == 200
+        assert local.get("/ui/schema").status_code == 200
+    with TestClient(
+        app, base_url="https://testserver", client=("203.0.113.7", 40000)
+    ) as remote:
+        assert remote.get("/auth/me").status_code == 401
+        assert remote.get("/ui/schema").status_code == 401
+        assert remote.get("/s/a/api/v1/status").status_code == 401
+
+
+def test_mode_none_accepts_ipv4_mapped_ipv6_loopback(monkeypatch):
+    # A dual-stack `::` bind reports v4 loopback clients as ::ffff:127.0.0.1.
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg(mode="none"))
+    with TestClient(
+        app, base_url="https://testserver", client=("::ffff:127.0.0.1", 40000)
+    ) as client:
+        assert client.get("/auth/me").status_code == 200
+
+
+def test_local_mode_with_no_users_rejects_every_login(monkeypatch):
+    # Fail closed: mode=local (the default) with no configured users must not
+    # authenticate anyone, and must not crash on a missing local block.
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = GatewayConfig.model_validate(
+        {"session_secret": "s", "auth": {"mode": "local"}, "servers": []}
+    )
+    assert cfg.auth.local is None
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
+        assert _login(client).status_code == 401
+        assert client.get("/auth/me").status_code == 401
+
+
+def test_local_session_expires_after_idle_timeout(monkeypatch):
+    """A local session times out after `session_idle_timeout_minutes` of
+    inactivity, but activity slides the clock forward."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.session_idle_timeout_minutes = 30
+    clock = {"now": 1_000_000}
+    monkeypatch.setattr(gateway_app.time, "time", lambda: clock["now"])
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
+        assert _login(client).status_code == 200
+        clock["now"] += 20 * 60  # active before the window closes
+        assert client.get("/auth/me").status_code == 200  # slides last_seen forward
+        clock["now"] += 20 * 60  # 20 min since that request: still inside 30 min
+        assert client.get("/auth/me").status_code == 200
+        clock["now"] += 31 * 60  # now idle past the timeout
+        assert client.get("/auth/me").status_code == 401
+
+
+def test_local_timeout_zero_disables_expiry(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.session_idle_timeout_minutes = 0  # disabled
+    clock = {"now": 1_000_000}
+    monkeypatch.setattr(gateway_app.time, "time", lambda: clock["now"])
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
+        assert _login(client).status_code == 200
+        clock["now"] += 100 * 3600  # days later
+        assert client.get("/auth/me").status_code == 200
+
+
+def test_security_headers_present_on_every_response(app):
+    # Headers are stamped by outermost middleware, so they land on all responses
+    # regardless of route or status — the static SPA and a pre-auth 401 alike.
+    with TestClient(app, base_url="https://testserver") as client:
+        for resp in (client.get("/"), client.get("/auth/me")):
+            h = resp.headers
+            assert h["x-content-type-options"] == "nosniff"
+            assert h["x-frame-options"] == "DENY"
+            assert h["referrer-policy"] == "no-referrer"
+            assert h["cross-origin-opener-policy"] == "same-origin"
+            assert "geolocation=()" in h["permissions-policy"]
+            # Static files revalidate via ETag instead of ?v= cache busters.
+            assert h["cache-control"] == "no-cache"
+            # HTTPS-only gateway → HSTS is unconditional.
+            assert "max-age=" in h["strict-transport-security"]
+            csp = h["content-security-policy"]
+            assert "default-src 'self'" in csp
+            assert "object-src 'none'" in csp
+            assert "frame-ancestors 'none'" in csp
+            assert "img-src 'self' data:" in csp  # inline data: favicon
+
+
+def test_login_works_against_a_hashed_stored_password(monkeypatch):
+    from nc_backup.passwords import hash_password
+
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.auth.local.users[0].password = hash_password("pw")
+    with TestClient(gateway_app.create_app(cfg), base_url="https://testserver") as c:
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "pw"}
+            ).status_code
+            == 200
+        )
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )
+
+
+# ---- user assertions minted for the backend ---------------------------------
+
+
+def _cfg_signed(certs, role="operator"):
+    """A gateway config with one server whose gateway key really signs tokens."""
+    bundle = server_bundle("a")
+    bundle.cert.parent.mkdir(parents=True, exist_ok=True)
+    for dst, src in (
+        (bundle.cert, certs["gateway.crt"]),
+        (bundle.key, certs["gateway.key"]),
+        (bundle.cacert, certs["cacert.pem"]),
+    ):
+        dst.write_bytes(pathlib.Path(src).read_bytes())
+    return GatewayConfig.model_validate(
+        {
+            "session_secret": "test-secret",
+            # This key really signs, so leaving the background ingest on would fire
+            # real assertion-bearing calls through the mocked clients and perturb
+            # these proxy/auth assertions. Ingest has its own tests.
+            "cache": {"enabled": False},
+            "auth": {
+                "mode": "local",
+                "local": {"users": [{"username": "u", "password": "pw", "role": role}]},
+            },
+            "servers": [{"id": "a", "label": "A", "url": "https://a.example:8443"}],
+        }
+    )
+
+
+def _capture_headers(app):
+    """Stub every backend client to record the forwarded request headers."""
+    seen: dict[str, dict] = {}
+
+    def make(base_url):
+        def handler(request):
+            seen["headers"] = dict(request.headers)
+            return httpx.Response(
+                200,
+                stream=_ByteStream(b"{}"),
+                headers={"content-type": "application/json"},
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    for sid, client in list(app.state.clients.items()):
+        app.state.clients[sid] = make(client.base_url)
+    return seen
+
+
+def _decode(certs, token):
+    key = OKPKey.import_key(pathlib.Path(certs["gateway.key"]).read_bytes())
+    return jwt.decode(token, key, algorithms=[ASSERTION_ALG]).claims
+
+
+def test_proxy_mints_signed_user_assertion(certs, monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg_signed(certs, role="operator"))
+    seen = _capture_headers(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        tc.post("/auth/login", json={"username": "u", "password": "pw"})
+        tc.get("/s/a/api/v1/status")
+    claims = _decode(certs, seen["headers"][ASSERTION_HEADER])
+    assert claims["sub"] == "u"
+    assert claims["role"] == "operator"
+    assert claims["aud"] == ASSERTION_AUD
+    # The claim names the TLS-verified backend host, not the config entry id.
+    assert claims["server"] == "a.example"
+
+
+def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg_signed(certs, role="viewer"))
+    seen = _capture_headers(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        tc.post("/auth/login", json={"username": "u", "password": "pw"})
+        tc.get("/s/a/api/v1/status", headers={ASSERTION_HEADER: "forged.header.value"})
+    token = seen["headers"][ASSERTION_HEADER]
+    assert token != "forged.header.value"  # stripped, re-minted
+    assert _decode(certs, token)["role"] == "viewer"  # the session's real role
+
+
+def test_browser_credentials_are_not_forwarded(certs, monkeypatch):
+    """The session cookie is bearer-equivalent and the backend never reads one.
+    Forwarding it would give any enrolled server a replayable gateway login."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg_signed(certs, role="viewer"))
+    seen = _capture_headers(app)
+    with TestClient(app, base_url="https://testserver") as tc:
+        tc.post("/auth/login", json={"username": "u", "password": "pw"})
+        assert tc.cookies.get("session")  # the login really set one
+        tc.get("/s/a/api/v1/status", headers={"authorization": "Bearer sekrit"})
+    assert "cookie" not in seen["headers"]
+    assert "authorization" not in seen["headers"]
+
+
+def test_local_users_each_get_their_role(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = GatewayConfig.model_validate(
+        {
+            "session_secret": "s",
+            "auth": {
+                "mode": "local",
+                "local": {
+                    "users": [
+                        {"username": "a", "password": "pw", "role": "admin"},
+                        {"username": "o", "password": "pw", "role": "operator"},
+                    ]
+                },
+            },
+            "servers": [],
+        }
+    )
+    with TestClient(gateway_app.create_app(cfg), base_url="https://testserver") as c:
+        body = c.post("/auth/login", json={"username": "o", "password": "pw"}).json()
+        assert body["role"] == "operator"
+        assert c.get("/auth/me").json()["role"] == "operator"
+
+
+def test_gateway_auth_events_are_audited(app):
+    with TestClient(app, base_url="https://testserver") as c:
+        assert (
+            c.post(
+                "/auth/login", json={"username": "admin", "password": "no"}
+            ).status_code
+            == 401
+        )
+        assert _login(c).status_code == 200
+        events = [(r["event"], r["actor"]) for r in c.get("/auth/audit").json()]
+        assert ("login.success", "admin") in events
+        assert ("login.failure", "admin") in events
+        assert c.post("/auth/logout", headers=_ORIGIN).status_code == 200
+        # Logout is recorded too (read via the store: the session is now cleared,
+        # so the admin-only endpoint would 401).
+        assert "logout" in [r["event"] for r in app.state.store.list_auth_audit()]
+
+
+def test_auth_audit_is_admin_only(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = GatewayConfig.model_validate(
+        {
+            "session_secret": "s",
+            "auth": {
+                "mode": "local",
+                "local": {
+                    "users": [{"username": "op", "password": "pw", "role": "operator"}]
+                },
+            },
+            "servers": [],
+        }
+    )
+    with TestClient(gateway_app.create_app(cfg), base_url="https://testserver") as c:
+        assert (
+            c.post("/auth/login", json={"username": "op", "password": "pw"}).status_code
+            == 200
+        )
+        assert c.get("/auth/audit").status_code == 403  # non-admin denied
+
+
+def _oauth_cfg(default_role=None):
+    return GatewayConfig.model_validate(
+        {
+            "session_secret": "s",
+            "auth": {
+                "mode": "oauth",
+                "oauth": {
+                    "issuer": "https://idp.example",
+                    "client_id": "c",
+                    "client_secret": "x",
+                    "redirect_base": "https://ui.example",
+                    "group_roles": {
+                        "backup-admins": "admin",
+                        "backup-operators": "operator",
+                    },
+                    "default_role": default_role,
+                },
+            },
+            "servers": [],
+        }
+    )
+
+
+def _stub_oauth(monkeypatch, token):
+    # authlib's starlette client pulls in `httpx` (the project ships `httpx2`),
+    # so it can't be imported here; inject a fake module exposing OAuth instead.
+    import sys
+    import types
+
+    class _Client:
+        def __init__(self):
+            self.refresh_result = None  # dict → success; None → raise
+            self.refresh_calls = []
+
+        async def authorize_access_token(self, request):
+            return token
+
+        async def authorize_redirect(self, request, uri):
+            return None
+
+        async def fetch_access_token(self, **kwargs):
+            self.refresh_calls.append(kwargs)
+            if self.refresh_result is None:
+                raise RuntimeError("refresh failed")
+            return self.refresh_result
+
+    client = _Client()
+
+    class _OAuth:
+        oidc = client
+
+        def register(self, **kwargs):
+            return None
+
+    fake = types.ModuleType("authlib.integrations.starlette_client")
+    fake.OAuth = lambda: _OAuth()
+    monkeypatch.setitem(sys.modules, "authlib.integrations.starlette_client", fake)
+    return client
+
+
+def test_oidc_group_maps_to_role(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {"userinfo": {"email": "x@e", "groups": ["backup-operators"]}},
+    )
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").json()["role"] == "operator"
+
+
+def test_oidc_no_group_match_denies_when_no_default(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
+    app = gateway_app.create_app(_oauth_cfg(default_role=None))
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 401
+        assert c.get("/auth/me").status_code == 401  # no session established
+
+
+def test_oidc_no_group_match_uses_default_role(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
+    app = gateway_app.create_app(_oauth_cfg(default_role="viewer"))
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").json()["role"] == "viewer"
+
+
+def test_oauth_refresh_token_never_in_cookie(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 3600,
+            "refresh_token": "rt-secret-abc",
+        },
+    )
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        # The signed session cookie is readable by the client — the refresh
+        # token must never appear in it.
+        assert "rt-secret-abc" not in c.cookies.get("session", "")
+
+
+def test_oauth_refresh_renews_near_expiry(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 10,  # inside the refresh skew
+            "refresh_token": "rt-1",
+        },
+    )
+    client.refresh_result = {
+        "expires_at": int(time.time()) + 3600,
+        "refresh_token": "rt-2",
+    }
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        # A near-expiry token is silently refreshed on the next request.
+        assert c.get("/auth/me").json()["role"] == "operator"
+        assert client.refresh_calls[0]["refresh_token"] == "rt-1"
+
+
+def test_oauth_refresh_failure_forces_relogin(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 10,
+            "refresh_token": "rt-1",
+        },
+    )
+    client.refresh_result = None  # refresh raises → fail closed
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").status_code == 401
+
+
+def test_a_missing_bundle_skips_the_server_instead_of_crashing():
+    """A configured server whose derived bundle doesn't exist must not take the
+    gateway down at startup — it just gets no client (404 at the proxy)."""
+    app = gateway_app.create_app(_cfg())  # no _ssl_context stub: bundles absent
+    with TestClient(app, base_url="https://testserver") as client:
+        client.post("/auth/login", json={"username": "admin", "password": "pw"})
+        assert client.get("/s/a/health").status_code == 404
+
+
+def test_auth_audit_allows_dev_role_under_mode_none(monkeypatch):
+    """`mode=none` has no session, so the role comes from `dev_role`.
+
+    The gate resolves it through `_session_role` (as the proxy and the
+    server-management routes do); reading `session["role"]` directly would 403 a
+    loopback dev user whose `dev_role` is admin.
+    """
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg(mode="none"))
+    with TestClient(app, base_url="https://testserver", client=_LOOPBACK) as c:
+        assert c.get("/auth/audit").status_code == 200
+
+
+def test_auth_audit_denies_non_admin_dev_role_under_mode_none(monkeypatch):
+    """Still fails closed when `dev_role` is not an admin-equivalent role."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg(mode="none")
+    cfg.auth.dev_role = "viewer"
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver", client=_LOOPBACK
+    ) as c:
+        assert c.get("/auth/audit").status_code == 403
+
+
+def test_auth_audit_denies_custom_role_named_admin(monkeypatch):
+    """The gate is a permission check, not a role-name match: a custom role is
+    unknown to the built-in presets and grants nothing."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg(mode="none")
+    cfg.auth.dev_role = "Admin"  # not the built-in `admin`
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver", client=_LOOPBACK
+    ) as c:
+        assert c.get("/auth/audit").status_code == 403

@@ -1,5 +1,0 @@
-croniter
-PyYaml
-requests
-types-PyYaml
-types-requests

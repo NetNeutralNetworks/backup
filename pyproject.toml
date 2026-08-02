@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nc-backup"
+version = "0.1.0"
+description = "Scheduling service and control-plane API for virtnbdbackup."
+requires-python = ">=3.12"
+# One install pulls everything: the CLI, the backup API service, and the
+# gateway (which serves the web UI).
+dependencies = [
+    "pydantic>=2",
+    "PyYAML>=6.0.3",
+    "croniter>=6.2.3",
+    "httpx2>=2.5.0",
+    "fastapi>=0.139.0",
+    # Upper-bounded: security.ClientCertProtocol subclasses uvicorn's private
+    # H11Protocol to lift the mTLS peer cert into the ASGI scope, so a version
+    # that could change those internals is a deliberate, test-gated upgrade.
+    "uvicorn>=0.51.0,<0.53",
+    # Faster event loop for the many concurrent SSE streams. Unconditional: the
+    # service is Linux-only (libvirt/virtnbdbackup/nbd/systemd/Docker), where
+    # uvloop is always available; serve.py's loop="auto" falls back to asyncio.
+    "uvloop>=0.21",
+    "APScheduler>=3.11,<4",
+    "cryptography>=44",
+    "starlette>=0.40",
+    # authlib is the OIDC client only; joserfc (its RFC-strict successor for
+    # JOSE) signs/verifies the gateway→backend user assertions with Ed25519.
+    "authlib>=1.6",
+    "joserfc>=1.0",
+    "itsdangerous>=2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.15",
+    "types-PyYAML>=6.0.12",
+]
+
+[project.scripts]
+nc-backup = "nc_backup.__main__:main"        # the server (serve-api / serve-gateway)
+nbctl = "nc_backup.cli:main"                 # the standalone API client + PKI CLI
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["nc_backup*"]
+
+[tool.setuptools.package-data]
+"nc_backup.gateway" = ["static/*", "static/js/*", "static/vendor/*"]
+
+[tool.pytest.ini_options]
+# Make src/ importable so `nc_backup` resolves when running pytest.
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88

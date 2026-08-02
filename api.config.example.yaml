@@ -1,0 +1,115 @@
+# nc-backup — the backup control-plane API config (YAML is the source of truth).
+#
+# Read by `nc-backup serve-api` (and by `nbctl pki ...`). The gateway has
+# its own file (gateway.config.example.yaml). Default location:
+#   /etc/ncubed/nc-backup/api/config.yaml
+
+# ---- shared server TLS ------------------------------------------------------
+# The server cert both listeners present (the API adds mandatory mTLS). It lives
+# at the fixed paths <root>/tls/{server.pem,server.key,cacert.pem}, where <root>
+# is /etc/ncubed/nc-backup (NC_BACKUP_ROOT moves the whole tree). `nbctl pki
+# init` generates the material (plus the CA + admin/gateway/metrics client certs
+# under <root>/api/pki); serve-api only consumes it and refuses to start if it's
+# missing. To supply your own, place the files at those paths before pki init.
+tls:
+  server_names: []    # extra SANs for the auto-generated cert (add the hostname browsers use)
+
+# ---- the backup control-plane API service (runs when `serve-api` starts) ----
+backup_server:
+  # Tunable settings edited through the `/config` API (admin-enforced). The
+  # `repositories` and `clusters` data resources live outside it, below.
+  config:
+    # How the backup server runs and connects to hypervisors. The dirs the
+    # server owns are fixed: <root>/api/pki (client certs), <root>/api/qemu-ssh
+    # (SSH identity + known_hosts, populated via the hostkeys API/CLI),
+    # <root>/api/qemu-tls (qemu+tls:// client certs), and the state dir
+    # /var/lib/nc-backup (NC_BACKUP_STATE_DIR moves it).
+    system:
+      max_workers: 4                             # global cap: max simultaneous backups across all hosts (default: CPU count)
+      max_concurrent_backups_per_hypervisor: 2   # per-host cap (default: 2); a hypervisor's own max_concurrent_backups overrides it
+
+    # How backups behave.
+    backup:
+      # Default retention (omit → 2 months; null → keep forever).
+      # unit: rotations | days | weeks | months
+      retention:
+        count: 2
+        unit: months
+      # Free space (% of the backup volume) that must remain after this and every
+      # running/queued backup completes; a backup that would breach it is refused.
+      # 0 disables the check. (default: 10)
+      min_free_percent: 10
+      misfire_grace_time: 3600    # seconds a missed scheduled run may still fire late (coalesced)
+
+    # How virtnbdbackup/virtnbdrestore are invoked (global).
+    runner:
+      backup_command: virtnbdbackup
+      restore_command: virtnbdrestore
+      map_command: virtnbdmap       # maps a chain to an NBD device for file-restore mounts
+      virsh_command: virsh          # discovery + recovery (same privilege)
+      keyscan_command: ssh-keyscan  # collects hypervisor SSH host keys
+      start_domain: true            # append --start-domain to backups (default)
+      scratch_dir: /var/tmp         # --scratchdir (fleecing data)
+      discovery_timeout: 30         # seconds per virsh probe (unreachable-host bound)
+      job_timeout:                  # optional wall-clock ceiling (s) per backup/restore run
+
+    # Optional: an alert is sent when a backup fails. Secrets are redacted in API responses.
+    notifications:
+      enabled: false
+      # provider:
+      #   type: jira_service_management
+      #   api_key: "<jsm-integration-api-key>"   # GenieKey for the JSM Ops integration
+
+    # Control-plane API — HTTPS with MANDATORY mTLS (uses the shared `tls` above).
+    # Exactly three client certs are accepted, minted by `nbctl pki init`:
+    #   admin   → superuser        ui → per-user roles (signed assertion)
+    #   metrics → the /metrics/* router only
+    api:
+      host: localhost             # loopback only (safe default); "::" = all interfaces (remote access)
+      port: 8443
+      # Role→permission definitions. Built-in roles: viewer, operator, admin,
+      # metrics, and cache (the gateway's read-only fleet-mirror identity:
+      # all.read + metrics.read + audit.read, nothing mutating). Each cert's role
+      # is fixed (admin → superuser, metrics → the `metrics` role) or, for the gateway,
+      # carried in a signed assertion. Override or add roles here (an entry
+      # replaces that role's permission set). `admin` is the exception: it always
+      # holds every permission, and an entry narrowing it is rejected — name a
+      # new role instead.
+      rbac:
+        roles: {}
+        # roles:
+        #   auditor: [all.read, audit.read]
+
+  # Where backups live. Storage is keyed by VM UUID within a repository:
+  # {repository.dir}/{uuid}/...  Managed by the /repositories API (any client).
+  repositories:
+    repositories:
+      - name: primary
+        dir: /mnt/backup
+        max_concurrent: 4          # max simultaneous backups to this repo (default: 4)
+    default_repository: primary
+
+  # KVM/QEMU clusters. A VM is defined on the cluster (not pinned to a host) and
+  # identified by its libvirt domain UUID.
+  clusters:
+    - name: cluster-a
+      hypervisors:
+        # `name` must not be "status" (reserved — it collides with a fixed API path).
+        - name: hv101
+          fqdn: hv101.example.com                # optional; omit for a local URI (qemu:///system)
+          uri: "qemu+ssh://root@{fqdn}/system"   # {fqdn} substituted; qemu+tls://root@{fqdn}/system also supported (keep the ssh login user in the userinfo — it's passed to virtnbdbackup's data-channel ssh session)
+          nbd_ip: 10.0.0.101                     # optional; --nbd-ip, falls back to fqdn
+          nbd_tls: false
+          max_concurrent_backups:                # optional per-host override; unset → system.max_concurrent_backups_per_hypervisor
+      vms:
+        - uuid: 550e8400-e29b-41d4-a716-446655440000
+          name: FW02
+          type: auto                             # auto (full+incremental) | copy
+          compress: true                         # toggling on/off starts a new chain; compressed chains can't be file-mounted (restore only)
+          compress_level: 8                      # optional lz4 level 1-16 (default 8); needs compress: true
+          raw: false
+          verify: true                           # verify each backup after it completes; false skips the post-backup verify phase
+          disks: []                              # empty = all
+          schedule: "* * 2,15 * *"
+          rotation: "0 0 1 * *"
+          retention: { count: 12, unit: rotations }   # optional per-VM override

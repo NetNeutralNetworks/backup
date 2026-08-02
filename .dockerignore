@@ -1,0 +1,10 @@
+# Allowlist: exclude everything, then re-include only what the image installs.
+*
+!pyproject.toml
+!README.md
+!src
+!deploy/docker-entrypoint.sh
+
+# ...but keep caches out of the re-included package directory.
+**/__pycache__
+**/*.pyc

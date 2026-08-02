@@ -1,0 +1,944 @@
+import asyncio
+import datetime
+import os
+from types import SimpleNamespace
+
+import pytest
+from conftest import fake_locate
+
+from nc_backup import discovery
+from nc_backup.config import AppConfig, Vm
+from nc_backup.jobs import Job, JobManager
+from nc_backup.routers.common import sse_events
+
+_UTC = datetime.UTC
+
+
+def _mgr(tmp_path):
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}
+    )
+    return JobManager(lambda: cfg)
+
+
+# ---- job store lives under the fixed state dir (off the backup volumes) -----
+
+
+def _repo_cfg(tmp_path):
+    return AppConfig(
+        repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
+    )
+
+
+def test_job_db_lives_under_state_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path / "state"))
+    cfg = _repo_cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+    assert jm._job_store() is not None
+    assert (tmp_path / "state" / "history.db").is_file()
+    assert not (tmp_path / "repo" / "state").exists()  # nothing under the repo
+
+
+def test_job_store_degrades_when_state_dir_unwritable(tmp_path, monkeypatch):
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", "/proc/nc-backup-nope")
+    cfg = _repo_cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+    assert jm._job_store() is None  # logged + degraded, no crash
+
+
+@pytest.mark.parametrize("expose,present", [(True, True), (False, False)])
+def test_global_event_stream_gates_commands(tmp_path, expose, present):
+    """The global /jobs/stream publishes summaries straight from the manager, so
+    the expose_commands gate has to hold here and not just on the detail routes."""
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"api": {"expose_commands": expose}},
+    )
+    jm = JobManager(lambda: cfg)
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="copy",
+    )
+    job.commands.append({"phase": "backup", "argv": ["virtnbdbackup", "-d", "vm"]})
+    queue: asyncio.Queue = asyncio.Queue(maxsize=8)
+    jm._events.add(queue)
+    jm._emit_event("finished", job)
+    assert ("commands" in queue.get_nowait()["job"]) is present
+
+
+def test_event_stream_unsubscribes_on_close(tmp_path):
+    """Closing the stream must drop the queue right there, not at generator GC:
+    until it is gone `_publish` keeps feeding a dead client and `_evict_finished`
+    refuses to evict the job."""
+
+    async def scenario():
+        jm = _mgr(tmp_path)
+        job = Job(
+            id="j1",
+            uuid="11111111-1111-1111-1111-111111111111",
+            cluster="c1",
+            kind="backup",
+            level="copy",
+        )
+        job.status = "running"
+        job.lines.append("hello")  # backlog, so the first pull doesn't block
+        stream = jm.event_stream(job)
+        assert await anext(stream) == ("line", "hello")
+        assert len(job.subscribers) == 1
+        await stream.aclose()
+        assert job.subscribers == set()
+
+    asyncio.run(scenario())
+
+
+def test_sse_events_closes_its_source(tmp_path):
+    """The route wraps its source in `sse_events`; closing the wrapper has to
+    close the source, otherwise the unsubscribe above never runs."""
+
+    async def scenario():
+        closed = False
+
+        async def source():
+            nonlocal closed
+            try:
+                yield ("line", "hello")
+                yield ("line", "world")
+            finally:
+                closed = True
+
+        state = SimpleNamespace(config=_repo_cfg(tmp_path))
+        stream = sse_events(state, source())
+        assert await anext(stream) == {"type": "line", "data": "hello"}
+        await stream.aclose()
+        assert closed
+
+    asyncio.run(scenario())
+
+
+def test_resolve_chain_new_period_starts_full(tmp_path):
+    jm = _mgr(tmp_path)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
+    now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=_UTC)
+    output, level = jm._resolve_chain(
+        vm, None, now, last_broken=False, backup_dir=tmp_path / "b"
+    )
+    assert level == "full"
+    assert (
+        output
+        == tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240715_120000"
+    )
+
+
+def test_resolve_chain_continues_healthy_chain(tmp_path):
+    jm = _mgr(tmp_path)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
+    chain.mkdir(parents=True)  # an existing chain in the period
+    output, level = jm._resolve_chain(
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 0, 0, tzinfo=_UTC),
+        last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "inc"
+    assert output == chain
+
+
+def test_resolve_chain_new_full_when_last_broken(tmp_path, monkeypatch):
+    jm = _mgr(tmp_path)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
+    (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    ).mkdir(parents=True)
+    now = datetime.datetime(2024, 7, 16, 8, 0, tzinfo=_UTC)
+    output, level = jm._resolve_chain(
+        vm, None, now, last_broken=True, backup_dir=tmp_path / "b"
+    )
+    assert level == "full"
+    assert (
+        output
+        == tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240716_080000"
+    )
+
+
+def test_resolve_chain_manual_full_starts_new_chain(tmp_path):
+    jm = _mgr(tmp_path)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="auto", rotation="0 0 1 * *"
+    )
+    (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    ).mkdir(parents=True)
+    output, level = jm._resolve_chain(
+        vm,
+        "full",
+        datetime.datetime(2024, 7, 16, 9, 0, tzinfo=_UTC),
+        last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "full"
+    assert output.name == "20240716_090000"
+
+
+def test_resolve_chain_copy_always_new_chain(tmp_path):
+    jm = _mgr(tmp_path)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111", type="copy"
+    )  # copy has no rotation
+    (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    ).mkdir(parents=True)
+    output, level = jm._resolve_chain(
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 10, 0, tzinfo=_UTC),
+        last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "copy"
+    assert output.name == "20240716_100000"
+
+
+def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
+    from nc_backup import catalog
+
+    jm = _mgr(tmp_path)
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
+    chain.mkdir(parents=True)
+    catalog.write_chain_meta(
+        chain, compress=False, compress_level=None
+    )  # existing: off
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111",
+        type="auto",
+        rotation="0 0 1 * *",
+        compress=True,
+    )  # now: on
+    output, level = jm._resolve_chain(
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
+        last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "full"  # toggled → fresh chain
+    assert output.name == "20240716_110000"
+
+
+def test_resolve_chain_continues_when_compression_unchanged(tmp_path):
+    from nc_backup import catalog
+
+    jm = _mgr(tmp_path)
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
+    chain.mkdir(parents=True)
+    catalog.write_chain_meta(chain, compress=True, compress_level=8)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111",
+        type="auto",
+        rotation="0 0 1 * *",
+        compress=True,
+        compress_level=12,
+    )
+    output, level = jm._resolve_chain(
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
+        last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "inc"  # only the level changed → same chain
+    assert output == chain
+
+
+def test_resolve_chain_continues_unmarked_chain_on_toggle(tmp_path):
+    # A pre-feature chain has no marker → compression state is unknown → we must
+    # not force a full (avoids a churn of fulls after upgrade).
+    jm = _mgr(tmp_path)
+    chain = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240701_000000"
+        / "20240701_000000"
+    )
+    chain.mkdir(parents=True)
+    vm = Vm(
+        uuid="11111111-1111-1111-1111-111111111111",
+        type="auto",
+        rotation="0 0 1 * *",
+        compress=True,
+    )
+    output, level = jm._resolve_chain(
+        vm,
+        None,
+        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
+        last_broken=False,
+        backup_dir=tmp_path / "b",
+    )
+    assert level == "inc"
+    assert output == chain
+
+
+def test_copy_uses_isolated_checkpoint_dir(tmp_path):
+    """A copy is standalone (a qcow2-v2 image can't store bitmaps), so it must
+    not share the per-VM checkpoint store — else virtnbdbackup would redefine a
+    chained VM's stale checkpoint and fail. Copy gets its own per-backup dir; a
+    chained level keeps the shared store."""
+    from nc_backup.config import Hypervisor
+
+    jm = _mgr(tmp_path)
+    hv = Hypervisor(name="h", fqdn="h")
+    out = (
+        tmp_path
+        / "b"
+        / "11111111-1111-1111-1111-111111111111"
+        / "20240716_100000"
+        / "20240716_100000"
+    )
+    shared = tmp_path / "b" / "11111111-1111-1111-1111-111111111111" / "checkpoints"
+
+    bdir = tmp_path / "b"
+    copy_spec = jm._build_spec(
+        hv,
+        Vm(uuid="11111111-1111-1111-1111-111111111111", type="copy"),
+        "dom",
+        out,
+        "copy",
+        20000,
+        bdir,
+    )
+    assert copy_spec.checkpoint_dir == out / "checkpoints"  # isolated, per-backup
+
+    full_spec = jm._build_spec(
+        hv,
+        Vm(uuid="11111111-1111-1111-1111-111111111111", type="auto"),
+        "dom",
+        out,
+        "full",
+        20001,
+        bdir,
+    )
+    assert full_spec.checkpoint_dir == shared  # chained VMs share the store
+
+
+def _cluster_cfg(tmp_path):
+    return AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "hv1.example"}],
+                "vms": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "type": "copy"}
+                ],
+            }
+        ],
+    )
+
+
+def test_submit_backup_releases_nbd_port_on_failure(tmp_path, monkeypatch):
+    """A submission that fails after the nbd port is allocated (here, size
+    estimation) must release the port and the uuid reservation — otherwise the
+    port leaks for the process lifetime and the VM wedges as busy."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    cfg = _cluster_cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+
+    async def boom(*a, **k):
+        raise RuntimeError("estimation failed")
+
+    monkeypatch.setattr(jm, "_estimate_backup_size", boom)
+
+    async def scenario():
+        cluster = cfg.clusters[0]
+        with pytest.raises(RuntimeError):
+            await jm.submit_backup(cluster, cluster.vms[0], "copy")
+
+    asyncio.run(scenario())
+    assert jm._used_ports == set()  # allocated port released
+    assert jm._active == {}  # uuid reservation freed
+
+
+def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):
+    """A cancel landing after the worker slot is acquired but before the phase
+    launches must prevent the process from starting at all."""
+    from nc_backup.jobs import Job
+
+    jm = _mgr(tmp_path)
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="copy",
+    )
+    job.status = "cancelling"
+
+    async def scenario():
+        return await jm._exec_phase(job, ["/bin/true"], "backup", None)
+
+    rc, timed_out = asyncio.run(scenario())
+    assert (rc, timed_out) == (-1, False)
+    assert job.proc is None  # never launched
+    assert job.commands == []  # and not even recorded as a run command
+
+
+def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
+    """A job cancelled while still queued (parked on the worker semaphore, no
+    process to signal) must resolve to `cancelled` promptly instead of hanging
+    until a slot frees."""
+    from nc_backup.jobs import Job
+
+    cfg = AppConfig(
+        config={"system": {"max_workers": 1}},
+        repositories={"repositories": [{"name": "p", "dir": str(tmp_path / "repo")}]},
+    )
+    jm = JobManager(lambda: cfg)
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="copy",
+    )
+    jm._jobs[job.id] = job
+
+    async def scenario():
+        await jm._sem.acquire()  # exhaust the single worker slot
+        job.run_task = asyncio.create_task(jm._run(job, ["/bin/true"], [], "backup"))
+        for _ in range(50):  # let it reach and park on the semaphore
+            await asyncio.sleep(0)
+        assert job.status == "queued" and job.proc is None  # genuinely parked
+        result = await jm.cancel(job.id)
+        # The task must finish on its own — the single slot is never released,
+        # so anything relying on a freed slot would still be parked here. No
+        # wait_for (its timeout would cancel the task itself); assert INSIDE the
+        # coroutine, before asyncio.run's shutdown cancels leftovers — either
+        # would mask the bug.
+        for _ in range(200):
+            if job.run_task.done():
+                break
+            await asyncio.sleep(0.005)
+        assert result is True
+        assert job.run_task.done(), "cancel left the job parked on the worker slot"
+        assert job.status == "cancelled"
+        assert job.proc is None  # never launched
+
+    asyncio.run(scenario())
+
+
+def test_global_events_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    stub = tmp_path / "vnb"
+    stub.write_text("#!/bin/bash\necho hi\nexit 0\n")
+    stub.chmod(0o755)
+    verify_stub = tmp_path / "vnbrestore"
+    verify_stub.write_text("#!/bin/bash\nexit 0\n")  # silent post-backup verify
+    verify_stub.chmod(0o755)
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={
+            "runner": {"backup_command": str(stub), "restore_command": str(verify_stub)}
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg)
+        seen: list[str] = []
+
+        async def collect():
+            async for event in jm.events():
+                seen.append(event["type"])
+                if event["type"] == "job.finished":
+                    return
+
+        task = asyncio.create_task(collect())
+        while not jm._events:  # wait for the subscriber to register
+            await asyncio.sleep(0)
+        cluster = cfg.clusters[0]
+        await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(task, timeout=15)
+        return seen
+
+    seen = asyncio.run(scenario())
+    assert seen == ["job.queued", "job.started", "job.finished"]
+
+
+def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monkeypatch):
+    import nc_backup.jobs_space as jobs_space
+    from nc_backup.jobs import Job, JobError
+
+    jm = _mgr(tmp_path)  # min_free_percent defaults to 10
+    monkeypatch.setattr(
+        jobs_space.storage,
+        "volume_usage",
+        lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
+    )
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c",
+        kind="backup",
+        level="full",
+        repository="r",
+        repository_dir=tmp_path / "b",
+    )
+    # 250 B reserved (this job + one other, same repo) vs a 100 B floor.
+    jm._reservations = {"j1": ("r", 100), "other": ("r", 150)}
+    with pytest.raises(JobError, match="insufficient free space"):
+        jm._check_free_space(job)
+
+
+def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
+    import nc_backup.jobs_space as jobs_space
+    from nc_backup.jobs import Job
+
+    jm = _mgr(tmp_path)
+    monkeypatch.setattr(
+        jobs_space.storage,
+        "volume_usage",
+        lambda d: {"total_bytes": 1000, "used_bytes": 800, "free_bytes": 200},
+    )
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c",
+        kind="backup",
+        level="full",
+        repository="r",
+        repository_dir=tmp_path / "b",
+    )
+    # A huge reservation on a DIFFERENT repo must not count against this one.
+    jm._reservations = {"j1": ("r", 50), "other": ("archive", 10**12)}
+    jm._check_free_space(job)  # 200 - 50 = 150 >= 100 → no raise
+
+
+def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
+    import nc_backup.jobs_space as jobs_space
+    from nc_backup.jobs import Job
+
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"backup": {"min_free_percent": 0}},
+    )
+    jm = JobManager(lambda: cfg)
+
+    def boom(d):  # must not even be consulted when disabled
+        raise AssertionError("volume_usage should not be called")
+
+    monkeypatch.setattr(jobs_space.storage, "volume_usage", boom)
+    jm._reservations = {"x": ("r", 10**12)}
+    jm._check_free_space(
+        Job(
+            id="j",
+            uuid="00000000-0000-0000-0000-000000000000",
+            cluster="c",
+            kind="backup",
+            level="full",
+            repository="r",
+            repository_dir=tmp_path / "b",
+        )
+    )
+
+
+def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
+    """A workspace it cannot create → a `failed` job carrying the reason, not a
+    task that dies silently leaving the job frozen at `queued` (and the VM
+    locked forever)."""
+    if os.geteuid() == 0:
+        pytest.skip("filesystem permission bits don't apply to root")
+
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+
+    backup_dir = tmp_path / "b"
+    backup_dir.mkdir()
+    # The VM's own subtree can't be created (r-x, no write), so writing the
+    # backup output dir under it raises PermissionError.
+    vm_dir = backup_dir / "a1a1a1a1-1111-1111-1111-111111111111"
+    vm_dir.mkdir()
+    vm_dir.chmod(0o500)
+
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "default", "dir": str(backup_dir)}]},
+        config={"runner": {"backup_command": "true"}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job, jm
+
+    try:
+        job, jm = asyncio.run(scenario())
+        assert job.status == "failed"
+        assert job.error and "Permission denied" in job.error  # says why
+        assert "a1a1a1a1-1111-1111-1111-111111111111" in job.error  # and where
+        assert not jm.is_active(
+            "a1a1a1a1-1111-1111-1111-111111111111"
+        )  # per-VM lock was released
+    finally:
+        vm_dir.chmod(0o700)  # let pytest clean up the tmp tree
+
+
+def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
+    """runner.job_timeout bounds a wedged run: past the ceiling it is torn
+    down via the normal SIGTERM path and marked failed — the worker slot,
+    per-VM lock and NBD port come back."""
+    from nc_backup import jobs as jobs_mod
+
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    monkeypatch.setattr(jobs_mod, "_CANCEL_GRACE_SECONDS", 0.3)
+    stub = tmp_path / "vnb-hang"
+    stub.write_text("#!/bin/bash\necho running\nsleep 60\n")
+    stub.chmod(0o755)
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"runner": {"backup_command": str(stub), "job_timeout": 0.3}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [
+                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
+                ],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job, jm
+
+    job, jm = asyncio.run(scenario())
+    assert job.status == "failed"
+    assert "timed out" in (job.error or "")
+    assert not jm.is_active("a1a1a1a1-1111-1111-1111-111111111111")
+
+
+def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
+    """A successful base backup records the chain's compression in its marker,
+    so mounts can be denied and a later toggle forces a fresh chain."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    ok = tmp_path / "ok"  # stands in for both virtnbdbackup and the verify pass
+    ok.write_text("#!/bin/bash\necho done\nexit 0\n")
+    ok.chmod(0o755)
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"runner": {"backup_command": str(ok), "restore_command": str(ok)}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [
+                    {
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                        "type": "copy",
+                        "compress": True,
+                        "compress_level": 5,
+                    }
+                ],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    from nc_backup import catalog
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded", job.error
+    assert catalog.chain_is_compressed(job.output_dir) is True
+    assert catalog.read_chain_meta(job.output_dir)["compress_level"] == 5
+
+
+def test_vm_verify_disabled_skips_post_backup_verify(tmp_path, monkeypatch):
+    """`verify: false` on a VM skips the post-backup verify phase: the job
+    succeeds on the backup alone even when a verify run would have failed."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    ok = tmp_path / "ok"
+    ok.write_text("#!/bin/bash\necho done\nexit 0\n")
+    ok.chmod(0o755)
+    fail = tmp_path / "fail"  # would fail the job if verify ran
+    fail.write_text("#!/bin/bash\nexit 1\n")
+    fail.chmod(0o755)
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"runner": {"backup_command": str(ok), "restore_command": str(fail)}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [
+                    {
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                        "type": "copy",
+                        "verify": False,
+                    }
+                ],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded", job.error
+    assert job.verify_failed is False
+    assert all(c["phase"] != "verify" for c in job.commands)
+
+
+def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
+    """A successful backup refreshes {uuid}/meta.json with the VM's last-known
+    identity (deleted_at=None), so it survives config removal and DB loss, and a
+    rename is reflected on the next run."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    ok = tmp_path / "ok"  # stands in for virtnbdbackup and the verify pass
+    ok.write_text("#!/bin/bash\necho done\nexit 0\n")
+    ok.chmod(0o755)
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"runner": {"backup_command": str(ok), "restore_command": str(ok)}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [
+                    {
+                        "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                        "name": "web-01",
+                        "type": "copy",
+                        "raw": True,
+                    }
+                ],
+            }
+        ],
+    )
+
+    from nc_backup import catalog
+
+    async def run_one():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    job = asyncio.run(run_one())
+    assert job.status == "succeeded", job.error
+    meta = catalog.read_meta(job.repository_dir, "a1a1a1a1-1111-1111-1111-111111111111")
+    assert meta["name"] == "web-01" and meta["cluster"] == "c1"
+    assert meta["raw"] is True and meta["deleted_at"] is None
+
+    cfg.clusters[0].vms[0].name = "web-01-renamed"
+    job2 = asyncio.run(run_one())
+    assert job2.status == "succeeded", job2.error
+    assert (
+        catalog.read_meta(job2.repository_dir, "a1a1a1a1-1111-1111-1111-111111111111")[
+            "name"
+        ]
+        == "web-01-renamed"
+    )
+
+
+def test_ssh_credentials_auto_resolve_for_remote_uris(tmp_path):
+    from nc_backup.config import qemu_ssh_dir
+
+    ssh = qemu_ssh_dir()
+    ssh.mkdir(parents=True)
+    (ssh / "id_ed25519").write_text("k")
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+    )
+    jm = JobManager(lambda: cfg)
+    key = str(ssh / "id_ed25519")
+    # Remote transports (+ssh / +tls): user from URI userinfo, discovered key.
+    assert jm._ssh_credentials("qemu+ssh://root@h/system") == ("root", key)
+    assert jm._ssh_credentials("qemu+tls://admin@h/system") == ("admin", key)
+    # +tls without userinfo → no ssh user, key still resolved.
+    assert jm._ssh_credentials("qemu+tls://h/system") == (None, key)
+    # Local URI → no ssh at all.
+    assert jm._ssh_credentials("qemu:///system") == (None, None)
+
+
+def test_ssh_credentials_no_key_when_none_in_qemu_ssh(tmp_path):
+    from nc_backup.config import qemu_ssh_dir
+
+    qemu_ssh_dir().mkdir(parents=True)  # empty — no id_* key
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+    )
+    jm = JobManager(lambda: cfg)
+    # User still comes from the URI; only the key is absent.
+    assert jm._ssh_credentials("qemu+ssh://root@h/system") == ("root", None)
+
+
+# ---- output segmentation (progress-bar carriage returns) --------------------
+
+
+async def _collect_output(data: bytes):
+    from nc_backup.engine import iter_output
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(data)
+    reader.feed_eof()
+    return [seg async for seg in iter_output(reader)]
+
+
+def test_iter_output_splits_cr_and_lf():
+    # tqdm redraws with \r; real log lines end with \n. \r\n is one line.
+    data = b"bar 1%\rbar 50%\rbar 100%\nINFO done\r\nnext\n"
+    segs = asyncio.run(_collect_output(data))
+    assert segs == [
+        ("bar 1%", "\r"),  # redraw
+        ("bar 50%", "\r"),  # redraw
+        ("bar 100%", "\n"),  # tqdm's final frame ends with \n → committed
+        ("INFO done", "\n"),  # \r\n collapses to one committed line
+        ("next", "\n"),
+    ]
+
+
+def test_iter_output_holds_trailing_cr_across_chunks():
+    from nc_backup.engine import iter_output
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        segs = []
+        gen = iter_output(reader)
+        reader.feed_data(b"bar 100%\r")  # lone trailing \r — could be \r\n
+        reader.feed_data(b"\nINFO next\n")  # ...the \n arrives next chunk
+        reader.feed_eof()
+        async for seg in gen:
+            segs.append(seg)
+        return segs
+
+    # The \r\n split across reads must still collapse to a single committed line.
+    assert asyncio.run(scenario()) == [("bar 100%", "\n"), ("INFO next", "\n")]
+
+
+def test_iter_output_flushes_unterminated_tail():
+    assert asyncio.run(_collect_output(b"no newline at eof")) == [
+        ("no newline at eof", "\n")
+    ]
+
+
+def test_ansi_escapes_stripped_from_output():
+    # tqdm multi-bar emits cursor moves (ESC[A) even with --nocolor; they must
+    # be stripped so captured lines aren't littered with literal "[A".
+    from nc_backup.engine import ANSI_RE
+
+    assert ANSI_RE.sub("", "\x1b[Asaving disk vdb: 50%\x1b[A") == "saving disk vdb: 50%"
+    assert ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
+    assert ANSI_RE.sub("", "plain line") == "plain line"  # untouched
+    assert ANSI_RE.sub("", "\x1b[A") == ""  # escape-only frame
+
+
+def test_progress_regex_matches_tqdm_bars_only():
+    # Bar frames (\r- or \n-terminated) are recognised by the "<pct>%|"
+    # signature; ordinary log lines are not.
+    from nc_backup.engine import PROGRESS_RE
+
+    assert PROGRESS_RE.search("saving disk vdb:   3%|OO   | 64.0M/2.00G")
+    assert PROGRESS_RE.search("saving disk vda: 100%|OOOOO| 48.4M/48.4M")
+    assert not PROGRESS_RE.search("[ts] INFO root disk - backup [vdb]: 2.0GiB")
+    assert not PROGRESS_RE.search("Total saved disk data: [2.0GiB]")

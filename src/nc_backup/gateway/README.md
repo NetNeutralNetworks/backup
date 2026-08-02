@@ -1,0 +1,238 @@
+# nc-backup gateway
+
+The gateway (module `nc_backup.gateway`) serves the web UI and is part of the
+`nc_backup` package. It runs as a **separate process** from the backup API and
+reads its **own config file** (`<root>/gateway/config.yaml`, where `<root>` is
+`/etc/ncubed/nc-backup`; `NC_BACKUP_ROOT` moves the whole tree) — a shared
+`tls` section plus the `gateway:` section.
+
+## How it works
+
+The backup API only speaks HTTPS with **mandatory mTLS**, and a browser can't
+present a client certificate — so this is a reverse proxy that:
+
+- serves the static web UI (`static/`), and
+- can front **several** backup servers: it holds each server's client cert + CA
+  (from `gateway.servers`) and forwards `/s/{server}/api/*` and
+  `/s/{server}/health` to that backend, streaming SSE through. The UI shows a
+  read-only **server picker**.
+- sits behind **authentication** — a fixed local user (dev) or OIDC/OAuth
+  (prod), selected in the config. Certs and secrets stay on the host, never in
+  the browser.
+
+Installed with the package (`pip install -e .`) — no separate extra.
+
+### Static UI layout
+
+The SPA is native ES modules under `static/js/` — no build step. `index.html`
+loads `js/main.js` (routing, theme, auth, boot) as the entry module; each view
+lives in its own module (`dashboard.js`, `vms.js`, `jobs.js`, …) over shared
+plumbing (`core.js` helpers/API, `charts.js` ECharts infra, `components.js`
+dialogs/cron editor, `live.js` SSE). Shared mutable state lives in `state.js`:
+imported bindings are read-only, so cross-module writes go through its
+setters. Caching is `Cache-Control: no-cache` + the StaticFiles ETag — every
+load revalidates (304s when unchanged), so there are no `?v=` cache busters.
+The vendored ECharts stays a classic script; modules use the `echarts` global.
+
+## Run
+
+```sh
+nc-backup serve-gateway --config-file /etc/ncubed/nc-backup/gateway/config.yaml
+```
+
+Started separately from `nc-backup serve-api` (the backup API). `--host`/`--port`
+override the listener.
+
+### The gateway's certificate
+
+The gateway serves HTTPS from the fixed `<root>/tls/server.pem`/`server.key`
+and refuses to start unless those **and** `<root>/tls/cacert.pem` are present
+and loadable — even though the :9443 listener is server-cert only and never
+verifies clients, so the cacert is required but otherwise unused.
+
+Co-located with a backup API, that is the shared cert `nbctl pki init` writes
+there. On a **gateway-only host** there is no such PKI, so generate one:
+
+```sh
+nbctl gateway tls init --name gw.example.com
+```
+
+This mints a throwaway CA, issues the server cert from it, and writes all three
+files to the fixed tls paths. Names come from `--name` (repeatable) plus
+`tls.server_names`; the first becomes the CN, and loopback is always covered.
+Trust the written `cacert.pem` in the browser or OS store to avoid a warning.
+
+The CA key is discarded immediately, as `pki init` does — so there is no renewal.
+`--force` reissues, which mints a *new* CA that must be trusted again; that is
+also how you add a hostname or replace an expiring cert.
+
+The certificate lasts 397 days — shorter than the API's 10-year server cert
+because this one is browser-facing, and Safari and Chrome enforce the
+CA/Browser-Forum 398-day cap even on a root you imported yourself. `--days`
+overrides it, at the cost of those browsers refusing the certificate. The CA
+itself lasts 10 years, and `ca._leaf_not_after` clamps any leaf to it.
+
+To use a certificate from a real CA instead, place your own files at the fixed
+tls paths and don't run this command — put the issuing chain in `cacert.pem` so
+the startup check passes. Fronting the gateway with a TLS-terminating proxy works
+too, and is the common production choice.
+
+Refused outright, even with `--force`: running this on a host that carries the
+backup API's PKI. There the tls dir holds the shared cert, and its `cacert.pem`
+is the API listener's `ssl_ca_certs` — replacing it would make the API reject
+every client certificate it ever issued (admin, metrics and every enrolled
+gateway at once). A co-located gateway simply serves the shared cert.
+
+### Config (the `gateway:` section)
+
+```yaml
+tls:                                  # shared server cert (same as the API presents)
+  server_names: []
+gateway:
+  host: "::"
+  port: 9443                          # always HTTPS over the shared tls cert
+  session_secret: "<random hex>"      # signs the session cookie
+  auth:
+    mode: local                       # none | local | oauth (default: local)
+    dev_role: admin                   # role granted in mode=none (localhost dev only)
+    local:
+      users:                          # each user gets a backend role
+        - { username: admin, password: "changeme", role: admin }   # plaintext or a pbkdf2_sha256$… hash
+    # oauth: { issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role }
+  servers:
+    # written by enrollment; each server's client bundle is derived from its
+    # id: <root>/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}
+    - { id: local, label: "Local", url: "https://localhost:8443" }
+```
+
+- **`mode: none`** disables the login entirely (dev); every request is granted
+  `auth.dev_role`. The gateway serves it only to loopback clients — requests from
+  any non-loopback peer get 401 regardless of bind address.
+- **`mode: local`** (the default) is a users list, each with a backend role
+  (`viewer | operator | admin`, or a custom role from the API file's
+  `backup_server.config.api.rbac`). With no users configured every login is
+  rejected (fail closed). Store a hash instead of plaintext:
+  `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`.
+- **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
+  at your provider); `group_roles` maps the user's groups to a backend role.
+- Backup servers — co-located or remote — are enrolled (below); enrollment
+  writes each server's bundle to its derived `<root>/gateway/mtls/<id>/`
+  directory. There are no bundle paths to configure.
+
+## Adding a backup server
+
+Each backup server runs its own CA, so the gateway needs that server's CA cert
+and a client bundle it issued. `pki export-gateway` packages them with the URL
+into one string, and `gateway servers add` installs it.
+
+On the **backup server**:
+
+```sh
+nbctl pki export-gateway              # → ./<host>-enrollment.txt (0600)
+```
+
+The URL defaults to `https://<tls.server_names[0]>:<api.port>`, falling back to
+the server certificate's CN; `--url` overrides it. The id and label default to
+that hostname. The URL's host must be one of the server certificate's names —
+the backend binds each user assertion to the name the gateway verified it as, so
+a URL it doesn't recognise would 403 every request. That is checked here rather
+than left to fail at runtime.
+
+**The file contains a private key.** Move it over ssh/scp and delete it after.
+
+On the **gateway**:
+
+```sh
+nbctl gateway servers add @hv01-enrollment.txt --verify
+nbctl gateway servers list -t
+nbctl gateway servers rm hv01
+```
+
+`add` writes the bundle to `<root>/gateway/mtls/<id>/` (0700, key 0600) and
+appends the `servers[]` entry. `--id`/`--label`/`--url` override the exported
+values, and `--verify` probes the
+backend over the new bundle — a 403 there is the expected answer, since the
+gateway identity is only authorized when carrying a per-user assertion, which
+only the running gateway mints. **Restart `serve-gateway`** to pick the server
+up; clients and signing keys are built at startup.
+
+### …or from the web UI
+
+The **Backup servers** page has the same three actions for signed-in admins:
+paste the enrollment string into "Add backup server…", edit a server's name or
+URL, and remove one behind a typed confirmation. Editing can also
+rotate the credentials — paste a fresh enrollment string — but never exposes the
+certificate paths, which stay derived from the server's id.
+
+Until `serve-gateway` restarts, an enrolled server is listed as *restart
+required* and a banner sits above every page. That banner is the gateway
+comparing its config file against what it actually loaded, so it appears for CLI
+and hand edits too, and clears itself on restart.
+
+These routes (`/gateway/servers`) are **admin-only** and refuse a request whose
+`Origin` isn't this gateway — the session cookie's `SameSite=lax` is the only
+other CSRF defence, and they write a private key and the config file. The same
+Origin check covers `/auth/logout`. A tool calling them directly must send the
+header; the CLI does not use them at all, it edits the files.
+
+A server already configured is refused: by id, by URL (normalized), and by CA
+fingerprint — which catches the same host enrolled again under a different name.
+`--force` overrides only the last of these, for two distinct servers that
+genuinely share a CA.
+
+`rm` deletes the server's `<root>/gateway/mtls/<id>/` bundle directory along
+with the entry.
+
+Light/dark theme toggle in the sidebar footer (first visit follows the OS
+`prefers-color-scheme`; the choice persists in `localStorage`).
+
+## Pages
+
+- **Dashboard** — health KPIs (VM protection, storage, days-until-full, backup
+  success, scheduled runs; server liveness in all-servers scope, host CPU/memory
+  gauges per server), trend charts, live recent activity, next scheduled runs.
+  One code path for both scopes, fed by the gateway's `/fleet/*` endpoints
+  (`?servers=` scoping in per-server view).
+- **Servers** — every backend and its live status (version, scheduler,
+  backup dir, mTLS listener, client identities, reachability); switch the active
+  server from here or the sidebar picker.
+- **Clusters** — hypervisors + VMs per cluster (labelled with the active backup
+  server + each hypervisor's resolved connection URI), with add, edit and remove
+  dialogs (clusters, hypervisor fqdn/uri/nbd, VM schedule/rotation/type/disks).
+  "Add VMs" discovers the cluster's libvirt domains
+  (`GET /clusters/{c}/domains`), lists the unconfigured ones as checkboxes
+  (plus manual UUID entry), and adds the checked set in one batch with shared
+  properties (`POST /clusters/{c}/vms` accepts a list, all-or-nothing).
+- **VMs** — all VMs; per-VM detail with location (virsh discovery), storage
+  used, backup chains (expandable detail; delete with an explicit *force*
+  option — the server 409s unforced deletes), manual backup (level override),
+  restore and edit dialogs. **Remove** deletes the VM from config: its backups
+  are always trimmed to the newest chain, kept on disk as an *orphan*.
+  An **Orphaned backups** section lists backups of deleted VMs/clusters
+  (`GET /orphans`, meta.json-enriched) — still restorable (explicit
+  cluster + hypervisor pick required) and prunable (typed confirmation deletes
+  everything). Cluster deletion (typed confirmation) orphans all its VMs the
+  same way. The edit dialog's schedule/rotation fields are a
+  live **cron editor**: plain-English description, next fire times (UTC +
+  local; rotation shows period boundaries instead), per-field `?` help, and
+  warnings for the two server gotchas (dom+dow both set → rejected; numeric
+  weekdays → cron/APScheduler disagree on 0=Sun vs 0=Mon).
+- **Storage** — separate dashboard: volume gauge, totals, and per-VM usage
+  (bytes, chains, restore points) sorted by size.
+- **Jobs** — global history with status/kind filters, live-updating; job
+  detail with live SSE log stream, executed commands, cancel.
+- **Config** — tabbed per-section editor (system/backup/runner/notifications/
+  api/scheduler/clusters) generated from the **pydantic models themselves**:
+  `app.py` imports `nc_backup.config.AppConfig` and serves its JSON schema
+  at `/ui/schema` (no schema endpoint on the backup API, nothing duplicated).
+  Fields are typed from the schema — ints get number inputs, bools checkboxes,
+  enums selects, nullable objects (retention, tls) get a configured/null
+  toggle with nested fields, and the notifications provider is a type picker
+  that reveals the chosen provider's fields. Saving PUTs the whole section;
+  422s are shown per-field.
+- **Audit** — the backend audit log (who did which mutating action), tabbed by
+  action category (All / Config / Inventory / Catalog / Host keys / Jobs) with actor,
+  action, since and limit filters (all server-side); clicking a row opens the
+  full entry in a modal. The nav item appears only for callers holding
+  `audit.read` (the backend enforces regardless).
+

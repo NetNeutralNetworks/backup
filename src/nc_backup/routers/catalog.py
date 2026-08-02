@@ -1,0 +1,371 @@
+"""Backup catalog (filesystem-derived), retention cleanup, orphans, storage.
+
+Everything here reads `{backup_dir}/{uuid}/...` and the YAML config — never
+the history DB — so browsing/restore/delete keep working if `history.db` is lost.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+from http import HTTPStatus
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+
+from .. import catalog, storage
+from ..config import RetentionPolicy
+from ..rbac import Permission
+from ..security import CallerIdentity, require_perm, resolve_identity
+from .common import (
+    ChainComponent,
+    VmUuid,
+    VmUuidFilter,
+    all_vm_uuids,
+    audit,
+    find_vm,
+    repositories_for_uuid,
+    repositories_or_400,
+    repository_or_404,
+    require_idle,
+    resolve_chain_repo,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/api/v1",
+    tags=["catalog"],
+    dependencies=[Depends(require_perm(Permission.ALL_READ))],
+)
+
+
+class ChainRow(BaseModel):
+    """One backup chain on disk (catalog.list_chains, repository-tagged)."""
+
+    rotation: str
+    chain: str
+    repository: str
+    size_bytes: int
+    points: int
+    restore_points: list[str]  # `--until` checkpoint tokens, oldest → newest
+    restore_point_times: dict[str, str]
+    disks: list[str]
+    modified: str
+    mtime: float
+
+
+class BackupRow(ChainRow):
+    uuid: str
+
+
+class BackupList(BaseModel):
+    backups: list[BackupRow]
+
+
+class CleanupVictim(BaseModel):
+    uuid: str
+    name: str | None
+    cluster: str
+    policy: RetentionPolicy
+    chains: list[ChainRow]
+
+
+class CleanupReport(BaseModel):
+    deleted: bool  # false = dry run
+    vms: list[CleanupVictim]
+    skipped_busy: list[str]
+
+
+class OrphanRow(BaseModel):
+    uuid: str
+    repository: str | None
+    name: str | None
+    cluster: str | None
+    deleted_at: str | None
+    raw: bool
+    chains: int
+    points: int
+    size_bytes: int
+    newest: str | None
+    oldest: str | None
+
+
+class OrphanList(BaseModel):
+    orphans: list[OrphanRow]
+
+
+class ChainFile(BaseModel):
+    name: str
+    size_bytes: int
+
+
+class ChainDetail(BaseModel):
+    rotation: str
+    chain: str
+    repository: str
+    files: list[ChainFile]
+    restore_points: list[str]
+    restore_point_times: dict[str, str]
+    disks: list[str]
+    dump: str | None  # raw `virtnbdrestore -o dump`; None if the tool failed
+
+
+class RepositoryUsage(BaseModel):
+    repository: str
+    used_bytes: int
+
+
+class VmStorage(BaseModel):
+    uuid: str
+    repository: str | None  # where new backups go (None for an orphan)
+    total_used_bytes: int
+    per_repository: list[RepositoryUsage]
+
+
+@router.post("/cleanup", response_model=CleanupReport)
+def run_cleanup(
+    request: Request,
+    force: bool = False,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
+    """Apply retention to every configured VM's chains.
+
+    Dry run by default — the response lists what *would* go; `?force=true`
+    actually deletes (and requires `catalog.delete`; same confirmation flag as
+    the destructive DELETEs). Per VM the effective policy is its override else
+    `backup.retention` (None = keep forever → skipped). The newest functional
+    chain is never deleted. VMs with a running job are skipped (reported in
+    `skipped_busy`). Orphans are untouched — prune those explicitly.
+    """
+    state = request.app.state
+    delete = force
+    if delete:
+        ident.require(Permission.CATALOG_DELETE)
+    cfg = state.config
+    repos = [(r.name, r.dir) for r in repositories_or_400(state)]
+    now = datetime.datetime.now(datetime.UTC)
+    report: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for cluster in cfg.clusters:
+        for vm in cluster.vms:
+            policy = cfg.retention_for(vm)
+            if policy is None:
+                continue  # keep forever
+            if delete and state.jobs.is_active(vm.uuid):
+                skipped.append(vm.uuid)
+                continue
+            # Retention spans every repository the VM has chains in.
+            victims = catalog.apply_retention_all(
+                repos,
+                vm.uuid,
+                policy.count,
+                str(policy.unit),
+                now=now,
+                delete=delete,
+            )
+            if victims:
+                report.append(
+                    {
+                        "uuid": vm.uuid,
+                        "name": vm.name,
+                        "cluster": cluster.name,
+                        "policy": {"count": policy.count, "unit": str(policy.unit)},
+                        "chains": victims,
+                    }
+                )
+    if delete and report:
+        n_chains = sum(len(r["chains"]) for r in report)
+        logger.info(
+            "cleanup deleted %d chain(s) across %d VM(s) by %s",
+            n_chains,
+            len(report),
+            ident.subject,
+        )
+        audit(
+            state,
+            ident,
+            "catalog.cleanup",
+            detail=f"{n_chains} chain(s) across {len(report)} VM(s)",
+        )
+    return {"deleted": delete, "vms": report, "skipped_busy": skipped}
+
+
+@router.get("/orphans", response_model=OrphanList)
+def list_orphans(request: Request) -> dict[str, Any]:
+    """On-disk backups whose VM is in no cluster (deleted VMs/clusters), across
+    all repositories. Each row is tagged with its `repository`; the same uuid
+    orphaned in several repositories appears once per repository.
+    """
+    state = request.app.state
+    configured = all_vm_uuids(state.config.clusters)
+    repos = repositories_or_400(state)
+    orphans: list[Any] = []
+    for r in repos:
+        orphans.extend(catalog.list_orphans(r.dir, configured, repository=r.name))
+    orphans.sort(key=lambda o: o["newest"] or "", reverse=True)
+    return {"orphans": orphans}
+
+
+@router.delete("/vms/{uuid}/backups", status_code=HTTPStatus.NO_CONTENT)
+def prune_vm_backups(
+    request: Request,
+    uuid: VmUuid,
+    force: bool = False,
+    repository: str | None = None,
+    ident: CallerIdentity = Depends(require_perm(Permission.CATALOG_PURGE)),
+) -> None:
+    """Prune an orphan: delete ALL its backups including the `{uuid}` dir.
+
+    Requires `?force=true`; refused for configured VMs (remove the VM first, or
+    delete individual chains) and while a job is running. `?repository=` prunes
+    only that repository's copy; omitted prunes the orphan from every repository.
+    Deletes every backup (always including the last), so it needs `catalog.purge`.
+    """
+    state = request.app.state
+    if not force:
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "pruning a VM's backups requires ?force=true"
+        )
+    if find_vm(state.config, uuid) is not None:
+        raise HTTPException(
+            409,
+            f"VM '{uuid}' is in the config; delete individual chains or "
+            "remove the VM first",
+        )
+    require_idle(state, uuid)
+    repos = repositories_or_400(state)
+    if repository is not None:
+        repository_or_404(state, repository)
+    targets = [r for r in repos if repository is None or r.name == repository]
+    pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
+    if not pruned:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"no backups on disk for '{uuid}'")
+    logger.info(
+        "pruned orphan %s in repositories %s (forced) by %s",
+        uuid,
+        ", ".join(pruned),
+        ident.subject,
+    )
+    audit(state, ident, "catalog.purge", target=uuid, detail=", ".join(pruned))
+
+
+@router.get("/backups", response_model=BackupList)
+def list_backups(
+    request: Request, uuid: VmUuidFilter = None, repository: str | None = None
+) -> dict[str, Any]:
+    """Backup chains on disk (filesystem-derived; works without the DB), each
+    row tagged `uuid` + `repository`. `?uuid=` narrows to one VM,
+    `?repository=` to one repository; unfiltered walks the whole catalog —
+    every VM (configured or orphaned) in every repository."""
+    state = request.app.state
+    if uuid is not None:
+        pairs = repositories_for_uuid(state, uuid)
+        if repository is not None:
+            pairs = [(n, d) for n, d in pairs if n == repository]
+        rows = catalog.list_chains_all(pairs, uuid)
+        return {"backups": [{"uuid": uuid, **r} for r in rows]}
+    repos = repositories_or_400(state)
+    targets = [r for r in repos if repository is None or r.name == repository]
+    backups: list[dict[str, Any]] = []
+    for r in targets:
+        for u in catalog.vm_dirs(r.dir):
+            rows = catalog.list_chains_all([(r.name, r.dir)], u)
+            backups.extend({"uuid": u, **row} for row in rows)
+    return {"backups": backups}
+
+
+@router.delete(
+    "/vms/{uuid}/backups/{rotation}/{chain}", status_code=HTTPStatus.NO_CONTENT
+)
+def delete_backup(
+    request: Request,
+    uuid: VmUuid,
+    rotation: ChainComponent,
+    chain: ChainComponent,
+    force: bool = False,
+    repository: str | None = None,
+    ident: CallerIdentity = Depends(require_perm(Permission.CATALOG_DELETE)),
+) -> None:
+    """Delete a whole chain. Requires `?force=true`; 409 if a job is running for
+    the VM. `?repository=` disambiguates a chain present in several repositories."""
+    state = request.app.state
+    if not force:
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "deleting a backup requires ?force=true"
+        )
+    require_idle(state, uuid)
+    repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
+    # Deleting a VM's LAST remaining chain is a purge — counted across repos.
+    if not ident.has(Permission.CATALOG_PURGE):
+        total = len(catalog.list_chains_all(repositories_for_uuid(state, uuid), uuid))
+        if total <= 1:
+            raise HTTPException(
+                403, "catalog.purge required to delete a VM's last backup"
+            )
+    if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+        )
+    logger.info(
+        "deleted backup chain %s/%s of VM %s in repository %s (forced) by %s",
+        rotation,
+        chain,
+        uuid,
+        repo_name,
+        ident.subject,
+    )
+    audit(
+        state,
+        ident,
+        "catalog.delete",
+        target=uuid,
+        detail=f"{rotation}/{chain} @ {repo_name}",
+    )
+
+
+@router.get("/vms/{uuid}/backups/{rotation}/{chain}", response_model=ChainDetail)
+def backup_detail(
+    request: Request,
+    uuid: VmUuid,
+    rotation: ChainComponent,
+    chain: ChainComponent,
+    repository: str | None = None,
+) -> Any:
+    """Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent.
+
+    `?repository=` disambiguates when the same rotation/chain exists in more than
+    one repository (409 without it)."""
+    state = request.app.state
+    repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
+    detail = catalog.chain_detail(
+        backup_dir, uuid, rotation, chain, state.config.config.runner.restore_command
+    )
+    if detail is None:  # resolve_chain_repo confirmed it exists; race → 404
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+        )
+    return {**detail, "repository": repo_name}
+
+
+@router.get("/vms/{uuid}/storage", response_model=VmStorage)
+def vm_storage_usage(request: Request, uuid: VmUuid) -> Any:
+    """A VM's backup usage: total across repositories + a per-repository breakdown."""
+    state = request.app.state
+    repos = repositories_or_400(state)
+    per_repo: list[dict[str, Any]] = []
+    total = 0
+    for r in repos:
+        used = storage.vm_usage(r.dir, uuid)
+        if used:
+            per_repo.append({"repository": r.name, "used_bytes": used})
+            total += used
+    found = find_vm(state.config, uuid)
+    write_repo = state.config.repository_for(found[1]).name if found else None
+    return {
+        "uuid": uuid,
+        "repository": write_repo,  # where new backups go (None for an orphan)
+        "total_used_bytes": total,
+        "per_repository": per_repo,
+    }

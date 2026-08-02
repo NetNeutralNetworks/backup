@@ -1,0 +1,425 @@
+"""FastAPI application factory.
+
+Assembles the control-plane app: shared state (config, config lock, job manager,
+scheduler), the app-wide mTLS authorization dependency, the exception handlers,
+the `/health` + `/api/v1/status` endpoints, and the feature routers. Routers
+reach the shared state via `request.app.state` — see `routers/common.py`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import logging
+import pathlib
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from http import HTTPStatus
+from typing import Any
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from . import __version__
+from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig, state_dir
+from .discovery import (
+    DomainAmbiguous,
+    DomainNotFound,
+    HostKeyUnverified,
+    PoolNotFound,
+    PoolQueryError,
+)
+from .jobs import JobConflict, JobManager
+from .metrics import MetricsBus, MetricsStore
+from .mount import MountConflict, MountError, MountManager, MountNotFound
+from .rbac import Permission
+from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
+from .routers import ALL_ROUTERS
+from .routers.common import CONFIG_SECTIONS, NON_ADMIN_CONFIG_PATHS
+from .scheduler import BackupScheduler
+from .security import (
+    ASSERTION_AUD,
+    ASSERTION_HEADER,
+    CallerIdentity,
+    require_perm,
+    resolve_identity,
+)
+
+logger = logging.getLogger(__name__)
+
+# OpenAPI metadata served at /openapi.json (and dumped by scripts/gen-openapi.py).
+# securitySchemes/security describe the transport layer, which FastAPI cannot
+# express as route dependencies; they are injected via the openapi() override.
+_API_DESCRIPTION = f"""\
+Backup control-plane API (FastAPI). Served **HTTPS-only with mandatory mTLS** \
+(client cert required). Caller identity is derived from the client-cert CN:
+
+- CN `{ADMIN_CN}` -> superuser (all permissions).
+- CN `{GATEWAY_CN}` -> role carried by a signed Ed25519 user-assertion JWT \
+in the `{ASSERTION_HEADER}` header (aud `{ASSERTION_AUD}`, channel-bound to the \
+peer cert). 403 if the header is absent.
+- CN `{METRICS_CN}` -> `metrics` role.
+
+RBAC permissions gate each route (enforced server-side; this document lists \
+transport/identity schemes only). Error bodies follow FastAPI convention \
+`{{"detail": ...}}`. Job conflicts return 409 with \
+`{{"detail":{{"message":str,"running_job":id}}}}`."""
+
+_OPENAPI_SERVERS = [
+    {
+        "url": "https://{host}:{port}/",
+        "variables": {"host": {"default": "localhost"}, "port": {"default": "8443"}},
+    }
+]
+
+_SECURITY_SCHEMES = {
+    "mutualTLS": {
+        "type": "mutualTLS",
+        "description": "Mandatory client-certificate (mTLS). CN selects identity: "
+        f"{ADMIN_CN} / {GATEWAY_CN} / {METRICS_CN}.",
+    },
+    "userAssertion": {
+        "type": "apiKey",
+        "in": "header",
+        "name": ASSERTION_HEADER,
+        "description": f"Signed Ed25519 JWT (aud {ASSERTION_AUD}) minted by the "
+        f"gateway for CN={GATEWAY_CN} connections. Required when the client cert "
+        "is the gateway identity.",
+    },
+}
+
+_SECURITY = [{"mutualTLS": []}, {"mutualTLS": [], "userAssertion": []}]
+
+# Sidebar group order + blurbs in the API reference (one tag per feature router,
+# plus `service` for the app-level endpoints).
+_OPENAPI_TAGS = [
+    {"name": "service", "description": "Liveness and service/identity summary."},
+    {"name": "config", "description": "Tunable settings block (read/replace)."},
+    {
+        "name": "clusters",
+        "description": "Clusters / hypervisors / VMs CRUD and domain discovery.",
+    },
+    {
+        "name": "jobs",
+        "description": "Backup/restore triggers, job history, SSE streaming.",
+    },
+    {
+        "name": "schedules",
+        "description": "Recurring (cron) and one-off backup schedules.",
+    },
+    {
+        "name": "catalog",
+        "description": "Backup catalog, retention cleanup, orphans, storage.",
+    },
+    {
+        "name": "repositories",
+        "description": "Backup repositories: list/get with usage, CRUD.",
+    },
+    {"name": "mounts", "description": "Read-only file-restore mounts."},
+    {"name": "metrics", "description": "Metrics / trends read API."},
+    {"name": "audit", "description": "Who performed which mutating action."},
+]
+
+
+class HealthStatus(BaseModel):
+    status: str  # "ok"
+
+
+class SchedulerStatus(BaseModel):
+    running: bool
+    next_runs: dict[str, str | None]  # vm uuid → next fire time (ISO)
+
+
+class NotificationsStatus(BaseModel):
+    enabled: bool
+
+
+class HttpsListener(BaseModel):
+    host: str
+    port: int
+
+
+class Listeners(BaseModel):
+    https: HttpsListener
+    client_identities: dict[str, str] | None = None  # config.admin callers only
+
+
+class Caller(BaseModel):
+    user: str | None
+    role: str | None
+    permissions: list[str]
+    mechanism: str
+
+
+class ServiceStatus(BaseModel):
+    service: str
+    version: str
+    config_file: str | None
+    backup_dir: str | None
+    scheduler: SchedulerStatus
+    notifications: NotificationsStatus
+    listeners: Listeners
+    caller: Caller
+    config_editable_paths: list[str]
+
+
+def _cutoff(now: datetime.datetime, days: int) -> str | None:
+    """ISO cutoff `days` before `now`, or None to disable that pruning tier."""
+    if days <= 0:
+        return None
+    return (now - datetime.timedelta(days=days)).isoformat()
+
+
+def _run_prune(app: FastAPI) -> None:
+    """Enforce the metrics + job-history retention tiers (called daily)."""
+    syscfg = app.state.config.config.system
+    now = datetime.datetime.now(datetime.UTC)
+    store: MetricsStore | None = app.state.metrics()
+    if store is not None:
+        store.prune(
+            fine_before=_cutoff(now, syscfg.metrics_fine_retention_days),
+            meta_before=_cutoff(now, syscfg.metrics_retention_days),
+        )
+    job_cut = _cutoff(now, syscfg.job_retention_days)
+    if job_cut is not None:
+        app.state.jobs.prune_history(job_cut)
+
+
+async def _prune_loop(app: FastAPI) -> None:
+    """Run the retention prune once a day for the life of the process."""
+    while True:
+        await asyncio.sleep(86400)
+        try:
+            await asyncio.to_thread(_run_prune, app)
+        except Exception:  # a prune failure must never take the loop down
+            logger.exception("metrics/history prune failed")
+
+
+def create_api_app(
+    config: AppConfig | None = None,
+    config_path: pathlib.Path | None = None,
+    assertion_servers: frozenset[str] | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Start the cron scheduler on the running loop (always enabled).
+        scheduler = BackupScheduler(app.state.jobs, lambda: app.state.config)
+        scheduler.start()
+        app.state.scheduler = scheduler
+        # Background-refresh the Repositories view off the request path. VM
+        # discovery stays on-demand — nothing probes hypervisors in the background.
+        app.state.repository_cache.start()
+        # Sample the backup server's own CPU/memory over time (local /proc only).
+        if app.state.config.config.system.metrics_enabled:
+            app.state.host_sampler.start()
+        # Seed the vm_state last-backup read-model from job history (best-effort).
+        try:
+            await asyncio.to_thread(app.state.jobs.backfill_last_backup)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("vm_state last-backup backfill failed")
+        # Daily retention prune of metrics + old job rows.
+        prune_task = asyncio.create_task(_prune_loop(app), name="metrics-prune")
+        # Reap idle file-restore mounts; also tears every mount down on shutdown.
+        app.state.mounts.start()
+        try:
+            yield
+        finally:
+            prune_task.cancel()
+            await app.state.mounts.stop()
+            await app.state.host_sampler.stop()
+            await app.state.repository_cache.stop()
+            if app.state.scheduler is not None:
+                app.state.scheduler.shutdown()
+
+    # `resolve_identity` runs for every route: it authenticates the caller (mTLS
+    # cert identity, or trusted in-process) and resolves its permissions. Routes
+    # add `require_perm(...)` for the specific permission they need.
+    app = FastAPI(
+        title="nc-backup control-plane API",
+        description=_API_DESCRIPTION,
+        version=__version__,
+        servers=_OPENAPI_SERVERS,
+        openapi_tags=_OPENAPI_TAGS,
+        lifespan=lifespan,
+        dependencies=[Depends(resolve_identity)],
+    )
+
+    def _openapi() -> dict[str, Any]:
+        schema = FastAPI.openapi(app)
+        schema.setdefault("components", {})["securitySchemes"] = _SECURITY_SCHEMES
+        schema["security"] = _SECURITY
+        return schema
+
+    app.openapi = _openapi  # type: ignore[method-assign]
+    app.state.config = config if config is not None else AppConfig()
+    app.state.config_path = pathlib.Path(config_path) if config_path else None
+    # Names this backend's TLS cert carries (serve.py); a gateway assertion's
+    # `server` claim must name one of them. Empty → every gateway assertion is
+    # rejected (fail closed).
+    app.state.assertion_servers = frozenset(assertion_servers or ())
+    # Serializes every config mutation (read → splice → validate → persist → swap).
+    # Mutating endpoints are sync `def`s on the threadpool, so without this two
+    # concurrent writes would splice the same old config and one would be lost.
+    app.state.config_lock = threading.Lock()
+
+    # Lazy metrics store, so constructing the app never touches the filesystem;
+    # None when disabled. The lock makes first access safe — the cache, job
+    # finalizers and request threads can all call this at once, and two connections
+    # opening the same WAL db would collide with "database is locked".
+    _metrics_box: dict[str, MetricsStore] = {}
+    _metrics_lock = threading.Lock()
+
+    def get_metrics() -> MetricsStore | None:
+        if not app.state.config.config.system.metrics_enabled:
+            return None
+        with _metrics_lock:
+            store = _metrics_box.get("store")
+            if store is None:
+                store = MetricsStore(state_dir() / "metrics.db")
+                _metrics_box["store"] = store
+            return store
+
+    app.state.metrics = get_metrics
+    # Live-sample fan-out for the SSE /metrics/stream endpoint.
+    app.state.metrics_bus = MetricsBus()
+    app.state.jobs = JobManager(
+        lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus
+    )
+    app.state.scheduler = None  # set by lifespan when enabled
+    app.state.repository_cache = RepositoryCache(
+        lambda: app.state.config,
+        app.state.jobs,
+        metrics=get_metrics,
+        bus=app.state.metrics_bus,
+    )
+    app.state.discovery_cache = DiscoveryCache(
+        lambda: app.state.config, metrics=get_metrics
+    )
+    app.state.host_sampler = HostSampler(
+        lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus
+    )
+    app.state.mounts = MountManager(
+        lambda: app.state.config,
+        app.state.jobs,
+        metrics=get_metrics,
+        bus=app.state.metrics_bus,
+    )
+
+    @app.exception_handler(JobConflict)
+    async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:
+        # One place maps "a job is already running for this VM" to a 409 carrying
+        # the running job's id, instead of a try/except per submit route.
+        return JSONResponse(
+            status_code=HTTPStatus.CONFLICT,
+            content={"detail": {"message": str(exc), "running_job": exc.job_id}},
+        )
+
+    # Discovery failures map to the same status everywhere, so map them once here
+    # instead of an identical try/except ladder in five routes. `ValueError` is
+    # deliberately NOT registered: a route that means "bad input" catches it
+    # locally, so an unexpected one still surfaces as a 500 rather than a 400.
+    for _exc_type, _status in (
+        (DomainNotFound, HTTPStatus.NOT_FOUND),
+        (DomainAmbiguous, HTTPStatus.CONFLICT),
+        (HostKeyUnverified, HTTPStatus.CONFLICT),
+        (PoolNotFound, HTTPStatus.BAD_REQUEST),
+        (PoolQueryError, HTTPStatus.BAD_GATEWAY),
+    ):
+
+        def _handler(request: Request, exc: Exception, status: int = _status):
+            return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+        app.add_exception_handler(_exc_type, _handler)
+
+    @app.exception_handler(MountError)
+    async def mount_error_to_http(request: Request, exc: MountError) -> JSONResponse:
+        # Map the mount exception family in one place, so the mounts router stays a
+        # thin pass-through with no per-route try/except.
+        status = (
+            404
+            if isinstance(exc, MountNotFound)
+            else 409
+            if isinstance(exc, MountConflict)
+            else 400
+        )
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+    @app.get("/health", response_model=HealthStatus, tags=["service"])
+    def health() -> dict[str, str]:
+        """Liveness probe."""
+        return {"status": "ok"}
+
+    # exclude_unset: `listeners.client_identities` appears only for config.admin.
+    @app.get(
+        "/api/v1/status",
+        response_model=ServiceStatus,
+        response_model_exclude_unset=True,
+        tags=["service"],
+    )
+    def status(
+        identity: CallerIdentity = Depends(require_perm(Permission.ALL_READ)),
+    ) -> dict[str, Any]:
+        """Service summary: version, config path/state, scheduler, mTLS.
+
+        Also reports who the caller is (user/role/permissions) so the UI can gate
+        controls. Requires `all.read`, so the metrics scrape identity can't read
+        service internals; the fixed client identities are included only for a
+        `config.admin` caller rather than broadcast to everyone.
+        """
+        config: AppConfig = app.state.config
+        data: dict[str, Any] = {
+            "service": "nc-backup",
+            "version": __version__,
+            "config_file": str(app.state.config_path)
+            if app.state.config_path
+            else None,
+            "backup_dir": (
+                str(d.dir) if (d := config.repositories.default_repo()) else None
+            ),
+            "scheduler": {
+                "running": bool(app.state.scheduler and app.state.scheduler.running),
+                "next_runs": app.state.scheduler.next_runs()
+                if app.state.scheduler
+                else {},
+            },
+            "notifications": {
+                "enabled": app.state.jobs.notifier.enabled,
+            },
+            "listeners": {
+                "https": {
+                    "host": config.config.api.host,
+                    "port": config.config.api.port,
+                },
+            },
+        }
+        # Which config paths the caller may edit, so the form gates fields instead
+        # of failing the save with a 403. config.admin may edit anything (the
+        # top-level sections cover their subtrees); config.write is limited to the
+        # NON_ADMIN allow-list the backend enforces.
+        if identity.has(Permission.CONFIG_ADMIN):
+            editable = list(CONFIG_SECTIONS)
+        elif identity.has(Permission.CONFIG_WRITE):
+            editable = list(NON_ADMIN_CONFIG_PATHS)
+        else:
+            editable = []
+        data["caller"] = {
+            "user": identity.user,
+            "role": identity.role,
+            "permissions": sorted(p.value for p in identity.permissions),
+            "mechanism": identity.mechanism,
+        }
+        data["config_editable_paths"] = editable
+        if identity.has(Permission.CONFIG_ADMIN):
+            data["listeners"]["client_identities"] = {
+                "admin": ADMIN_CN,
+                "gateway": GATEWAY_CN,
+                "metrics": METRICS_CN,
+            }
+        return data
+
+    for router in ALL_ROUTERS:
+        app.include_router(router)
+
+    return app
