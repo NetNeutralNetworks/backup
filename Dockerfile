@@ -8,8 +8,9 @@
 #
 # virtnbdbackup is installed from the project's own pinned .deb release (the
 # Ubuntu archive lags and misses --ssh-private-key, added in 2.47 — which
-# nc-backup needs for the qemu+ssh data path). apt installs the .deb so its
-# compiled deps (python3-libnbd/-libvirt) resolve from the archive. It runs on
+# nc-backup needs for the qemu+ssh data path) and proper qemu+tls support,
+# added in 2.48. apt installs the .deb so its compiled deps
+# (python3-libnbd/-libvirt) resolve from the archive. It runs on
 # the system Python; nc-backup only shells out to it, so the service lives in
 # its own isolated venv, built in a separate stage and copied over.
 
@@ -25,12 +26,6 @@ RUN apt-get update \
 RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Pinned virtnbdbackup release (must be >= 2.47 for --ssh-private-key). Override
-# at build time: --build-arg VIRTNBDBACKUP_VERSION=2.48
-ARG VIRTNBDBACKUP_VERSION=2.47
-ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /build/virtnbdbackup.deb
-
-
 # The service, API client CLI and gateway (pure-wheel install, no toolchain).
 COPY pyproject.toml README.md /build/
 COPY src /build/src
@@ -41,7 +36,7 @@ RUN pip install --no-cache-dir /build
 ########################################################################
 FROM ubuntu:26.04 AS downloader
 
-# Pinned virtnbdbackup release (must be >= 2.47 for --ssh-private-key). Override
+# Pinned virtnbdbackup release (must be >= 2.48 for --ssh-private-key). Override
 # at build time: --build-arg VIRTNBDBACKUP_VERSION=2.48
 ARG VIRTNBDBACKUP_VERSION=2.48
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb

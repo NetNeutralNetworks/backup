@@ -32,7 +32,7 @@ truth for configuration.
    apt install libvirt-clients          # virsh — discovery + recovery
    # virtnbdbackup >= 2.47 (for --ssh-private-key, used on the qemu+ssh data
    # path). The Ubuntu archive lags — install the project's pinned .deb:
-   V=2.47; curl -fsSLO "https://github.com/abbbi/virtnbdbackup/releases/download/v${V}/virtnbdbackup_${V}-1_all.deb"
+   V=2.48; curl -fsSLO "https://github.com/abbbi/virtnbdbackup/releases/download/v${V}/virtnbdbackup_${V}-1_all.deb"
    apt install "./virtnbdbackup_${V}-1_all.deb"
    pip install .                        # nc-backup + API + client + web UI
    ```
