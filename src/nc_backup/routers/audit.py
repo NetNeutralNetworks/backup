@@ -8,6 +8,7 @@ affects backups (SPEC §14).
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -71,5 +72,6 @@ def list_audit(
 )
 async def stream_audit(request: Request) -> Any:
     """SSE of audit rows as they are appended (one `data:` event per new row)."""
-    async for event in request.app.state.jobs.audit_events():
-        yield event
+    async with contextlib.aclosing(request.app.state.jobs.audit_events()) as events:
+        async for event in events:
+            yield event

@@ -381,14 +381,18 @@ class MountManager:
         backlog += [("line", line) for line in session.log]
         if session.progress is not None:
             backlog.append(("progress", session.progress))
-        async for event in replay_then_follow(
-            backlog=backlog,
-            status=session.status,
-            terminal=_TERMINAL,
-            subscribers=session.subscribers,
-            maxsize=_SUBSCRIBER_BUFFER,
-        ):
-            yield event
+        # aclosing: unsubscribe when the consumer stops, not at generator GC.
+        async with contextlib.aclosing(
+            replay_then_follow(
+                backlog=backlog,
+                status=session.status,
+                terminal=_TERMINAL,
+                subscribers=session.subscribers,
+                maxsize=_SUBSCRIBER_BUFFER,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
     def _resolve_within(self, session: MountSession, rel: str) -> pathlib.Path:
         """Resolve a user-supplied path against the mount root, refusing escapes.

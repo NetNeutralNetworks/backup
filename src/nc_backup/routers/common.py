@@ -12,6 +12,7 @@ Routers reach app-wide state through `request.app.state` (set up by
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import pathlib
@@ -213,10 +214,12 @@ async def sse_events(state: State, source: Any) -> Any:
     """SSE event dicts from a `(kind, data)` stream, `command` events dropped
     unless `api.expose_commands` is on."""
     expose_commands = state.config.config.api.expose_commands
-    async for kind, data in source:
-        if kind == "command" and not expose_commands:
-            continue
-        yield {"type": kind, "data": data}
+    # aclosing: a client disconnect must close `source` now, not at its GC.
+    async with contextlib.aclosing(source) as events:
+        async for kind, data in events:
+            if kind == "command" and not expose_commands:
+                continue
+            yield {"type": kind, "data": data}
 
 
 def repositories_or_400(state: State) -> list:

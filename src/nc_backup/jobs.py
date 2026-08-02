@@ -2030,14 +2030,18 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         backlog += [("line", line) for line in job.lines]
         if job.progress is not None:  # current bar frame, once
             backlog.append(("progress", job.progress))
-        async for event in replay_then_follow(
-            backlog=backlog,
-            status=job.status,
-            terminal=TERMINAL,
-            subscribers=job.subscribers,
-            maxsize=_SUBSCRIBER_BUFFER,
-        ):
-            yield event
+        # aclosing: unsubscribe when the consumer stops, not at generator GC.
+        async with contextlib.aclosing(
+            replay_then_follow(
+                backlog=backlog,
+                status=job.status,
+                terminal=TERMINAL,
+                subscribers=job.subscribers,
+                maxsize=_SUBSCRIBER_BUFFER,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
     async def replay(self, job_id: str) -> AsyncIterator[Event]:
         """Re-emit a finished job's stored log + terminal status (from disk).

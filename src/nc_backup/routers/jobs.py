@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import enum
 from http import HTTPStatus
 from typing import Any
@@ -222,8 +223,9 @@ def list_jobs(
 async def stream_jobs(request: Request) -> Any:
     """SSE of global job lifecycle events (queued/started/finished)."""
     # Registered before `/jobs/{job_id}` so the static path isn't read as a job id.
-    async for event in request.app.state.jobs.events():
-        yield event
+    async with contextlib.aclosing(request.app.state.jobs.events()) as events:
+        async for event in events:
+            yield event
 
 
 # exclude_unset: history rows carry no `name`, and `commands` is stripped when
@@ -290,8 +292,9 @@ async def stream_job(request: Request, job_id: str) -> Any:
     source = (
         state.jobs.event_stream(job) if job is not None else state.jobs.replay(job_id)
     )
-    async for event in sse_events(state, source):
-        yield event
+    async with contextlib.aclosing(sse_events(state, source)) as events:
+        async for event in events:
+            yield event
 
 
 @router.post(

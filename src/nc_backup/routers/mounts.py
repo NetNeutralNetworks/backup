@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import contextlib
 import posixpath
 import re
 from http import HTTPStatus
@@ -249,5 +250,7 @@ async def stream_mount(request: Request, mount_id: str) -> Any:
     the same shape as a job's stream. Existence is checked by the dependency before
     streaming, so an unknown mount 404s rather than erroring mid-stream."""
     state = request.app.state
-    async for event in sse_events(state, state.mounts.stream(mount_id)):
-        yield event
+    stream = sse_events(state, state.mounts.stream(mount_id))
+    async with contextlib.aclosing(stream) as events:
+        async for event in events:
+            yield event

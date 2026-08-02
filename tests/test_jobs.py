@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import os
+from types import SimpleNamespace
 
 import pytest
 from conftest import fake_locate
@@ -8,6 +9,7 @@ from conftest import fake_locate
 from nc_backup import discovery
 from nc_backup.config import AppConfig, Vm
 from nc_backup.jobs import Job, JobManager
+from nc_backup.routers.common import sse_events
 
 _UTC = datetime.UTC
 
@@ -67,6 +69,55 @@ def test_global_event_stream_gates_commands(tmp_path, expose, present):
     jm._events.add(queue)
     jm._emit_event("finished", job)
     assert ("commands" in queue.get_nowait()["job"]) is present
+
+
+def test_event_stream_unsubscribes_on_close(tmp_path):
+    """Closing the stream must drop the queue right there, not at generator GC:
+    until it is gone `_publish` keeps feeding a dead client and `_evict_finished`
+    refuses to evict the job."""
+
+    async def scenario():
+        jm = _mgr(tmp_path)
+        job = Job(
+            id="j1",
+            uuid="11111111-1111-1111-1111-111111111111",
+            cluster="c1",
+            kind="backup",
+            level="copy",
+        )
+        job.status = "running"
+        job.lines.append("hello")  # backlog, so the first pull doesn't block
+        stream = jm.event_stream(job)
+        assert await anext(stream) == ("line", "hello")
+        assert len(job.subscribers) == 1
+        await stream.aclose()
+        assert job.subscribers == set()
+
+    asyncio.run(scenario())
+
+
+def test_sse_events_closes_its_source(tmp_path):
+    """The route wraps its source in `sse_events`; closing the wrapper has to
+    close the source, otherwise the unsubscribe above never runs."""
+
+    async def scenario():
+        closed = False
+
+        async def source():
+            nonlocal closed
+            try:
+                yield ("line", "hello")
+                yield ("line", "world")
+            finally:
+                closed = True
+
+        state = SimpleNamespace(config=_repo_cfg(tmp_path))
+        stream = sse_events(state, source())
+        assert await anext(stream) == {"type": "line", "data": "hello"}
+        await stream.aclose()
+        assert closed
+
+    asyncio.run(scenario())
 
 
 def test_resolve_chain_new_period_starts_full(tmp_path):

@@ -18,6 +18,7 @@ else.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from http import HTTPStatus
 from typing import Any
 
@@ -617,8 +618,9 @@ async def metrics_stream(request: Request) -> Any:
     `repository` (changed usage rows after a walk), `summary` (a finished job).
     """
     _store(request)  # metrics off -> 503, consistent with the other routes
-    async for event in request.app.state.metrics_bus.subscribe():
-        yield event
+    async with contextlib.aclosing(request.app.state.metrics_bus.subscribe()) as events:
+        async for event in events:
+            yield event
 
 
 @router.get("/metrics/success", response_model=SuccessMetrics)
