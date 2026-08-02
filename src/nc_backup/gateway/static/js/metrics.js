@@ -6,6 +6,7 @@ import {
   api,
   cachedApi,
   esc,
+  escJs,
   fanoutCtxHtml,
   fleetCached,
   fmtBytes,
@@ -273,7 +274,7 @@ export async function renderMetrics() {
       const d = await cachedApi(`/metrics/repositories/series?repository=${encodeURIComponent(r.name)}${sinceQ(since, "&")}`);
       return [{ label: "used", points: ((d.repositories?.[0]?.samples) || []).map((s) => ({ x: Date.parse(s.ts), y: s.used_bytes })) }];
     }, {
-      title: esc(r.name), defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
+      title: r.name, defaultRange: 604800, fmtY: fmtBytes, connectGaps: true,
       live: true, kind: "repository"
     });
   }
@@ -288,7 +289,7 @@ export async function renderMetrics() {
         <th>Duration</th><th>Avg write</th><th>Peak write</th><th>Avg net</th>
         <th>Compression</th></tr></thead>
       <tbody>${samples.map((s) => `
-        <tr class="clickable" onclick="location.hash='#/vms/${esc(s.uuid)}'">
+        <tr class="clickable" onclick="location.hash='#/vms/${escJs(s.uuid)}'">
           <td>${vmCell(vmNames[s.uuid], s.uuid)}</td>
           <td class="small">${fmtTime(s.ts)}</td>
           <td>${esc(s.level || "—")}</td>

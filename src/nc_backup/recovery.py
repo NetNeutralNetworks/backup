@@ -569,6 +569,15 @@ def _qemu_img_prefix(hv: Hypervisor, ssh_dir: Path | None) -> list[str] | None:
     ]
 
 
+def _qemu_img_argv(prefix: list[str], args: list[str]) -> list[str]:
+    """qemu-img argv for `prefix`. Locally this is a plain execve; over ssh the
+    trailing words are joined by a remote *shell*, so quote them — disk paths
+    come from the domain XML, not from us."""
+    if not prefix:
+        return ["qemu-img", *args]
+    return [*prefix, shlex.join(["qemu-img", *args])]
+
+
 def _clear_bitmaps_offline(
     virsh_command: str,
     hv: Hypervisor,
@@ -597,7 +606,7 @@ def _clear_bitmaps_offline(
         return
     for path in images:
         info = _run_recorded(
-            runner, record, [*prefix, "qemu-img", "info", "--output=json", path]
+            runner, record, _qemu_img_argv(prefix, ["info", "--output=json", path])
         )
         if info.returncode != 0:
             continue
@@ -607,7 +616,9 @@ def _clear_bitmaps_offline(
             continue
         for name in _image_bitmaps(meta):
             rm = _run_recorded(
-                runner, record, [*prefix, "qemu-img", "bitmap", "--remove", path, name]
+                runner,
+                record,
+                _qemu_img_argv(prefix, ["bitmap", "--remove", path, name]),
             )
             if rm.returncode == 0:
                 result.steps.append(f"removed dangling bitmap {name} from {path}")

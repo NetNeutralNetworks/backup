@@ -116,6 +116,9 @@ warn() { echo "WARN: $*" >&2; }
 die()  { echo "ERROR: $*" >&2; exit 1; }
 
 # ---- argument parsing --------------------------------------------------------
+# Kept for the sudo re-exec below: the loop shifts "$@" empty, and the root pass
+# re-parses from scratch, so without this `teardown`/`--no-sudoers` are dropped.
+ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
     teardown)          ACTION="teardown"; shift ;;
@@ -131,7 +134,7 @@ done
 
 # Re-exec under sudo if not root (all the libvirt/apt/ssh work needs it).
 if [ "$(id -u)" -ne 0 ]; then
-  exec sudo -E "$0" "$@"
+  exec sudo -E "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
 fi
 
 # Destroy + undefine the guest domains and delete their disk images. Leaves

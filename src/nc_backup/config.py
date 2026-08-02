@@ -580,7 +580,9 @@ class BackupRepository(_Model):
     aggregate across them); this only picks where NEW backups land.
     """
 
-    name: str
+    # Fail closed on markup/control characters: the name is a display label
+    # that reaches the gateway SPA and every API client verbatim.
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
     dir: pathlib.Path  # base directory backups are written to
     # Max simultaneous backups writing to this repository; excess queue.
     max_concurrent: int = Field(default=4, ge=1)

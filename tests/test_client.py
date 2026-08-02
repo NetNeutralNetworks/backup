@@ -1,10 +1,21 @@
 import argparse
+import pathlib
 import ssl
 
 import httpx2 as httpx
 import pytest
 
+from nc_backup import config
 from nc_backup.cli import client
+
+
+@pytest.fixture
+def admin_ca(certs) -> str:
+    """The CA cert where the CLI looks for it by default."""
+    path = config.ca_cert()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(pathlib.Path(certs["cacert.pem"]).read_text())
+    return str(path)
 
 
 def _args(**overrides):
@@ -22,10 +33,16 @@ def _args(**overrides):
     return ns
 
 
-def test_transport_defaults_to_https_localhost():
+def test_transport_defaults_to_https_localhost(admin_ca):
     base, kwargs = client._transport(_args())
     assert base == "https://localhost:8443"
     assert isinstance(kwargs["verify"], ssl.SSLContext)
+
+
+def test_transport_fails_closed_without_a_ca():
+    """No CA on disk must not silently fall back to the system trust store."""
+    with pytest.raises(SystemExit, match="no CA certificate"):
+        client._transport(_args())
 
 
 def test_transport_insecure_disables_verification():

@@ -8,6 +8,7 @@ import {
   currentServerInfo,
   elapsedHtml,
   esc,
+  escJs,
   fetchAllVms,
   findOn,
   fleet,
@@ -531,7 +532,7 @@ function vmsTableHtml(vms, simple, allScope) {
     <colgroup>${cols}<col>${simple ? "" : `<col style="width:150px">`}<col style="width:80px"><col style="width:150px">${simple ? "" : `<col style="width:110px">`}<col style="width:180px">${simple ? "" : `<col style="width:150px">`}<col style="width:220px"></colgroup>
     <thead><tr>${srvHead(allScope)}<th>VM</th>${simple ? "" : "<th>Cluster</th>"}<th>Type</th><th>Schedule</th>${simple ? "" : "<th>State</th>"}<th>Last backup</th>${simple ? "" : "<th>Next backup</th>"}<th></th></tr></thead>
     <tbody>${vms.map((vm) => `
-      <tr class="clickable" onclick="openVm('${esc(vm.server || "")}','${esc(vm.uuid)}')">
+      <tr class="clickable" onclick="openVm('${escJs(vm.server || "")}','${escJs(vm.uuid)}')">
         ${srvCell(vm.server)}
         <td>${simple ? esc(vm.name || vm.uuid) : vmCell(vm.name, vm.uuid)}</td>
         ${simple ? "" : `<td class="small">${esc(vm.cluster || "—")}</td>`}
@@ -555,7 +556,7 @@ function orphansPanelHtml(orphans, allScope) {
       <table>
         <thead><tr>${srvHead(allScope)}<th>VM</th><th>Last cluster</th><th>Deleted</th><th>Chains</th><th>Size</th><th></th></tr></thead>
         <tbody>${orphans.map((o) => `
-          <tr class="clickable" onclick="openVm('${esc(o.server || "")}','${esc(o.uuid)}')">
+          <tr class="clickable" onclick="openVm('${escJs(o.server || "")}','${escJs(o.uuid)}')">
             ${srvCell(o.server)}
             <td>${vmCell(o.name, o.uuid)}</td>
             <td>${esc(o.cluster || "—")}</td>
@@ -1370,7 +1371,7 @@ function restoreDialog(uuid, chains, opts = {}) {
         return;
       }
       poolSel.innerHTML = pools.map((p) => {
-        const label = `${p.name} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
+        const label = `${esc(p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
           + (p.active ? "" : " (inactive)");
         return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
       }).join("");
@@ -1444,14 +1445,14 @@ function loadVmCharts(uuid) {
     const d = await cachedApi(backupsUrl(since));
     return [{ label: "avg write", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_disk_write_bps || 0 })) }];
   }, {
-    title: `Disk throughput <span class="muted small">(avg write / backup)</span>`,
+    titleHtml: `Disk throughput <span class="muted small">(avg write / backup)</span>`,
     defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary"
   });
   ncChart(el, async (since) => {
     const d = await cachedApi(backupsUrl(since));
     return [{ label: "avg net", points: (d.samples || []).map((s) => ({ x: Date.parse(s.ts), y: s.avg_net_bps || 0 })) }];
   }, {
-    title: `Network throughput <span class="muted small">(avg / backup)</span>`,
+    titleHtml: `Network throughput <span class="muted small">(avg / backup)</span>`,
     defaultRange: 604800, fmtY: fmtRate, zeroFill: true, live: true, kind: "summary"
   });
 
@@ -1486,7 +1487,7 @@ function loadVmCharts(uuid) {
       series: [{ label: "duration", data: rows.map((s) => s.duration_seconds) }],
     };
   }, {
-    type: "bar", title: `Duration <span class="muted small">(per backup)</span>`,
+    type: "bar", titleHtml: `Duration <span class="muted small">(per backup)</span>`,
     defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary"
   });
   ncChart(el, async (since) => {
@@ -1501,7 +1502,7 @@ function loadVmCharts(uuid) {
       series: [{ label: "verify", color: C_GOLD, data: rows.map((s) => s.verify) }],
     };
   }, {
-    type: "bar", title: `Verify duration <span class="muted small">(per run)</span>`,
+    type: "bar", titleHtml: `Verify duration <span class="muted small">(per run)</span>`,
     defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary"
   });
   ncChart(el, async (since) => {
@@ -1512,7 +1513,7 @@ function loadVmCharts(uuid) {
       series: [{ label: "compression", color: C_GREEN, data: rows.map((s) => s.compression_ratio) }],
     };
   }, {
-    type: "bar", title: `Compression <span class="muted small">(per backup)</span>`,
+    type: "bar", titleHtml: `Compression <span class="muted small">(per backup)</span>`,
     defaultRange: 2592000, fmtY: (v) => `${v.toFixed(2)}×`, live: true, kind: "summary"
   });
 }

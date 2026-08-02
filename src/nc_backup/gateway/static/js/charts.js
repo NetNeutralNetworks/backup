@@ -345,8 +345,9 @@ function buildBarOption(data, opts) {
 /* Mount an ECharts chart with its own range selector into `parent`.
  *   loader(sinceISO|null) -> Promise<series[]>            (time charts)
  *                          | Promise<{categories, series}> (bar charts)
- *   opts: {title, type, defaultRange, ranges, noRange, domain, fmtY,
+ *   opts: {title, titleHtml, type, defaultRange, ranges, noRange, domain, fmtY,
  *          connectGaps, zeroFill, live, kind, height, onInit}
+ * `title` is escaped; `titleHtml` is literal markup and must never carry data.
  * Registers with liveCharts (live redraw) + activeCharts (dispose/retheme). */
 export function ncChart(parent, loader, opts = {}) {
   const def = opts.defaultRange === undefined ? 86400 : opts.defaultRange;
@@ -355,7 +356,7 @@ export function ncChart(parent, loader, opts = {}) {
   card.className = "metric";
   card.innerHTML = `
     <div class="metric-head">
-      <h3>${opts.title || ""}</h3>
+      <h3>${opts.titleHtml || esc(opts.title || "")}</h3>
       ${opts.noRange ? "" : `<select class="slim metric-range">${rangeOpts.map(([l, s]) =>
     `<option value="${s == null ? "" : s}"${s === def ? " selected" : ""}>${l}</option>`).join("")}</select>`}
     </div>

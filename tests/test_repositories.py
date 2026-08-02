@@ -72,6 +72,22 @@ def test_add_lists_and_rejects_duplicate(tmp_path):
     assert dup.status_code == 409
 
 
+def test_add_rejects_markup_in_name(tmp_path):
+    """The name is a display label reaching the SPA and every API client, so it
+    is constrained server-side — no client is trusted to sanitize it."""
+    c = TestClient(_app(tmp_path, default="primary"))
+    for name in ('<img src=x onerror="alert(1)">', "a\nb", "quote'd", 'dq"d'):
+        resp = c.post(
+            "/api/v1/repositories", json={"name": name, "dir": str(tmp_path / "b")}
+        )
+        assert resp.status_code == 422, name
+    # ordinary names still work
+    ok = c.post(
+        "/api/v1/repositories", json={"name": "cold storage-2.0", "dir": str(tmp_path)}
+    )
+    assert ok.status_code == 201
+
+
 def test_add_relative_dir_rejected(tmp_path):
     resp = TestClient(_app(tmp_path)).post(
         "/api/v1/repositories", json={"name": "rel", "dir": "relative/path"}

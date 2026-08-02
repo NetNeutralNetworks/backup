@@ -6,6 +6,7 @@ import {
   api,
   cachedApi,
   esc,
+  escJs,
   fanoutCtxHtml,
   fleet,
   fmtBytes,
@@ -45,7 +46,7 @@ function repoVmTable(r) {
   return `<div class="panel">${rows.length ? `<table>
     <thead><tr><th>VM</th><th>Cluster</th><th>Chains</th><th>Points</th><th>Newest backup</th><th>Used</th></tr></thead>
     <tbody>${rows.map((v) => `
-      <tr class="clickable" data-vm="${esc(v.uuid)}" onclick="location.hash='#/vms/${esc(v.uuid)}'">
+      <tr class="clickable" data-vm="${esc(v.uuid)}" onclick="location.hash='#/vms/${escJs(v.uuid)}'">
         <td>${vmCell(v.name, v.uuid)}</td>
         <td>${esc(clusterCell(v))}</td>
         <td>${v.chains}</td>
@@ -341,14 +342,14 @@ function loadRepoChart(name, vms) {
     { field: "read_bytes", label: "read" },
     { field: "write_bytes", label: "write", color: C_TERRA },
   ]), {
-    title: "Repository throughput <span class='muted small'>(disk)</span>",
+    titleHtml: "Repository throughput <span class='muted small'>(disk)</span>",
     defaultRange: 3600, fmtY: fmtRate, zeroFill: true, live: true, kind: "host_detail"
   });
   ncChart(el, ioLoader([
     { field: "reads", label: "read" },
     { field: "writes", label: "write", color: C_TERRA },
   ]), {
-    title: "Repository IOPS <span class='muted small'>(disk)</span>",
+    titleHtml: "Repository IOPS <span class='muted small'>(disk)</span>",
     defaultRange: 3600, fmtY: (v) => `${Math.round(v)}/s`, zeroFill: true,
     live: true, kind: "host_detail"
   });

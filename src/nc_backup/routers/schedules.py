@@ -25,7 +25,7 @@ from ..discovery import DomainAmbiguous, DomainNotFound, HostKeyUnverified
 from ..engine import BackupLevel
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
-from .common import VmUuidField, audit, find_vm
+from .common import VmUuidField, audit, find_vm, strip_commands_unless_exposed
 from .jobs import JobRecord
 
 router = APIRouter(
@@ -162,7 +162,10 @@ async def create_oneoff(
             target=body.uuid,
             detail=f"job={job.id}" + (f" level={level}" if level else ""),
         )
-        return {"mode": "started", "job": job.summary()}
+        return {
+            "mode": "started",
+            "job": strip_commands_unless_exposed(state, job.summary()),
+        }
 
     # Future: persist a durable pending request and register its trigger.
     oneoff_id = uuidlib.uuid4().hex[:12]

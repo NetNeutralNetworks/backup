@@ -299,7 +299,10 @@ async def stream_job(request: Request, job_id: str) -> Any:
 
 
 @router.post(
-    "/vms/{uuid}/restore", response_model=JobRecord, status_code=HTTPStatus.ACCEPTED
+    "/vms/{uuid}/restore",
+    response_model=JobRecord,
+    response_model_exclude_unset=True,
+    status_code=HTTPStatus.ACCEPTED,
 )
 async def trigger_restore(
     request: Request,
@@ -356,11 +359,14 @@ async def trigger_restore(
             f"target={cluster.name}/{body.target_hypervisor or '-'}"
         ),
     )
-    return job.summary()
+    return strip_commands_unless_exposed(state, job.summary())
 
 
 @router.post(
-    "/vms/{uuid}/verify", response_model=JobRecord, status_code=HTTPStatus.ACCEPTED
+    "/vms/{uuid}/verify",
+    response_model=JobRecord,
+    response_model_exclude_unset=True,
+    status_code=HTTPStatus.ACCEPTED,
 )
 async def trigger_verify(
     request: Request,
@@ -391,4 +397,4 @@ async def trigger_verify(
     except ValueError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     audit(state, ident, "job.verify.start", target=uuid, detail=f"job={job.id}")
-    return job.summary()
+    return strip_commands_unless_exposed(state, job.summary())

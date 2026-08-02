@@ -671,7 +671,10 @@ class JobManager:
         return entry
 
     def _emit_event(self, event_type: str, job: Job) -> None:
-        payload = {"type": event_type, "job": job.summary()}
+        summary = job.summary()
+        if not self._config().config.api.expose_commands:
+            summary.pop("commands", None)
+        payload = {"type": event_type, "job": summary}
         for queue in list(self._events):
             offer_drop_oldest(queue, payload)
 

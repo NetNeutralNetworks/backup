@@ -9,6 +9,7 @@ import {
   debounce,
   elapsedHtml,
   esc,
+  escJs,
   fleet,
   fmtBytes,
   fmtCores,
@@ -43,8 +44,8 @@ export function jobsTable(jobs, opts = {}) {
   // server (openJob repoints the active server, then navigates).
   const rowAttrs = (job) =>
     showServer
-      ? ` class="clickable" onclick="openJob('${esc(job.server_id)}','${esc(job.id)}')"`
-      : ` class="clickable" onclick="location.hash='#/jobs/${esc(job.id)}'"`;
+      ? ` class="clickable" onclick="openJob('${escJs(job.server_id)}','${escJs(job.id)}')"`
+      : ` class="clickable" onclick="location.hash='#/jobs/${escJs(job.id)}'"`;
   return `<table>
     <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
@@ -67,7 +68,7 @@ function mountsTable(mounts, showServer = false) {
   return `<table>
     <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Mount</th><th>Status</th><th>VM</th><th>Chain</th><th>Disk / point</th><th>Device</th><th>Opened</th></tr></thead>
     <tbody>${mounts.map((m) => `
-      <tr class="clickable" onclick="openJob('${esc(m.server_id || "")}','${esc(m.id)}')">
+      <tr class="clickable" onclick="openJob('${escJs(m.server_id || "")}','${escJs(m.id)}')">
         ${showServer ? `<td class="small">${srvChip(m.server_id)}</td>` : ""}
         <td class="mono small">${esc(m.id.slice(0, 8))}</td>
         <td>${esc(m.status)}</td>
@@ -284,7 +285,7 @@ function schedulesBody(recurring, oneoff, d) {
     : "";
   const recRows = recurring.length ? `<table>
       <thead><tr>${srvCol}<th>VM</th><th>Cluster</th><th>Schedule</th><th>Type</th><th>Next run</th></tr></thead>
-      <tbody>${recurring.map((r) => `<tr class="clickable" onclick="location.hash='#/vms/${esc(r.uuid)}'">
+      <tbody>${recurring.map((r) => `<tr class="clickable" onclick="location.hash='#/vms/${escJs(r.uuid)}'">
         ${srvCell(r)}
         <td>${vmCell(r.name || vmNames[r.uuid], r.uuid)}</td>
         <td>${esc(r.cluster)}</td>
@@ -301,7 +302,7 @@ function schedulesBody(recurring, oneoff, d) {
         <td class="small">${fmtTime(o.run_at)}</td>
         <td>${esc(o.level || "VM default")}</td>
         <td>${o.job_id
-          ? `<span class="clickable" onclick="openJob('${esc(o.server_id)}','${esc(o.job_id)}')">${pill(o.status)}</span>`
+          ? `<span class="clickable" onclick="openJob('${escJs(o.server_id)}','${escJs(o.job_id)}')">${pill(o.status)}</span>`
           : pill(o.status)}</td>
         <td class="small mono">${esc(o.requested_by || "—")}</td>
         <td>${o.status === "pending"

@@ -15,6 +15,7 @@ import {
   apiOn,
   currentServerInfo,
   esc,
+  escJs,
   fanoutCtxHtml,
   fleet,
   focusServer,
@@ -381,7 +382,7 @@ function clusterFold(server, c, simple, open) {
       <button class="slim danger" data-perm="inventory.write"${tag} data-rm-hv="${esc(c.name)}|${esc(hv.name)}">Remove</button>
     </div></td>
   </tr>`).join("");
-  const vmRows = (c.vms || []).map((vm) => `<tr class="clickable" onclick="openVm('${esc(server || "")}','${esc(vm.uuid)}')">
+  const vmRows = (c.vms || []).map((vm) => `<tr class="clickable" onclick="openVm('${escJs(server || "")}','${escJs(vm.uuid)}')">
     <td>${vmCell(vm.name, vm.uuid)}</td>
     <td>${esc(vm.type || "auto")}</td>
     <td class="mono small">${esc(vm.schedule || "manual")}</td>

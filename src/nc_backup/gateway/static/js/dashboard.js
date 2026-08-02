@@ -5,7 +5,7 @@ import {
   $,
   cachedApi,
   debounce,
-  esc,
+  escJs,
   fleet,
   fmtBytes,
   fmtPct,
@@ -150,7 +150,7 @@ export async function renderDashboard() {
   if (nextEl) {
     nextEl.innerHTML = upcoming.length
       ? `<table><thead><tr>${srvHead(all)}<th>VM</th><th>Next run</th></tr></thead><tbody>${upcoming.map((r) => `
-          <tr class="clickable" onclick="openVm('${esc(r.server_id)}','${esc(r.uuid)}')">
+          <tr class="clickable" onclick="openVm('${escJs(r.server_id)}','${escJs(r.uuid)}')">
             ${srvCell(all ? r.server_id : null)}
             <td>${vmCell(vmNames[r.uuid], r.uuid)}</td>
             <td class="small">${fmtTime(r.at)}</td></tr>`).join("")}</tbody></table>`

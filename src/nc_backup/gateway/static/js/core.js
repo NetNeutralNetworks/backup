@@ -127,6 +127,19 @@ export function esc(value) {
   }[c]));
 }
 
+/* Escape for a JS string literal inside an inline handler attribute, e.g.
+ * onclick="f('${escJs(x)}')". esc() is unsafe there: the browser HTML-decodes
+ * the attribute before compiling the JS, turning &#39; back into a live quote.
+ * \xNN / \uNNNN carry no HTML-special characters, so they survive decoding. */
+export function escJs(value) {
+  return String(value ?? "").replace(/[^A-Za-z0-9_.-]/g, (c) => {
+    const n = c.charCodeAt(0);
+    return n < 256
+      ? `\\x${n.toString(16).padStart(2, "0")}`
+      : `\\u${n.toString(16).padStart(4, "0")}`;
+  });
+}
+
 export function fmtBytes(n) {
   if (n == null) return "—";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];

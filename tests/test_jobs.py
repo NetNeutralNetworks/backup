@@ -7,7 +7,7 @@ from conftest import fake_locate
 
 from nc_backup import discovery
 from nc_backup.config import AppConfig, Vm
-from nc_backup.jobs import JobManager
+from nc_backup.jobs import Job, JobManager
 
 _UTC = datetime.UTC
 
@@ -42,6 +42,31 @@ def test_job_store_degrades_when_state_dir_unwritable(tmp_path, monkeypatch):
     cfg = _repo_cfg(tmp_path)
     jm = JobManager(lambda: cfg)
     assert jm._job_store() is None  # logged + degraded, no crash
+
+
+@pytest.mark.parametrize("expose,present", [(True, True), (False, False)])
+def test_global_event_stream_gates_commands(tmp_path, expose, present):
+    """The global /jobs/stream publishes summaries straight from the manager, so
+    the expose_commands gate has to hold here and not just on the detail routes."""
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"api": {"expose_commands": expose}},
+    )
+    jm = JobManager(lambda: cfg)
+    job = Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="copy",
+    )
+    job.commands.append({"phase": "backup", "argv": ["virtnbdbackup", "-d", "vm"]})
+    queue: asyncio.Queue = asyncio.Queue(maxsize=8)
+    jm._events.add(queue)
+    jm._emit_event("finished", job)
+    assert ("commands" in queue.get_nowait()["job"]) is present
 
 
 def test_resolve_chain_new_period_starts_full(tmp_path):

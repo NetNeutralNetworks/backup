@@ -69,6 +69,15 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
     else:
         admin_ca = config.ca_cert()
         cafile = args.cacert or (str(admin_ca) if admin_ca.is_file() else None)
+        if cafile is None:
+            # Fail closed: falling back to the system trust store would accept
+            # any publicly-trusted cert for this hostname. The API is a private
+            # PKI, so an absent CA means we cannot verify it at all.
+            raise SystemExit(
+                f"error: no CA certificate to verify the server with "
+                f"({admin_ca} not found); pass --cacert, --server-cert, or "
+                f"--insecure"
+            )
         ctx = ssl.create_default_context(cafile=cafile)
     identity = _client_identity(args)
     if identity:

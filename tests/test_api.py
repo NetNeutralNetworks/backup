@@ -1941,7 +1941,10 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
+        submitted = _start_backup(c).json()["job"]
+        job_id = submitted["id"]
+        # The submit response is a job summary too — it must not leak them.
+        assert "commands" not in submitted
         assert _wait(c, job_id) == "succeeded"
         assert "commands" not in c.get(f"/api/v1/jobs/{job_id}").json()
         assert '"type": "command"' not in c.get(f"/api/v1/jobs/{job_id}/stream").text
