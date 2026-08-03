@@ -612,6 +612,16 @@ def create_app(
             headers={"content-security-policy": _DOCS_CSP},
         )
 
+    # ---- liveness ----
+
+    async def health(request: Request) -> Response:
+        """The process is up and the TLS listener is serving.
+
+        Unauthenticated by design, so it says nothing about the session, the
+        config or the managed backends.
+        """
+        return JSONResponse({"status": "ok"})
+
     # ---- /ui (proxy-local, gated) ----
 
     config_schema = CoreConfig.model_json_schema()
@@ -791,6 +801,8 @@ def create_app(
 
     methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
     routes = [
+        # Unauthenticated liveness, ahead of the static mount that ends the list.
+        Route("/health", health, methods=["GET"]),
         Route("/auth/me", auth_me, methods=["GET"]),
         Route("/auth/login", auth_login, methods=["GET", "POST"]),
         Route("/auth/callback", auth_callback, methods=["GET"]),

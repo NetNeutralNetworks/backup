@@ -44,8 +44,9 @@
 #         gateway/mtls/<id>/, written by enrollment)
 # The API entrypoint generates the PKI on first start (NC_BACKUP_INIT_CERTS, via
 # `nbctl pki init`) and the gateway hashes its password / writes a session
-# secret. The gateway `depends_on` the API's healthcheck, so it won't start until
-# the API is up, serving mTLS, and the PKI exists.
+# secret. Startup order is not enforced (the two services sit in separate profiles
+# so a gateway-only host can run alone): a gateway that starts first serves the UI
+# and reports its backends unreachable until the API answers.
 
 name: nc-backup
 
@@ -98,8 +99,8 @@ services:
       # mTLS liveness probe. The API is mandatory-mTLS, so the probe must present
       # a CA-signed client cert — the client CLI does that itself with the
       # bootstrapped admin bundle (no curl/openssl needed). A pass means the API
-      # is up AND serving mTLS; the gateway's `depends_on` waits for it. Explicit
-      # --url/--cert/--cacert keep it independent of config's gateway.servers.
+      # is up AND serving mTLS. Explicit --url/--cert/--cacert keep it independent
+      # of config's gateway.servers.
       test:
         [
           "CMD",
@@ -148,6 +149,26 @@ services:
       - tls:/etc/ncubed/nc-backup/tls # server cert (https) + cacert.pem
       - gateway:/etc/ncubed/nc-backup/gateway # config.yaml (writes pw hash / session_secret) + mTLS bundle
       - state-gateway:/var/lib/nc-backup # SQLite: OAuth refresh tokens + gateway sign-in audit
+    healthcheck:
+      # Liveness probe over the gateway's own HTTPS listener (no curl in the image;
+      # nbctl speaks it natively). The gateway never verifies client certs, so the
+      # probe needs no identity — only the CA that signed its server cert. Explicit
+      # --url/--cacert keep it independent of config. An operator-supplied cert with
+      # no localhost SAN needs --url pointed at a name it carries (or --server-cert).
+      test:
+        [
+          "CMD",
+          "nbctl",
+          "--url",
+          "https://localhost:9443",
+          "--cacert",
+          "/etc/ncubed/nc-backup/tls/cacert.pem",
+          "health",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s # first start hashes the password + writes the session secret
     networks:
       - backup
 

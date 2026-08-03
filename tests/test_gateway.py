@@ -103,6 +103,12 @@ def _login(client):
     return client.post("/auth/login", json={"username": "admin", "password": "pw"})
 
 
+def test_health_needs_no_session(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        response = client.get("/health")
+        assert response.status_code == 200 and response.json() == {"status": "ok"}
+
+
 def test_auth_gate_blocks_before_login(app):
     with TestClient(app, base_url="https://testserver") as client:
         assert client.get("/auth/me").status_code == 401

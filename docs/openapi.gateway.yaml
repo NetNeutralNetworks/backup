@@ -477,6 +477,25 @@ paths:
                   as_of: { $ref: "#/components/schemas/AsOf" }
         "400": { $ref: "#/components/responses/BadServers" }
 
+  /health:
+    get:
+      tags: [ui]
+      summary: Gateway liveness (unauthenticated)
+      description: |
+        The gateway process is up and the TLS listener is serving. Says nothing
+        about the session, the config or the managed backends — use
+        `/fleet/servers` for backend reachability.
+      security: []
+      responses:
+        "200":
+          description: Alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: ok }
+
   /s/{server}/api/{path}:
     parameters:
       - $ref: "#/components/parameters/Server"
