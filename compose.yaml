@@ -52,7 +52,7 @@ name: nc-backup
 services:
   nc-backup-api:
     build: .
-    image: nc-backup:latest # built here; the gateway reuses this tag
+    image: ghcr.io/netneutralnetworks/nc-backup:latest # built here; the gateway reuses this tag
     profiles: ["api"]
     container_name: nc-backup-api
     command: api
@@ -128,7 +128,7 @@ services:
 
   nc-backup-gateway:
     build: .
-    image: nc-backup:latest # same image as the API (no separate build)
+    image: ghcr.io/netneutralnetworks/nc-backup:latest # same image as the API (no separate build)
     deploy:
       resources:
         limits:
@@ -189,7 +189,7 @@ volumes:
     driver_opts:
       type: none
       o: bind
-      device: /mnt/NFS/Backup/nc-backup
+      device: /mnt/nc-backup
 
 networks:
   backup:
