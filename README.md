@@ -64,25 +64,31 @@ truth for configuration.
 
 The API is served **only** over HTTPS with mutual TLS — no plain HTTP.
 
-- **Generate the PKI with the client** (the server never generates certs):
+- **Generate the certificates with the client** (the server never generates
+  certs). Two independent commands, two independent trust anchors:
 
   ```bash
-  nbctl pki init      # idempotent — never overwrites existing certs
+  nbctl tls init      # the server cert both listeners present, + its CA
+  nbctl pki init      # the client CA + the three fixed client certs
   ```
 
-  It creates a CA, a server certificate, and **exactly three client certs** with
-  fixed common names — **admin** (`nc-backup-admin`), **gateway**
-  (`nc-backup-gateway`), and **metrics** (`nc-backup-metrics`, the Prometheus
-  scrape identity) — and stages the `gateway` bundle for the gateway. All
-  locations are **fixed** under `/etc/ncubed/nc-backup` (`NC_BACKUP_ROOT` moves
-  the whole tree): the CA cert and the three client bundles under `api/pki/`,
-  the server cert (`server.pem`/`server.key`) plus a copy of `cacert.pem` under
-  `tls/`. The CA *key* is never written. Keep the admin bundle
-  (`api/pki/admin.pem` + `.key` + `api/pki/cacert.pem`) safe (keys are `0600`). In
-  Docker, set `NC_BACKUP_INIT_CERTS=1` to run this from the entrypoint on first
-  boot. The server **refuses to start** if the material is absent. To supply your
-  own PKI, place the files at those fixed paths instead of running `pki init` —
-  the generators never overwrite existing material.
+  `tls init` mints the server certificate (`tls/server.pem`/`server.key`) and
+  the CA that signed it (`tls/cacert.pem`) — the anchor clients and browsers
+  verify the server against. `pki init` mints the client CA plus **exactly
+  three client certs** with fixed common names — **admin** (`nc-backup-admin`),
+  **gateway** (`nc-backup-gateway`), and **metrics** (`nc-backup-metrics`, the
+  Prometheus scrape identity) — under `api/pki/`; the API listener verifies
+  clients against that CA and nothing else. It also stages the `gateway` bundle
+  for the gateway. All locations are **fixed** under `/etc/ncubed/nc-backup`
+  (`NC_BACKUP_ROOT` moves the whole tree). Neither CA *key* is ever written.
+  Keep the admin bundle (`api/pki/admin.pem` + `.key` + `api/pki/cacert.pem`)
+  safe (keys are `0600`). Both commands are idempotent and never overwrite; in
+  Docker, set `NC_BACKUP_INIT_CERTS=1` to run them from the entrypoint on first
+  boot. The server **refuses to start** if the material is absent. To supply
+  your own certs, place the files at those fixed paths instead. Because the
+  anchors are separate, `nbctl tls init --force` replaces the server cert
+  without touching the client PKI (enrolled gateways then re-enroll — they pin
+  the old server CA).
 - **The API accepts only those three certs**, matched by fixed common name; a
   connection without a CA-signed cert is rejected at the TLS handshake, and a
   recognised cert's role is fixed by its identity (admin → superuser, metrics →
@@ -102,24 +108,24 @@ the API host's own hostname needs that name provisioned deliberately, or the
 mTLS connection fails. Three requirements:
 
 1. **Add the gateway-facing address to the API's cert SANs before generating
-   the PKI.** By default `pki init` only covers the API host's `hostname` plus
-   loopback (`localhost`/`127.0.0.1`/`::1`). List the exact host or IP the
-   gateway's `servers[].url` uses under `tls.server_names` in the API config,
-   then run
-   `nbctl pki init`. This SAN is required twice over: the gateway's TLS hostname check
-   *and* the per-request assertion binding (the API rejects a `server` claim that
-   isn't one of its own cert names).
+   the server cert.** By default `tls init` only covers the API host's
+   `hostname` plus loopback (`localhost`/`127.0.0.1`/`::1`). List the exact
+   host or IP the gateway's `servers[].url` uses under `tls.server_names` in
+   the API config, then run `nbctl tls init`. This SAN is required twice over:
+   the gateway's TLS hostname check *and* the per-request assertion binding
+   (the API rejects a `server` claim that isn't one of its own cert names).
 2. **Enroll the API host on the gateway.** `nbctl pki export-gateway` on the
-   API host packages its URL, CA cert and gateway client bundle as one string;
-   `nbctl gateway servers add <token>` on the gateway host validates it, writes
-   the bundle to `<root>/gateway/mtls/<id>/` (keys `0600`) and appends the
-   `servers[]` entry. Bundle paths are derived from the id — there is nothing
-   to configure.
+   API host packages its URL, server CA cert and gateway client bundle as one
+   string; `nbctl gateway servers add <token>` on the gateway host validates
+   it, writes the bundle to `<root>/gateway/mtls/<id>/` (keys `0600`) and
+   appends the `servers[]` entry. Bundle paths are derived from the id — there
+   is nothing to configure.
 3. **Point `servers[].url` at that exact SAN.** Use the hostname/IP added in
    step 1 — a bare IP works only if it is itself a SAN.
 
-The API in turn authenticates the gateway by its `gateway` client cert, which
-the shared CA (step 2) signed — so the same CA anchors both directions.
+Each direction has its own anchor: the gateway verifies the API's server cert
+against the bundled server CA, and the API authenticates the gateway's
+`gateway` client cert against its client CA.
 
 ## SSH host keys
 
@@ -195,7 +201,7 @@ Two files, one per service, each with a shared `tls` section:
 - [api.config.example.yaml](api.config.example.yaml) — `tls` + `backup_server`
   (a `config` block of system/backup/runner/notifications/api, plus the
   `repositories` and `clusters` data resources). Read by `serve-api` and
-  `nbctl pki`; the API writes config changes back to it atomically.
+  `nbctl tls`/`nbctl pki`; the API writes config changes back to it atomically.
 - [gateway.config.example.yaml](gateway.config.example.yaml) — `tls` +
   `gateway` (the gateway: web UI + API proxy). Read by `serve-gateway`.
 
@@ -206,10 +212,10 @@ settings. The tree hangs off `NC_BACKUP_ROOT` (default `/etc/ncubed/nc-backup`):
 
 ```
 <root>/api/config.yaml     API service config
-<root>/api/pki/            CA cert + admin/gateway/metrics client bundles
+<root>/api/pki/            client CA cert + admin/gateway/metrics client bundles
 <root>/api/qemu-ssh/       libvirt ssh identity + known_hosts
 <root>/api/qemu-tls/       libvirt client certs (?pkipath=)
-<root>/tls/                server.pem, server.key, cacert.pem
+<root>/tls/                server.pem, server.key + the server CA (cacert.pem)
 <root>/gateway/config.yaml gateway service config
 <root>/gateway/mtls/       gateway client bundle; <id>/ per enrolled server
 ```

@@ -114,14 +114,16 @@ def _ctx(certs, who: str | None) -> ssl.SSLContext:
 
 
 def _serve_https(app, certs):
-    # https_config reads the fixed tls paths; stage the throwaway PKI there.
-    tls_dir = config_mod.tls_dir()
-    tls_dir.mkdir(parents=True, exist_ok=True)
+    # https_config reads the fixed paths; stage the throwaway PKI there. One CA
+    # plays both the server CA and the client CA here — the split-CA case is
+    # exercised separately below.
     for dst, src in (
         (config_mod.server_cert(), certs["server.crt"]),
         (config_mod.server_key(), certs["server.key"]),
         (config_mod.ca_cert(), certs["ca.crt"]),
+        (config_mod.client_ca_cert(), certs["ca.crt"]),
     ):
+        dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(pathlib.Path(src).read_bytes())
     sock, port = _tcp_socket()
     cfg = https_config(app, "127.0.0.1", port, log_level="warning")
@@ -145,6 +147,63 @@ def test_https_without_client_cert_refused(certs):
         with httpx.Client(verify=_ctx(certs, None)) as c:
             with pytest.raises((httpx.ConnectError, httpx.TransportError)):
                 c.get(f"https://127.0.0.1:{port}/health")
+
+
+def test_split_cas_verify_independently(certs):
+    """With distinct server and client CAs, the listener presents a cert from
+    the server CA and authenticates clients against the client CA — neither
+    anchor is accepted in the other role."""
+    from nc_backup.cli.ca import generate_ca, issue_client_cert, issue_server_cert
+
+    server_ca, server_ca_key = generate_ca("test server CA", days=2)
+    server_cert, server_key = issue_server_cert(
+        server_ca.encode(), server_ca_key.encode(), "localhost", sans=["127.0.0.1"]
+    )
+    for dst, pem in (
+        (config_mod.server_cert(), server_cert),
+        (config_mod.server_key(), server_key),
+        (config_mod.ca_cert(), server_ca),
+    ):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(pem)
+    # the client CA is the conftest one, which signed the admin cert
+    config_mod.client_ca_cert().parent.mkdir(parents=True, exist_ok=True)
+    config_mod.client_ca_cert().write_bytes(pathlib.Path(certs["ca.crt"]).read_bytes())
+
+    sock, port = _tcp_socket()
+    base = f"https://127.0.0.1:{port}"
+    with _ServerThread(https_config(_app(), "127.0.0.1", port, "warning"), [sock]):
+        # admin cert (client CA) + trust in the server CA: works end to end
+        ctx = ssl.create_default_context(cadata=server_ca)
+        ctx.load_cert_chain(certfile=certs["admin.crt"], keyfile=certs["admin.key"])
+        with httpx.Client(verify=ctx) as c:
+            assert c.get(f"{base}/health").status_code == 200
+
+        # trusting the client CA for *server* verification fails the handshake
+        wrong_anchor = _ctx(certs, "admin")  # trusts certs["ca.crt"]
+        with httpx.Client(verify=wrong_anchor) as c:
+            with pytest.raises((httpx.ConnectError, httpx.TransportError)):
+                c.get(f"{base}/health")
+
+        # a client cert minted by the *server* CA is refused at the handshake
+        impostor_cert, impostor_key = issue_client_cert(
+            server_ca.encode(), server_ca_key.encode(), ADMIN_CN, days=2
+        )
+        ctx = ssl.create_default_context(cadata=server_ca)
+        ctx.load_cert_chain(
+            certfile=str(_write(certs, "impostor.crt", impostor_cert)),
+            keyfile=str(_write(certs, "impostor.key", impostor_key)),
+        )
+        with httpx.Client(verify=ctx) as c:
+            with pytest.raises((httpx.ConnectError, httpx.TransportError)):
+                c.get(f"{base}/health")
+
+
+def _write(certs, name: str, pem: str) -> pathlib.Path:
+    """Drop an extra PEM next to the session certs (load_cert_chain needs files)."""
+    path = pathlib.Path(certs["ca.crt"]).parent / name
+    path.write_text(pem)
+    return path
 
 
 def test_https_unauthorized_cert_forbidden(certs):

@@ -36,7 +36,7 @@ import httpx2 as httpx
 import yaml
 
 from .. import config  # from config (not pki) → no cryptography import
-from ..config import GATEWAY_LEAF_DAYS
+from ..config import SERVER_LEAF_DAYS
 
 DEFAULT_URL = "https://localhost:8443"
 
@@ -67,15 +67,16 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
         ctx = ssl.create_default_context(cafile=args.server_cert)
         ctx.check_hostname = False
     else:
-        admin_ca = config.ca_cert()
-        cafile = args.cacert or (str(admin_ca) if admin_ca.is_file() else None)
+        server_ca = config.ca_cert()
+        cafile = args.cacert or (str(server_ca) if server_ca.is_file() else None)
         if cafile is None:
             # Fail closed: falling back to the system trust store would accept
-            # any publicly-trusted cert for this hostname. The API is a private
-            # PKI, so an absent CA means we cannot verify it at all.
+            # any publicly-trusted cert for this hostname. The server cert
+            # chains to a private CA, so an absent CA means we cannot verify
+            # it at all.
             raise SystemExit(
                 f"error: no CA certificate to verify the server with "
-                f"({admin_ca} not found); pass --cacert, --server-cert, or "
+                f"({server_ca} not found); pass --cacert, --server-cert, or "
                 f"--insecure"
             )
         ctx = ssl.create_default_context(cafile=cafile)
@@ -204,39 +205,36 @@ def _service_config(args: argparse.Namespace):
 
 
 def _cmd_pki_init(args: argparse.Namespace) -> int:
-    """Generate the CA + server + admin/gateway/metrics client certs (once)."""
-    import socket
-
+    """Generate the client CA + admin/gateway/metrics client certs (once)."""
     from . import pki  # lazy: pulls in cryptography only for pki commands
 
-    service = _service_config(args)
-    # Server certs land in the fixed tls dir; the CA + client bundles in the
-    # fixed PKI dir.
     try:
-        resolved = pki.bootstrap(
-            server_names=service.tls.server_names,
-            hostname=socket.gethostname(),
-        )
+        resolved = pki.bootstrap()
     except pki.PkiIncompleteError as exc:
         print(exc, file=sys.stderr)
         return 1
     staged = pki.stage_gateway_bundle()
-    print(f"CA + admin + gateway + metrics certs under {resolved.pki_dir}")
-    print(f"server cert + CA copy under {resolved.tls_dir}")
+    print(f"client CA + admin + gateway + metrics certs under {resolved.pki_dir}")
     print(
         f"admin bundle: {resolved.admin_cert} , {resolved.admin_key} , "
-        f"{resolved.pki_ca_cert}"
+        f"{resolved.ca_cert}"
     )
     print(
         f"metrics bundle: {resolved.metrics_cert} , {resolved.metrics_key} , "
-        f"{resolved.pki_ca_cert}"
+        f"{resolved.ca_cert}"
     )
     if staged:
         print(f"staged gateway client bundle in {config.gateway_mtls_dir()}")
+    else:
+        print(
+            "gateway client bundle not staged (needs the server CA — run "
+            "`nbctl tls init`, then re-run this command)"
+        )
     print(
-        "(the CA key was not written to disk — nothing can issue further certs for "
-        "this host. To replace them, clear the PKI and server certs, re-run this "
-        "command, then re-enroll gateways.)"
+        "(the CA key was not written to disk — nothing can issue further client "
+        "certs for this host. To replace them, clear the PKI, re-run this "
+        "command, then re-enroll gateways. The server cert is separate: "
+        "`nbctl tls init`.)"
     )
     return 0
 
@@ -382,27 +380,36 @@ def _cmd_gateway_list(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_gateway_tls_init(args: argparse.Namespace) -> int:
-    """Generate the gateway's own HTTPS certificate."""
+def _cmd_tls_init(args: argparse.Namespace) -> int:
+    """Generate the server certificate both listeners present."""
     import socket
 
     from . import ca, pki  # lazy: pulls in cryptography
     from ..config import load_gateway_config
 
-    # The load falls back to defaults when the file is absent, without writing
-    # one — a gateway-only host has no config yet.
-    tls = load_gateway_config(_gateway_config_path(args)).tls
+    # Both config files describe the same shared cert, so take the union of
+    # their declared names — either file alone is enough. The loads fall back
+    # to defaults when a file is absent, without writing one.
+    api_names = _service_config(args).tls.server_names
+    gateway_names = load_gateway_config(_gateway_config_path(args)).tls.server_names
 
     try:
-        result = pki.bootstrap_gateway_tls(
+        result = pki.bootstrap_tls(
             hostname=socket.gethostname(),
-            server_names=[*args.name, *tls.server_names],
-            days=args.days or GATEWAY_LEAF_DAYS,
+            server_names=[*args.name, *api_names, *gateway_names],
+            days=args.days or SERVER_LEAF_DAYS,
             force=args.force,
         )
-    except (pki.GatewayTlsError, ca.CertIssueError, OSError) as exc:
+    except (pki.TlsInitError, ca.CertIssueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+
+    if not result.created:
+        print(f"server certificate already present: {result.cert}")
+        print(f"  names:  {', '.join(result.sans)}")
+        print(f"  expires {result.not_after:%Y-%m-%d}")
+        print("(pass --force to reissue — mints a new CA to trust again)")
+        return 0
 
     print(f"issued {result.cert} (CN={result.common_name})")
     print(f"  key:    {result.key}")
@@ -411,7 +418,7 @@ def _cmd_gateway_tls_init(args: argparse.Namespace) -> int:
     print(f"  expires {result.not_after:%Y-%m-%d}")
     print(f"Trust {result.cacert} in the browser (or OS store) to avoid a warning;")
     print("reissuing with --force mints a new CA that must be trusted again.")
-    print("restart serve-gateway to present it")
+    print("restart serve-api / serve-gateway to present it")
     return 0
 
 
@@ -963,11 +970,12 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="hide the executed commands shown by default in job detail/stream",
     )
-    # The API config file the `pki` commands read (tls + backup_server).
+    # The API config file the `pki`/`tls` commands read (tls + backup_server).
     parser.add_argument(
         "--config",
         default=str(config.api_config_path()),
-        help=f"API config file for pki commands (default: {config.api_config_path()})",
+        help="API config file for pki/tls commands "
+        f"(default: {config.api_config_path()})",
     )
     # Client-certificate identity (mTLS). Explicit flags override the admin bundle.
     parser.add_argument(
@@ -985,6 +993,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_service_commands(subparsers)
+    _add_tls_commands(subparsers)
     _add_pki_commands(subparsers)
     _add_gateway_commands(subparsers)
     _add_inventory_commands(subparsers)
@@ -1023,12 +1032,12 @@ def _add_service_commands(subparsers: Any) -> None:
 def _add_pki_commands(subparsers: Any) -> None:
     """`pki init` and `pki export-gateway`."""
     pki_p = subparsers.add_parser(
-        "pki", help="local CA/PKI: generate the CA + the fixed client certs"
+        "pki", help="client-cert PKI: generate the client CA + the fixed client certs"
     )
     pki_sub = pki_p.add_subparsers(dest="pki_command", required=True)
     pki_init = pki_sub.add_parser(
         "init",
-        help="generate the CA + server + admin/gateway/metrics client certs into the "
+        help="generate the client CA + admin/gateway/metrics client certs into the "
         "default locations (idempotent; never overwrites existing certs)",
     )
     pki_init.set_defaults(func=_cmd_pki_init)
@@ -1060,9 +1069,9 @@ def _add_pki_commands(subparsers: Any) -> None:
 
 
 def _add_gateway_commands(subparsers: Any) -> None:
-    """`gateway servers` and `gateway tls` (this gateway's own state)."""
+    """`gateway servers` (this gateway's own state)."""
     gateway_p = subparsers.add_parser(
-        "gateway", help="manage this gateway's local state: backup servers and its cert"
+        "gateway", help="manage this gateway's local state: its backup servers"
     )
     gateway_p.add_argument(
         "--gateway-config",
@@ -1104,26 +1113,38 @@ def _add_gateway_commands(subparsers: Any) -> None:
     gw_rm.add_argument("id", help="server id to remove")
     gw_rm.set_defaults(func=_cmd_gateway_rm)
 
-    tls_p = gateway_sub.add_parser("tls", help="the gateway's own HTTPS certificate")
+
+def _add_tls_commands(subparsers: Any) -> None:
+    """`tls init` — the server certificate both listeners present."""
+    tls_p = subparsers.add_parser(
+        "tls", help="server TLS: generate the certificate both listeners present"
+    )
     tls_sub = tls_p.add_subparsers(dest="tls_command", required=True)
     tls_init = tls_sub.add_parser(
         "init",
-        help="generate the gateway's server certificate from a throwaway CA, at the "
-        "fixed tls paths (gateway-only hosts)",
+        help="generate the server certificate from a throwaway CA, at the fixed "
+        "tls paths (idempotent; never overwrites without --force)",
     )
     tls_init.add_argument(
         "--name",
         action="append",
         default=[],
         metavar="FQDN",
-        help="a name browsers reach this gateway by; repeatable. Added to "
-        "tls.server_names from the config; the first becomes the CN",
+        help="a name clients reach this host by; repeatable. Added to "
+        "tls.server_names from the config files; the first becomes the CN",
+    )
+    tls_init.add_argument(
+        "--gateway-config",
+        default=str(config.gateway_config_path()),
+        help=f"gateway config file whose tls.server_names to include "
+        f"(default: {config.gateway_config_path()})",
     )
     tls_init.add_argument(
         "--days",
         type=int,
         default=None,
-        help=f"certificate lifetime in days (default: {GATEWAY_LEAF_DAYS}; Safari and "
+        help=f"certificate lifetime in days (default: {SERVER_LEAF_DAYS}, matching "
+        "the CA; pass 397 for a gateway browsers reach directly — Safari and "
         "Chrome reject server certs valid beyond 398 days)",
     )
     tls_init.add_argument(
@@ -1131,7 +1152,7 @@ def _add_gateway_commands(subparsers: Any) -> None:
         action="store_true",
         help="replace an existing certificate (mints a new CA to trust)",
     )
-    tls_init.set_defaults(func=_cmd_gateway_tls_init)
+    tls_init.set_defaults(func=_cmd_tls_init)
 
 
 def _add_inventory_commands(subparsers: Any) -> None:

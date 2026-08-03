@@ -843,6 +843,7 @@ def test_nc_backup_root_moves_the_whole_tree(tmp_path, monkeypatch):
     assert config.server_key() == root / "tls" / "server.key"
     assert config.ca_cert() == root / "tls" / "cacert.pem"
     assert config.pki_dir() == root / "api" / "pki"
+    assert config.client_ca_cert() == root / "api" / "pki" / "cacert.pem"
     assert config.qemu_ssh_dir() == root / "api" / "qemu-ssh"
     assert config.qemu_tls_dir() == root / "api" / "qemu-tls"
     assert config.gateway_mtls_dir() == root / "gateway" / "mtls"
@@ -853,14 +854,15 @@ def test_nc_backup_root_moves_the_whole_tree(tmp_path, monkeypatch):
 
 
 def test_pki_init_and_enrollment_land_under_the_root(tmp_path, monkeypatch):
-    """pki init → export → enroll: everything stays inside NC_BACKUP_ROOT."""
+    """tls init + pki init → export → enroll: everything stays inside NC_BACKUP_ROOT."""
     from nc_backup import config
     from nc_backup.cli import enroll
-    from nc_backup.cli.pki import bootstrap
+    from nc_backup.cli.pki import bootstrap, bootstrap_tls
 
     host_root = tmp_path / "host"
     monkeypatch.setenv("NC_BACKUP_ROOT", str(host_root))
-    bootstrap(server_names=["hv01.example.com"], hostname="hv01.example.com")
+    bootstrap_tls(hostname="hv01.example.com", server_names=["hv01.example.com"])
+    bootstrap()
     payload = enroll.build(port=8443)
 
     gw_root = tmp_path / "gw"
@@ -872,9 +874,7 @@ def test_pki_init_and_enrollment_land_under_the_root(tmp_path, monkeypatch):
     bundle = config.server_bundle(entry.id)
     assert bundle.cert.is_relative_to(gw_root)
     assert bundle.cert.is_file() and bundle.key.is_file() and bundle.cacert.is_file()
-    # nothing about the host escaped its own root
+    # nothing about the host escaped its own root; the bundled CA is the host's
+    # server CA (what the gateway verifies the backend against)
     assert (host_root / "api" / "pki" / "cacert.pem").is_file()
-    assert (
-        bundle.cacert.read_text()
-        == (host_root / "api" / "pki" / "cacert.pem").read_text()
-    )
+    assert bundle.cacert.read_text() == (host_root / "tls" / "cacert.pem").read_text()

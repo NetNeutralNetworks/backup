@@ -698,7 +698,7 @@ def test_normalize_sizes_converts_threshold_string():
     ]  # list body: skipped
 
 
-# ---- local PKI command (pki init) -------------------------------------------
+# ---- local cert commands (tls init, pki init) --------------------------------
 
 
 def _pki_cfg(tmp_path):
@@ -715,6 +715,33 @@ def _pki_args(cfg, **kw):
     return argparse.Namespace(**base)
 
 
+def _tls_args(cfg, **kw):
+    from nc_backup import config
+
+    base = dict(
+        gateway_config=str(config.gateway_config_path()),
+        name=[],
+        days=None,
+        force=False,
+    )
+    base.update(kw)
+    return _pki_args(cfg, **base)
+
+
+def test_tls_init_generates_and_is_idempotent(tmp_path):
+    from nc_backup import config
+
+    cfg = _pki_cfg(tmp_path)
+
+    assert client._cmd_tls_init(_tls_args(cfg)) == 0
+    for f in ("server.pem", "server.key", "cacert.pem"):
+        assert (config.tls_dir() / f).is_file()
+
+    cert_before = config.server_cert().read_bytes()
+    assert client._cmd_tls_init(_tls_args(cfg)) == 0  # re-run: idempotent no-op
+    assert config.server_cert().read_bytes() == cert_before
+
+
 def test_pki_init_generates_and_is_idempotent(tmp_path):
     from nc_backup import config
 
@@ -722,7 +749,7 @@ def test_pki_init_generates_and_is_idempotent(tmp_path):
     pki = config.pki_dir()
 
     assert client._cmd_pki_init(_pki_args(cfg)) == 0
-    # CA + the three fixed client certs land in the private PKI dir.
+    # the client CA + the three fixed client certs land in the private PKI dir
     for f in (
         "cacert.pem",
         "admin.pem",
@@ -731,13 +758,27 @@ def test_pki_init_generates_and_is_idempotent(tmp_path):
     ):
         assert (pki / f).is_file()
     assert not (pki / "cacert.key").exists()  # issuance key is discarded
-    for f in ("server.pem", "server.key", "cacert.pem"):
-        assert (config.tls_dir() / f).is_file()
-    assert (config.gateway_mtls_dir() / "gateway.pem").is_file()
+    # the server cert is tls init's business — nothing lands in the tls dir,
+    # so the gateway bundle (which needs the server CA) is not staged yet
+    assert not config.tls_dir().exists()
+    assert not (config.gateway_mtls_dir() / "gateway.pem").exists()
 
     ca_before = (pki / "cacert.pem").read_bytes()
     assert client._cmd_pki_init(_pki_args(cfg)) == 0  # re-run
     assert (pki / "cacert.pem").read_bytes() == ca_before  # no overwrite
+
+
+def test_pki_init_stages_the_gateway_bundle_once_tls_exists(tmp_path):
+    from nc_backup import config
+
+    cfg = _pki_cfg(tmp_path)
+    assert client._cmd_tls_init(_tls_args(cfg)) == 0
+    assert client._cmd_pki_init(_pki_args(cfg)) == 0
+
+    mtls = config.gateway_mtls_dir()
+    assert (mtls / "gateway.pem").is_file()
+    # the staged trust anchor is the server CA, not the client CA
+    assert (mtls / "cacert.pem").read_bytes() == config.ca_cert().read_bytes()
 
 
 def test_pki_init_reports_a_partial_pki_without_clobbering_it(tmp_path):

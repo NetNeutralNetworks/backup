@@ -1,9 +1,10 @@
 """Run the control-plane API with uvicorn over HTTPS with **mandatory** mTLS.
 
 One transport only. The server consumes TLS material but never generates it: it
-requires cert + key + CA on startup and exits otherwise (``nbctl pki init``).
-uvicorn then gets ``ssl_cert_reqs=CERT_REQUIRED`` plus a protocol that lifts the
-peer cert into the ASGI scope for authorization.
+requires the server cert + key + CA (``nbctl tls init``) and, for the API, the
+client CA (``nbctl pki init``) on startup and exits otherwise. uvicorn then gets
+``ssl_cert_reqs=CERT_REQUIRED`` plus a protocol that lifts the peer cert into
+the ASGI scope for authorization.
 
 Binding: ``localhost`` binds both loopback addresses, the IPv6 wildcard ``::``
 binds one dual-stack socket, anything else is bound as-is.
@@ -27,6 +28,7 @@ from pydantic import ValidationError
 from .api import create_api_app
 from .config import (
     ca_cert,
+    client_ca_cert,
     load_api_config,
     load_gateway_config,
     server_cert,
@@ -138,7 +140,7 @@ def https_config(
     instead."""
     mtls_kwargs: dict[str, object] = (
         {
-            "ssl_ca_certs": str(ca_cert()),
+            "ssl_ca_certs": str(client_ca_cert()),
             "ssl_cert_reqs": ssl.CERT_REQUIRED,  # reject clients without a CA-signed cert
             "http": ClientCertProtocol,  # lift the peer cert into the ASGI scope
         }
@@ -163,19 +165,23 @@ def https_config(
     )
 
 
-def _require_tls_present() -> None:
-    """Fail fast unless the server's TLS material is present AND loadable.
+def _require_tls_present(*, mtls: bool = False) -> None:
+    """Fail fast unless the listener's TLS material is present AND loadable.
 
-    The server never generates PKI, only consumes it (`nbctl pki init`, or
+    The server never generates certificates, only consumes them (`nbctl tls
+    init` for the server cert, `nbctl pki init` for the client PKI; both via
     NC_BACKUP_INIT_CERTS=1 in the container). Existence alone is not enough: an
     empty, truncated or mismatched file passes exists() and then blows up deep
     inside uvicorn with an opaque `[SSL] PEM lib` traceback. So load it the way
     the listeners do and fail here with a clear message.
+
+    `mtls` additionally demands the client CA the API listener verifies
+    clients against.
     """
     if not tls_files_present():
         logger.error(
             "TLS material missing (need cert=%s, key=%s, cacert=%s). "
-            "Generate it first with `nbctl pki init`.",
+            "Generate it first with `nbctl tls init`.",
             server_cert(),
             server_key(),
             ca_cert(),
@@ -187,7 +193,7 @@ def _require_tls_present() -> None:
         ctx.load_verify_locations(cafile=str(ca_cert()))
     except (ssl.SSLError, OSError) as exc:
         logger.error(
-            "CA cert '%s' is not loadable (%s). Regenerate it with `nbctl pki init`.",
+            "CA cert '%s' is not loadable (%s). Regenerate it with `nbctl tls init`.",
             ca_cert(),
             exc,
         )
@@ -200,9 +206,24 @@ def _require_tls_present() -> None:
         logger.error(
             "TLS cert/key not loadable (cert=%s, key=%s): %s. The files must be "
             "unencrypted PEM and the key must match the cert; regenerate with "
-            "`nbctl pki init`.",
+            "`nbctl tls init`.",
             server_cert(),
             server_key(),
+            exc,
+        )
+        raise SystemExit(1) from exc
+
+    if not mtls:
+        return
+    try:
+        ctx.load_verify_locations(cafile=str(client_ca_cert()))
+    except (ssl.SSLError, OSError) as exc:
+        # mTLS is mandatory on the API listener, so a missing/unloadable client
+        # CA means nothing could ever connect — refuse to start instead.
+        logger.error(
+            "client CA '%s' is not loadable (%s). Generate the client PKI with "
+            "`nbctl pki init`.",
+            client_ca_cert(),
             exc,
         )
         raise SystemExit(1) from exc
@@ -271,7 +292,7 @@ def serve_api(
     path = pathlib.Path(config_path)
     service = _load_service(path, load_api_config)
     config = service.backup_server
-    _require_tls_present()
+    _require_tls_present(mtls=True)
 
     app = create_api_app(
         config=config,
@@ -283,10 +304,10 @@ def serve_api(
     bind_host = host or config.config.api.host
     bind_port = port or config.config.api.port
     logger.info(
-        "listening on https://%s:%s (mTLS required, CA=%s)",
+        "listening on https://%s:%s (mTLS required, client CA=%s)",
         bind_host,
         bind_port,
-        ca_cert(),
+        client_ca_cert(),
     )
     _run(https_config(app, bind_host, bind_port, log_level), bind_host, bind_port)
 

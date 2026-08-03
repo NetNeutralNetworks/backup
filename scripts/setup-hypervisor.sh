@@ -152,7 +152,7 @@ teardown_guests() {
 # The full teardown: guests + disks, backup storage, the TLS/PKI certificates,
 # and every host-level change the setup makes (sudoers, sshd drop-in, AppArmor).
 # Shared by the `teardown` and `recreate` subcommands (recreate tears everything
-# down, then rebuilds — pki init then mints a fresh PKI), so both take the exact
+# down, then rebuilds — tls/pki init then mint fresh certificates), so both take the exact
 # same path. Leaves libvirtd/sshd, the SSH keys in ${SSH_DIR} and the config
 # files in place.
 teardown_all() {
@@ -168,8 +168,8 @@ teardown_all() {
       fi
       ;;
   esac
-  # Remove the TLS/PKI material `pki init` generated — the CA (incl. its key),
-  # the server cert and the admin/gateway/metrics client bundles, plus the
+  # Remove the material `tls init` and `pki init` generated — the server cert +
+  # its CA, the client CA and the admin/gateway/metrics client bundles, plus the
   # staged gateway bundle. All hold private keys, so a torn-down lab shouldn't
   # leave them behind. ${QEMU_TLS_DIR} is kept: the script never generates
   # certs there (operator-supplied qemu+tls material). Guarded like BACKUP_DIR
@@ -668,8 +668,8 @@ HOST_IP="${HOST_IP:-<this-host-ip>}"
 
 # ---- nc-backup directory tree ------------------------------------------------
 # Create every directory the config references up front so nothing downstream has
-# to. The dirs that hold private keys are 0700 (root-only); `nbctl pki init`
-# re-asserts 0700 on tls/pki when it runs. qemu-ssh is created by the SSH step
+# to. The dirs that hold private keys are 0700 (root-only); `nbctl tls init` and
+# `nbctl pki init` re-assert 0700 on tls/pki when they run. qemu-ssh is created by the SSH step
 # above; re-created here idempotently in case that was skipped.
 install -d -m 700 "$(dirname "$API_CONFIG_OUT")" "$(dirname "$GATEWAY_CONFIG_OUT")" \
   "$SSH_DIR" "$PKI_DIR" "$QEMU_TLS_DIR" "$TLS_DIR" "$GATEWAY_MTLS_DIR"
@@ -691,15 +691,24 @@ install_config "$API_CONFIG_SRC" "$API_CONFIG_OUT"
 install_config "$GATEWAY_CONFIG_SRC" "$GATEWAY_CONFIG_OUT"
 
 # ---- TLS/PKI bootstrap -------------------------------------------------------
-# The API + gateway require mTLS material: a CA and server + admin/gateway/metrics certs.
-# serve-api never generates PKI — `nbctl pki init` does (reading the API config;
-# idempotent, existing certs are left untouched). It also stages the gateway's
-# mTLS bundle (gateway/mtls/{gateway.pem,gateway.key,cacert.pem}) by copying the
-# gateway cert/key + CA cert out of the API's private PKI so the gateway never reads
-# the PKI itself. Run it here when nc-backup is importable; otherwise generate the
-# certs manually before starting serve-api (it refuses to start without them).
+# Two independent generators, neither of which the servers ever run themselves
+# (both idempotent — existing certs are left untouched):
+#   tls init  — the server cert both listeners present + the CA that signed it,
+#               under <root>/tls. SANs come from both configs' tls.server_names.
+#   pki init  — the client CA + admin/gateway/metrics client certs under
+#               <root>/api/pki (what the API verifies clients against). It also
+#               stages the gateway's mTLS bundle
+#               (gateway/mtls/{gateway.pem,gateway.key,cacert.pem}) so the
+#               gateway never reads the private PKI itself.
+# Order matters: staging copies the *server* CA from <root>/tls, so tls init runs
+# first. Run here when nc-backup is importable; otherwise generate the certs
+# manually before starting serve-api (it refuses to start without them).
 if "$NCB_PY" -c 'import nc_backup' >/dev/null 2>&1; then
-  log "Bootstrapping TLS/PKI (nbctl pki init)…"
+  log "Bootstrapping the server certificate (nbctl tls init)…"
+  "$NCB_PY" -m nc_backup.cli --config "${API_CONFIG_OUT}" tls init \
+    --gateway-config "${GATEWAY_CONFIG_OUT}" \
+    || warn "tls init failed — run '${NCB_PY} -m nc_backup.cli --config ${API_CONFIG_OUT} tls init' before serve-api."
+  log "Bootstrapping the client PKI (nbctl pki init)…"
   "$NCB_PY" -m nc_backup.cli --config "${API_CONFIG_OUT}" pki init \
     || warn "pki init failed — run '${NCB_PY} -m nc_backup.cli --config ${API_CONFIG_OUT} pki init' before serve-api."
   # The gateway config ships with two servers[] entries (local/local2 — this
@@ -718,7 +727,7 @@ if "$NCB_PY" -c 'import nc_backup' >/dev/null 2>&1; then
     fi
   done
 else
-  warn "nc-backup not importable (tried ${NCB_PY}) — run 'pki init' before serve-api to generate the TLS certs, then re-run this script so the gateway server bundles are staged."
+  warn "nc-backup not importable (tried ${NCB_PY}) — run 'tls init' then 'pki init' before serve-api to generate the certificates, then re-run this script so the gateway server bundles are staged."
 fi
 
 cat <<EOF
@@ -737,7 +746,7 @@ cat <<EOF
 
 Back them up with nc-backup (sudo: the ssh client key in ${SSH_DIR} is root-only):
 
-  # TLS certs were bootstrapped above (nbctl pki init); serve-api can start.
+  # Certificates were bootstrapped above (nbctl tls init + pki init); serve-api can start.
   sudo python -m nc_backup serve-api --config-file ${API_CONFIG_OUT} &   # API on https://localhost:8443
   # Optional web UI (via the gateway): https://localhost:9443
   # sudo python -m nc_backup serve-gateway --config-file ${GATEWAY_CONFIG_OUT} &

@@ -5,14 +5,18 @@
 #   mkdir -p ../volumes/{tls,api,gateway,state-api,state-gateway} /mnt/NFS/Backup/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
 #   cp gateway.config.example.yaml ../volumes/gateway/config.yaml
+#   export COMPOSE_PROFILES=api,gateway                    # both services are
+#       profiled, so a bare `docker compose up` starts nothing; set this once (or
+#       pass --profile api --profile gateway) and select a single one per host
 #   docker compose up -d --build
 #   docker compose logs -f
 #   docker compose down                                    # volume dirs stay
 #
 # Layout under /etc/ncubed/nc-backup is split into three volumes:
-#   tls         server cert/key + cacert.pem        (both containers)
-#   api         config.yaml, private PKI (CA + admin/gateway/metrics certs),
-#               qemu-ssh, qemu-tls                   (API only)
+#   tls         server cert/key + the CA that signed it (cacert.pem) — the
+#               shared HTTPS identity                (both containers)
+#   api         config.yaml, private client PKI (client CA + admin/gateway/
+#               metrics certs), qemu-ssh, qemu-tls   (API only)
 #   gateway     config.yaml + the gateway's mTLS client bundle  (API writes the
 #               bundle, gateway reads both)
 # Each service reads its own config.yaml from its own volume; only `tls` is shared.
@@ -39,14 +43,19 @@
 #         name to the server cert's SANs, or the gateway's hostname check fails
 # and in ../volumes/gateway/config.yaml:
 #   - gateway.host: "::"                                   # bind all interfaces
+#   - tls.server_names: ["nc-backup-api", "<public fqdn>"] # every name the shared
+#         cert must carry: whichever container mints it first reads only the
+#         config(s) it can see, so list them in both files
 #   - gateway.servers[].url: "https://nc-backup-api:8443"  # reach the API by
 #         its compose service name (each server's bundle lives at
 #         gateway/mtls/<id>/, written by enrollment)
-# The API entrypoint generates the PKI on first start (NC_BACKUP_INIT_CERTS, via
-# `nbctl pki init`) and the gateway hashes its password / writes a session
-# secret. Startup order is not enforced (the two services sit in separate profiles
-# so a gateway-only host can run alone): a gateway that starts first serves the UI
-# and reports its backends unreachable until the API answers.
+# With NC_BACKUP_INIT_CERTS both entrypoints generate the shared server cert on
+# first start (`nbctl tls init`, lock-serialized on the tls volume — whichever
+# container starts first mints it, the other reuses it) and the API additionally
+# generates the client PKI (`nbctl pki init`). The gateway hashes its password /
+# writes a session secret. Startup order is not enforced (the two services sit in
+# separate profiles so a gateway-only host can run alone): a gateway that starts
+# first serves the UI and reports its backends unreachable until the API answers.
 
 name: nc-backup
 
@@ -60,11 +69,11 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     environment:
-      # The server no longer self-bootstraps its PKI. This tells the entrypoint
-      # to run `nbctl pki init` (idempotent — never overwrites) before serving,
-      # so the container generates its CA + server + admin/gateway/metrics certs
-      # and stages the gateway bundle on first boot. Unset it to supply your own
-      # PKI.
+      # The server never self-bootstraps certificates. This tells the entrypoint
+      # to run `nbctl tls init` (the shared server cert) and `nbctl pki init`
+      # (the client CA + admin/gateway/metrics certs, staging the gateway
+      # bundle) before serving — both idempotent, never overwriting. Unset it
+      # to supply your own certs.
       NC_BACKUP_INIT_CERTS: "1"
     ports:
       - "8443:8443" # control-plane API (mTLS HTTPS)
@@ -143,6 +152,11 @@ services:
     command: gateway
     restart: unless-stopped
     stop_grace_period: 30s
+    environment:
+      # Generate the shared server cert on first start if the tls volume is
+      # empty (`nbctl tls init`; idempotent, lock-serialized against the API
+      # container doing the same). A gateway never needs the client PKI.
+      NC_BACKUP_INIT_CERTS: "1"
     ports:
       - "9443:9443" # gateway: web UI + API proxy (HTTPS)
     volumes:

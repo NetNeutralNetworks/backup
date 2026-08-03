@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from nc_backup import config
 from nc_backup.cli import enroll
-from nc_backup.cli.pki import bootstrap
+from nc_backup.cli.pki import bootstrap, bootstrap_tls
 from nc_backup.config import load_gateway_config
 
 
@@ -39,11 +39,12 @@ def _host_root(resolved):
 
 @pytest.fixture
 def host(tmp_path):
-    """A bootstrapped backup host: PKI + server cert naming `hv01.example.com`."""
+    """A bootstrapped backup host: client PKI + server cert naming `hv01.example.com`."""
 
     def make(name="hv01.example.com", root="host", extra_names=()):
         with _at_root(tmp_path / root):
-            return bootstrap(server_names=[name, *extra_names], hostname=name)
+            bootstrap_tls(hostname=name, server_names=[name, *extra_names])
+            return bootstrap()
 
     return make
 
@@ -78,7 +79,12 @@ def test_round_trip_installs_a_usable_server(host, gateway):
     bundle = config.server_bundle(entry.id)
     assert bundle.cert.read_text() == resolved.gateway_cert.read_text()
     assert bundle.key.read_text() == resolved.gateway_key.read_text()
-    assert bundle.cacert.read_text() == resolved.pki_ca_cert.read_text()
+    # the bundled CA is the host's *server* CA — what the gateway verifies the
+    # backend's server cert against
+    assert (
+        bundle.cacert.read_text()
+        == (_host_root(resolved) / "tls" / "cacert.pem").read_text()
+    )
 
 
 def test_bundle_is_written_with_locked_down_modes(host, gateway):
@@ -163,16 +169,6 @@ def test_decode_rejects_another_format_version(host):
         enroll.decode(enroll.encode(payload))
 
 
-def test_validate_rejects_a_cert_from_another_host(host):
-    """The case that matters: both CAs carry the default 'nc-backup CA' subject."""
-    victim, attacker = host(root="a"), host(root="b", name="hv02.example.com")
-    payload = _payload(victim)
-    payload.cert = attacker.gateway_cert.read_text()
-    payload.key = attacker.gateway_key.read_text()
-    with pytest.raises(enroll.EnrollmentError, match="not issued by the bundled CA"):
-        enroll.validate(payload)
-
-
 def test_validate_rejects_a_key_that_is_not_the_certs(host):
     payload = _payload(host())
     payload.key = (
@@ -200,7 +196,7 @@ def test_validate_rejects_a_non_gateway_identity(host):
 def test_validate_rejects_a_cacert_that_is_not_a_ca(host):
     resolved = host()
     payload = _payload(resolved)
-    payload.cacert = resolved.server_cert.read_text()
+    payload.cacert = (_host_root(resolved) / "tls" / "server.pem").read_text()
     with pytest.raises(enroll.EnrollmentError, match="not a CA certificate"):
         enroll.validate(payload)
 

@@ -1,16 +1,17 @@
 # nc-backup — the backup control-plane API config (YAML is the source of truth).
 #
-# Read by `nc-backup serve-api` (and by `nbctl pki ...`). The gateway has
+# Read by `nc-backup serve-api` (and by `nbctl tls/pki ...`). The gateway has
 # its own file (gateway.config.example.yaml). Default location:
 #   /etc/ncubed/nc-backup/api/config.yaml
 
 # ---- shared server TLS ------------------------------------------------------
 # The server cert both listeners present (the API adds mandatory mTLS). It lives
 # at the fixed paths <root>/tls/{server.pem,server.key,cacert.pem}, where <root>
-# is /etc/ncubed/nc-backup (NC_BACKUP_ROOT moves the whole tree). `nbctl pki
-# init` generates the material (plus the CA + admin/gateway/metrics client certs
-# under <root>/api/pki); serve-api only consumes it and refuses to start if it's
-# missing. To supply your own, place the files at those paths before pki init.
+# is /etc/ncubed/nc-backup (NC_BACKUP_ROOT moves the whole tree). `nbctl tls
+# init` generates it; the client PKI (`nbctl pki init`: client CA +
+# admin/gateway/metrics certs under <root>/api/pki) is anchored separately.
+# serve-api only consumes the files and refuses to start if either set is
+# missing. To supply your own, place the files at those paths instead.
 tls:
   server_names: []    # extra SANs for the auto-generated cert (add the hostname browsers use)
 

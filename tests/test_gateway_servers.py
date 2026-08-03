@@ -11,7 +11,7 @@ import yaml
 from starlette.testclient import TestClient
 
 from nc_backup.cli import enroll
-from nc_backup.cli.pki import bootstrap
+from nc_backup.cli.pki import bootstrap, bootstrap_tls
 from nc_backup.config import GatewayConfig, load_gateway_config, server_bundle
 from nc_backup.gateway import app as gateway_app
 
@@ -36,7 +36,8 @@ def token(tmp_path):
 
     def make(name="hv01.example.com", root="host"):
         with _at_root(tmp_path / root):
-            bootstrap(server_names=[name], hostname=name)
+            bootstrap_tls(hostname=name, server_names=[name])
+            bootstrap()
             return enroll.encode(enroll.build(port=8443))
 
     return make

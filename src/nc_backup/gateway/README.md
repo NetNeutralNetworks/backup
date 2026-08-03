@@ -46,42 +46,44 @@ override the listener.
 ### The gateway's certificate
 
 The gateway serves HTTPS from the fixed `<root>/tls/server.pem`/`server.key`
-and refuses to start unless those **and** `<root>/tls/cacert.pem` are present
-and loadable — even though the :9443 listener is server-cert only and never
-verifies clients, so the cacert is required but otherwise unused.
-
-Co-located with a backup API, that is the shared cert `nbctl pki init` writes
-there. On a **gateway-only host** there is no such PKI, so generate one:
+and refuses to start unless those **and** `<root>/tls/cacert.pem` (the CA that
+signed the cert — what browsers import to trust it) are present and loadable.
+The :9443 listener is server-cert only and never verifies clients. Generate the
+material with:
 
 ```sh
-nbctl gateway tls init --name gw.example.com
+nbctl tls init --name gw.example.com
 ```
 
 This mints a throwaway CA, issues the server cert from it, and writes all three
-files to the fixed tls paths. Names come from `--name` (repeatable) plus
-`tls.server_names`; the first becomes the CN, and loopback is always covered.
-Trust the written `cacert.pem` in the browser or OS store to avoid a warning.
+files to the fixed tls paths. Names come from `--name` (repeatable) plus the
+union of both config files' `tls.server_names`; the first becomes the CN, and
+loopback is always covered. Trust the written `cacert.pem` in the browser or OS
+store to avoid a warning. Co-located with a backup API, the same cert is the
+one the API presents — one `tls init` covers both listeners, and the API's
+client PKI (`nbctl pki init`, under `<root>/api/pki`) is anchored separately,
+so neither command can break the other.
 
-The CA key is discarded immediately, as `pki init` does — so there is no renewal.
-`--force` reissues, which mints a *new* CA that must be trusted again; that is
-also how you add a hostname or replace an expiring cert.
+The CA key is discarded immediately, as `pki init` does — so there is no
+renewal. Re-running is an idempotent no-op; `--force` reissues, which mints a
+*new* CA that must be trusted again (and, co-located, re-enrolling on gateways
+that pinned it); that is also how you add a hostname or replace an expiring
+cert.
 
-The certificate lasts 397 days — shorter than the API's 10-year server cert
-because this one is browser-facing, and Safari and Chrome enforce the
-CA/Browser-Forum 398-day cap even on a root you imported yourself. `--days`
-overrides it, at the cost of those browsers refusing the certificate. The CA
-itself lasts 10 years, and `ca._leaf_not_after` clamps any leaf to it.
+The certificate lasts 10 years, matching its CA (`ca._leaf_not_after` clamps
+any leaf to the CA's expiry). Renewal isn't possible — the CA key is discarded —
+so a shorter default would only mean an earlier forced replacement.
+
+The exception is a gateway **browsers reach directly**, with no TLS-terminating
+proxy in front: Safari and Chrome enforce the CA/Browser-Forum 398-day cap even
+on a root you imported yourself, and reject a longer cert outright. Issue that
+one with `nbctl tls init --days 397` and plan to replace it yearly (`--force`,
+which mints a new CA to trust again).
 
 To use a certificate from a real CA instead, place your own files at the fixed
 tls paths and don't run this command — put the issuing chain in `cacert.pem` so
 the startup check passes. Fronting the gateway with a TLS-terminating proxy works
 too, and is the common production choice.
-
-Refused outright, even with `--force`: running this on a host that carries the
-backup API's PKI. There the tls dir holds the shared cert, and its `cacert.pem`
-is the API listener's `ssl_ca_certs` — replacing it would make the API reject
-every client certificate it ever issued (admin, metrics and every enrolled
-gateway at once). A co-located gateway simply serves the shared cert.
 
 ### Config (the `gateway:` section)
 
@@ -121,9 +123,10 @@ gateway:
 
 ## Adding a backup server
 
-Each backup server runs its own CA, so the gateway needs that server's CA cert
-and a client bundle it issued. `pki export-gateway` packages them with the URL
-into one string, and `gateway servers add` installs it.
+Each backup server runs its own CAs, so the gateway needs that server's server
+CA cert (to verify its listener) and a client bundle from its client CA.
+`pki export-gateway` packages them with the URL into one string, and
+`gateway servers add` installs it.
 
 On the **backup server**:
 

@@ -1,9 +1,10 @@
 """Gateway enrollment strings: one token that carries a backup host's identity.
 
-`nbctl pki export-gateway` packs a host's URL, its CA cert and the gateway client
-bundle into a single line; `nbctl gateway servers add` unpacks it on the gateway, writes the
-bundle and appends the `servers[]` entry. This module is the codec plus its
-validation — neither command trusts the token before `validate()` has passed.
+`nbctl pki export-gateway` packs a host's URL, its server CA cert and the gateway
+client bundle into a single line; `nbctl gateway servers add` unpacks it on the
+gateway, writes the bundle and appends the `servers[]` entry. This module is the
+codec plus its validation — neither command trusts the token before `validate()`
+has passed.
 
 The token carries a **private key**: treat it as a credential.
 
@@ -24,7 +25,6 @@ import zlib
 from urllib.parse import urlsplit
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -126,9 +126,11 @@ def decode(text: str) -> EnrollmentPayload:
 def validate(payload: EnrollmentPayload) -> None:
     """Fail closed on anything that isn't a coherent, in-date gateway bundle.
 
-    Checks the id is path/filename-safe, the URL is https and covered by the host's
-    server cert, and that the three PEMs are mutually consistent: a CA cert, a
-    `nc-backup-gateway` client cert it actually signed, and that cert's own key.
+    Checks the id is path/filename-safe, the URL is https and covered by the
+    host's server cert, the cacert is a CA (the server CA the gateway verifies
+    the backend against — the client cert chains to the host's separate client
+    CA, so no issuance is checked here), and the `nc-backup-gateway` client
+    cert matches its own key.
     """
     if not _ID_RE.match(payload.id) or ".." in payload.id:
         raise EnrollmentError(
@@ -170,15 +172,6 @@ def validate(payload: EnrollmentPayload) -> None:
             f"client cert CN is {cns or ['(none)']}, expected [{GATEWAY_CN!r}] — the "
             "backend authorizes no other identity"
         )
-
-    try:
-        # Every host's CA shares the default subject name, so a cert from another
-        # host fails on the signature (InvalidSignature), not the issuer name.
-        cert.verify_directly_issued_by(ca)
-    except (ValueError, TypeError, InvalidSignature) as exc:
-        raise EnrollmentError(
-            f"client cert was not issued by the bundled CA{f': {exc}' if exc else ''}"
-        ) from exc
 
     now = datetime.datetime.now(datetime.UTC)
     if cert.not_valid_after_utc < now:
@@ -244,14 +237,17 @@ def build(
     pki_dir = config.pki_dir()
     server_cert = config.server_cert()
     material = {
-        "cacert": pki_dir / "cacert.pem",
+        # The gateway verifies this backend's *server* cert, so the payload
+        # carries the CA that signed it — not the client CA.
+        "cacert": config.ca_cert(),
         "cert": pki_dir / "gateway.pem",
         "key": pki_dir / "gateway.key",
     }
     missing = [str(p) for p in material.values() if not p.is_file()]
     if missing:
         raise EnrollmentError(
-            f"missing PKI material ({', '.join(missing)}) — run 'nbctl pki init' first"
+            f"missing material ({', '.join(missing)}) — run 'nbctl tls init' and "
+            "'nbctl pki init' first"
         )
 
     names = server_cert_names(server_cert)
@@ -276,8 +272,9 @@ def build(
 def _default_host(server_cert: pathlib.Path | str, configured_names: list[str]) -> str:
     """The name a gateway should reach this host by.
 
-    First `tls.server_names` entry, then the server cert's CN (which `pki init` sets
-    to the hostname). Loopback names are skipped — no remote gateway can use them.
+    First `tls.server_names` entry, then the server cert's CN (which `tls init`
+    defaults to the hostname). Loopback names are skipped — no remote gateway can
+    use them.
     """
     loopback = {"localhost", "127.0.0.1", "::1"}
     cert = _load_cert(
