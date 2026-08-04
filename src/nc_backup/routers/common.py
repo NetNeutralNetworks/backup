@@ -279,13 +279,21 @@ def merge_patch(target: Any, patch: Any) -> Any:
     return target
 
 
-def persist_config(state: State, new_config: AppConfig) -> None:
-    """Write the config to disk and swap it in. `state.config_lock` must be held."""
+def require_config_path(state: State) -> pathlib.Path:
+    """The config file path, or 400 on a read-only app (no path configured).
+    Shared by the write path and the dry run, so a preflight against a
+    read-only backend fails the same way the real write would."""
     path: pathlib.Path | None = state.config_path
     if path is None:
         raise HTTPException(
             400, "No config file path configured; cannot persist changes."
         )
+    return path
+
+
+def persist_config(state: State, new_config: AppConfig) -> None:
+    """Write the config to disk and swap it in. `state.config_lock` must be held."""
+    path = require_config_path(state)
     try:
         # Write only the backup_server section so the co-resident `tls` section
         # in the API config file is preserved.

@@ -393,6 +393,53 @@ def test_inventory_422_never_echoes_stored_secret(tmp_path):
     assert "SUPER-SECRET" not in resp.text
 
 
+# ---- POST /config/validate (dry run) -----------------------------------------
+
+
+def test_validate_config_writes_and_audits_nothing(tmp_path):
+    client, cfg_path = _app_with_secret(tmp_path)
+    # Persist once so there is a file to compare byte-for-byte.
+    assert (
+        client.patch("/api/v1/config", json={"api": {"port": 9001}}).status_code == 200
+    )
+    before = cfg_path.read_bytes()
+    resp = client.post(
+        "/api/v1/config/validate", json={"system": {"job_retention_days": 7}}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "errors": []}
+    # byte-identical file, unchanged live config, no audit row
+    assert cfg_path.read_bytes() == before
+    assert client.get("/api/v1/config").json()["system"]["job_retention_days"] != 7
+    actions = [r["action"] for r in client.get("/api/v1/audit").json()["audit"]]
+    assert "config.validate" not in actions and actions.count("config.write") == 1
+
+
+def test_validate_config_reports_errors_without_input(tmp_path):
+    client, _ = _app_with_secret(tmp_path)
+    resp = client.post(
+        "/api/v1/config/validate",
+        json={"notifications": {"warning_threshold": 5, "critical_threshold": 1}},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
+    assert body["errors"] and {"loc", "msg"} <= set(body["errors"][0])
+    assert "SUPER-SECRET" not in resp.text
+
+
+def test_validate_config_rejects_unknown_keys(tmp_path):
+    client, _ = _app_with_secret(tmp_path)
+    resp = client.post("/api/v1/config/validate", json={"bogus": 1})
+    assert resp.status_code == 200 and resp.json()["ok"] is False
+
+
+def test_validate_config_on_read_only_app_is_400():
+    client = TestClient(create_api_app())  # no config_path
+    resp = client.post("/api/v1/config/validate", json={})
+    assert resp.status_code == 400
+
+
 # ---- POST /config/secret (audited admin reveal) -----------------------------
 
 

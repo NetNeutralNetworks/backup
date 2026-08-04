@@ -919,6 +919,47 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/config/validate:
+    post:
+      tags:
+      - config
+      summary: Validate Config
+      description: 'Dry-run a `PATCH /config` body: merge it over the current config and
+
+        validate, writing and auditing nothing.
+
+
+        A distinct path on purpose — never a `?dry_run=` flag on the mutating verb,
+
+        which an un-upgraded backend would silently apply. The fleet write
+
+        preflights through here; a 404/405 from an old backend correctly aborts it.
+
+        Returns `{ok, errors:[{loc,msg}]}` only — never the validated config, which
+
+        would echo a submitted secret back through the gateway.'
+      operationId: validate_config_api_v1_config_validate_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              additionalProperties: true
+              type: object
+              title: Body
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationResult'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/config/{section}:
     get:
       tags:
@@ -6120,6 +6161,38 @@ components:
       - msg
       - type
       title: ValidationError
+    ValidationErrorItem:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Loc
+        msg:
+          type: string
+          title: Msg
+      type: object
+      required:
+      - loc
+      - msg
+      title: ValidationErrorItem
+    ValidationResult:
+      properties:
+        ok:
+          type: boolean
+          title: Ok
+        errors:
+          items:
+            $ref: '#/components/schemas/ValidationErrorItem'
+          type: array
+          title: Errors
+      type: object
+      required:
+      - ok
+      - errors
+      title: ValidationResult
     VerifyRequest:
       properties:
         rotation:

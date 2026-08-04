@@ -23,6 +23,7 @@ from .common import (
     config_change_detail,
     merge_patch,
     persist_config,
+    require_config_path,
     unknown_section,
     validated_config,
 )
@@ -63,12 +64,23 @@ def _write_config(
     ident: CallerIdentity,
     target: str,
     mutate: Callable[[dict[str, Any]], None],
+    *,
+    dry_run: bool = False,
 ) -> Any:
     """Shared write path for every config mutation: under the config lock,
     apply `mutate` to a dump of the current config, re-validate the whole
     thing (so cross-field rules still hold), persist atomically; then audit.
-    Returns the new validated config."""
+    Returns the new validated config.
+
+    `dry_run` stops after validation: nothing persisted, nothing audited, and
+    no lock taken — `state.config` is read once (persist swaps the reference),
+    so N concurrent preflights cannot block real writes."""
     state = request.app.state
+    require_config_path(state)  # a read-only app fails the dry run too
+    if dry_run:
+        data = state.config.model_dump(mode="json")
+        mutate(data)
+        return validated_config(state, data)
     with state.config_lock:
         old = state.config
         data = old.model_dump(mode="json")
@@ -127,6 +139,52 @@ def put_config(
         data["config"] = body
 
     return redacted_dict(_write_config(request, ident, "config", mutate))["config"]
+
+
+class ValidationErrorItem(BaseModel):
+    loc: list[str | int]
+    msg: str
+
+
+class ValidationResult(BaseModel):
+    ok: bool
+    errors: list[ValidationErrorItem]
+
+
+@router.post("/config/validate", response_model=ValidationResult)
+def validate_config(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    ident: CallerIdentity = _config_writer,
+) -> dict[str, Any]:
+    """Dry-run a `PATCH /config` body: merge it over the current config and
+    validate, writing and auditing nothing.
+
+    A distinct path on purpose — never a `?dry_run=` flag on the mutating verb,
+    which an un-upgraded backend would silently apply. The fleet write
+    preflights through here; a 404/405 from an old backend correctly aborts it.
+    Returns `{ok, errors:[{loc,msg}]}` only — never the validated config, which
+    would echo a submitted secret back through the gateway.
+    """
+
+    def mutate(data: dict[str, Any]) -> None:
+        data["config"] = merge_patch(data["config"], body)
+
+    try:
+        _write_config(request, ident, "config", mutate, dry_run=True)
+    except HTTPException as exc:
+        if exc.status_code != HTTPStatus.UNPROCESSABLE_ENTITY:
+            raise
+        detail = exc.detail
+        if isinstance(detail, list):
+            errors = [
+                {"loc": e.get("loc", []), "msg": e.get("msg", "invalid")}
+                for e in detail
+            ]
+        else:
+            errors = [{"loc": [], "msg": str(detail)}]
+        return {"ok": False, "errors": errors}
+    return {"ok": True, "errors": []}
 
 
 class SecretRevealRequest(BaseModel):

@@ -1073,6 +1073,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /health`, `GET /api/v1/status` | liveness; service/scheduler/mTLS summary |
 | `GET/PATCH/PUT /config`, `GET/PATCH/PUT /config/{section}` | read/merge-patch/replace whole or one section (redacted); writes are `config.admin` |
 | `POST /config/secret` | reveal one declared secret field (`config.admin`, audited, `no-store`) |
+| `POST /config/validate` | dry-run a merge-patch body (`config.admin`): validates, writes and audits nothing, returns `{ok, errors[]}` — the fleet write preflights here |
 | `GET/POST /clusters`, `GET/PUT/DELETE /clusters/{cluster}` | cluster CRUD |
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
 | `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools` | writable storage pools (dir/fs/netfs) on a host — the valid restore `pool` choices |

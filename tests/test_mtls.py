@@ -305,6 +305,24 @@ def test_non_admin_cannot_edit_any_config_field(certs, tmp_path, section, body):
     assert "config.admin" in r.json()["detail"]
 
 
+def test_non_admin_config_validate_403s_before_validation(certs, tmp_path):
+    # The permission gate precedes validation: a body that would fail config
+    # validation is answered 403, never a validate result — the config is
+    # never even merged for a non-admin. (A syntactically malformed body is
+    # rejected by framework JSON parsing before either; that path touches no
+    # config and echoes nothing stored.)
+    server, port = _serve_https(_rw_app(tmp_path), certs)
+    with server:
+        with httpx.Client(verify=_ctx(certs, "gateway")) as c:
+            r = c.post(
+                f"https://127.0.0.1:{port}/api/v1/config/validate",
+                json={"bogus": {"nested": 1}},
+                headers=_op_headers(certs),
+            )
+    assert r.status_code == 403
+    assert "config.admin" in r.json()["detail"]
+
+
 def test_non_admin_reads_config_with_secrets_redacted(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
