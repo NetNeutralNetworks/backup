@@ -71,10 +71,10 @@ const routes = {
 const NAV = [
   { group: "Home", items: [{ id: "dashboard", icon: "◧", label: "Dashboard" }] },
   { group: "Infrastructure", items: [
+    { id: "fleetconfig", icon: "◈", label: "Fleet settings" },
     { id: "servers", icon: "▤", label: "Backup servers" },
     { id: "repositories", icon: "◔", label: "Repositories" },
     { id: "metrics", icon: "◠", label: "Metrics" },
-    { id: "fleetconfig", icon: "◈", label: "Fleet settings" },
   ] },
   { group: "Inventory", items: [
     { id: "clusters", icon: "⬡", label: "Clusters" },

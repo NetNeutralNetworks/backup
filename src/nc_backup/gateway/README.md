@@ -236,13 +236,41 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
   view); a secret left masked is omitted from the save so the stored value
   survives. Saving PUTs the whole section (PATCH when a secret was kept);
   422s are shown per-field. Editing needs `config.admin` — read-only otherwise.
-- **Fleet settings** — settings drift across every server (`GET /fleet/config`):
-  one row per fleet-settable path (notifications, retention, tunables), with
-  per-row "set on all" opt-in, an explicit server selection, a confirm modal
-  and a per-server applied/rejected/unreachable/unknown result table
-  (`POST /fleet/config`). Secrets are shown set/not-set, never compared, and
-  have no reveal in fleet scope. The nav item appears only for callers holding
-  `config.admin` (the gateway enforces regardless).
+- **Fleet settings** — the Config form applied across servers: the same section
+  tabs and the same schema-generated fields, in the same order (both are sorted
+  by the served schema), each with a **"set on all" toggle** beside it and its
+  current fleet value underneath — `agree — all 4 servers: 900`, or `drift`
+  grouped by value (`1095 on 18 (a, b, c, d, +14) · 365 on 2 (c, q)`) so the
+  outliers are visible without reading a per-server list. Counts are always
+  spelled out, because a server whose read failed contributes to no comparison;
+  one warning line names those and the picker carries the reason per server.
+  Each tab's header carries a select-all toggle covering that tab's fields,
+  shown part-way when only some are on. Only the gateway's fleet-settable
+  fields appear — notifications, retention and the tunables in
+  `GET /fleet/config`'s `paths`, so the allowlist is served, not restated here.
+- **Fleet settings — choosing targets.** A collapsible picker above the tabs,
+  laying the servers out in wrapping columns (20 servers is four short rows, not
+  a 20-row column; it scrolls past roughly 28):
+  filter by id or label, a running `N of M selected` summary, and quick actions
+  `all` / `none` / `matching` (what the filter shows) / `differing` (the servers
+  whose stored value differs from what the form now holds, over the toggled
+  fields — skipping secret-bearing paths, whose fleet values are redacted, and
+  never auto-selecting a server that didn't answer). **Nothing is selected
+  until you choose**, matching the API's refusal of an implicit "all". The
+  selection is held in JS, not read back from the checkboxes, so filtering the
+  list or switching tabs can't silently drop a selected server, and the confirm
+  modal states the count and every id.
+  A field's inputs stay disabled until its toggle is on; applying writes the
+  active section to the selected servers in one merge patch per server
+  (`POST /fleet/config`), behind that confirm modal — paths and server ids
+  only, never values — and reports a tallied per-server
+  applied/rejected/unreachable/unknown table with each server's `verified`
+  flag. An aborted write leaves the form as typed (nothing was written);
+  anything else re-reads the fleet and clears the toggles. Secrets show
+  set/not-set (never compared), render as password inputs with no reveal in
+  fleet scope, and must be typed in full — omitting one would mean "keep each
+  server's own", which is not a fleet-wide value. The nav item appears only for
+  callers holding `config.admin` (the gateway enforces regardless).
 - **Audit** — the backend audit log (who did which mutating action), tabbed by
   action category (All / Config / Inventory / Catalog / Host keys / Jobs) with actor,
   action, since and limit filters (all server-side); clicking a row opens the
