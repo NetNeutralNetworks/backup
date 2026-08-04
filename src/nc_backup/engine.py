@@ -21,6 +21,10 @@ from croniter import croniter
 
 from .config import Vm
 
+# lz4 level used when a VM enables compression without picking one. Low on
+# purpose: the high levels cost far more CPU than they save bytes.
+DEFAULT_COMPRESS_LEVEL = 2
+
 
 # Any flag whose name contains one of these is treated as carrying a secret.
 # Commands are recorded on job rows and broadcast on the SSE stream, so err on
@@ -89,7 +93,8 @@ class BackupSpec:
     raw: bool = False  # --raw (include raw disks)
     exclude_disks: list[str] | None = None  # --exclude (target dev names)
     threshold: int | None = None  # --threshold: min changed bytes to run an inc/diff
-    compress_level: int | None = None  # lz4 level for --compress; None → default (8)
+    # lz4 level for --compress; None → DEFAULT_COMPRESS_LEVEL
+    compress_level: int | None = None
     # SSH user/key for virtnbdbackup's own (paramiko) session → --ssh-user /
     # --ssh-private-key. That session is separate from the libvirt transport and
     # reads neither the URI's userinfo nor its keyfile=, so both are passed here.
@@ -279,7 +284,7 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         str(spec.scratch_dir),
     ]
     if spec.compress:
-        argv.append(f"--compress={spec.compress_level or 8}")
+        argv.append(f"--compress={spec.compress_level or DEFAULT_COMPRESS_LEVEL}")
     if spec.nbd_tls:
         argv.append("--tls")
     if spec.start_domain:

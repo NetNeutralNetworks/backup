@@ -112,7 +112,7 @@ backup_server:
           name: FW02
           type: auto                             # auto (full+incremental) | copy
           compress: true                         # toggling on/off starts a new chain; compressed chains can't be file-mounted (restore only)
-          compress_level: 8                      # optional lz4 level 1-16 (default 8); needs compress: true
+          compress_level: 2                      # optional lz4 level 1-16 (default 2); needs compress: true
           raw: false
           verify: true                           # verify each backup after it completes; false skips the post-backup verify phase
           disks: []                              # empty = all

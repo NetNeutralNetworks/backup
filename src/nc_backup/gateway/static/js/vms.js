@@ -118,12 +118,13 @@ function collectRetention(backdrop, prefix) {
 }
 
 /* lz4 compression-level picker (virtnbdbackup --compress=<level>). Only
- * meaningful when the VM's compress checkbox is on; default level is 8. */
+ * meaningful when the VM's compress checkbox is on; default level is 2
+ * (must match engine.DEFAULT_COMPRESS_LEVEL). */
 function compressLevelFieldHtml(prefix, current) {
-  const lvl = current != null ? current : 8;
+  const lvl = current != null ? current : 2;
   const opts = Array.from({ length: 16 }, (_, i) => {
     const v = i + 1;
-    const label = v === 1 ? "1 (fastest)" : v === 8 ? "8 (default)" : v === 16 ? "16 (smallest)" : String(v);
+    const label = v === 1 ? "1 (fastest)" : v === 2 ? "2 (default)" : v === 16 ? "16 (smallest)" : String(v);
     return `<option value="${v}" ${v === lvl ? "selected" : ""}>${label}</option>`;
   }).join("");
   return `<label class="field" id="${prefix}-clevel-row"><span>Compression level (lz4; higher = smaller but slower)</span>

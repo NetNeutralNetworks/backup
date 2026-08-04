@@ -271,7 +271,7 @@ class Vm(_Model):
     name: str | None = None  # last-known display name (informational)
     type: BackupType = BackupType.AUTO
     compress: bool = False
-    # lz4 level (virtnbdbackup --compress=<level>); None = the default 8. Rejected
+    # lz4 level (virtnbdbackup --compress=<level>); None = the default 2. Rejected
     # when compress is false so a stale setting can't linger silently.
     compress_level: int | None = Field(default=None, ge=1, le=16)
     raw: bool = False  # also back up raw (non-qcow2) disks (virtnbdbackup --raw)
