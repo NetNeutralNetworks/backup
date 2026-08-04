@@ -19,6 +19,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from http import HTTPStatus
 from typing import Any
 
+import httpx2 as httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -176,6 +177,52 @@ def make_fleet_routes(
             v = _DEFAULT_LIMIT
         return max(1, min(v, _MAX_LIMIT))
 
+    async def _call_one(
+        request: Request,
+        sid: str,
+        path: str,
+        *,
+        method: str = "GET",
+        params: dict | None = None,
+        json: dict | None = None,
+        timeout: Any = None,
+    ) -> tuple[int | None, Any]:
+        """One upstream call to `/api/v1{path}` as the session user — never
+        raises. Returns (status, payload): the decoded JSON body when a
+        response arrived (None if undecodable), else status None with
+        `{"error": str, "sent": bool}` — `sent` distinguishes a request that
+        may have reached the backend (timeout after sending) from one that
+        never left. The upstream request carries only the user assertion (and
+        content headers httpx derives); zero browser headers are forwarded."""
+        client = (clients or {}).get(sid)
+        user, role = session_identity(request) if session_identity else (None, None)
+        token = mint_assertion(sid, user, role) if (mint_assertion and user) else None
+        if client is None or token is None:
+            return None, {
+                "error": "no signing key or client for server",
+                "sent": False,
+            }
+        kwargs: dict[str, Any] = {
+            "params": params,
+            "headers": {ASSERTION_HEADER: token},
+        }
+        if json is not None:
+            kwargs["json"] = json
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        try:
+            resp = await client.request(method, "/api/v1" + path, **kwargs)
+        except Exception as exc:  # noqa: BLE001 — one bad backend must not fail all
+            sent = not isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            )
+            return None, {"error": str(exc) or type(exc).__name__, "sent": sent}
+        try:
+            payload = resp.json()
+        except Exception:  # noqa: BLE001 — undecodable body, keep the status
+            payload = None
+        return resp.status_code, payload
+
     async def _fanout(
         request: Request, scope: list[str] | None, path: str, params: dict
     ) -> tuple[dict[str, dict], dict[str, str]]:
@@ -184,30 +231,19 @@ def make_fleet_routes(
         failure or unreachable backend becomes that server's error, never a
         whole-request failure (fail soft per server)."""
         ids = scope if scope is not None else server_ids
-        user, role = session_identity(request) if session_identity else (None, None)
         results: dict[str, dict] = {}
         errors: dict[str, str] = {}
         sem = asyncio.Semaphore(_FANOUT_CONCURRENCY)
 
         async def one(sid: str) -> None:
-            client = (clients or {}).get(sid)
-            token = (
-                mint_assertion(sid, user, role) if (mint_assertion and user) else None
-            )
-            if client is None or token is None:
-                errors[sid] = "no signing key or client for server"
-                return
-            try:
-                async with sem:
-                    resp = await client.get(
-                        "/api/v1" + path,
-                        params=params,
-                        headers={ASSERTION_HEADER: token},
-                    )
-                resp.raise_for_status()
-                results[sid] = resp.json()
-            except Exception as exc:  # noqa: BLE001 — one bad backend must not fail all
-                errors[sid] = str(exc)
+            async with sem:
+                status, payload = await _call_one(request, sid, path, params=params)
+            if status is None:
+                errors[sid] = payload["error"]
+            elif status >= 400:
+                errors[sid] = f"HTTP {status}"
+            else:
+                results[sid] = payload
 
         await asyncio.gather(*(one(sid) for sid in ids))
         return results, errors
