@@ -55,6 +55,7 @@ from .engine import (
     iter_output,
     redact_argv,
     rotation_dir_name,
+    with_nbd_port,
 )
 from .metrics import MetricsStore
 from .notifications import Notifier
@@ -77,7 +78,8 @@ class _FailureClass:
     `hint` becomes the job's error (an actionable message instead of a bare
     "exit code N"). `remediation` names an automatic one-shot recovery+retry the
     failure is worth (None = diagnostic only): "abort-retry" clears a stale block
-    job with `domjobabort`; "clear-bitmap-retry" removes a dangling dirty bitmap.
+    job with `domjobabort`; "clear-bitmap-retry" removes a dangling dirty bitmap;
+    "reallocate-port-retry" moves the run to another NBD port.
     """
 
     name: str
@@ -165,6 +167,20 @@ _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
             "remove the VM's checkpoints directory and run a fresh full"
         ),
     ),
+    # Before apparmor-socket: libvirt reports a busy TCP port as "Failed to bind
+    # socket to <ip>:<port>: Address already in use", which that class's pattern
+    # also matches — first match wins, so this must come first.
+    _FailureClass(
+        name="nbd-port-in-use",
+        pattern=re.compile(r"address already in use", re.IGNORECASE),
+        hint=(
+            "the NBD data-channel port was already in use on the hypervisor, and a "
+            "retry on a freshly probed port failed the same way; look for a "
+            "stranded qemu-nbd/nbdkit listener on the hypervisor, or widen "
+            "system.nbd_port_first/nbd_port_last"
+        ),
+        remediation="reallocate-port-retry",
+    ),
     _FailureClass(
         name="apparmor-socket",
         pattern=re.compile(r"Failed to bind socket", re.IGNORECASE),
@@ -177,7 +193,10 @@ _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
     ),
 )
 
-_NBD_PORT_BASE = 20000
+# How long to wait for the connect probe that tests whether a candidate NBD port
+# already has a listener on the hypervisor. Short: it's a LAN round-trip, and a
+# port that neither accepts nor refuses is treated as free (see _nbd_port_free).
+_NBD_PROBE_TIMEOUT = 2.0
 _CANCEL_GRACE_SECONDS = 60.0
 # Finished jobs kept in the live registry for cheap detail/stream replay;
 # older ones are evicted (their record + log live on in the store / on disk).
@@ -719,6 +738,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                 [spec.output_dir, spec.checkpoint_dir],
                 "backup",
                 recover_preflight=preflight,
+                nbd_host=spec.nbd_ip,
             )
         )
         return job
@@ -921,7 +941,14 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         await self._persist_job(job)
         self._emit_event("job.queued", job)
         job.run_task = asyncio.create_task(
-            self._run(job, argvs[0], [output_dir], "restore", extra_phases=argvs[1:])
+            self._run(
+                job,
+                argvs[0],
+                [output_dir],
+                "restore",
+                extra_phases=argvs[1:],
+                nbd_host=rspec.nbd_ip,
+            )
         )
         return job
 
@@ -1571,6 +1598,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         phase: str,
         log_file: "TextIO | None",
         failure: _FailureClass,
+        nbd_host: str | None = None,
     ) -> tuple[int, bool]:
         """Run the failure's one-shot recovery, then re-run the backup once.
 
@@ -1579,20 +1607,30 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         continue. `clear-bitmap-retry` (dangling bitmap) runs the full
         chain-abandoning recovery — which removes the stranded `virtnbdbackup.*`
         bitmap via `recovery._clear_backup_bitmaps` — before retrying the
-        (always-full) backup. Neither passes `output_dir`, so the fresh chain
-        this run created is never deleted.
+        (always-full) backup. `reallocate-port-retry` (the NBD port was taken
+        between the pre-launch probe and qemu's bind) keeps the chain too and
+        retries on a freshly probed port. None passes `output_dir`, so the fresh
+        chain this run created is never deleted.
         """
-        checkpoints = failure.remediation != "abort-retry"
-        action = (
-            "clearing the stale block job"
-            if failure.remediation == "abort-retry"
-            else "clearing the dangling bitmap"
-        )
+        # (keep checkpoints?, what we're doing) per remediation. Only a dangling
+        # bitmap justifies abandoning the chain; the other two failures never got
+        # far enough to write anything.
+        checkpoints, action = {
+            "abort-retry": (False, "clearing the stale block job"),
+            "clear-bitmap-retry": (True, "clearing the dangling bitmap"),
+            "reallocate-port-retry": (False, "moving to another NBD port"),
+        }.get(failure.remediation or "", (False, "recovering"))
         logger.info("job %s: %s; %s and retrying once", job.id, failure.name, action)
         self._publish(
             job, "line", f"[nc-backup] {failure.name}: {action} and retrying once"
         )
         await self._run_recovery(job, checkpoints=checkpoints)
+        if failure.remediation == "reallocate-port-retry" and nbd_host:
+            stale = job.nbd_port
+            job.nbd_port = await self._reserve_free_port(nbd_host)
+            if stale is not None:
+                self._used_ports.discard(stale)
+            argv = with_nbd_port(argv, job.nbd_port)
         return await self._exec_phase(job, argv, phase, log_file)
 
     async def _verify_after_backup(
@@ -1647,6 +1685,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         *,
         recover_preflight: bool = False,
         extra_phases: list[list[str]] | None = None,
+        nbd_host: str | None = None,
     ) -> None:
         log_file = None
         sampler: _ResourceSampler | None = None
@@ -1699,6 +1738,14 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                 if phase == "backup":
                     # Checked here (slot acquired), against all live reservations.
                     self._check_free_space(job)
+                if phase in ("backup", "restore"):
+                    # Settle the NBD port now, not at submit: this job may have
+                    # been queued for hours, and the hypervisor may have picked up
+                    # a listener on the reserved port since.
+                    argv, *rest = await self._rebind_nbd_port(
+                        job, [argv, *(extra_phases or [])], nbd_host
+                    )
+                    extra_phases = rest or None
                 # Sample this phase only; a backup's inline verify gets its own
                 # sampler (see _verify_after_backup) so it draws as a separate series
                 # and stays out of this phase's summary math. Standalone verify jobs
@@ -1722,7 +1769,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                     classified = self._classify_failure(job)
                     if classified is not None and classified.remediation is not None:
                         rc, timed_out = await self._remediate_and_retry(
-                            job, argv, phase, log_file, classified
+                            job, argv, phase, log_file, classified, nbd_host
                         )
                         classified = (
                             None  # retry appended output — reclassify on demand
@@ -2097,12 +2144,95 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         finally:
             self._audit_events.discard(queue)
 
+    def _nbd_port_range(self) -> range:
+        system = self._config().config.system
+        return range(system.nbd_port_first, system.nbd_port_last + 1)
+
     def _alloc_port(self) -> int:
-        port = _NBD_PORT_BASE
-        while port in self._used_ports:
-            port += 1
-        self._used_ports.add(port)
-        return port
+        """Reserve a port from the configured range, avoiding this process's own.
+
+        Cheap and synchronous — used at submit time, where a port is only a
+        reservation. Whether anything else already listens on it is settled just
+        before launch (`_rebind_nbd_port`), because a job can sit queued for
+        hours between the two.
+        """
+        ports = self._nbd_port_range()
+        for port in ports:
+            if port not in self._used_ports:
+                self._used_ports.add(port)
+                return port
+        raise JobError(
+            f"no free NBD port in {ports.start}-{ports.stop - 1}: all are in use by "
+            "running jobs; widen system.nbd_port_first/nbd_port_last"
+        )
+
+    @staticmethod
+    async def _nbd_port_free(host: str, port: int) -> bool:
+        """True if nothing accepts a connection on the hypervisor's `host:port`.
+
+        The NBD data channel is opened by qemu ON THE HYPERVISOR, so a local bind
+        test would prove nothing — a connect probe is the only real check.
+        Anything other than a completed connect counts as free: a refused connect
+        genuinely is, and a filtered port is indistinguishable from a free one, so
+        assuming "busy" would walk the whole range and fail with a misleading
+        reason instead of letting the run report the actual problem.
+        """
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port), _NBD_PROBE_TIMEOUT
+            )
+        except (OSError, asyncio.TimeoutError):
+            return True
+        writer.close()
+        with contextlib.suppress(OSError, asyncio.TimeoutError):
+            await asyncio.wait_for(writer.wait_closed(), _NBD_PROBE_TIMEOUT)
+        return False
+
+    async def _reserve_free_port(self, host: str) -> int:
+        """Reserve a port that neither this process nor the hypervisor is using."""
+        ports = self._nbd_port_range()
+        for port in ports:
+            if port in self._used_ports:
+                continue
+            # Claim before awaiting the probe: two allocators running
+            # concurrently must never settle on the same candidate.
+            self._used_ports.add(port)
+            if await self._nbd_port_free(host, port):
+                return port
+            self._used_ports.discard(port)
+        raise JobError(
+            f"no free NBD port in {ports.start}-{ports.stop - 1}: every port is "
+            f"either held by a running job or already listening on {host} (look for "
+            "a stranded qemu-nbd), or widen system.nbd_port_first/nbd_port_last"
+        )
+
+    async def _rebind_nbd_port(
+        self, job: Job, argvs: list[list[str]], nbd_host: str | None
+    ) -> list[list[str]]:
+        """Move the job to a free NBD port if its own is taken on the hypervisor.
+
+        Called with the worker slot held, immediately before launch — the port was
+        reserved at submit time and a queued job's reservation says nothing about
+        what the hypervisor is doing now (a stranded export, an unrelated
+        listener, or a port this process handed out before a restart).
+        """
+        if not nbd_host or job.nbd_port is None:
+            return argvs  # local (unix-socket) phase: no TCP port to contend for
+        if await self._nbd_port_free(nbd_host, job.nbd_port):
+            return argvs
+        stale = job.nbd_port
+        port = await self._reserve_free_port(nbd_host)
+        self._used_ports.discard(stale)
+        job.nbd_port = port
+        logger.info(
+            "job %s: nbd port %d busy on %s; using %d", job.id, stale, nbd_host, port
+        )
+        self._publish(
+            job,
+            "line",
+            f"[nc-backup] NBD port {stale} in use on {nbd_host}; using {port}",
+        )
+        return [with_nbd_port(argv, port) for argv in argvs]
 
     def _max_per_hypervisor(self, hv_name: str) -> int:
         """Effective concurrent-backup cap for a hypervisor (per-hv override wins)."""

@@ -11,6 +11,7 @@ from nc_backup.engine import (
     chain_dir_name,
     redact_argv,
     rotation_dir_name,
+    with_nbd_port,
 )
 
 
@@ -121,6 +122,23 @@ def test_argv_compress_level():
     assert not any(
         a.startswith("--compress") for a in build_backup_argv(_spec(compress_level=3))
     )
+
+
+def test_with_nbd_port_replaces_only_the_port():
+    argv = build_backup_argv(_spec(compress=True))
+    out = with_nbd_port(argv, 20042)
+    assert out[out.index("--nbd-port") + 1] == "20042"
+    # Everything else — including the input — is untouched.
+    assert argv[argv.index("--nbd-port") + 1] == "20001"
+    assert out[: out.index("--nbd-port")] == argv[: argv.index("--nbd-port")]
+    assert out[out.index("--nbd-port") + 2 :] == argv[argv.index("--nbd-port") + 2 :]
+    # A restore argv works the same way; a purely local argv has no port to move.
+    assert with_nbd_port(build_restore_argv(_rspec()), 20042).count("20042") == 1
+    assert with_nbd_port(["virtnbdrestore", "-o", "verify"], 20042) == [
+        "virtnbdrestore",
+        "-o",
+        "verify",
+    ]
 
 
 def test_argv_raw_and_disk_selection():

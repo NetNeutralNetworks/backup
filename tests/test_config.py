@@ -8,6 +8,7 @@ from nc_backup.config import (
     BackupRepository,
     Hypervisor,
     GatewayServiceConfig,
+    SystemConfig,
     Vm,
     load_api_config,
     load_gateway_config,
@@ -251,6 +252,19 @@ def test_compress_level_requires_compress():
                 compress=True,
                 compress_level=bad,
             )
+
+
+def test_nbd_port_range_must_not_be_inverted():
+    """An inverted range can never allocate, so reject it at load rather than
+    failing every backup at launch."""
+    assert (
+        SystemConfig(nbd_port_first=21000, nbd_port_last=21000).nbd_port_last == 21000
+    )
+    with pytest.raises(ValidationError):
+        SystemConfig(nbd_port_first=21001, nbd_port_last=21000)
+    for bad in (0, 65536):
+        with pytest.raises(ValidationError):
+            SystemConfig(nbd_port_first=bad)
 
 
 def test_invalid_unknown_key_raises(tmp_path):

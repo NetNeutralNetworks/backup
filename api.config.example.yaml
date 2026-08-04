@@ -28,6 +28,11 @@ backup_server:
     system:
       max_workers: 4                             # global cap: max simultaneous backups across all hosts (default: CPU count)
       max_concurrent_backups_per_hypervisor: 2   # per-host cap (default: 2); a hypervisor's own max_concurrent_backups overrides it
+      # TCP ports qemu opens on the hypervisor for the NBD data channel, one per running
+      # backup/restore. Must be reachable from here and open in the hypervisor's firewall;
+      # keep the range as narrow as the concurrency caps allow.
+      nbd_port_first: 20000
+      nbd_port_last: 20099
 
     # How backups behave.
     backup:

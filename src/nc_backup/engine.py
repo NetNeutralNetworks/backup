@@ -161,6 +161,24 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
     return argv
 
 
+def with_nbd_port(argv: list[str], port: int) -> list[str]:
+    """Copy of `argv` with the `--nbd-port` value replaced.
+
+    Lets a job re-point its NBD data channel at a different port without
+    rebuilding its spec — the port is the only thing that changes when the
+    original turns out to be taken on the hypervisor. Returned unchanged if the
+    flag is absent (a purely local phase like verify has no NBD channel).
+    """
+    out = list(argv)
+    try:
+        i = out.index("--nbd-port")
+    except ValueError:
+        return out
+    if i + 1 < len(out):
+        out[i + 1] = str(port)
+    return out
+
+
 def build_local_chain_argv(
     command_template: str,
     chain_dir: Path,

@@ -47,7 +47,10 @@ one is a large change, not a tweak.
   local subprocess and pulls changed blocks from the hypervisor over two outbound
   channels — a libvirt control channel (`qemu+ssh://` / `qemu+tls://`) and an NBD
   data channel (`--nbd-ip`/`--nbd-port`) — landing the data on the backup server
-  under `{repository.dir}/{uuid}/…`. The hypervisor exposes an NBD export and
+  under `{repository.dir}/{uuid}/…`. Because the data channel's port is opened by
+  qemu on the hypervisor, it is probed there for a listener immediately before
+  launch and swapped for a free one if taken.
+  The hypervisor exposes an NBD export and
   pushes nothing; no agent or daemon runs on it. A consequence worth relying on:
   verify, dump, and file-mount read the local backup files and need no hypervisor
   or NBD at all.

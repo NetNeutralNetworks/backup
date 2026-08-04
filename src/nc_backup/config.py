@@ -494,6 +494,12 @@ class SystemConfig(_Model):
     max_workers: int | None = None  # max simultaneous backups (default: CPU count)
     # Excess backups queue rather than being skipped; a per-hypervisor override wins.
     max_concurrent_backups_per_hypervisor: int = Field(default=2, ge=1)
+    # TCP ports qemu opens ON THE HYPERVISOR for the NBD data channel — one per
+    # running backup/restore, probed for a listener before use. The range must be
+    # reachable from this server and open in the hypervisor's firewall, so keep it
+    # as narrow as the concurrency caps allow.
+    nbd_port_first: int = Field(default=20000, ge=1, le=65535)
+    nbd_port_last: int = Field(default=20099, ge=1, le=65535)
     # How often the per-VM repository breakdown is recomputed in the background, so
     # the Repositories view serves a snapshot instead of walking the volume. A walk
     # is also triggered (debounced) when a backup finishes.
@@ -541,9 +547,11 @@ class SystemConfig(_Model):
         )
 
     @model_validator(mode="after")
-    def _validate_mount_pool(self) -> SystemConfig:
+    def _validate_pools(self) -> SystemConfig:
         if self.mount_nbd_last < self.mount_nbd_first:
             raise ValueError("mount_nbd_last must be >= mount_nbd_first")
+        if self.nbd_port_last < self.nbd_port_first:
+            raise ValueError("nbd_port_last must be >= nbd_port_first")
         return self
 
 

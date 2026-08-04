@@ -225,7 +225,8 @@ tls: { server_names }   # shared server TLS (at the fixed tls paths, below)
 backup_server:          # the API service (runs when `serve-api` starts)
   config:                 # tunable settings edited through the /config API
     system:   { max_workers,
-                max_concurrent_backups_per_hypervisor, repository_refresh_seconds,
+                max_concurrent_backups_per_hypervisor,
+                nbd_port_first, nbd_port_last, repository_refresh_seconds,
                 hypervisor_status_ttl_seconds,
                 metrics_enabled, metrics_sample_seconds,
                 metrics_fine_retention_days, metrics_retention_days, job_retention_days,
@@ -760,8 +761,17 @@ least-privilege `metrics` identity). Nothing is stored.
   hypervisor doesn't hold a worker slot and starve other hypervisors. Applies to
   backups only (verify is local; restore is unaffected). The limit is fixed at
   first use per hypervisor (a change needs a restart, like `max_workers`).
-- NBD ports are allocated per running job from a pool (base 20000), freed on
-  completion.
+- **NBD port:** each running backup/restore gets one TCP port from
+  `system.nbd_port_first`..`nbd_port_last` (default **20000-20099**), freed on
+  completion. The port is opened by qemu *on the hypervisor*, so immediately
+  before launch — not at submit, which for a queued job can be hours earlier —
+  the reserved port is probed with a connect to `nbd_ip:port`; if something
+  answers, the job moves to the next port that is free both in this process and
+  on the hypervisor. A port that neither accepts nor refuses (filtered) counts as
+  free, so a firewall can't exhaust the range. A collision that still slips
+  through (the port was taken between probe and qemu's bind) is classified
+  `nbd-port-in-use` and retried once on a freshly probed port. The whole range
+  must be reachable from the backup server.
 - Runs execute as `subprocess` off the event loop, each in its own process group
   (`start_new_session=True`) so it is addressable for cancellation.
 - Job **states:** `queued` → `running` → `succeeded` | `failed` | `cancelled` |

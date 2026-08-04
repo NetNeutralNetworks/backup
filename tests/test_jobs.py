@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import os
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ from conftest import fake_locate
 
 from nc_backup import discovery
 from nc_backup.config import AppConfig, Vm
+from nc_backup.job_errors import JobError
 from nc_backup.jobs import Job, JobManager
 from nc_backup.routers.common import sse_events
 
@@ -409,6 +411,136 @@ def test_submit_backup_releases_nbd_port_on_failure(tmp_path, monkeypatch):
     asyncio.run(scenario())
     assert jm._used_ports == set()  # allocated port released
     assert jm._active == {}  # uuid reservation freed
+
+
+# ---- NBD port selection -----------------------------------------------------
+
+
+def _port_cfg(tmp_path, first, last):
+    return AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"system": {"nbd_port_first": first, "nbd_port_last": last}},
+    )
+
+
+def _port_job(port):
+    return Job(
+        id="j1",
+        uuid="11111111-1111-1111-1111-111111111111",
+        cluster="c1",
+        kind="backup",
+        level="copy",
+        nbd_port=port,
+    )
+
+
+def test_alloc_port_honours_configured_range_and_exhausts(tmp_path):
+    """The pool is bounded by config, and exhaustion is a clear failure rather
+    than an unbounded walk into whatever ports happen to be next."""
+    jm = JobManager(lambda: _port_cfg(tmp_path, 30500, 30501))
+    assert [jm._alloc_port(), jm._alloc_port()] == [30500, 30501]
+    with pytest.raises(JobError, match="no free NBD port in 30500-30501"):
+        jm._alloc_port()
+
+
+def test_reserve_free_port_skips_a_port_with_a_listener(tmp_path):
+    """A port already listening on the hypervisor must be skipped. Uses a real
+    listener, so the connect probe itself is under test."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        busy = listener.getsockname()[1]
+        jm = JobManager(lambda: _port_cfg(tmp_path, busy, busy + 8))
+        port = asyncio.run(jm._reserve_free_port("127.0.0.1"))
+        assert busy < port <= busy + 8
+        # The occupied candidate is not left claimed, so it can be retried later.
+        assert jm._used_ports == {port}
+
+
+def test_reserve_free_port_raises_when_every_port_is_taken(tmp_path):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        busy = listener.getsockname()[1]
+        jm = JobManager(lambda: _port_cfg(tmp_path, busy, busy))
+        with pytest.raises(JobError, match="already listening on 127.0.0.1"):
+            asyncio.run(jm._reserve_free_port("127.0.0.1"))
+        assert jm._used_ports == set()
+
+
+def test_rebind_nbd_port_moves_the_job_off_a_busy_port(tmp_path):
+    """The reserved port is settled just before launch: a listener that appeared
+    while the job was queued moves it to a free port and rewrites every argv."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        busy = listener.getsockname()[1]
+        jm = JobManager(lambda: _port_cfg(tmp_path, busy, busy + 8))
+        job = _port_job(busy)
+        jm._used_ports.add(busy)
+        argvs = [
+            ["virtnbdbackup", "--nbd-port", str(busy), "-d", "vda"],
+            ["virtnbdbackup", "--nbd-port", str(busy), "-d", "vdb"],
+        ]
+        out = asyncio.run(jm._rebind_nbd_port(job, argvs, "127.0.0.1"))
+
+    assert busy < job.nbd_port <= busy + 8
+    assert jm._used_ports == {job.nbd_port}  # the stale reservation is released
+    assert [a[a.index("--nbd-port") + 1] for a in out] == [str(job.nbd_port)] * 2
+    assert [a[-1] for a in out] == ["vda", "vdb"]  # the rest is untouched
+    assert any(f"NBD port {busy} in use" in line for line in job.lines)
+
+
+def test_rebind_nbd_port_keeps_a_free_port(tmp_path):
+    """Nothing listening → the job keeps its port and its argv verbatim."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free = probe.getsockname()[1]  # bound but never listening → refused
+    jm = JobManager(lambda: _port_cfg(tmp_path, free, free + 1))
+    job = _port_job(free)
+    jm._used_ports.add(free)
+    argv = ["virtnbdbackup", "--nbd-port", str(free)]
+    assert asyncio.run(jm._rebind_nbd_port(job, [argv], "127.0.0.1")) == [argv]
+    assert job.nbd_port == free
+    assert jm._used_ports == {free}
+
+
+def test_rebind_nbd_port_is_a_noop_without_a_host(tmp_path):
+    """A local qemu:///system backup has no nbd_ip — it uses a unix socket, so
+    there is no TCP port to contend for and nothing to probe."""
+    jm = JobManager(lambda: _port_cfg(tmp_path, 30500, 30501))
+    job = _port_job(30500)
+    argv = ["virtnbdbackup", "--nbd-port", "30500"]
+    for host in ("", None):
+        assert asyncio.run(jm._rebind_nbd_port(job, [argv], host)) == [argv]
+    assert job.nbd_port == 30500
+
+
+def test_unreachable_host_counts_as_free(tmp_path):
+    """A port that neither accepts nor refuses (filtered, or an unresolvable
+    host) must count as free — assuming busy would walk the whole range and fail
+    with a misleading reason instead of letting the run report the real problem."""
+    jm = JobManager(lambda: _port_cfg(tmp_path, 30500, 30501))
+    job = _port_job(30500)
+    argv = ["virtnbdbackup", "--nbd-port", "30500"]
+    out = asyncio.run(jm._rebind_nbd_port(job, [argv], "no-such-host.invalid"))
+    assert out == [argv] and job.nbd_port == 30500
+
+
+def test_port_in_use_classified_ahead_of_the_apparmor_hint(tmp_path):
+    """libvirt reports a busy TCP port through the same "Failed to bind socket"
+    wording as the apparmor denial — the port case must win, and be remediable."""
+    jm = _mgr(tmp_path)
+    job = _port_job(20000)
+    job.lines.append(
+        "ERROR failed: Failed to bind socket to 10.0.0.1:20000: Address already in use"
+    )
+    failure = jm._classify_failure(job)
+    assert failure is not None
+    assert failure.name == "nbd-port-in-use"
+    assert failure.remediation == "reallocate-port-retry"
 
 
 def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):

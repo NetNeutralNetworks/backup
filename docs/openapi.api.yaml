@@ -5925,6 +5925,18 @@ components:
           minimum: 1.0
           title: Max Concurrent Backups Per Hypervisor
           default: 2
+        nbd_port_first:
+          type: integer
+          maximum: 65535.0
+          minimum: 1.0
+          title: Nbd Port First
+          default: 20000
+        nbd_port_last:
+          type: integer
+          maximum: 65535.0
+          minimum: 1.0
+          title: Nbd Port Last
+          default: 20099
         repository_refresh_seconds:
           type: integer
           minimum: 10.0
