@@ -4880,13 +4880,14 @@ components:
           type: integer
           minimum: 1.0
           title: Warning Threshold
-          default: 1
+          default: 2
         critical_threshold:
           anyOf:
           - type: integer
             minimum: 1.0
           - type: 'null'
           title: Critical Threshold
+          default: 5
         warning_priority:
           type: string
           enum:

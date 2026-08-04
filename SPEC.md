@@ -1162,6 +1162,14 @@ sends **failure alerts only** — a backup job that fails, or a scheduled backup
 that can't start. `enabled: true` with no provider is rejected; secrets are
 masked in API responses.
 
+Alerts are gated on **successive failures per VM** (the streak increments on each
+failed backup and resets on success): an alert fires on every failure once the
+streak reaches `warning_threshold` (default **2**, so a single transient failure
+is not alerted) and escalates to `critical_priority` at `critical_threshold`
+(default **5**; `null` never escalates). `critical_threshold` must be ≥
+`warning_threshold`. When the job history is unavailable the streak can't be
+counted, so it fails open: every failure alerts at warning priority.
+
 ---
 
 ## 13. Operational gotchas & rationale

@@ -101,6 +101,9 @@ def test_fire_discovery_failure_records_failed_job_and_alerts(tmp_path, monkeypa
 
     monkeypatch.setattr(discovery, "locate", not_found)
     cfg = _cfg(tmp_path)
+    # Assert the alert mechanics on a single failure, not the default policy
+    # (which suppresses the first one).
+    cfg.config.notifications.warning_threshold = 1
     notifier = FakeNotifier()
     jm = JobManager(lambda: cfg, notifier=notifier)
     sched = BackupScheduler(jm, lambda: cfg)

@@ -467,9 +467,11 @@ class NotificationsConfig(_Model):
 
     # Per-VM consecutive-failure alerting: the counter increments on each failed
     # backup and resets on success. An alert fires on every failure once it reaches
-    # `warning_threshold`, escalating at `critical_threshold`.
-    warning_threshold: int = Field(default=1, ge=1)
-    critical_threshold: int | None = Field(default=None, ge=1)
+    # `warning_threshold`, escalating at `critical_threshold` (null never
+    # escalates). Defaults: warn on the 2nd successive failure — one transient
+    # failure is usually self-healing — and escalate at the 5th.
+    warning_threshold: int = Field(default=2, ge=1)
+    critical_threshold: int | None = Field(default=5, ge=1)
     warning_priority: JsmPriority = "P3"
     critical_priority: JsmPriority = "P2"
 

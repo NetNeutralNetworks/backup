@@ -74,7 +74,13 @@ def _config(tmp_path, command):
         repositories={
             "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
         },
-        config={"runner": {"backup_command": command}},
+        # warning_threshold=1: these tests assert the alert *mechanics* on a
+        # single failure, so they pin the threshold rather than depend on the
+        # shipped default (which suppresses the first failure).
+        config={
+            "runner": {"backup_command": command},
+            "notifications": {"warning_threshold": 1},
+        },
         clusters=[
             {
                 "name": "c1",
@@ -486,7 +492,10 @@ def test_recovery_withholds_scratch_while_another_job_runs(tmp_path, monkeypatch
         repositories={
             "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
         },
-        config={"runner": {"backup_command": str(stub)}},
+        config={
+            "runner": {"backup_command": str(stub)},
+            "notifications": {"warning_threshold": 1},  # alert on this one failure
+        },
         clusters=[
             {
                 "name": "c1",
@@ -569,7 +578,10 @@ def test_timeout_escalation_recovers_only_once(tmp_path, monkeypatch):
         repositories={
             "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
         },
-        config={"runner": {"backup_command": str(stub), "job_timeout": 0.3}},
+        config={
+            "runner": {"backup_command": str(stub), "job_timeout": 0.3},
+            "notifications": {"warning_threshold": 1},  # alert on this one failure
+        },
         clusters=[
             {
                 "name": "c1",
@@ -608,7 +620,8 @@ def _verify_cfg(tmp_path, backup_body, verify_body):
             "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
         },
         config={
-            "runner": {"backup_command": str(backup), "restore_command": str(verify)}
+            "runner": {"backup_command": str(backup), "restore_command": str(verify)},
+            "notifications": {"warning_threshold": 1},  # alert on this one failure
         },
         clusters=[
             {

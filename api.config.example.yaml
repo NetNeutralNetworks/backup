@@ -65,6 +65,13 @@ backup_server:
       # provider:
       #   type: jira_service_management
       #   api_key: "<jsm-integration-api-key>"   # GenieKey for the JSM Ops integration
+      # Successive failures per VM (the counter resets on success): alert once
+      # the streak reaches warning_threshold, escalate at critical_threshold
+      # (null never escalates).
+      warning_threshold: 2          # default 2 — one transient failure is not alerted
+      critical_threshold: 5         # default 5
+      # warning_priority: P3        # JSM priority per tier (P1..P5)
+      # critical_priority: P2
 
     # Control-plane API — HTTPS with MANDATORY mTLS (uses the shared `tls` above).
     # Exactly three client certs are accepted, minted by `nbctl pki init`:

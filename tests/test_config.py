@@ -542,8 +542,10 @@ def test_notifications_require_provider_when_enabled():
 def test_notifications_default_thresholds():
     config = AppConfig()
     n = config.config.notifications
-    assert n.warning_threshold == 1  # alert on the first failure (unchanged default)
-    assert n.critical_threshold is None  # no escalation unless configured
+    # Warn on the 2nd successive failure (one transient failure self-heals),
+    # escalate on the 5th.
+    assert n.warning_threshold == 2
+    assert n.critical_threshold == 5
     assert (n.warning_priority, n.critical_priority) == ("P3", "P2")
 
 
