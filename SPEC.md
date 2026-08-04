@@ -676,7 +676,7 @@ timing) and accepts either a hash or plaintext.
 | Method & path | Purpose |
 |---|---|
 | `GET /health` | gateway liveness, unauthenticated: `{"status":"ok"}`. Nothing about the session or the backends (that is `/fleet/servers`) |
-| `GET /auth/me` | current user + `role` + `mode` + configured `servers`; 401 if not authenticated |
+| `GET /auth/me` | current user + `role` + `mode` + this gateway's `version` (the UI's footer build tag) + configured `servers`; 401 if not authenticated |
 | `POST /auth/login` | `local`: `{username, password}` → sets the session with the user's role (401 on bad creds). `oauth`: redirects to the provider. |
 | `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` (`email`/`sub`) + the group-mapped `role` (401 if no group maps and no `default_role`). |
 | `GET /audit` (proxied) | the backend audit log; needs `audit.read` |

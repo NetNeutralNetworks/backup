@@ -9,6 +9,7 @@ import {
   authMode,
   availableServers,
   currentServer,
+  gatewayVersion,
   liveCharts,
   scope,
   setAuthMode,
@@ -16,13 +17,12 @@ import {
   setAvailableServers,
   setCallerPerms,
   setCurrentServer,
+  setGatewayVersion,
   setScopeState,
   viewCleanups,
 } from "./state.js";
 import {
   $,
-  api,
-  apiOn,
   esc,
   focusServer,
   isAllScope,
@@ -296,6 +296,7 @@ async function boot() {
   }
   setAuthMode(me.mode);
   setAuthRole(me.role || null);
+  setGatewayVersion(me.version || null);
   if (authMode !== "none" && me.user) renderUserChip(me.user, me.role);
   setAvailableServers(me.servers || []);
   setRestartPending(!!me.restart_required);
@@ -324,21 +325,20 @@ async function boot() {
   showAppChrome(true);
   populateServerPicker();
   renderNav();  // also runs updateAuditNav
-  loadFooterVersion();
+  renderFooterVersion();
   installActivityKeepalive();
   connectEvents();
   connectMetricsStream();
   route();
 }
 
-/* Footer build tag, from the selected server's /status. Best-effort. */
-export async function loadFooterVersion() {
+/* Footer build tag: this gateway's own version, from the /auth/me boot payload.
+ * Each backup server's version is its own — see the Backup servers page. */
+export function renderFooterVersion() {
   const el = $("#footer-version");
   if (!el) return;
-  try {
-    const st = await api("/status");
-    el.textContent = st.version ? `nc-backup · v${st.version}` : "";
-  } catch { el.textContent = ""; }
+  el.textContent = gatewayVersion || "";
+  el.title = gatewayVersion ? `web UI served by nc-backup gateway v${gatewayVersion}` : "";
 }
 
 /* Keep the server-side idle clock alive on genuine user activity (mouse/keyboard),

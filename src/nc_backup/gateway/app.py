@@ -41,6 +41,7 @@ from starlette.staticfiles import StaticFiles
 from joserfc import jwt
 from joserfc.jwk import OKPKey
 
+from .. import __version__
 from ..config import AuthMode, CoreConfig, GatewayConfig, server_bundle, state_dir
 from ..passwords import hash_password, verify_password
 from ..rbac import Permission, role_grants
@@ -646,6 +647,9 @@ def create_app(
                 "user": request.session.get("user", "dev"),
                 "role": request.session.get("role", dev_role),
                 "mode": mode.value,
+                # This gateway's own build, for the UI's footer. Authenticated
+                # only — an unauthenticated caller learns no version from here.
+                "version": __version__,
                 "servers": servers_meta,
                 # The SPA's boot payload and its keepalive ping, so the pending
                 # -restart banner appears without polling anything new.

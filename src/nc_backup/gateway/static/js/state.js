@@ -14,6 +14,7 @@ export let vmView = localStorage.getItem("nc-vm-view") || "simple";  // simple |
 export let availableServers = [];
 export let authMode = "none";
 export let authRole = null;  // the gateway session's role (gates the Sign-in audit tab and the Servers admin UI)
+export let gatewayVersion = null;  // this gateway's build, from /auth/me (footer)
 
 export function setCurrentServer(v) { currentServer = v; }
 export function setScopeState(v) { scope = v; }
@@ -22,6 +23,7 @@ export function setVmView(v) { vmView = v; }
 export function setAvailableServers(v) { availableServers = v; }
 export function setAuthMode(v) { authMode = v; }
 export function setAuthRole(v) { authRole = v; }
+export function setGatewayVersion(v) { gatewayVersion = v; }
 
 /* Caller permissions from /status, cached per server: the cert identity and the
  * editable-path list are stable for a session, so fetch once rather than on every

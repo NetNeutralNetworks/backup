@@ -16,6 +16,7 @@ from joserfc import jwt
 from joserfc.jwk import OKPKey
 from starlette.testclient import TestClient
 
+import nc_backup
 from nc_backup.config import GatewayConfig, server_bundle
 from nc_backup.gateway import app as gateway_app
 from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
@@ -134,8 +135,17 @@ def test_local_login_logout_flow(app):
             {"id": "a", "label": "A", "url": "https://a.example:8443"},
             {"id": "b", "label": "B", "url": "https://b.example:8443"},
         ]
+        # This gateway's own build, for the footer — not any backend's.
+        assert body["version"] == nc_backup.__version__
         assert client.post("/auth/logout", headers=_ORIGIN).status_code == 200
         assert client.get("/auth/me").status_code == 401
+
+
+def test_auth_me_withholds_the_version_until_authenticated(app):
+    """An unauthenticated caller learns nothing about the build."""
+    with TestClient(app, base_url="https://testserver") as client:
+        body = client.get("/auth/me").json()
+        assert "version" not in body
 
 
 def test_proxy_routes_to_selected_server_and_strips_prefix(app):

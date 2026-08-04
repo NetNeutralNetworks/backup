@@ -11,7 +11,7 @@ import {
   vmNames,
 } from "./state.js";
 import { connectEvents, connectMetricsStream } from "./live.js";
-import { loadFooterVersion, renderLogin } from "./main.js";
+import { renderLogin } from "./main.js";
 
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const main = $("#main");
@@ -326,11 +326,11 @@ export function focusServer(id) {
   refreshServerBindings();
 }
 
-/* Re-point everything that hangs off the active server: nav gating, footer
- * version, and the event + metrics streams. */
+/* Re-point everything that hangs off the active server: nav gating and the
+ * event + metrics streams. (The footer version is the gateway's own, so it
+ * doesn't change with the selected server.) */
 export function refreshServerBindings() {
   updateAuditNav();
-  loadFooterVersion();
   connectEvents();
   connectMetricsStream();
 }
