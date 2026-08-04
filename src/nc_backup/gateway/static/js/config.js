@@ -18,13 +18,25 @@ export async function configSchema() {
 }
 export const schemaDef = (name) => CONFIG_SCHEMA.$defs[name];
 
-const resolveRef = (node) => (node && node.$ref ? schemaDef(node.$ref.split("/").pop()) : node);
+export const resolveRef = (node) => (node && node.$ref ? schemaDef(node.$ref.split("/").pop()) : node);
 
 /* Placeholder value for a secret field to be omitted from the request body:
  * empty, still showing the redaction mask, or revealed but untouched. Omitting
  * keeps the stored value (the save switches to PATCH merge semantics). */
 const OMIT = Symbol("omit");
 const REDACTED = "***";
+
+/* The raw schema node for a dotted config path (e.g. "notifications.provider"):
+ * walk properties, resolving $refs between hops. Returns undefined if absent. */
+export function schemaNodeAt(dottedPath) {
+  let node = CONFIG_SCHEMA;
+  for (const part of dottedPath.split(".")) {
+    const resolved = resolveRef(unwrapNullable(node).node);
+    node = resolved?.properties?.[part];
+    if (!node) return undefined;
+  }
+  return node;
+}
 
 /* anyOf [X, null] → {node: X, nullable: true} */
 function unwrapNullable(node) {
@@ -60,7 +72,7 @@ function schemaObjectHtml(def, value, prefix, skip = []) {
     .join("");
 }
 
-function schemaFieldHtml(key, rawNode, value, path) {
+export function schemaFieldHtml(key, rawNode, value, path) {
   const union = unionMemberDefs(rawNode);
   const { node: bare, nullable } = unwrapNullable(rawNode);
   if (union.length) {
@@ -130,7 +142,7 @@ function schemaFieldHtml(key, rawNode, value, path) {
     <textarea class="json-edit" style="min-height:90px" id="${esc(id)}" data-kind="json">${esc(JSON.stringify(value ?? node.default ?? null, null, 2))}</textarea></label>`;
 }
 
-function collectSchemaObject(def, root, prefix, skip = []) {
+export function collectSchemaObject(def, root, prefix, skip = []) {
   const out = {};
   for (const [key, node] of Object.entries(def.properties || {})) {
     if (skip.includes(key)) continue;
@@ -139,7 +151,7 @@ function collectSchemaObject(def, root, prefix, skip = []) {
   return out;
 }
 
-function collectSchemaField(rawNode, root, path) {
+export function collectSchemaField(rawNode, root, path) {
   const union = unionMemberDefs(rawNode);
   const { node: bare, nullable } = unwrapNullable(rawNode);
   if (union.length) {
@@ -178,7 +190,7 @@ function collectSchemaField(rawNode, root, path) {
 /* Remove OMIT markers (dropped secret inputs) from a collected body. Returns
  * the cleaned body plus the drop count — nonzero means the save must use
  * PATCH, whose merge semantics keep the stored value for an omitted field. */
-function stripOmitted(value) {
+export function stripOmitted(value) {
   let dropped = 0;
   const walk = (v) => {
     if (v && typeof v === "object" && !Array.isArray(v)) {
@@ -199,7 +211,7 @@ function stripOmitted(value) {
  * path and is null where revealing is unavailable (non-admin, fleet scope) —
  * then the buttons simply stay hidden. Values are fetched one deliberate
  * (audited) POST at a time, never prefetched, and re-masked on blur. */
-function wireSecretFields(root, revealPath) {
+export function wireSecretFields(root, revealPath) {
   if (revealPath) root.querySelectorAll("[data-reveal]").forEach((b) => { b.hidden = false; });
   const remask = (input) => {
     input.type = "password";
@@ -233,7 +245,7 @@ function wireSecretFields(root, revealPath) {
   });
 }
 
-function wireSchemaForm(root) {
+export function wireSchemaForm(root) {
   root.querySelectorAll("[data-null-toggle]").forEach((toggle) => {
     toggle.addEventListener("change", () => {
       const fields = root.querySelector(`[data-fields-for="${toggle.dataset.nullToggle}"]`);

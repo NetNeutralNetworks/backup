@@ -25,9 +25,9 @@ export function setAuthMode(v) { authMode = v; }
 export function setAuthRole(v) { authRole = v; }
 export function setGatewayVersion(v) { gatewayVersion = v; }
 
-/* Caller permissions from /status, cached per server: the cert identity and the
- * editable-path list are stable for a session, so fetch once rather than on every
- * config render. Populated by callerPerms(); cleared on logout. */
+/* Caller permissions from /status, cached per server: the cert identity is
+ * stable for a session, so fetch once rather than on every config render.
+ * Populated by callerPerms(); cleared on logout. */
 export let CALLER_PERMS = {};
 
 export function setCallerPerms(v) { CALLER_PERMS = v; }

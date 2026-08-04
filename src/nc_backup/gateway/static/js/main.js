@@ -45,6 +45,7 @@ import { renderRepositories, renderRepositoryDetail } from "./repositories.js";
 import { renderJobDetail, renderJobs, renderSchedules } from "./jobs.js";
 import { renderAudit } from "./audit.js";
 import { renderConfig } from "./config.js";
+import { renderFleetConfig } from "./fleetconfig.js";
 
 /* ---------------- routing ---------------- */
 
@@ -60,18 +61,20 @@ const routes = {
   schedules: renderSchedules,
   metrics: renderMetrics,
   config: renderConfig,
+  fleetconfig: renderFleetConfig,
   audit: renderAudit,
 };
 
 /* Sidebar nav, grouped. Each item maps to a route above; `route()` toggles the
- * active state by `data-view`. The Audit item is hidden per-server when the
- * caller lacks audit.read (updateAuditNav). */
+ * active state by `data-view`. Permission-gated items (Audit: audit.read,
+ * Fleet settings: config.admin) are hidden per-server by updateAuditNav. */
 const NAV = [
   { group: "Home", items: [{ id: "dashboard", icon: "◧", label: "Dashboard" }] },
   { group: "Infrastructure", items: [
     { id: "servers", icon: "▤", label: "Backup servers" },
     { id: "repositories", icon: "◔", label: "Repositories" },
     { id: "metrics", icon: "◠", label: "Metrics" },
+    { id: "fleetconfig", icon: "◈", label: "Fleet settings" },
   ] },
   { group: "Inventory", items: [
     { id: "clusters", icon: "⬡", label: "Clusters" },

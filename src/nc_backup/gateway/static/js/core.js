@@ -292,10 +292,11 @@ export function toast(message, kind = "info") {
   setTimeout(() => node.remove(), 5000);
 }
 
-/* Gateway-local fleet endpoint (cross-server, served from the aggregation
- * cache): GET /fleet/{path}. Not proxied to any single backend. */
-export async function fleet(path) {
-  return handleResponse(await fetch(`/fleet${path}`));
+/* Gateway-local fleet endpoint (cross-server): /fleet/{path}. Not proxied to
+ * any single backend. Mutations carry a JSON body (same handling as api()) —
+ * the gateway checks Origin + content type server-side. */
+export async function fleet(path, options = {}) {
+  return handleResponse(await fetch(`/fleet${path}`, withJsonBody(options)));
 }
 
 /* JSON-encode a non-string body and set the matching Content-Type. */
@@ -454,14 +455,18 @@ export async function hasPerm(perm) {
   return perms.permissions.includes(perm);
 }
 
-/* Show the Audit nav item only when this server's caller holds audit.read
- * (UX only — the endpoint 403s without it). Hidden when /status is unreachable. */
+/* Show permission-gated nav items only when the caller holds the permission
+ * (UX only — the endpoints 403 without it). Hidden when /status is unreachable:
+ * Audit needs audit.read, Fleet config needs config.admin. */
 export async function updateAuditNav() {
-  const item = $('#nav [data-view="audit"]');
-  if (!item) return;
-  let visible = false;
-  try { visible = await hasPerm("audit.read"); } catch { /* keep hidden */ }
-  item.style.display = visible ? "" : "none";
+  const gates = [["audit", "audit.read"], ["fleetconfig", "config.admin"]];
+  for (const [view, perm] of gates) {
+    const item = $(`#nav [data-view="${view}"]`);
+    if (!item) continue;
+    let visible = false;
+    try { visible = await hasPerm(perm); } catch { /* keep hidden */ }
+    item.style.display = visible ? "" : "none";
+  }
 }
 
 /* Remove any `[data-perm]` control the caller lacks the permission for. UX
