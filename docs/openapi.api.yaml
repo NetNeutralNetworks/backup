@@ -5980,7 +5980,7 @@ components:
           type: integer
           minimum: 0.0
           title: Mount Nbd First
-          default: 8
+          default: 0
         mount_nbd_last:
           type: integer
           minimum: 0.0

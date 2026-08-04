@@ -980,7 +980,7 @@ distinct `command` events on the stream; suppressed by
   symlink, so no host metadata leaks. Sessions are reaped after
   `system.mount_idle_timeout_seconds` (default 1800, 0 disables) and all are torn
   down on shutdown. `MountManager` allocates devices from
-  `system.mount_nbd_first..mount_nbd_last` (default 8–15) and mounts under
+  `system.mount_nbd_first..mount_nbd_last` (default 0–15) and mounts under
   `system.mount_dir`. **Requires** the host to expose `/dev/nbd*` with the `nbd`
   module loaded (`modprobe nbd max_part=16`), `nbdkit` installed, and the API
   container to hold `CAP_SYS_ADMIN` with an unconfined AppArmor profile

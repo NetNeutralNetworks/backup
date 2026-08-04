@@ -522,7 +522,7 @@ class SystemConfig(_Model):
     mount_dir: pathlib.Path = pathlib.Path("/var/tmp/nc-backup-mounts")
     # /dev/nbd{first..last} usable for mounts; keep clear of indices virtnbdbackup
     # may use. A mount claims one for its lifetime.
-    mount_nbd_first: int = Field(default=8, ge=0)
+    mount_nbd_first: int = Field(default=0, ge=0)
     mount_nbd_last: int = Field(default=15, ge=0)
     # Auto-close an idle mount so a forgotten session can't leak a block device.
     # 0 disables reaping.
