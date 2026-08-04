@@ -24,11 +24,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from ..config import GatewayConfig
+from pydantic import ValidationError
+
+from ..config import AuthMode, GatewayConfig
 from ..util import iso_to_epoch
 from ..rbac import Permission, role_grants
 from ..security import ASSERTION_HEADER
-from .responses import unauthorized
+from . import fleet_config
+from .responses import cross_origin_refused, error, unauthorized
 
 _MAX_LIMIT = 1000
 _DEFAULT_LIMIT = 100
@@ -37,6 +40,21 @@ _SSE_HEADERS = {"cache-control": "no-cache", "x-accel-buffering": "no"}
 _FANOUT_CONCURRENCY = 12  # cap simultaneous upstream reads in a fan-out
 _FANOUT_TTL = 10.0  # seconds a fan-out result is shared across viewers
 _FANOUT_KEY_BUCKET = 10  # seconds; since/until quantized in the cache key
+# Fleet config writes: bounded input (merge_patch recurses; one request
+# amplifies into N validations + N fsync'd YAML rewrites) and a finite
+# per-request timeout — the shared clients have no read timeout, and a hung
+# backend must not hang a fleet write forever.
+_MAX_CONFIG_BODY = 64 * 1024
+_MAX_CONFIG_DEPTH = 8
+_CONFIG_WRITE_TIMEOUT = httpx.Timeout(30.0)
+
+
+def _depth(value: Any, level: int = 1) -> int:
+    if isinstance(value, dict):
+        return max([level, *(_depth(v, level + 1) for v in value.values())])
+    if isinstance(value, list):
+        return max([level, *(_depth(v, level + 1) for v in value)])
+    return level
 
 
 def _bucket_ts(value: str) -> object:
@@ -118,8 +136,13 @@ def make_fleet_routes(
     session_identity: Callable[[Request], tuple[str | None, str | None]] | None = None,
     relay=None,
     shared: SharedResults | None = None,
+    same_origin: Callable[[Request], bool] | None = None,
+    store=None,
 ) -> list[Route]:
     shared = shared or SharedResults()
+    # One fleet config write in flight per gateway: interleaved writes would
+    # produce a mixed state neither response describes.
+    config_write_lock = asyncio.Lock()
     server_ids = [s.id for s in gateway.servers]
     servers_meta = [
         {"id": s.id, "label": s.label, "url": s.url} for s in gateway.servers
@@ -553,6 +576,147 @@ def make_fleet_routes(
             )
         return _stream_response(request, "audit", "row", scope)
 
+    # ---- fleet config: drift view + write fan-out (config.admin only) --------
+
+    async def fleet_config_get(request: Request) -> Response:
+        """Drift view: one row per allowlisted path across the scoped servers.
+
+        Projects the redacted `GET /config` fan-out — never whole config
+        blocks (which would ship `api.rbac.roles`, `runner.*_command` and
+        `system.mount_dir` to the browser), and never the reveal endpoint.
+        Secret leaves are reported set/not-set, not compared.
+        """
+        scope, err = await _gate(request, Permission.CONFIG_ADMIN)
+        if err is not None:
+            return err
+        results, errors = await _shared_fanout(request, scope, "/config", {})
+        return JSONResponse(
+            {
+                "paths": list(fleet_config.FLEET_CONFIG_PATHS),
+                "rows": fleet_config.drift(results),
+                "errors": errors,
+            }
+        )
+
+    async def fleet_config_set(request: Request) -> Response:
+        """Fleet-wide config write: validate everywhere, then apply everywhere.
+
+        The request model is the authorization rail — after the admin gate,
+        nothing outside `FleetConfigPatch` can reach a backend. See
+        `fleet_config.apply_patch` for the two-phase semantics.
+        """
+        # Wiring must be complete (fail closed if create_app didn't pass these).
+        if same_origin is None or store is None or session_identity is None:
+            return error(
+                "fleet config writes are not configured",
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+        scope, err = await _gate(request, Permission.CONFIG_ADMIN)
+        if err is not None:
+            return err
+        # Under mode=none a loopback request is authenticated by peer address
+        # alone and gets dev_role=admin with no cookie — SameSite protects
+        # nothing, and the write would be unattributable. Refuse.
+        if gateway.auth.mode == AuthMode.NONE:
+            return error(
+                "fleet config writes are disabled under auth.mode=none",
+                HTTPStatus.FORBIDDEN,
+            )
+        if not same_origin(request):
+            return cross_origin_refused()
+        content_type = request.headers.get("content-type", "")
+        if content_type.split(";")[0].strip().lower() != "application/json":
+            # a cross-site <form> can only send text/plain, multipart or
+            # urlencoded — this check survives a stripped Origin header
+            return error("application/json required", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+        user, _role = session_identity(request)
+        if not user:
+            return unauthorized()
+        # An explicit, non-empty server list is required: `?servers=` absent
+        # means "all servers" for reads — too dangerous as a write default.
+        if scope is None:
+            return error(
+                "an explicit ?servers= list is required for a fleet write",
+                HTTPStatus.BAD_REQUEST,
+            )
+        body_bytes = await request.body()
+        if len(body_bytes) > _MAX_CONFIG_BODY:
+            return error("request body too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        try:
+            raw = json.loads(body_bytes)
+        except ValueError:
+            return error("invalid JSON", HTTPStatus.BAD_REQUEST)
+        if not isinstance(raw, dict) or _depth(raw) > _MAX_CONFIG_DEPTH:
+            return error("expected a (bounded) JSON object", HTTPStatus.BAD_REQUEST)
+        # merge-patch null installs the *default* (for backup.retention: a
+        # 2-month deletion policy) — never fan that out; see fleet_config.
+        nulls = fleet_config.null_paths(raw)
+        if nulls:
+            return error(
+                f"null is not allowed in a fleet patch: {', '.join(sorted(nulls))}",
+                HTTPStatus.BAD_REQUEST,
+            )
+        try:
+            patch = fleet_config.FleetConfigPatch.model_validate(raw)
+        except ValidationError as exc:
+            return JSONResponse(
+                {
+                    "detail": exc.errors(
+                        include_input=False, include_url=False, include_context=False
+                    )
+                },
+                status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            )
+        body = patch.model_dump(mode="json", exclude_unset=True)
+        if not body:
+            return error("empty patch", HTTPStatus.BAD_REQUEST)
+        masked = fleet_config.masked_secret_paths(patch)
+        if masked:
+            return error(
+                "refusing the redaction placeholder for secret field(s): "
+                f"{', '.join(masked)}; send the real secret",
+                HTTPStatus.BAD_REQUEST,
+            )
+
+        async def send(sid: str, method: str, path: str, payload: dict | None):
+            return await _call_one(
+                request,
+                sid,
+                path,
+                method=method,
+                json=payload,
+                timeout=_CONFIG_WRITE_TIMEOUT,
+            )
+
+        if config_write_lock.locked():
+            return error("another fleet config write is in flight", HTTPStatus.CONFLICT)
+        async with config_write_lock:
+            result = await fleet_config.apply_patch(patch, scope, send)
+        # Writes bypass SharedResults; drop shared reads so the next drift
+        # view (or any fleet read) reflects the new state.
+        shared.invalidate()
+        # The gateway audit row is the only place a per-server outcome (e.g.
+        # "server c was unreachable") is durably recorded. Paths, never values.
+        touched = ", ".join(
+            f"{section}.{leaf}" for section, leaves in body.items() for leaf in leaves
+        )
+        outcomes = ", ".join(
+            f"{sid}={entry['outcome']}" for sid, entry in result["servers"].items()
+        )
+        store.record_auth(
+            "fleet.config.write",
+            actor=user,
+            role=session_role(request),
+            mechanism="gateway",
+            detail=f"{touched} → {outcomes}",
+        )
+        status = {
+            "applied": HTTPStatus.OK,
+            "partial": HTTPStatus.MULTI_STATUS,
+            "aborted": HTTPStatus.CONFLICT,
+        }[result["outcome"]]
+        return JSONResponse(result, status_code=status)
+
     async def fleet_metrics_stream(request: Request) -> Response:
         """Live SSE of host/repository samples across servers, relayed on demand
         from each backend's /metrics/stream (metrics.read only)."""
@@ -580,6 +744,8 @@ def make_fleet_routes(
         Route("/fleet/orphans", fleet_orphans, methods=["GET"]),
         Route("/fleet/mounts", fleet_mounts, methods=["GET"]),
         Route("/fleet/schedules", fleet_schedules, methods=["GET"]),
+        Route("/fleet/config", fleet_config_get, methods=["GET"]),
+        Route("/fleet/config", fleet_config_set, methods=["POST"]),
         Route("/fleet/audit/stream", fleet_audit_stream, methods=["GET"]),
         Route("/fleet/audit", fleet_audit, methods=["GET"]),
         Route("/fleet/metrics/backups", fleet_metrics_backups, methods=["GET"]),

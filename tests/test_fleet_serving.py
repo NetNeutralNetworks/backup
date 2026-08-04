@@ -337,7 +337,9 @@ def test_fleet_jobs_stream_rejects_unknown_server(app):
 # ---- live fan-out metrics (host + repositories) -----------------------------
 
 
-def _metrics_app(*, authed=True, role="admin", clients=None, shared=None):
+def _metrics_app(
+    *, authed=True, role="admin", clients=None, shared=None, gateway=None, store=None
+):
     """A minimal Starlette app mounting just the fleet routes, with injected
     stubs — so the fan-out (which needs working clients + mint) is testable
     without real backends or key files."""
@@ -346,6 +348,7 @@ def _metrics_app(*, authed=True, role="admin", clients=None, shared=None):
     import httpx2 as httpx
     from starlette.applications import Starlette
 
+    from nc_backup.gateway.app import same_origin
     from nc_backup.gateway.fleet import make_fleet_routes
 
     async def _authed_ok(_request):
@@ -353,16 +356,18 @@ def _metrics_app(*, authed=True, role="admin", clients=None, shared=None):
 
     routes = make_fleet_routes(
         cache=MagicMock(),
-        gateway=_cfg(),
+        gateway=gateway or _cfg(),
         authed_ok=_authed_ok,
         session_role=lambda _r: role,
         ingest=None,
         broker=None,
         clients=clients or {},
         mint_assertion=lambda sid, user, role: "tok",
-        session_identity=lambda _r: ("u", role),
+        session_identity=lambda _r: ("u", role) if authed else (None, None),
         relay=MagicMock(),
         shared=shared,
+        same_origin=same_origin,
+        store=store if store is not None else MagicMock(),
     )
     return Starlette(routes=routes), httpx
 
@@ -563,6 +568,293 @@ def test_fleet_inventory_shared_until_invalidated():
         shared.invalidate()
         c.get("/fleet/clusters")
         assert calls["n"] == 2
+
+
+# ---- fleet config: drift view + write fan-out --------------------------------
+
+_ORIGIN = {"Origin": "https://testserver"}
+_PATCH_BODY = {"system": {"job_retention_days": 30}}
+
+
+class _ConfigBackend:
+    """An HTTP-level fake backend for the fleet-config routes."""
+
+    def __init__(self, *, reject=False, dead=False, timeout=False, persist=True):
+        from nc_backup.config import CoreConfig
+
+        self.config = CoreConfig().model_dump(mode="json")
+        self.calls: list[tuple[str, str]] = []
+        self.reject = reject
+        self.dead = dead
+        self.timeout = timeout
+        self.persist = persist
+
+    def handler(self, request):
+        import httpx2 as httpx
+
+        self.calls.append((request.method, request.url.path))
+        if self.dead:
+            raise httpx.ConnectError("unreachable")
+        if request.url.path == "/api/v1/config/validate":
+            if self.reject:
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": False,
+                        "errors": [{"loc": ["system"], "msg": "invalid"}],
+                    },
+                )
+            return httpx.Response(200, json={"ok": True, "errors": []})
+        if request.method == "PATCH" and request.url.path == "/api/v1/config":
+            if self.timeout:
+                raise httpx.ReadTimeout("read timeout")
+            if self.persist:
+                import json as jsonlib
+
+                for section, leaves in jsonlib.loads(request.content).items():
+                    self.config.setdefault(section, {}).update(leaves)
+            return httpx.Response(200, json=self.config)
+        if request.method == "GET" and request.url.path == "/api/v1/config":
+            return httpx.Response(200, json=self.config)
+        if request.url.path == "/api/v1/clusters":
+            return httpx.Response(200, json={"clusters": []})
+        return httpx.Response(404, json={})
+
+
+def _config_app(backends=None, **kwargs):
+    import httpx2 as httpx
+
+    backends = backends or {"a": _ConfigBackend(), "b": _ConfigBackend()}
+    clients = {
+        sid: httpx.AsyncClient(
+            transport=httpx.MockTransport(be.handler), base_url=f"https://{sid}"
+        )
+        for sid, be in backends.items()
+    }
+    app, _ = _metrics_app(clients=clients, **kwargs)
+    return app, backends
+
+
+def test_fleet_config_requires_auth_and_admin():
+    app, _ = _config_app(authed=False)
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/fleet/config").status_code == 401
+        assert c.post("/fleet/config", json={}, headers=_ORIGIN).status_code == 401
+    # viewer, operator and a custom role merely *named* like admin all lack
+    # config.admin per the built-in presets (permission check, not name match)
+    for role in ("viewer", "operator", "Admin"):
+        app, _ = _config_app(role=role)
+        with TestClient(app, base_url="https://testserver") as c:
+            assert c.get("/fleet/config").status_code == 403
+            assert (
+                c.post("/fleet/config", json=_PATCH_BODY, headers=_ORIGIN).status_code
+                == 403
+            )
+
+
+def test_fleet_config_write_refused_under_mode_none():
+    cfg = _cfg()
+    cfg.auth.mode = "none"
+    cfg.auth.local = None
+    app, backends = _config_app(gateway=cfg)
+    with TestClient(app, base_url="https://testserver") as c:
+        r = c.post("/fleet/config?servers=a,b", json=_PATCH_BODY, headers=_ORIGIN)
+        assert r.status_code == 403
+        assert "mode=none" in r.json()["detail"]
+        # the read side stays available for a loopback dev session
+        assert c.get("/fleet/config").status_code == 200
+    assert not any(m == "PATCH" for be in backends.values() for m, _ in be.calls)
+
+
+def test_fleet_config_write_csrf_and_content_type():
+    app, backends = _config_app()
+    with TestClient(app, base_url="https://testserver") as c:
+        # missing Origin fails closed; a foreign one is refused
+        assert c.post("/fleet/config?servers=a", json=_PATCH_BODY).status_code == 403
+        assert (
+            c.post(
+                "/fleet/config?servers=a",
+                json=_PATCH_BODY,
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        # a cross-site <form> can only send simple content types — 415 even
+        # with a stripped/forged Origin
+        r = c.post(
+            "/fleet/config?servers=a",
+            content=b"system.job_retention_days=30",
+            headers={**_ORIGIN, "content-type": "text/plain"},
+        )
+        assert r.status_code == 415
+        # write verbs other than POST don't exist on this path
+        assert (
+            c.put("/fleet/config", json=_PATCH_BODY, headers=_ORIGIN).status_code == 405
+        )
+        assert (
+            c.patch("/fleet/config", json=_PATCH_BODY, headers=_ORIGIN).status_code
+            == 405
+        )
+    assert not any(be.calls for be in backends.values())
+
+
+def test_fleet_config_write_requires_explicit_scope():
+    app, backends = _config_app()
+    with TestClient(app, base_url="https://testserver") as c:
+        r = c.post("/fleet/config", json=_PATCH_BODY, headers=_ORIGIN)
+        assert r.status_code == 400
+        assert "servers=" in r.json()["detail"]
+        assert (
+            c.post(
+                "/fleet/config?servers=nope", json=_PATCH_BODY, headers=_ORIGIN
+            ).status_code
+            == 400
+        )
+    assert not any(be.calls for be in backends.values())
+
+
+def test_fleet_config_write_rejects_bad_bodies():
+    app, backends = _config_app()
+    with TestClient(app, base_url="https://testserver") as c:
+        url = "/fleet/config?servers=a,b"
+        # oversized
+        big = {"system": {"job_retention_days": 30, "x" * 70000: 1}}
+        assert c.post(url, json=big, headers=_ORIGIN).status_code == 413
+        # null anywhere → named path
+        r = c.post(url, json={"backup": {"retention": None}}, headers=_ORIGIN)
+        assert r.status_code == 400
+        assert "backup.retention" in r.json()["detail"]
+        # out-of-allowlist keys never fan out
+        for body in (
+            {"api": {"rbac": {"roles": {}}}},
+            {"runner": {"backup_command": "x"}},
+            {"system": {"mount_dir": "/tmp"}},
+            {"system.job_retention_days": 30},
+            {"bogus": 1},
+        ):
+            assert c.post(url, json=body, headers=_ORIGIN).status_code == 422
+        # empty patch
+        assert c.post(url, json={}, headers=_ORIGIN).status_code == 400
+        # the redaction placeholder is rejected at the gateway, not echoed to N servers
+        r = c.post(
+            url,
+            json={
+                "notifications": {
+                    "provider": {
+                        "type": "jira_service_management",
+                        "api_key": "***",
+                    }
+                }
+            },
+            headers=_ORIGIN,
+        )
+        assert r.status_code == 400
+        assert "notifications.provider.api_key" in r.json()["detail"]
+    assert not any(be.calls for be in backends.values())
+
+
+def test_fleet_config_write_applies_and_verifies():
+    from unittest.mock import MagicMock
+
+    store = MagicMock()
+    app, backends = _config_app(store=store)
+    with TestClient(app, base_url="https://testserver") as c:
+        r = c.post("/fleet/config?servers=a,b", json=_PATCH_BODY, headers=_ORIGIN)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["outcome"] == "applied"
+        assert body["servers"]["a"] == {"outcome": "applied", "verified": True}
+        assert body["servers"]["b"]["verified"] is True
+    # exactly one PATCH per server
+    for be in backends.values():
+        assert [c for c in be.calls if c[0] == "PATCH"] == [("PATCH", "/api/v1/config")]
+        assert be.config["system"]["job_retention_days"] == 30
+    # gateway-side audit row: paths and outcomes, never values
+    (event,), kwargs = store.record_auth.call_args
+    assert event == "fleet.config.write"
+    assert "system.job_retention_days" in kwargs["detail"]
+    assert "a=applied" in kwargs["detail"] and "30" not in kwargs["detail"]
+
+
+def test_fleet_config_write_aborts_when_one_preflight_fails():
+    app, backends = _config_app(
+        backends={"a": _ConfigBackend(), "b": _ConfigBackend(reject=True)}
+    )
+    with TestClient(app, base_url="https://testserver") as c:
+        r = c.post("/fleet/config?servers=a,b", json=_PATCH_BODY, headers=_ORIGIN)
+        assert r.status_code == 409
+        body = r.json()
+        assert body["outcome"] == "aborted"
+        # sanitized loc, fixed message — never the upstream error body
+        assert "system" in body["servers"]["b"]["error"]
+    # nothing was written anywhere
+    assert not any(m == "PATCH" for be in backends.values() for m, _ in be.calls)
+    for be in backends.values():
+        assert be.config["system"]["job_retention_days"] != 30
+
+
+def test_fleet_config_write_timeout_reports_unknown():
+    app, backends = _config_app(
+        backends={"a": _ConfigBackend(), "b": _ConfigBackend(timeout=True)}
+    )
+    with TestClient(app, base_url="https://testserver") as c:
+        r = c.post("/fleet/config?servers=a,b", json=_PATCH_BODY, headers=_ORIGIN)
+        assert r.status_code == 207
+        body = r.json()
+        assert body["servers"]["a"] == {"outcome": "applied", "verified": True}
+        # sent but no response, and the verification read shows the old value:
+        # genuinely unknown, not "failed"
+        b = body["servers"]["b"]
+        assert b["outcome"] == "unknown" and b["verified"] is False
+
+
+def test_fleet_config_write_unverified_when_backend_lies():
+    app, _ = _config_app(backends={"a": _ConfigBackend(persist=False)})
+    with TestClient(app, base_url="https://testserver") as c:
+        r = c.post("/fleet/config?servers=a", json=_PATCH_BODY, headers=_ORIGIN)
+        assert r.status_code == 207
+        assert r.json()["servers"]["a"] == {"outcome": "applied", "verified": False}
+
+
+def test_fleet_config_write_invalidates_shared_reads():
+    from nc_backup.gateway.fleet import SharedResults
+
+    shared = SharedResults()
+    backends = {"a": _ConfigBackend()}
+    app, _ = _config_app(backends=backends, shared=shared)
+    with TestClient(app, base_url="https://testserver") as c:
+        c.get("/fleet/clusters")
+        c.get("/fleet/clusters")
+        n_before = len([c for c in backends["a"].calls if c[1].endswith("clusters")])
+        assert n_before == 1  # shared
+        assert (
+            c.post(
+                "/fleet/config?servers=a", json=_PATCH_BODY, headers=_ORIGIN
+            ).status_code
+            == 200
+        )
+        c.get("/fleet/clusters")  # re-fans-out after the write invalidated
+        n_after = len([c for c in backends["a"].calls if c[1].endswith("clusters")])
+        assert n_after == 2
+
+
+def test_fleet_config_drift_projects_only_allowlisted_paths():
+    backends = {"a": _ConfigBackend(), "b": _ConfigBackend()}
+    backends["b"].config["system"]["job_retention_days"] = 7
+    backends["a"].config["system"]["mount_dir"] = "/very/secret/mount"
+    app, _ = _config_app(backends=backends)
+    with TestClient(app, base_url="https://testserver") as c:
+        r = c.get("/fleet/config")
+        assert r.status_code == 200
+        body = r.json()
+        rows = {row["path"]: row for row in body["rows"]}
+        assert set(body["paths"]) == set(rows)
+        row = rows["system.job_retention_days"]
+        assert row["agree"] is False and row["values"]["b"] == 7
+        # projection, not a dump: nothing outside the allowlist reaches the
+        # browser — no mount_dir, no runner commands, no api.rbac
+        assert "/very/secret/mount" not in r.text
+        assert "backup_command" not in r.text and "rbac" not in r.text
 
 
 def test_fleet_metrics_stream_gates():

@@ -833,6 +833,8 @@ def create_app(
             session_identity=_session_identity,
             relay=metrics_relay,
             shared=shared_results,
+            same_origin=same_origin,
+            store=store,
         ),
         *make_server_routes(
             gateway=gateway,

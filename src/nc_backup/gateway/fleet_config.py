@@ -277,7 +277,19 @@ async def apply_patch(
         if status is None:
             failures[sid] = _error_of(payload)
         elif status != 200 or not (isinstance(payload, dict) and payload.get("ok")):
-            failures[sid] = f"preflight failed (HTTP {status})"
+            # Fixed message plus the offending field paths only — never the
+            # upstream error body, which can carry input values.
+            msg = f"preflight failed (HTTP {status})"
+            errors = payload.get("errors") if isinstance(payload, dict) else None
+            if isinstance(errors, list):
+                locs = ", ".join(
+                    ".".join(str(part) for part in e.get("loc", [])) or "(config)"
+                    for e in errors[:5]
+                    if isinstance(e, dict)
+                )
+                if locs:
+                    msg += f" at {locs}"
+            failures[sid] = msg
     if failures:
         # Nothing was written anywhere: every server reports why (its own
         # failure, or the abort a peer's failure forced).
