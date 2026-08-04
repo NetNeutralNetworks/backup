@@ -109,14 +109,38 @@ def _api_request(
     if args.verbose:
         print(f"→ {method} {path}  [{_base_url(args)}]", file=sys.stderr)
         if request.content:
-            print(
-                f"  body: {request.content.decode(errors='replace')}", file=sys.stderr
-            )
+            print(f"  body: {_redacted_body(request.content)}", file=sys.stderr)
         print(
             f"← {response.status_code} {response.reason_phrase} ({elapsed_ms:.0f} ms)",
             file=sys.stderr,
         )
     return response
+
+
+def _redacted_body(content: bytes) -> str:
+    """A request body for -v logging, declared secret fields masked — a JSM
+    api_key must not end up in shell history captures or CI logs."""
+    text = content.decode(errors="replace")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    from ..config import AppConfig, GatewayConfig, secret_field_paths
+
+    names = {
+        p.rsplit(".", 1)[-1]
+        for cls in (AppConfig, GatewayConfig)
+        for p in secret_field_paths(cls)
+    }
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: ("***" if k in names else walk(v)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        return value
+
+    return json.dumps(walk(data), separators=(",", ":"))
 
 
 def _format_cell(value: Any) -> str:
@@ -420,6 +444,191 @@ def _cmd_tls_init(args: argparse.Namespace) -> int:
     print("reissuing with --force mints a new CA that must be trusted again.")
     print("restart serve-api / serve-gateway to present it")
     return 0
+
+
+def _fleet_scope(args: argparse.Namespace, *, required: bool) -> list[Any]:
+    """The gateway's configured servers, narrowed by --servers.
+
+    Reads (drift) default to all servers; a write demands an explicit list —
+    the same rule the gateway's own fleet endpoint enforces.
+    """
+    from ..config import load_gateway_config
+
+    path = _gateway_config_path(args)
+    servers = load_gateway_config(path).gateway.servers if path.exists() else []
+    if not servers:
+        raise SystemExit("error: no backup servers are enrolled on this gateway")
+    if not args.servers:
+        if required:
+            raise SystemExit("error: a fleet write requires an explicit --servers list")
+        return list(servers)
+    by_id = {s.id: s for s in servers}
+    requested = [p for v in args.servers for p in v.split(",") if p]
+    unknown = sorted({s for s in requested if s not in by_id})
+    if unknown:
+        raise SystemExit(f"error: unknown server(s): {', '.join(unknown)}")
+    return [by_id[s] for s in dict.fromkeys(requested)]
+
+
+def _fleet_send(servers: list[Any]):
+    """(send, close) driving `fleet_config.apply_patch` over the enrollment
+    bundles: per-server mTLS client + a locally minted admin assertion (the
+    bundle key is the assertion signing key — same trust as the gateway
+    process itself). No CLI→gateway HTTP transport exists; this runs on the
+    gateway host."""
+    import asyncio
+    import getpass
+    from urllib.parse import urlsplit
+
+    from joserfc.jwk import OKPKey  # lazy: pulls in cryptography
+
+    from ..security import ASSERTION_HEADER, mint_assertion
+
+    try:
+        user = getpass.getuser()
+    except OSError:
+        user = "nbctl"
+    clients: dict[str, tuple[httpx.AsyncClient, str]] = {}
+    for entry in servers:
+        bundle = config.server_bundle(entry.id)
+        ctx = ssl.create_default_context(cafile=str(bundle.cacert))
+        ctx.load_cert_chain(certfile=str(bundle.cert), keyfile=str(bundle.key))
+        key = OKPKey.import_key(bundle.key.read_bytes())
+        host = (urlsplit(str(entry.url)).hostname or "").lower()
+        token = mint_assertion(key, user=f"nbctl:{user}", role="admin", server=host)
+        client = httpx.AsyncClient(
+            base_url=str(entry.url).rstrip("/"), verify=ctx, timeout=30.0
+        )
+        clients[entry.id] = (client, token)
+
+    async def send(sid: str, method: str, path: str, body: dict | None):
+        client, token = clients[sid]
+        try:
+            resp = await client.request(
+                method,
+                "/api/v1" + path,
+                json=body,
+                headers={ASSERTION_HEADER: token},
+            )
+        except Exception as exc:  # noqa: BLE001 — per-server fail soft
+            sent = not isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            )
+            return None, {"error": str(exc) or type(exc).__name__, "sent": sent}
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        return resp.status_code, payload
+
+    async def close() -> None:
+        await asyncio.gather(*(c.aclose() for c, _ in clients.values()))
+
+    return send, close
+
+
+def _cmd_gateway_config_drift(args: argparse.Namespace) -> int:
+    """Fleet config drift: fetch each server's (redacted) config and project
+    the allowlisted paths — the CLI twin of `GET /fleet/config`."""
+    import asyncio
+
+    from ..gateway import fleet_config
+
+    servers = _fleet_scope(args, required=False)
+    send, close = _fleet_send(servers)
+
+    async def fetch() -> tuple[dict, dict]:
+        pairs = await asyncio.gather(
+            *(send(s.id, "GET", "/config", None) for s in servers)
+        )
+        results, errors = {}, {}
+        for s, (status, payload) in zip(servers, pairs):
+            if status == 200 and isinstance(payload, dict):
+                results[s.id] = payload
+            elif status is None:
+                errors[s.id] = payload["error"]
+            else:
+                errors[s.id] = f"HTTP {status}"
+        return results, errors
+
+    try:
+        results, errors = asyncio.run(_with_close(fetch(), close))
+    except httpx.HTTPError as exc:
+        raise SystemExit(f"error: {exc}")
+    rows = fleet_config.drift(results)
+    if args.table:
+        table = [
+            {
+                "path": r["path"],
+                "agree": r["agree"],
+                "values": r["common"]
+                if r["agree"]
+                else json.dumps(r["values"], sort_keys=True),
+                "missing": ", ".join(r["missing"]),
+            }
+            for r in rows
+        ]
+        print(_render_table(table, ["path", "agree", "values", "missing"]))
+        for sid, err in sorted(errors.items()):
+            print(f"warning: {sid}: {err}", file=sys.stderr)
+    else:
+        print(json.dumps({"rows": rows, "errors": errors}, indent=2, sort_keys=True))
+    return 0 if not errors else 1
+
+
+def _cmd_gateway_config_set(args: argparse.Namespace) -> int:
+    """Fleet config write over the enrollment bundles — the same
+    validate-everywhere / apply-everywhere / verify semantics as the gateway
+    endpoint, via the shared `fleet_config.apply_patch`."""
+    import asyncio
+
+    from pydantic import ValidationError
+
+    from ..gateway import fleet_config
+
+    try:
+        raw = json.loads(_read_token(args.body))
+    except ValueError as exc:
+        raise SystemExit(f"error: invalid JSON body: {exc}")
+    nulls = fleet_config.null_paths(raw)
+    if nulls:
+        raise SystemExit(
+            "error: null is not allowed in a fleet patch "
+            f"(it would install the field's default): {', '.join(sorted(nulls))}"
+        )
+    try:
+        patch = fleet_config.FleetConfigPatch.model_validate(raw)
+    except ValidationError as exc:
+        locs = "; ".join(
+            ".".join(str(p) for p in e["loc"]) + ": " + e["msg"]
+            for e in exc.errors(include_url=False, include_input=False)
+        )
+        raise SystemExit(f"error: {locs}")
+    masked = fleet_config.masked_secret_paths(patch)
+    if masked:
+        raise SystemExit(
+            "error: refusing the redaction placeholder for secret field(s): "
+            f"{', '.join(masked)}; pass the real secret"
+        )
+    if not patch.model_dump(exclude_unset=True):
+        raise SystemExit("error: empty patch")
+
+    servers = _fleet_scope(args, required=True)
+    send, close = _fleet_send(servers)
+    result = asyncio.run(
+        _with_close(
+            fleet_config.apply_patch(patch, [s.id for s in servers], send), close
+        )
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result["outcome"] == "applied" else 1
+
+
+async def _with_close(coro: Any, close: Any) -> Any:
+    try:
+        return await coro
+    finally:
+        await close()
 
 
 def _cmd_gateway_rm(args: argparse.Namespace) -> int:
@@ -1112,6 +1321,41 @@ def _add_gateway_commands(subparsers: Any) -> None:
     )
     gw_rm.add_argument("id", help="server id to remove")
     gw_rm.set_defaults(func=_cmd_gateway_rm)
+
+    config_p = gateway_sub.add_parser(
+        "config",
+        help="fleet-wide settings across the enrolled backup servers "
+        "(runs on the gateway host, over the enrollment bundles)",
+    )
+    config_sub = config_p.add_subparsers(dest="config_command", required=True)
+
+    gw_drift = config_sub.add_parser(
+        "drift", help="compare the allowlisted settings across servers"
+    )
+    gw_drift.add_argument(
+        "--servers",
+        action="append",
+        default=[],
+        help="restrict to these server ids (comma-separated or repeated); default: all",
+    )
+    gw_drift.set_defaults(func=_cmd_gateway_config_drift)  # -t/--table applies
+
+    gw_set = config_sub.add_parser(
+        "set",
+        help="apply one settings patch to every listed server "
+        "(validate everywhere first; any failure aborts all)",
+    )
+    gw_set.add_argument(
+        "body", help="JSON merge-patch body, @FILE to read one, or - for stdin"
+    )
+    gw_set.add_argument(
+        "--servers",
+        action="append",
+        default=[],
+        required=True,
+        help="explicit server ids to write to (comma-separated or repeated)",
+    )
+    gw_set.set_defaults(func=_cmd_gateway_config_set)
 
 
 def _add_tls_commands(subparsers: Any) -> None:

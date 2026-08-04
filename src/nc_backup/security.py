@@ -20,6 +20,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import pathlib
+import time
 from http import HTTPStatus
 from typing import Any
 
@@ -55,6 +56,8 @@ ASSERTION_AUD = "nc-backup-api"
 ASSERTION_ALG = "Ed25519"
 # Clock-skew tolerance (seconds) when validating exp/iat.
 _ASSERTION_LEEWAY = 30
+# How long a minted assertion lives (seconds).
+ASSERTION_TTL = 120
 
 _ASSERTION_CLAIMS = jwt.JWTClaimsRegistry(
     sub={"essential": True},
@@ -177,6 +180,31 @@ def server_cert_names(cert_path: pathlib.Path | str) -> frozenset[str]:
         str(ip).lower() for ip in san.value.get_values_for_type(x509.IPAddress)
     )
     return frozenset(names)
+
+
+def mint_assertion(key: OKPKey, *, user: str, role: str, server: str) -> str:
+    """Sign a user assertion for one backend, as `verify_assertion` expects it.
+
+    `key` is the gateway's mTLS client key for that backend (channel binding:
+    the backend verifies the signature against the public key of the client
+    cert the request arrived on). `server` must be a TLS cert name of the
+    target backend — any other backend rejects the token. Lives next to
+    `verify_assertion` so the mint/verify invariants stay in one place.
+    """
+    now = int(time.time())
+    return jwt.encode(
+        {"alg": ASSERTION_ALG, "typ": "JWT"},
+        {
+            "sub": user,
+            "role": role,
+            "aud": ASSERTION_AUD,
+            "server": server,
+            "iat": now,
+            "exp": now + ASSERTION_TTL,
+        },
+        key,
+        algorithms=[ASSERTION_ALG],
+    )
 
 
 def verify_assertion(

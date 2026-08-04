@@ -824,3 +824,53 @@ def test_config_set_exits_cleanly_on_bad_body(monkeypatch):
     monkeypatch.setattr(client, "_api_request", _boom)
     args = _args(section=None, json="{bad: [", file=None)
     assert client._cmd_config_set(args) == 2
+
+
+# ---- gateway config drift|set (fleet writes over enrollment bundles) --------
+
+
+def test_parser_wires_gateway_config():
+    parser = client.build_parser()
+    a = parser.parse_args(["gateway", "config", "drift"])
+    assert a.func is client._cmd_gateway_config_drift and a.servers == []
+    a = parser.parse_args(
+        ["gateway", "config", "set", "--servers", "a,b", '{"system": {}}']
+    )
+    assert a.func is client._cmd_gateway_config_set
+    assert a.servers == ["a,b"] and a.body == '{"system": {}}'
+    # a write demands an explicit server list
+    with pytest.raises(SystemExit):
+        parser.parse_args(["gateway", "config", "set", "{}"])
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        ("{not json", "invalid JSON"),
+        ('{"backup": {"retention": null}}', "null is not allowed"),
+        ('{"runner": {"backup_command": "x"}}', "runner"),
+        ('{"api": {"rbac": {}}}', "api"),
+        ("{}", "empty patch"),
+        (
+            '{"notifications": {"provider": '
+            '{"type": "jira_service_management", "api_key": "***"}}}',
+            "redaction placeholder",
+        ),
+    ],
+)
+def test_gateway_config_set_rejects_bad_bodies_before_any_io(body, match):
+    # Every rejection happens before bundles are read or a request is built.
+    args = argparse.Namespace(body=body, servers=["a"], gateway_config="/nope")
+    with pytest.raises(SystemExit, match=match):
+        client._cmd_gateway_config_set(args)
+
+
+def test_redacted_body_masks_declared_secrets():
+    content = (
+        b'{"notifications": {"provider": '
+        b'{"type": "jira_service_management", "api_key": "REAL-KEY"}}}'
+    )
+    out = client._redacted_body(content)
+    assert "REAL-KEY" not in out and "***" in out
+    # non-JSON bodies pass through untouched
+    assert client._redacted_body(b"plain text") == "plain text"

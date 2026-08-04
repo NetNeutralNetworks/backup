@@ -38,14 +38,13 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from joserfc import jwt
 from joserfc.jwk import OKPKey
 
 from .. import __version__
 from ..config import AuthMode, CoreConfig, GatewayConfig, server_bundle, state_dir
 from ..passwords import hash_password, verify_password
 from ..rbac import Permission, role_grants
-from ..security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+from ..security import ASSERTION_HEADER, ASSERTION_TTL, mint_assertion
 from .broker import EventBroker
 from .cache import FleetCache
 from .fleet import SharedResults, make_fleet_routes
@@ -63,8 +62,7 @@ STATIC_DIR = pathlib.Path(__file__).parent / "static"
 # response time doesn't reveal whether the username exists.
 _DUMMY_PW_HASH = hash_password(secrets.token_hex(16))
 
-# The signed assertion lives at most this long; re-mint when under _MINT_SKEW.
-_ASSERTION_TTL = 120
+# Re-mint a cached assertion when it has less than this long left to live.
 _MINT_SKEW = 30
 
 # Refresh an OAuth access token this many seconds before it expires.
@@ -295,7 +293,8 @@ def create_app(
         s.id: (urlsplit(s.url).hostname or "").lower() for s in gateway.servers
     }
 
-    # One cached token per (server, user, role); re-minted when near expiry.
+    # Caching wrapper around security.mint_assertion: one token per
+    # (server, user, role), re-minted when near expiry.
     _mint_cache: dict[tuple[str, str, str], tuple[str, int]] = {}
 
     def _mint_assertion(server_id: str, user: str, role: str) -> str | None:
@@ -307,20 +306,10 @@ def create_app(
         cached = _mint_cache.get(cache_key)
         if cached is not None and cached[1] - now > _MINT_SKEW:
             return cached[0]
-        token = jwt.encode(
-            {"alg": ASSERTION_ALG, "typ": "JWT"},
-            {
-                "sub": user,
-                "role": role,
-                "aud": ASSERTION_AUD,
-                "server": server_hosts.get(server_id, ""),
-                "iat": now,
-                "exp": now + _ASSERTION_TTL,
-            },
-            key,
-            algorithms=[ASSERTION_ALG],
+        token = mint_assertion(
+            key, user=user, role=role, server=server_hosts.get(server_id, "")
         )
-        _mint_cache[cache_key] = (token, now + _ASSERTION_TTL)
+        _mint_cache[cache_key] = (token, now + ASSERTION_TTL)
         return token
 
     # Live event fan-out: ingest publishes job/audit events here as they land and
