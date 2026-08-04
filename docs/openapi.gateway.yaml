@@ -215,6 +215,94 @@ paths:
                         error: { type: string }
         "400": { $ref: "#/components/responses/BadServers" }
 
+  /fleet/config:
+    get:
+      tags: [fleet]
+      summary: Config drift across servers (allowlisted paths only)
+      description: >
+        Projects the redacted per-server GET /config fan-out into one row per
+        fleet-settable path — never whole config blocks. Secret leaves are
+        stripped and reported per server as set / not set, never compared
+        (two different keys both read back redacted). Requires config.admin.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  paths:
+                    type: array
+                    description: The fleet-settable paths (the allowlist).
+                    items: { type: string }
+                  rows:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        path: { type: string }
+                        agree: { type: boolean }
+                        common: { description: The shared value when agree. }
+                        values: { type: object }
+                        secret_fields:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              path: { type: string }
+                              set: { type: object }
+                        missing: { type: array, items: { type: string } }
+                  errors: { type: object }
+        "400": { $ref: "#/components/responses/BadServers" }
+    post:
+      tags: [fleet]
+      summary: Fleet-wide settings write (validate everywhere, then apply)
+      description: >
+        Applies one closed-model merge patch (notifications, retention and a
+        fixed set of tunables — nothing else can reach a backend) to an
+        explicit server list. Two phases: POST /config/validate on every
+        scoped server (any failure aborts the whole request, nothing written),
+        then one PATCH /config per server, then a verification read driving
+        each server's `verified` flag. Requires config.admin, a same-origin
+        Origin header and application/json; refused under auth.mode=none.
+        A post-send timeout reports `unknown`, never "failed". Null values
+        are rejected (a merge-patch null installs the field's default).
+      parameters:
+        - name: servers
+          in: query
+          required: true
+          description: Explicit non-empty server list — there is no "all" default for writes.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: FleetConfigPatch — the allowlisted subset of the config block.
+      responses:
+        "200":
+          description: Applied and verified on every server.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FleetWriteResult" }
+        "207":
+          description: Partially applied (per-server outcomes differ).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FleetWriteResult" }
+        "409":
+          description: Aborted — preflight failed somewhere (or another fleet write is in flight); nothing was written.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FleetWriteResult" }
+        "400": { description: Missing/unknown servers, null in the patch, oversized body, or the redaction placeholder. }
+        "403": { description: Not config.admin, cross-origin, or auth.mode=none. }
+        "415": { description: Content type is not application/json. }
+        "422": { description: Body outside the allowlist or out of bounds (never fanned out). }
+
   /fleet/jobs:
     get:
       tags: [fleet]
@@ -509,10 +597,11 @@ paths:
         description: Remainder of the backend API path (matches /api/v1/... on the backend)
         schema: { type: string }
     get:    { tags: [proxy], summary: Proxy GET to backend API,    responses: { "200": { $ref: "#/components/responses/Proxied" } } }
-    post:   { tags: [proxy], summary: Proxy POST to backend API,   responses: { "200": { $ref: "#/components/responses/Proxied" } } }
-    put:    { tags: [proxy], summary: Proxy PUT to backend API,    responses: { "200": { $ref: "#/components/responses/Proxied" } } }
-    delete: { tags: [proxy], summary: Proxy DELETE to backend API, responses: { "200": { $ref: "#/components/responses/Proxied" } } }
-    patch:  { tags: [proxy], summary: Proxy PATCH to backend API,  responses: { "200": { $ref: "#/components/responses/Proxied" } } }
+    # Mutating methods additionally require a same-origin Origin header (CSRF).
+    post:   { tags: [proxy], summary: Proxy POST to backend API (same-origin),   responses: { "200": { $ref: "#/components/responses/Proxied" }, "403": { description: Cross-origin request refused. } } }
+    put:    { tags: [proxy], summary: Proxy PUT to backend API (same-origin),    responses: { "200": { $ref: "#/components/responses/Proxied" }, "403": { description: Cross-origin request refused. } } }
+    delete: { tags: [proxy], summary: Proxy DELETE to backend API (same-origin), responses: { "200": { $ref: "#/components/responses/Proxied" }, "403": { description: Cross-origin request refused. } } }
+    patch:  { tags: [proxy], summary: Proxy PATCH to backend API (same-origin),  responses: { "200": { $ref: "#/components/responses/Proxied" }, "403": { description: Cross-origin request refused. } } }
 
   /s/{server}/docs:
     get:
@@ -636,3 +725,22 @@ components:
       description: Per-server freshness map (server id -> ISO timestamp or null).
       type: object
       additionalProperties: { type: [string, "null"], format: date-time }
+    FleetWriteResult:
+      type: object
+      properties:
+        outcome:
+          type: string
+          enum: [applied, partial, aborted]
+        servers:
+          type: object
+          description: Per-server result.
+          additionalProperties:
+            type: object
+            properties:
+              outcome:
+                type: string
+                enum: [applied, rejected, unreachable, unknown]
+              verified:
+                type: boolean
+                description: The verification read matched the intent (absent when nothing was sent).
+              error: { type: string }

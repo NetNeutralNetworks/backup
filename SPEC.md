@@ -687,6 +687,8 @@ timing) and accepts either a hash or plaintext.
 | `GET /fleet/repositories` | repository list + usage across all servers, **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/orphans` | orphaned backups across all servers, **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/schedules` | recurring + one-off schedules across all servers (snapshot-mirrored; a server's job events trigger an immediate re-pull); needs `all.read` |
+| `GET /fleet/config` | settings drift across servers: one row per fleet-settable path, projected from the redacted per-server config (secrets reported set/not-set, never compared); needs `config.admin` |
+| `POST /fleet/config` | fleet-wide settings write: a closed allowlist model (notifications, retention, tunables — `api`, `runner.*_command`, paths, TLS and inventory are unreachable), validated on every scoped server before one PATCH per server, then verified by re-read. Explicit `?servers=` required; same-origin + `application/json` only; refused under `auth.mode=none`; nulls rejected; one write in flight per gateway; 200 all-verified / 207 partial / 409 aborted-nothing-written; gateway audit row records paths + per-server outcomes, never values; needs `config.admin` |
 | `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
 | `GET /fleet/metrics/backups` | backup-performance samples across servers (each carries `server_id`; duration/throughput/sizes); needs `metrics.read` |
 | `GET /fleet/metrics/success` | per-server backup success counts bucketed over time (`bucket`,`since`); needs `metrics.read` |
@@ -1129,7 +1131,14 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
 `audit` (`--actor`, `--action`, `--category`, `--since`, `--limit`),
 `backups list/get/rm`, `mounts list/open/get/ls/download/stream/close`,
 `restore` (`--until`, `--disk` repeatable, `--mode`, …), `cleanup`,
-`orphans list/prune`, `storage`.
+`orphans list/prune`, `storage`,
+`gateway servers add/list/rm`, `gateway config drift/set`.
+
+- `gateway config drift|set` runs **on the gateway host** over the enrollment
+  bundles (no CLI→gateway HTTP transport): `drift` compares the fleet-settable
+  paths across servers; `set` applies one patch with the same
+  validate-everywhere / apply / verify semantics as `POST /fleet/config` and
+  requires an explicit `--servers` list.
 
 - `backup <uuid> --follow` triggers then streams the job in one command;
   `verify` supports `--follow` the same way.

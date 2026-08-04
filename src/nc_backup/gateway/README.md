@@ -231,8 +231,18 @@ Light/dark theme toggle in the sidebar footer (first visit follows the OS
   Fields are typed from the schema — ints get number inputs, bools checkboxes,
   enums selects, nullable objects (retention, tls) get a configured/null
   toggle with nested fields, and the notifications provider is a type picker
-  that reveals the chosen provider's fields. Saving PUTs the whole section;
-  422s are shown per-field.
+  that reveals the chosen provider's fields. Secret fields render as password
+  inputs with an admin-only reveal (one audited `POST /config/secret` per
+  view); a secret left masked is omitted from the save so the stored value
+  survives. Saving PUTs the whole section (PATCH when a secret was kept);
+  422s are shown per-field. Editing needs `config.admin` — read-only otherwise.
+- **Fleet settings** — settings drift across every server (`GET /fleet/config`):
+  one row per fleet-settable path (notifications, retention, tunables), with
+  per-row "set on all" opt-in, an explicit server selection, a confirm modal
+  and a per-server applied/rejected/unreachable/unknown result table
+  (`POST /fleet/config`). Secrets are shown set/not-set, never compared, and
+  have no reveal in fleet scope. The nav item appears only for callers holding
+  `config.admin` (the gateway enforces regardless).
 - **Audit** — the backend audit log (who did which mutating action), tabbed by
   action category (All / Config / Inventory / Catalog / Host keys / Jobs) with actor,
   action, since and limit filters (all server-side); clicking a row opens the
