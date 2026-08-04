@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: nc-backup gateway
-  version: 0.1.0
+  version: 0.1.2
   description: |
     Browser-facing gateway (Starlette). HTTPS-only. Authentication is a
     signed session cookie established via `/auth/login` (mode `local`, `oauth`, or

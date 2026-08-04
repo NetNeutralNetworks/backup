@@ -15,7 +15,7 @@ info:
 
     RBAC permissions gate each route (enforced server-side; this document lists transport/identity schemes
     only). Error bodies follow FastAPI convention `{"detail": ...}`. Job conflicts return 409 with `{"detail":{"message":str,"running_job":id}}`.'
-  version: 0.1.0
+  version: 0.1.2
 paths:
   /api/v1/audit:
     get:
