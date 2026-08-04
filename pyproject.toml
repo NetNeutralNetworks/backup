@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nc-backup"
-version = "0.1.2"
+version = "0.1.3"
 description = "Scheduling service and control-plane API for virtnbdbackup."
 requires-python = ">=3.12"
 # One install pulls everything: the CLI, the backup API service, and the
