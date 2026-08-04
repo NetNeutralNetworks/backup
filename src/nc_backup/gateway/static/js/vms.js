@@ -202,7 +202,11 @@ async function vmEditDialog(vm) {
   wireRotationToggle(backdrop, "e");
   wireCompressToggle(backdrop, "e", vm.compress);
   wireForm(backdrop, async () => {
-    const { cluster, ...body } = vm; // model forbids unknown keys
+    /* Built from scratch, not spread from `vm`: the table's rows carry view-only
+     * fields (cluster, server, hypervisor, state, last, next) and the Vm model
+     * forbids unknown keys. Every editable field is assigned below, so a full
+     * replace loses nothing — uuid is all the row contributes. */
+    const body = { uuid: vm.uuid };
     body.retention = collectRetention(backdrop, "e");
     body.name = $("#e-name", backdrop).value.trim() || null;
     body.type = $("#e-type", backdrop).value;
@@ -216,7 +220,7 @@ async function vmEditDialog(vm) {
     body.raw = $("#e-raw", backdrop).checked;
     body.verify = $("#e-verify", backdrop).checked;
     body.threshold = thresholdValue(backdrop, "e");
-    await api(`/clusters/${encodeURIComponent(cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
+    await api(`/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
     backdrop.remove();
     toast(`VM ${body.name || vm.uuid.slice(0, 8)} updated`, "success");
     route();
