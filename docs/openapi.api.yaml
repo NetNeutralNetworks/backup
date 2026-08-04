@@ -884,6 +884,41 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/config/secret:
+    post:
+      tags:
+      - config
+      summary: Reveal Config Secret
+      description: 'Return the real value of one declared secret config field.
+
+
+        The only endpoint that ever emits a stored secret: admin-only, audited per
+
+        read (path, never value), and refusing any path outside the declared secret
+
+        set — it can never read a non-secret field. POST (not GET) so the response
+
+        is neither cacheable nor prefetchable; `Cache-Control: no-store` besides.'
+      operationId: reveal_config_secret_api_v1_config_secret_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SecretRevealRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretRevealResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/config/{section}:
     get:
       tags:
@@ -4358,6 +4393,7 @@ components:
         api_key:
           type: string
           title: Api Key
+          secret: true
       additionalProperties: false
       type: object
       required:
@@ -5737,6 +5773,28 @@ components:
       - running
       - next_runs
       title: SchedulerStatus
+    SecretRevealRequest:
+      properties:
+        path:
+          type: string
+          title: Path
+      type: object
+      required:
+      - path
+      title: SecretRevealRequest
+    SecretRevealResponse:
+      properties:
+        path:
+          type: string
+          title: Path
+        value:
+          type: string
+          title: Value
+      type: object
+      required:
+      - path
+      - value
+      title: SecretRevealResponse
     SelectRequest:
       properties:
         fingerprints:
@@ -5784,11 +5842,6 @@ components:
           $ref: '#/components/schemas/Listeners'
         caller:
           $ref: '#/components/schemas/Caller'
-        config_editable_paths:
-          items:
-            type: string
-          type: array
-          title: Config Editable Paths
       type: object
       required:
       - service
@@ -5799,7 +5852,6 @@ components:
       - notifications
       - listeners
       - caller
-      - config_editable_paths
       title: ServiceStatus
     StoragePool:
       properties:

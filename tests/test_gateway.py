@@ -267,9 +267,43 @@ def test_proxy_does_not_retry_request_with_body(app):
     app.state.clients["a"] = make(app.state.clients["a"].base_url)
     with TestClient(app, base_url="https://testserver") as tc:
         _login(tc)
-        r = tc.post("/s/a/api/v1/schedules/oneoff", json={"uuid": "x", "level": "full"})
+        r = tc.post(
+            "/s/a/api/v1/schedules/oneoff",
+            json={"uuid": "x", "level": "full"},
+            headers={"Origin": "https://testserver"},
+        )
         assert r.status_code == 502
         assert len(calls) == 1  # no retry for a body-carrying request
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Origin": "https://evil.example"}],
+    ids=["missing", "foreign"],
+)
+def test_proxy_mutations_refuse_a_cross_origin_request(app, headers):
+    # The mutating proxy is same-origin gated (CSRF): a cross-site form must
+    # never reach a backend's mutating API through the session cookie.
+    calls: list[int] = []
+
+    def make(base_url):
+        def handler(request):
+            calls.append(1)
+            return httpx.Response(200, json={})
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    app.state.clients["a"] = make(app.state.clients["a"].base_url)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        r = tc.post("/s/a/api/v1/schedules/oneoff", json={}, headers=headers)
+        assert r.status_code == 403
+        assert r.json()["detail"] == "cross-origin request refused"
+        assert calls == []  # refused before anything reached the backend
+        # reads stay origin-free (test_proxy_retries_idempotent_request_on_
+        # stale_connection covers a GET with no Origin through the same route)
 
 
 def test_session_cookie_is_secure(monkeypatch):

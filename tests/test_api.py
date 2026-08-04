@@ -1,6 +1,7 @@
 import pathlib
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from nc_backup.api import create_api_app
@@ -353,6 +354,91 @@ def test_put_config_section_invalid_is_422(tmp_path):
 def test_put_config_section_unknown_is_404(tmp_path):
     app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
     resp = TestClient(app).put("/api/v1/config/bogus", json={})
+    assert resp.status_code == 404
+
+
+# ---- 422 bodies never echo a stored secret ---------------------------------
+
+
+def test_config_422_never_echoes_stored_secret(tmp_path):
+    client, _ = _app_with_secret(tmp_path)
+    # critical_threshold < warning_threshold fires a validator at the
+    # `notifications` node; the input under validation holds the real key.
+    resp = client.patch(
+        "/api/v1/config/notifications",
+        json={"warning_threshold": 5, "critical_threshold": 1},
+    )
+    assert resp.status_code == 422
+    assert "SUPER-SECRET" not in resp.text
+    # loc/msg/type survive for the form.
+    err = resp.json()["detail"][0]
+    assert {"loc", "msg", "type"} <= set(err)
+
+
+def test_inventory_422_never_echoes_stored_secret(tmp_path):
+    # The inventory entrance re-validates the whole AppConfig (a VM naming an
+    # unknown repository fails at the top-level validator, whose input is the
+    # entire config dump — secrets included).
+    client, _ = _app_with_secret(tmp_path)
+    assert client.post("/api/v1/clusters", json={"name": "c1"}).status_code == 201
+    resp = client.post(
+        "/api/v1/clusters/c1/vms",
+        json={
+            "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+            "type": "copy",
+            "repository": "nope",
+        },
+    )
+    assert resp.status_code == 422
+    assert "SUPER-SECRET" not in resp.text
+
+
+# ---- POST /config/secret (audited admin reveal) -----------------------------
+
+
+def test_reveal_secret_returns_value_and_audits(tmp_path):
+    client, _ = _app_with_secret(tmp_path)
+    resp = client.post(
+        "/api/v1/config/secret", json={"path": "notifications.provider.api_key"}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "path": "notifications.provider.api_key",
+        "value": "SUPER-SECRET",
+    }
+    assert resp.headers["cache-control"] == "no-store"
+    # One audit row per reveal: the path, never the value.
+    rows = client.get("/api/v1/audit").json()["audit"]
+    row = next(r for r in rows if r["action"] == "config.secret.reveal")
+    assert row["target"] == "notifications.provider.api_key"
+    assert all("SUPER-SECRET" not in str(v) for v in row.values())
+    # The regular read stays redacted, admin or not.
+    got = client.get("/api/v1/config").json()
+    assert got["notifications"]["provider"]["api_key"] == "***"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "system.mount_dir",
+        "api.rbac.roles",
+        "notifications.enabled",
+        "../../etc/passwd",
+    ],
+)
+def test_reveal_secret_refuses_non_secret_paths(tmp_path, path):
+    client, _ = _app_with_secret(tmp_path)
+    resp = client.post("/api/v1/config/secret", json={"path": path})
+    assert resp.status_code == 400
+    # No value of any kind comes back — a fixed message only.
+    assert resp.json() == {"detail": "not a declared secret config field"}
+
+
+def test_reveal_secret_unset_provider_is_404(tmp_path):
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
+    resp = TestClient(app).post(
+        "/api/v1/config/secret", json={"path": "notifications.provider.api_key"}
+    )
     assert resp.status_code == 404
 
 

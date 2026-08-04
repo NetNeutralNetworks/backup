@@ -239,15 +239,28 @@ def test_https_metrics_cert_reaches_metrics_only(certs):
 # ---- admin-only config editing (over real mTLS) ------------------------------
 
 
+# A stored secret whose value must never appear in any response but the reveal.
+_SECRET = "SUPERSECRET-REAL-KEY"
+
+
 def _rw_app(tmp_path):
     """A servable app whose config persists to a real file (so PUTs succeed).
 
     The non-admin boundary is exercised with the ui cert + a signed operator
-    assertion (config.write / inventory.write / catalog.delete, but not
-    config.admin / catalog.purge / hostkey.trust).
+    assertion (inventory.write / catalog.delete, but no config write at all —
+    config edits are admin-only).
     """
     cfg = AppConfig(
-        config=CoreConfig(api=ApiConfig()),
+        config=CoreConfig(
+            api=ApiConfig(),
+            notifications={
+                "enabled": True,
+                "provider": {
+                    "type": "jira_service_management",
+                    "api_key": _SECRET,
+                },
+            },
+        ),
         repositories=RepositoriesConfig(
             repositories=[BackupRepository(name="primary", dir=tmp_path / "backups")]
         ),
@@ -266,64 +279,44 @@ def _put(certs, port, path, body, who, headers=None):
         )
 
 
-def test_non_admin_may_edit_whitelisted_config(certs, tmp_path):
+@pytest.mark.parametrize(
+    ("section", "body"),
+    [
+        ("system", {"max_workers": 3}),
+        ("backup", {"misfire_grace_time": 60}),
+        ("runner", {"discovery_timeout": 60}),
+        ("notifications", {"enabled": False}),
+        ("api", {"expose_commands": False}),
+    ],
+)
+def test_non_admin_cannot_edit_any_config_field(certs, tmp_path, section, body):
+    # Config writes are admin-only across the board — one path per section.
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
         r = _put(
             certs,
             port,
-            "/api/v1/config/system",
-            {"max_workers": 3},
-            "gateway",
-            _op_headers(certs),
-        )
-    assert r.status_code == 200
-    assert r.json()["max_workers"] == 3
-
-
-def test_non_admin_may_edit_whole_notifications_section(certs, tmp_path):
-    server, port = _serve_https(_rw_app(tmp_path), certs)
-    with server:
-        r = _put(
-            certs,
-            port,
-            "/api/v1/config/notifications",
-            {"enabled": False},
-            "gateway",
-            _op_headers(certs),
-        )
-    assert r.status_code == 200
-    assert r.json()["enabled"] is False
-
-
-def test_non_admin_cannot_edit_admin_only_field(certs, tmp_path):
-    server, port = _serve_https(_rw_app(tmp_path), certs)
-    with server:
-        r = _put(
-            certs,
-            port,
-            "/api/v1/config/system",
-            {"mount_dir": "/tmp/other-mounts"},
+            f"/api/v1/config/{section}",
+            body,
             "gateway",
             _op_headers(certs),
         )
     assert r.status_code == 403
-    assert "system.mount_dir" in r.json()["detail"]["fields"]
+    assert "config.admin" in r.json()["detail"]
 
 
-def test_non_admin_cannot_edit_api_section(certs, tmp_path):
+def test_non_admin_reads_config_with_secrets_redacted(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
-        r = _put(
-            certs,
-            port,
-            "/api/v1/config/api",
-            {"expose_commands": False},
-            "gateway",
-            _op_headers(certs),
-        )
-    assert r.status_code == 403
-    assert "api.expose_commands" in r.json()["detail"]["fields"]
+        with httpx.Client(verify=_ctx(certs, "gateway")) as c:
+            r = c.get(
+                f"https://127.0.0.1:{port}/api/v1/config",
+                headers=_op_headers(certs),
+            )
+    assert r.status_code == 200
+    provider = r.json()["notifications"]["provider"]
+    assert provider["api_key"] == "***"
+    assert _SECRET not in r.text
 
 
 # ---- cluster / repository mutations by an authorized non-admin (over mTLS) ---
@@ -446,12 +439,12 @@ def test_status_reports_caller_permissions(certs, tmp_path):
     with server:
         non_admin = _status(certs, port, "gateway", _op_headers(certs))
         admin = _status(certs, port, "admin")
-    # A non-admin (operator) learns its role + permissions and which paths it may
-    # edit; the fixed-identity roster is withheld from it.
+    # A non-admin (operator) learns its role + permissions; the fixed-identity
+    # roster is withheld from it.
     assert non_admin["caller"]["role"] == "operator"
-    assert "config.write" in non_admin["caller"]["permissions"]
+    assert "inventory.write" in non_admin["caller"]["permissions"]
     assert "config.admin" not in non_admin["caller"]["permissions"]
-    assert "system.max_workers" in non_admin["config_editable_paths"]
+    assert "config.write" not in non_admin["caller"]["permissions"]
     assert "client_identities" not in non_admin["listeners"]
     # The admin cert is a superuser (no named role) and still sees the roster.
     assert admin["caller"]["role"] is None
@@ -469,13 +462,13 @@ def test_gateway_assertion_grants_role_over_real_tls(certs, tmp_path):
     with server:
         with httpx.Client(verify=_ctx(certs, "gateway")) as c:
             # The DER peer cert flows through uvicorn and the operator assertion
-            # verifies against it: a whitelisted config edit is allowed.
-            r = c.put(
-                f"{base}/api/v1/config/system",
-                json={"max_workers": 3},
+            # verifies against it: an inventory mutation is allowed.
+            r = c.post(
+                f"{base}/api/v1/clusters",
+                json={"name": "c1"},
                 headers={ASSERTION_HEADER: token},
             )
-            assert r.status_code == 200
+            assert r.status_code == 201
             # ...but an admin-only trust action is refused (operator lacks it).
             r2 = c.post(
                 f"{base}/api/v1/hostkeys/confirm",

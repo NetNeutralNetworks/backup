@@ -13,7 +13,6 @@ Routers reach app-wide state through `request.app.state` (set up by
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import pathlib
 import uuid as uuidlib
@@ -35,7 +34,6 @@ from ..config import (
     masked_secret_fields,
     save_service_section,
 )
-from ..rbac import Permission
 from ..security import CallerIdentity
 
 logger = logging.getLogger(__name__)
@@ -84,24 +82,6 @@ ChainComponent = Annotated[str, AfterValidator(_chain_component)]
 # outside `/config`.
 CONFIG_SECTIONS = tuple(CoreConfig.model_fields)
 
-# Config paths a non-admin client may modify (everything else is admin-only).
-# Paths are relative to the `config` block. Each entry matches that exact leaf
-# OR any path beneath it (prefix match), so e.g. `backup.retention` also covers
-# `backup.retention.count`, and the whole `notifications` subtree is editable.
-NON_ADMIN_CONFIG_PATHS: tuple[str, ...] = (
-    "system.max_workers",
-    "system.max_concurrent_backups_per_hypervisor",
-    "system.repository_refresh_seconds",
-    "system.metrics_sample_seconds",
-    "system.mount_idle_timeout_seconds",
-    "system.mount_ready_timeout_seconds",
-    "backup.retention",
-    "backup.misfire_grace_time",
-    "runner.discovery_timeout",
-    "runner.job_timeout",
-    "notifications",
-)
-
 
 def _changed_leaf_paths(old: Any, new: Any, prefix: str = "") -> list[str]:
     """Dotted paths of every leaf differing between two config dumps. Recurses into
@@ -114,40 +94,6 @@ def _changed_leaf_paths(old: Any, new: Any, prefix: str = "") -> list[str]:
             changed.extend(_changed_leaf_paths(old.get(key), new.get(key), sub))
         return changed
     return [prefix] if old != new else []
-
-
-def _non_admin_may_change(path: str) -> bool:
-    return any(
-        path == allowed or path.startswith(f"{allowed}.")
-        for allowed in NON_ADMIN_CONFIG_PATHS
-    )
-
-
-def authorize_config_change(
-    identity: CallerIdentity, old_config: AppConfig, new_config: AppConfig
-) -> None:
-    """Reject a config edit touching an admin-only field without `config.admin`.
-
-    For a `config.write`-only caller, every leaf differing between the current and
-    proposed `config` block must be covered by `NON_ADMIN_CONFIG_PATHS`, else 403;
-    a no-op write is always allowed. Only the `config` block is diffed —
-    `repositories` and `clusters` have their own resources.
-    """
-    if identity.has(Permission.CONFIG_ADMIN):
-        return
-    changed = _changed_leaf_paths(
-        old_config.config.model_dump(mode="json"),
-        new_config.config.model_dump(mode="json"),
-    )
-    forbidden = sorted({p for p in changed if not _non_admin_may_change(p)})
-    if forbidden:
-        raise HTTPException(
-            403,
-            {
-                "detail": "config.admin permission required to edit these fields",
-                "fields": forbidden,
-            },
-        )
 
 
 def audit(
@@ -294,7 +240,12 @@ def validated_config(state: State, data: dict[str, Any]) -> AppConfig:
     try:
         validated = cls.model_validate(data)
     except ValidationError as exc:
-        raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, json.loads(exc.json()))
+        # include_input=False: the dump under validation holds real secrets, and
+        # pydantic would echo the offending input back in the error body.
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            exc.errors(include_input=False, include_url=False, include_context=False),
+        )
     # Never persist the redaction placeholder as a real secret. Clients keep a
     # stored secret by omitting it (PATCH merges over the current config); a
     # literal "***" is a client echoing a GET response back verbatim.

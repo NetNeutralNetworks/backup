@@ -24,8 +24,10 @@ class Permission(enum.StrEnum):
     INVENTORY_WRITE = "inventory.write"  # clusters/hypervisors/vms/repositories
     HOSTKEY_SCAN = "hostkey.scan"  # scan only (trusts nothing)
     HOSTKEY_TRUST = "hostkey.trust"  # confirm/reject a scanned key
-    CONFIG_WRITE = "config.write"  # NON_ADMIN_CONFIG_PATHS only
-    CONFIG_ADMIN = "config.admin"  # unrestricted config edits
+    # Grants nothing: config writes require CONFIG_ADMIN. Kept so an
+    # `api.rbac.roles` override naming it still validates — it fails closed.
+    CONFIG_WRITE = "config.write"
+    CONFIG_ADMIN = "config.admin"  # config edits (all of them)
     AUDIT_READ = "audit.read"  # read the audit log
 
 
@@ -42,7 +44,6 @@ _OPERATOR: frozenset[Permission] = _VIEWER | {
     Permission.CATALOG_DELETE,
     Permission.INVENTORY_WRITE,
     Permission.HOSTKEY_SCAN,
-    Permission.CONFIG_WRITE,
 }
 # The metrics scrape identity: the /metrics/* router and nothing else.
 _METRICS: frozenset[Permission] = frozenset({Permission.METRICS_READ})

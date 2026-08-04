@@ -26,7 +26,6 @@ from nc_backup.config import (
     RbacConfig,
 )
 from nc_backup.rbac import ALL_PERMISSIONS, BUILTIN_ROLES, Permission
-from nc_backup.routers.common import authorize_config_change
 from nc_backup.security import (
     _TLS_CERT_EXT,
     _TLS_DER_EXT,
@@ -168,50 +167,6 @@ def test_client_cert_protocol_captures_and_injects_cert(monkeypatch):
     assert scope["extensions"][security._TLS_CERT_EXT] == cert
     assert scope["extensions"][security._TLS_DER_EXT] == der
     assert proto.scope is scope
-
-
-# ---- field-level config authorization (authorize_config_change) --------------
-
-
-def _cfg(**overrides) -> AppConfig:
-    return AppConfig(config=CoreConfig(**overrides))
-
-
-def test_authorize_config_admin_may_change_anything():
-    old = _cfg()
-    new = _cfg(api=ApiConfig(expose_commands=False))
-    # a config.admin caller may change anything → no exception
-    authorize_config_change(_ADMIN_IDENT, old, new)
-
-
-def test_authorize_config_non_admin_whitelisted_ok():
-    old = _cfg()
-    new = old.model_copy(deep=True)
-    new.config.system.max_workers = 4
-    new.config.runner.discovery_timeout = 5
-    new.config.system.mount_ready_timeout_seconds = (
-        1200  # a config.write caller tunes the mount wait
-    )
-    # no exception: all are on the non-admin whitelist
-    authorize_config_change(_OPERATOR_IDENT, old, new)
-
-
-def test_authorize_config_non_admin_noop_ok():
-    old = _cfg()
-    # identical config → nothing changed → allowed even for admin-only sections
-    authorize_config_change(_OPERATOR_IDENT, old, old.model_copy(deep=True))
-
-
-def test_authorize_config_non_admin_forbidden_fields():
-    old = _cfg()
-    new = old.model_copy(deep=True)
-    new.config.system.mount_dir = old.config.system.mount_dir / "other"  # admin-only
-    new.config.api.expose_commands = False  # whole api is admin-only
-    with pytest.raises(HTTPException) as e:
-        authorize_config_change(_OPERATOR_IDENT, old, new)
-    assert e.value.status_code == 403
-    fields = set(e.value.detail["fields"])
-    assert fields == {"system.mount_dir", "api.expose_commands"}
 
 
 # ---- RBAC: resolve_identity + require_perm ----------------------------------

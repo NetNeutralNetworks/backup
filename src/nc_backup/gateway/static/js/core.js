@@ -440,9 +440,8 @@ export async function callerPerms() {
       permissions,
       role: caller.role || null,
       user: caller.user || null,
-      // Config-form gating keys on config.admin (unrestricted config edits).
+      // Config-form gating keys on config.admin (the only config-write grant).
       admin: permissions.includes("config.admin"),
-      editablePaths: st.config_editable_paths || [],
     };
   }
   return CALLER_PERMS[key];

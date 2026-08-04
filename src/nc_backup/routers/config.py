@@ -11,15 +11,15 @@ from collections.abc import Callable
 from http import HTTPStatus
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from pydantic import BaseModel
 
-from ..config import CoreConfig, redacted_dict
+from ..config import CoreConfig, redacted_dict, secret_field_paths
 from ..rbac import Permission
 from ..security import CallerIdentity, require_perm
 from .common import (
     CONFIG_SECTIONS,
     audit,
-    authorize_config_change,
     config_change_detail,
     merge_patch,
     persist_config,
@@ -33,9 +33,9 @@ router = APIRouter(
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
-# A config edit needs config.write; whether it may touch admin-only fields is
-# decided per-field by authorize_config_change (config.admin bypasses the limit).
-_config_writer = Depends(require_perm(Permission.CONFIG_WRITE))
+# Every config write is admin-only; anyone with read access may view the
+# redacted config.
+_config_writer = Depends(require_perm(Permission.CONFIG_ADMIN))
 
 # Docs-only response schemas: payloads are built by redacted_dict (secrets
 # masked), so they are documented as CoreConfig rather than validated against
@@ -66,15 +66,14 @@ def _write_config(
 ) -> Any:
     """Shared write path for every config mutation: under the config lock,
     apply `mutate` to a dump of the current config, re-validate the whole
-    thing (so cross-field rules still hold), authorize per-field, persist
-    atomically; then audit. Returns the new validated config."""
+    thing (so cross-field rules still hold), persist atomically; then audit.
+    Returns the new validated config."""
     state = request.app.state
     with state.config_lock:
         old = state.config
         data = old.model_dump(mode="json")
         mutate(data)
         new_config = validated_config(state, data)
-        authorize_config_change(ident, old, new_config)
         persist_config(state, new_config)
     audit(
         state,
@@ -128,6 +127,42 @@ def put_config(
         data["config"] = body
 
     return redacted_dict(_write_config(request, ident, "config", mutate))["config"]
+
+
+class SecretRevealRequest(BaseModel):
+    path: str  # dotted path relative to the config block
+
+
+class SecretRevealResponse(BaseModel):
+    path: str
+    value: str
+
+
+@router.post("/config/secret", response_model=SecretRevealResponse)
+def reveal_config_secret(
+    request: Request,
+    response: Response,
+    body: SecretRevealRequest,
+    ident: CallerIdentity = _config_writer,
+) -> dict[str, str]:
+    """Return the real value of one declared secret config field.
+
+    The only endpoint that ever emits a stored secret: admin-only, audited per
+    read (path, never value), and refusing any path outside the declared secret
+    set — it can never read a non-secret field. POST (not GET) so the response
+    is neither cacheable nor prefetchable; `Cache-Control: no-store` besides.
+    """
+    state = request.app.state
+    if body.path not in secret_field_paths(type(state.config.config)):
+        raise HTTPException(400, "not a declared secret config field")
+    node: Any = state.config.config
+    for part in body.path.split("."):
+        node = getattr(node, part, None)
+        if node is None:
+            raise HTTPException(404, f"secret field '{body.path}' is not set")
+    audit(state, ident, "config.secret.reveal", target=body.path)
+    response.headers["Cache-Control"] = "no-store"
+    return {"path": body.path, "value": node}
 
 
 @router.get("/config/{section}", responses=_SECTION_RESPONSE)

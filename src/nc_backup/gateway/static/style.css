@@ -350,6 +350,11 @@ input[type=checkbox].toggle:disabled { cursor: not-allowed; opacity: .6; }
 
 .form-warning { color: var(--warn); font-size: 12.5px; margin: -2px 0 10px; white-space: pre-wrap; }
 
+/* secret config fields: password input plus the admin-only reveal toggle */
+.secret-wrap { display: flex; gap: 6px; align-items: center; }
+.secret-wrap input { flex: 1; }
+.reveal-secret { padding: 2px 8px; background: var(--bg-hover); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }
+
 /* admin-only config fields (disabled for non-admin callers) */
 .admin-only { opacity: 0.55; }
 label.field.admin-only > span::after,

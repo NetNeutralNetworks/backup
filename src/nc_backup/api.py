@@ -37,7 +37,6 @@ from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .rbac import Permission
 from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
 from .routers import ALL_ROUTERS
-from .routers.common import CONFIG_SECTIONS, NON_ADMIN_CONFIG_PATHS
 from .scheduler import BackupScheduler
 from .security import (
     ASSERTION_AUD,
@@ -162,7 +161,6 @@ class ServiceStatus(BaseModel):
     notifications: NotificationsStatus
     listeners: Listeners
     caller: Caller
-    config_editable_paths: list[str]
 
 
 def _cutoff(now: datetime.datetime, days: int) -> str | None:
@@ -394,23 +392,12 @@ def create_api_app(
                 },
             },
         }
-        # Which config paths the caller may edit, so the form gates fields instead
-        # of failing the save with a 403. config.admin may edit anything (the
-        # top-level sections cover their subtrees); config.write is limited to the
-        # NON_ADMIN allow-list the backend enforces.
-        if identity.has(Permission.CONFIG_ADMIN):
-            editable = list(CONFIG_SECTIONS)
-        elif identity.has(Permission.CONFIG_WRITE):
-            editable = list(NON_ADMIN_CONFIG_PATHS)
-        else:
-            editable = []
         data["caller"] = {
             "user": identity.user,
             "role": identity.role,
             "permissions": sorted(p.value for p in identity.permissions),
             "mechanism": identity.mechanism,
         }
-        data["config_editable_paths"] = editable
         if identity.has(Permission.CONFIG_ADMIN):
             data["listeners"]["client_identities"] = {
                 "admin": ADMIN_CN,

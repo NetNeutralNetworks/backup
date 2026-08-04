@@ -592,6 +592,13 @@ def create_app(
         client, err = await _gated_client(request)
         if err is not None or client is None:  # client None never happens without err
             return err or Response(status_code=HTTPStatus.UNAUTHORIZED)
+        # CSRF gate on mutations: a cross-site form must never reach the
+        # backend's mutating API through the session cookie.
+        if request.method not in ("GET", "HEAD") and not same_origin(request):
+            return JSONResponse(
+                {"detail": "cross-origin request refused"},
+                status_code=HTTPStatus.FORBIDDEN,
+            )
         rest = request.path_params.get("path")
         upstream_path = "/health" if rest is None else f"/api/{rest}"
         return await proxy_to(client, upstream_path, request)

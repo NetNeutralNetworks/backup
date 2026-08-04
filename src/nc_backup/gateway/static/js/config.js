@@ -18,23 +18,13 @@ export async function configSchema() {
 }
 export const schemaDef = (name) => CONFIG_SCHEMA.$defs[name];
 
-/* Mirrors the backend's `_non_admin_may_change`: a dotted config path is
- * editable if the caller is admin, or the path equals / sits beneath a
- * whitelisted prefix. */
-function pathEditable(fullPath, perms) {
-  if (perms.admin) return true;
-  return perms.editablePaths.some((p) => fullPath === p || fullPath.startsWith(`${p}.`));
-}
-
-/* Whether a top-level section has any non-admin-editable field (else its tab is
- * hidden for non-admins — e.g. `api`). */
-function sectionEditable(section, perms) {
-  if (perms.admin) return true;
-  return perms.editablePaths.some(
-    (p) => p === section || p.startsWith(`${section}.`) || section.startsWith(`${p}.`),
-  );
-}
 const resolveRef = (node) => (node && node.$ref ? schemaDef(node.$ref.split("/").pop()) : node);
+
+/* Placeholder value for a secret field to be omitted from the request body:
+ * empty, still showing the redaction mask, or revealed but untouched. Omitting
+ * keeps the stored value (the save switches to PATCH merge semantics). */
+const OMIT = Symbol("omit");
+const REDACTED = "***";
 
 /* anyOf [X, null] → {node: X, nullable: true} */
 function unwrapNullable(node) {
@@ -105,6 +95,18 @@ function schemaFieldHtml(key, rawNode, value, path) {
         value="${esc(value ?? node.default ?? "")}"></label>`;
   }
   if (node.type === "string") {
+    // Declared secret (json_schema_extra {"secret": true} on the model field):
+    // a password input, never prefilled beyond the redaction mask. The reveal
+    // button stays hidden until the page opts in (admin, single-server scope).
+    if (node.secret) {
+      return `<label class="field"><span>${esc(key)}</span>
+        <span class="secret-wrap">
+          <input type="password" id="${esc(id)}" class="mono" data-secret="true"
+            autocomplete="off" value="${esc(value ?? "")}">
+          <button type="button" class="reveal-secret" data-reveal="${esc(path)}" hidden
+            title="reveal stored value">👁</button>
+        </span></label>`;
+    }
     return `<label class="field"><span>${esc(key)}${nullable ? ' <span class="muted">(empty = null)</span>' : ""}</span>
       <input type="text" id="${esc(id)}" class="mono" data-nullable="${nullable}" value="${esc(value ?? node.default ?? "")}"></label>`;
   }
@@ -155,6 +157,13 @@ function collectSchemaField(rawNode, root, path) {
   }
   const el = root.querySelector(`[id="sf-${path}"]`);
   if (!el) return null;
+  if (el.dataset.secret === "true") {
+    // Empty, still-masked, or revealed-but-untouched → omit so the stored
+    // secret survives; only a value the user actually typed is ever sent.
+    const untouched = el.dataset.revealed === "true" && el.dataset.dirty !== "true";
+    if (el.value === "" || el.value === REDACTED || untouched) return OMIT;
+    return el.value;
+  }
   if (el.dataset.kind === "json") {
     try { return JSON.parse(el.value); }
     catch { throw new Error(`${path}: invalid JSON`); }
@@ -164,6 +173,64 @@ function collectSchemaField(rawNode, root, path) {
   if (el.type === "number") return el.value === "" ? null : Number(el.value);
   if (el.value === "" && el.dataset.nullable === "true") return null;
   return el.value;
+}
+
+/* Remove OMIT markers (dropped secret inputs) from a collected body. Returns
+ * the cleaned body plus the drop count — nonzero means the save must use
+ * PATCH, whose merge semantics keep the stored value for an omitted field. */
+function stripOmitted(value) {
+  let dropped = 0;
+  const walk = (v) => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const out = {};
+      for (const [k, sub] of Object.entries(v)) {
+        if (sub === OMIT) { dropped += 1; continue; }
+        out[k] = walk(sub);
+      }
+      return out;
+    }
+    return v;
+  };
+  return { body: walk(value), dropped };
+}
+
+/* Reveal/re-mask behaviour for secret inputs, delegated so union re-renders
+ * keep working. `revealPath` maps a form-relative path to the dotted config
+ * path and is null where revealing is unavailable (non-admin, fleet scope) —
+ * then the buttons simply stay hidden. Values are fetched one deliberate
+ * (audited) POST at a time, never prefetched, and re-masked on blur. */
+function wireSecretFields(root, revealPath) {
+  if (revealPath) root.querySelectorAll("[data-reveal]").forEach((b) => { b.hidden = false; });
+  const remask = (input) => {
+    input.type = "password";
+    if (input.dataset.revealed === "true" && input.dataset.dirty !== "true") {
+      input.value = REDACTED;
+      delete input.dataset.revealed;
+    }
+  };
+  root.addEventListener("input", (ev) => {
+    if (ev.target.dataset?.secret === "true") ev.target.dataset.dirty = "true";
+  });
+  root.addEventListener("focusout", (ev) => {
+    if (ev.target.dataset?.secret === "true") remask(ev.target);
+  });
+  root.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-reveal]");
+    if (!btn || !revealPath) return;
+    const input = root.querySelector(`[id="sf-${btn.dataset.reveal}"]`);
+    if (!input) return;
+    if (input.type !== "password") { remask(input); return; }
+    if (input.value === REDACTED && input.dataset.dirty !== "true") {
+      try {
+        const res = await api("/config/secret", {
+          method: "POST", body: { path: revealPath(btn.dataset.reveal) },
+        });
+        input.value = res.value;
+        input.dataset.revealed = "true";
+      } catch (err) { toast(err.message, "error"); return; }
+    }
+    input.type = "text";
+  });
 }
 
 function wireSchemaForm(root) {
@@ -188,35 +255,30 @@ export async function renderConfig(root = main, opts = {}) {
   // clusters/hypervisors/VMs are managed on the dedicated Clusters page, and
   // repositories on the dedicated Repositories page — not as raw JSON here.
   // `enabled` is the service-level flag owned by serve-api (not part of the
-  // AppConfig schema the UI edits), so it gets no tab. A non-admin only sees
-  // sections it can edit at least one field in (so `api`, which is entirely
-  // admin-only, gets no tab).
+  // AppConfig schema the UI edits), so it gets no tab. Config writes are
+  // admin-only; everyone else gets the whole page read-only.
   const sections = Object.keys(config)
-    .filter((s) => s !== "clusters" && s !== "enabled" && s !== "repositories")
-    .filter((s) => sectionEditable(s, perms));
+    .filter((s) => s !== "clusters" && s !== "enabled" && s !== "repositories");
   let active = sections[0];
 
   function tabBody() {
-    const footer = `<div class="form-error" id="cfg-error"></div>
+    const footer = perms.admin
+      ? `<div class="form-error" id="cfg-error"></div>
       <div class="modal-actions" style="justify-content:flex-start">
         <button class="primary" id="cfg-save">Save ${esc(active)}</button>
-      </div>`;
+      </div>`
+      : "";
     // every shown section is a pydantic object (clusters is managed elsewhere)
     return schemaObjectHtml(resolveRef(CONFIG_SCHEMA.properties[active]), config[active], "") + footer;
   }
 
-  // Disable inputs a non-admin may not edit (their current values are kept in
-  // the DOM, so the full-section save round-trips unchanged and passes the
-  // backend check). Admins skip this entirely.
+  // Config writes are admin-only: for anyone else the whole form is read-only
+  // (no per-field gating — one condition for the page).
   function gateFields(root) {
     if (perms.admin) return;
-    root.querySelectorAll('[id^="sf-"]').forEach((el) => {
-      const fullPath = `${active}.${el.id.slice(3)}`;
-      if (pathEditable(fullPath, perms)) return;
+    root.querySelectorAll("input, select, textarea, [data-union]").forEach((el) => {
       el.disabled = true;
       el.title = "admin only";
-      const label = el.closest(".field, .check");
-      if (label) label.classList.add("admin-only");
     });
   }
 
@@ -226,28 +288,35 @@ export async function renderConfig(root = main, opts = {}) {
 
   function render() {
     const gateNote = perms.admin ? "" :
-      ` Fields marked <span class="admin-only-tag">admin only</span> can only be changed with the admin certificate.`;
+      ` Editing requires the <span class="admin-only-tag">config.admin</span> permission — the form is read-only.`;
     // Embedded (server-detail Config tab) drops the page H1 — the detail page
     // supplies its own header.
     const head = opts.embedded ? "" : `<h1>Config</h1>`;
     root.innerHTML = `${head}
       <p class="muted small">Saving replaces the whole section (the full config is re-validated
-      server-side, other sections untouched). Secrets are shown redacted — re-enter them before
-      saving a section that contains any.${gateNote}</p>
+      server-side, other sections untouched). Secrets are shown masked; leave one masked to keep
+      its stored value.${gateNote}</p>
       <div class="tabs">${sections.map((s) =>
       `<button class="tab ${s === active ? "active" : ""}" data-tab="${esc(s)}">${esc(s)}</button>`).join("")}</div>
       <div class="panel" id="cfg-body">${tabBody()}</div>`;
     wireSchemaForm($("#cfg-body"));
+    // Reveal is admin-only and single-server: it maps the form path onto this
+    // server's audited POST /config/secret.
+    wireSecretFields($("#cfg-body"), perms.admin ? (p) => `${active}.${p}` : null);
     gateFields($("#cfg-body"));
     root.querySelectorAll("[data-tab]").forEach((tab) => {
       tab.onclick = () => { active = tab.dataset.tab; render(); };
     });
+    if (!perms.admin) return;
     $("#cfg-save").onclick = async () => {
-      let body;
-      try { body = collect(); }
+      let collected;
+      try { collected = stripOmitted(collect()); }
       catch (err) { $("#cfg-error").textContent = err.message; return; }
+      // A dropped (kept-as-stored) secret forces PATCH: merge semantics leave
+      // the omitted field untouched, where PUT would require re-sending it.
+      const method = collected.dropped ? "PATCH" : "PUT";
       try {
-        config[active] = await api(`/config/${encodeURIComponent(active)}`, { method: "PUT", body });
+        config[active] = await api(`/config/${encodeURIComponent(active)}`, { method, body: collected.body });
         toast(`config section '${active}' saved`, "success");
         render();
       } catch (err) {

@@ -39,10 +39,13 @@ def test_builtin_role_presets():
         assert Permission.METRICS_READ in BUILTIN_ROLES[role]
     # operator is between viewer and admin: strictly more than viewer, less than admin.
     assert BUILTIN_ROLES["viewer"] < BUILTIN_ROLES["operator"] < BUILTIN_ROLES["admin"]
-    # operator holds the mutating perms but not the admin-only ones.
+    # operator holds the mutating perms but not the admin-only ones. All config
+    # writes are admin-only, so CONFIG_WRITE grants nothing and no preset except
+    # admin carries it.
     assert Permission.BACKUP_RUN in BUILTIN_ROLES["operator"]
     assert Permission.INVENTORY_WRITE in BUILTIN_ROLES["operator"]
     for admin_only in (
+        Permission.CONFIG_WRITE,
         Permission.CONFIG_ADMIN,
         Permission.CATALOG_PURGE,
         Permission.HOSTKEY_TRUST,

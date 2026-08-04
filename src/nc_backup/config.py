@@ -16,7 +16,7 @@ import re
 import secrets
 import tempfile
 import uuid as uuidlib
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, get_args
 from urllib.parse import urlsplit
 
 import yaml
@@ -448,7 +448,9 @@ class JiraServiceManagementConfig(_Model):
     type: Literal[NotificationType.JIRA_SERVICE_MANAGEMENT] = (
         NotificationType.JIRA_SERVICE_MANAGEMENT
     )
-    api_key: str  # integration API key (secret)
+    # Integration API key. `secret: true` in the JSON schema tells the UI to
+    # render a password input; a drift test pins it to `secret_field_paths`.
+    api_key: str = Field(json_schema_extra={"secret": True})
 
     # Field names masked by redacted_dict.
     secret_fields: ClassVar[tuple[str, ...]] = ("api_key",)
@@ -1005,6 +1007,29 @@ def redacted_dict(config: BaseModel) -> dict[str, Any]:
     data = config.model_dump(mode="json")
     _redact_in_place(config, data)
     return data
+
+
+def _model_types(annotation: Any) -> list[type[BaseModel]]:
+    """BaseModel classes reachable from a field annotation (unwraps unions,
+    Optional, list[...] and Annotated)."""
+    if isinstance(annotation, type):
+        return [annotation] if issubclass(annotation, BaseModel) else []
+    return [t for arg in get_args(annotation) for t in _model_types(arg)]
+
+
+def secret_field_paths(
+    model: BaseModel | type[BaseModel], prefix: str = ""
+) -> list[str]:
+    """Dotted paths of every *declared* secret field reachable from a model,
+    irrespective of current values — nested models are walked by type, so an
+    unset optional provider still contributes its paths. This is the closed set
+    of paths a secret reveal may target; list-nested secrets carry no index."""
+    cls = model if isinstance(model, type) else type(model)
+    found = [f"{prefix}{name}" for name in getattr(cls, "secret_fields", ())]
+    for name, field in cls.model_fields.items():
+        for sub in _model_types(field.annotation):
+            found += secret_field_paths(sub, f"{prefix}{name}.")
+    return list(dict.fromkeys(found))
 
 
 def masked_secret_fields(model: BaseModel, prefix: str = "") -> list[str]:

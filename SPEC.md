@@ -455,7 +455,7 @@ Built-in roles (`rbac.BUILTIN_ROLES`, overridable via `api.rbac.roles`):
 - **viewer** — `all.read` + `metrics.read`.
 - **operator** — viewer + `backup.run` (backup + verify), `restore.run`,
   `mount.run`, `job.cancel`, `catalog.delete`, `inventory.write`,
-  `hostkey.scan`, `config.write`.
+  `hostkey.scan`.
 - **admin** — every permission (adds `catalog.purge`, `config.admin`,
   `hostkey.trust`, `audit.read`). An `api.rbac.roles` entry may **not** narrow
   it: config validation rejects one that drops any permission, because the
@@ -485,38 +485,31 @@ An unknown/expired/malformed assertion, or a role not defined on the backend, is
 
 ### Permission per action
 
-Config edits need `config.write`; `authorize_config_change` (`routers/common.py`)
-then limits a `config.write`-only caller to `NON_ADMIN_CONFIG_PATHS`, while a
-`config.admin` caller may edit anything. Enforced on every config write by
-diffing current vs. proposed `config`: a changed leaf outside the whitelist →
-**403** with the offending `fields`. A no-op resubmission always passes.
-
-Non-admin (`config.write`) editable paths (`NON_ADMIN_CONFIG_PATHS`, relative to
-the `config` block):
-
-- `system`: `max_workers`, `max_concurrent_backups_per_hypervisor`,
-  `repository_refresh_seconds`, `hypervisor_status_ttl_seconds`,
-  `metrics_sample_seconds`,
-  `mount_idle_timeout_seconds`, `mount_ready_timeout_seconds`
-- `backup`: `retention`, `misfire_grace_time`
-- `runner`: `discovery_timeout`, `job_timeout`
-- `notifications` (whole section)
-
-Everything else in `system`/`backup`/`runner`, and the **entire `api` section**
-(including `api.rbac`), needs `config.admin`. Other notable gates:
+Every config write (`PATCH`/`PUT` on `/config` and `/config/{section}`) needs
+`config.admin`; any `all.read` caller may view the config, secrets redacted.
+`config.write` exists in the permission vocabulary but grants nothing — it is
+kept only so an `api.rbac.roles` override naming it still validates (and then
+fails closed). Other notable gates:
 `inventory.write` for all clusters/hypervisors/vms/repositories mutations;
 `catalog.delete` for deleting a chain (and `cleanup?force=true`), `catalog.purge`
 for deleting a VM's **last** chain or pruning an orphan; `hostkey.scan` to scan,
 `hostkey.trust` to confirm/reject; `audit.read` for `GET /audit`.
 
+A stored secret leaves the server through exactly one endpoint:
+`POST /api/v1/config/secret` (`config.admin`) takes
+`{"path": "<dotted config path>"}`, refuses any path not in the declared secret
+set (`secret_field_paths`, today `notifications.provider.api_key`), 404s when
+the field is declared but unset, answers `Cache-Control: no-store`, and writes a
+`config.secret.reveal` audit row naming the path (never the value). Every other
+response — including validation errors — carries secrets redacted or not at all.
+
 `GET /api/v1/status` (needs `all.read` — the `metrics` identity cannot read
 service internals) advertises the caller's identity to the UI:
-`caller = {user, role, permissions[], mechanism}` and `config_editable_paths`
-(full section list for `config.admin`, the whitelist for `config.write`, else
-empty). For a `config.admin` caller it also reports the three fixed client
-identities under `listeners.client_identities` = {admin, gateway, metrics}. The web
-UI caches these per server and gates controls, so a caller rarely hits a surprise
-403 (the backend still enforces).
+`caller = {user, role, permissions[], mechanism}`. For a `config.admin` caller it
+also reports the three fixed client identities under
+`listeners.client_identities` = {admin, gateway, metrics}. The web UI caches
+these per server and gates controls, so a caller rarely hits a surprise 403 (the
+backend still enforces).
 
 ### Audit log
 
@@ -684,7 +677,7 @@ timing) and accepts either a hash or plaintext.
 | `GET /auth/audit` | gateway sign-in log (login success/failure, logout, role assignment); **admin** session only |
 | `POST /auth/logout` | clears the session |
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
-| `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped) |
+| `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped); mutating methods require a same-origin `Origin` header (CSRF) |
 | `GET /s/{server}/openapi.json` | proxy to the backend's OpenAPI schema |
 | `GET /s/{server}/docs` | API reference for that backend (vendored ReDoc rendering the proxied schema; linked from the user menu) |
 | `GET /fleet/servers` | per-server freshness + ingest liveness (drives the connected/cached badge) |
@@ -1078,7 +1071,8 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | Method & path | Purpose |
 |---|---|
 | `GET /health`, `GET /api/v1/status` | liveness; service/scheduler/mTLS summary |
-| `GET/PUT /config`, `GET/PUT /config/{section}` | read/replace whole or one section (redacted) |
+| `GET/PATCH/PUT /config`, `GET/PATCH/PUT /config/{section}` | read/merge-patch/replace whole or one section (redacted); writes are `config.admin` |
+| `POST /config/secret` | reveal one declared secret field (`config.admin`, audited, `no-store`) |
 | `GET/POST /clusters`, `GET/PUT/DELETE /clusters/{cluster}` | cluster CRUD |
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
 | `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools` | writable storage pools (dir/fs/netfs) on a host — the valid restore `pool` choices |

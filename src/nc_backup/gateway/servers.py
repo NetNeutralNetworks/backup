@@ -5,9 +5,9 @@ token, rejecting duplicates and writing the bundle is all `cli.enroll`; these
 routes are the HTTP skin plus its access control.
 
 Three gates on every mutation, in order: an authenticated session, the
-`config.admin` permission (operator holds `config.write` but not this), and a
-same-origin check — the session cookie's SameSite=lax is the only other CSRF
-defence.
+`config.admin` permission (the only permission that grants any config write),
+and a same-origin check — the session cookie's SameSite=lax is the only other
+CSRF defence.
 
 **Nothing here takes effect until `serve-gateway` restarts.** `create_app` builds
 each server's mTLS client, signing key and ingest tasks once at startup, so a

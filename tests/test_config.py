@@ -598,6 +598,40 @@ def test_redaction_without_provider_is_noop():
     assert data["config"]["notifications"]["provider"] is None
 
 
+def test_secret_field_paths_walks_declared_tree():
+    from nc_backup.config import CoreConfig, secret_field_paths
+
+    # Declared paths, irrespective of values: an unset provider still counts,
+    # so a reveal of a declared-but-unset field can 404 instead of 400.
+    assert secret_field_paths(CoreConfig) == ["notifications.provider.api_key"]
+    assert secret_field_paths(CoreConfig()) == ["notifications.provider.api_key"]
+
+
+def test_schema_secret_marks_match_secret_field_paths():
+    from nc_backup.config import CoreConfig, secret_field_paths
+
+    # The UI learns secret-ness from `secret: true` in the JSON schema; the
+    # backend from `secret_fields`. Pin the two declarations together.
+    schema = CoreConfig.model_json_schema()
+
+    def marked(node, prefix="", defs=None):
+        defs = defs if defs is not None else schema.get("$defs", {})
+        if "$ref" in node:
+            node = defs[node["$ref"].split("/")[-1]]
+        found = set()
+        for key, sub in (node.get("properties") or {}).items():
+            path = f"{prefix}{key}"
+            candidates = [sub, *sub.get("anyOf", [])]
+            for c in candidates:
+                if c.get("secret") is True:
+                    found.add(path)
+                if "$ref" in c or c.get("properties"):
+                    found |= marked(c, f"{path}.", defs)
+        return found
+
+    assert marked(schema) == set(secret_field_paths(CoreConfig))
+
+
 # ---- service config files (api + gateway) -----------------------------------
 
 
