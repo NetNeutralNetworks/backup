@@ -634,6 +634,18 @@ def test_schema_secret_marks_match_secret_field_paths():
     assert marked(schema) == set(secret_field_paths(CoreConfig))
 
 
+def test_byte_fields_carry_the_bytes_unit_hint():
+    """The SPA renders {"unit": "bytes"} fields as a size input ("2GB") instead
+    of a ten-digit number spinner, so the hint has to reach the schema."""
+    from nc_backup.config import CoreConfig
+
+    node = CoreConfig.model_json_schema()["$defs"]["SystemConfig"]["properties"][
+        "metrics_max_bytes"
+    ]
+    assert node["unit"] == "bytes"
+    assert node["type"] == "integer" and node["minimum"] == 0
+
+
 # ---- service config files (api + gateway) -----------------------------------
 
 

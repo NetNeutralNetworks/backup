@@ -5,7 +5,7 @@
  * Types, enums, nullability and the notifications-provider union all come
  * from there, so the forms can't drift from the server's validation. */
 
-import { $, api, callerPerms, esc, main, toast } from "./core.js";
+import { $, api, callerPerms, esc, fmtSize, main, parseSize, toast } from "./core.js";
 
 let CONFIG_SCHEMA = null;
 export async function configSchema() {
@@ -98,6 +98,16 @@ export function schemaFieldHtml(key, rawNode, value, path) {
   if (node.type === "boolean") {
     return `<label class="check"><input type="checkbox" class="toggle" id="${esc(id)}" ${(value ?? node.default) ? "checked" : ""}> ${esc(key)}</label>`;
   }
+  // A byte count (json_schema_extra {"unit": "bytes"}): a size-aware text input,
+  // because the raw integer is unreadable and its spinner steps by 1. Prefilled
+  // exactly (fmtSize), parsed back by parseSize on collect.
+  if (node.unit === "bytes") {
+    return `<label class="field"><span>${esc(key)} <span class="muted">(e.g. 2GB, 512MiB${
+      node.minimum === 0 ? "; 0 = unlimited" : ""})</span></span>
+      <input type="text" id="${esc(id)}" class="mono" data-kind="bytes"
+        data-nullable="${nullable}" placeholder="2GB"
+        value="${esc(fmtSize(value ?? node.default))}"></label>`;
+  }
   if (node.type === "integer" || node.type === "number") {
     return `<label class="field"><span>${esc(key)}${nullable ? ' <span class="muted">(empty = null/default)</span>' : ""}</span>
       <input type="number" id="${esc(id)}" data-nullable="${nullable}"
@@ -179,6 +189,14 @@ export function collectSchemaField(rawNode, root, path) {
   if (el.dataset.kind === "json") {
     try { return JSON.parse(el.value); }
     catch { throw new Error(`${path}: invalid JSON`); }
+  }
+  if (el.dataset.kind === "bytes") {
+    const bytes = parseSize(el.value);  // null = empty, NaN = junk
+    if (Number.isNaN(bytes)) throw new Error(`${path}: invalid size (try 2GB, 512MiB)`);
+    if (bytes === null && el.dataset.nullable !== "true") {
+      throw new Error(`${path}: a size is required (0 = unlimited)`);
+    }
+    return bytes;
   }
   if (el.dataset.kind === "strlist") return el.value.split(",").map((s) => s.trim()).filter(Boolean);
   if (el.type === "checkbox") return el.checked;

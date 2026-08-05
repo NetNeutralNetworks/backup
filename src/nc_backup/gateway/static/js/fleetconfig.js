@@ -17,7 +17,7 @@
  * write — no credential is ever held in module state. */
 
 import { availableServers } from "./state.js";
-import { $, callerPerms, esc, fleet, main } from "./core.js";
+import { $, callerPerms, esc, fleet, fmtSize, main } from "./core.js";
 import {
   collectSchemaField,
   configSchema,
@@ -75,17 +75,31 @@ function valueGroups(values) {
  * Counts are always spelled out ("all 4 servers", "on 2") rather than "all
  * servers", because a server whose read failed is in no row's values — the
  * page-level warning names those. */
-function driftNote(row, ordered) {
+/* `fmt` renders one server's value; byte fields pass fmtSize so the line reads
+ * "2GiB" rather than a ten-digit integer. Values arrive JSON-encoded (that is
+ * the grouping key), so unwrap before formatting and fall back on anything that
+ * isn't a plain number. */
+function driftValue(json, fmt) {
+  if (!fmt) return json ?? "";
+  try {
+    const v = JSON.parse(json);
+    return typeof v === "number" ? fmt(v) : json;
+  } catch {
+    return json ?? "";
+  }
+}
+
+function driftNote(row, ordered, fmt) {
   if (!row) return "";
   const parts = [];
   const groups = valueGroups(row.values);
   if (row.agree) {
     const n = groups[0]?.[1].length ?? 0;
     parts.push(`<span class="pill pill-succeeded">agree</span> all ${n} server${
-      n === 1 ? "" : "s"}: <span class="mono">${esc(groups[0]?.[0] ?? "")}</span>`);
+      n === 1 ? "" : "s"}: <span class="mono">${esc(driftValue(groups[0]?.[0], fmt))}</span>`);
   } else if (groups.length) {
     parts.push(`<span class="pill pill-pending">drift</span> ` + groups.map(
-      ([value, ids]) => `<span class="mono">${esc(value)}</span> on ${ids.length} (${
+      ([value, ids]) => `<span class="mono">${esc(driftValue(value, fmt))}</span> on ${ids.length} (${
         esc(idList(ordered(ids)))})`).join(" · "));
   }
   if (row.missing.length) parts.push(`missing on: ${esc(idList(ordered(row.missing)))}`);
@@ -309,7 +323,7 @@ export async function renderFleetConfig() {
         aria-label="set ${esc(path)} on the selected servers"></div>
       <div class="fleet-body">
         ${schemaFieldHtml(path.split(".").pop(), node, value, path)}
-        ${driftNote(row, ordered)}
+        ${driftNote(row, ordered, node.unit === "bytes" ? fmtSize : null)}
       </div>
     </div>`;
   }
