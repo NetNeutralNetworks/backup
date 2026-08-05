@@ -69,6 +69,30 @@ def _quiet_shutdown_cancellations() -> None:
     logging.getLogger("uvicorn.error").addFilter(_ShutdownCancelledFilter())
 
 
+class _HealthProbeFilter(logging.Filter):
+    """Drop uvicorn's access line for the container healthcheck's `GET /health`.
+
+    The probe runs every 15s against both listeners, so at INFO its lines bury real
+    traffic while saying nothing `docker ps` doesn't. Only a *passing* probe is
+    dropped: any other status is an anomaly worth a line. Matched on uvicorn's
+    access args (client, method, path, version, status); an unexpected shape keeps
+    the record, so a format change costs noise rather than swallowed access logs.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5:
+            return not (args[1] == "GET" and args[2] == "/health" and args[4] == 200)
+        return True
+
+
+def _quiet_health_probes(log_level: str | int) -> None:
+    """Hide the healthcheck's access lines, except when serving at debug level."""
+    if str(log_level).lower() == "debug":
+        return
+    logging.getLogger("uvicorn.access").addFilter(_HealthProbeFilter())
+
+
 def _bind(
     family: socket.AddressFamily, host: str, port: int, v6only: bool | None = None
 ) -> socket.socket:
@@ -271,6 +295,7 @@ def _run(config: uvicorn.Config, host: str, port: int) -> None:
     IPv4. uvicorn.run(host="::") binds IPv6-only, which silently refuses
     (RSTs) IPv4 clients."""
     _quiet_shutdown_cancellations()
+    _quiet_health_probes(config.log_level)
     server = uvicorn.Server(config)
     try:
         server.run(sockets=_listen_sockets(host, port))

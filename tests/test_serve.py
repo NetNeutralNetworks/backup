@@ -262,3 +262,49 @@ def test_shutdown_cancelled_filter_drops_only_shutdown_noise():
         "uvicorn.error", logging.INFO, __file__, 1, "Shutting down", None, None
     )
     assert flt.filter(plain) is True  # unrelated records kept
+
+
+def test_health_probe_filter_drops_only_the_probe_line():
+    """The container healthcheck GETs /health every 15s; that one access line goes.
+    Everything else — other paths, other methods, an unrecognized record shape —
+    is kept, so a uvicorn format change costs noise, not missing access logs."""
+    from nc_backup.serve import _HealthProbeFilter
+
+    flt = _HealthProbeFilter()
+
+    def access(method, path, status=200):
+        return logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            __file__,
+            1,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1:1234", method, path, "1.1", status),
+            None,
+        )
+
+    assert flt.filter(access("GET", "/health")) is False  # the passing probe
+    assert flt.filter(access("GET", "/health", 503)) is True  # a failing one shows
+    assert flt.filter(access("GET", "/api/v1/status")) is True
+    assert flt.filter(access("GET", "/healthz")) is True  # not our route
+    assert flt.filter(access("POST", "/health")) is True  # not the probe
+    unexpected = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1, "reworded by uvicorn", None, None
+    )
+    assert flt.filter(unexpected) is True  # fail open
+
+
+def test_health_probe_lines_survive_at_debug_level():
+    """`--log-level debug` is when you want to see the probe, so the filter is
+    installed only above debug."""
+    from nc_backup.serve import _quiet_health_probes
+
+    log = logging.getLogger("uvicorn.access")
+    before = list(log.filters)
+    try:
+        _quiet_health_probes("DEBUG")
+        assert list(log.filters) == before  # kept at debug
+        _quiet_health_probes("info")
+        assert len(log.filters) == len(before) + 1
+    finally:
+        log.filters = before
