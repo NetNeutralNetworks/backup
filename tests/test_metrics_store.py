@@ -3,6 +3,7 @@
 import datetime
 
 from nc_backup.metrics import MetricsStore
+from nc_backup.store import db_live_bytes
 
 
 def _iso(**delta):
@@ -864,3 +865,66 @@ def test_v2_db_upgrades_in_place_with_data(tmp_path):
     store = MetricsStore(path)
     assert store.host_series()[0]["cpu_percent"] == 5.0  # data survived
     assert store.chain_stats() == ([], False)  # new table exists and is queryable
+
+
+def test_trim_enforces_size_cap_dropping_oldest(tmp_path):
+    store = MetricsStore(tmp_path / "m.db")
+    store.upsert_discovery(
+        [
+            {
+                "uuid": "u1",
+                "cluster": "c1",
+                "name": "vm1",
+                "hypervisor": "hv1",
+                "state": "running",
+                "discovered_at": _iso(),
+            }
+        ]
+    )
+    # A few hundred fine samples per day-offset, oldest first.
+    for day in range(200):
+        store.append_resource(
+            [
+                {
+                    "ts": _iso(days=day),
+                    "job_id": f"j{day}",
+                    "uuid": "u1",
+                    "kind": "backup",
+                    "rchar": 1,
+                    "wchar": 1,
+                    "read_bytes": 0,
+                    "write_bytes": 0,
+                    "sock_rx": 1,
+                    "sock_tx": 0,
+                }
+                for _ in range(40)
+            ]
+        )
+        store.record_repository(
+            [
+                {
+                    "ts": _iso(days=day),
+                    "repository": "r1",
+                    "uuid": "u1",
+                    "used_bytes": day,
+                }
+            ]
+        )
+
+    before = db_live_bytes(store._conn)
+    cap = before // 2
+    assert store.trim(cap) > 0
+    assert db_live_bytes(store._conn) <= cap
+    # Oldest fine samples gone, newest kept, current state untouched.
+    assert store.resource_series("j0") == []
+    assert [s["job_id"] for s in store.resource_series("j199")][:1] == ["j199"]
+    assert store.get_vm("u1")["hypervisor"] == "hv1"
+
+
+def test_trim_is_a_noop_when_unlimited(tmp_path):
+    store = MetricsStore(tmp_path / "m.db")
+    store.record_repository(
+        [{"ts": _iso(), "repository": "r1", "uuid": "u1", "used_bytes": 1}]
+    )
+    assert store.trim(0) == 0
+    assert [s["used_bytes"] for s in store.vm_repository_series("u1")] == [1]

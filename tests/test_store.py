@@ -501,3 +501,131 @@ def test_prune_keeps_pending_drops_terminal(tmp_path):
     store.prune("2001-01-01T00:00:00+00:00")
     ids = {r["id"] for r in store.list_oneoff()}
     assert ids == {"keep"}  # pending survives regardless of age; terminal pruned
+
+
+# ---- size cap (db_live_bytes / trim_to_size) ------------------------------
+
+
+def _sized_db(path, rows_per_table=400):
+    """Two history tables with `rows_per_table` fat, timestamp-ordered rows.
+
+    WAL like every real store (see open_db) — the trim's VACUUM/checkpoint order
+    only matters in WAL mode."""
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE a (ts TEXT, blob TEXT)")
+    conn.execute("CREATE TABLE b (ts TEXT, blob TEXT)")
+    conn.execute("CREATE TABLE current_state (uuid TEXT)")
+    payload = "x" * 2048
+    for i in range(rows_per_table):
+        ts = f"2026-01-01T00:{i:04d}"
+        conn.execute("INSERT INTO a VALUES (?, ?)", (ts, payload))
+        conn.execute("INSERT INTO b VALUES (?, ?)", (ts, payload))
+    conn.execute("INSERT INTO current_state VALUES ('u1')")
+    conn.commit()
+    return conn
+
+
+# One tier holding both tables — the plain proportional case.
+_TIERS = ((("a", "ts"), ("b", "ts")),)
+_FLAT = (("a", "ts"), ("b", "ts"))
+
+
+def test_trim_to_size_drops_oldest_until_under_cap(tmp_path):
+    conn = _sized_db(tmp_path / "t.db")
+    before = store_mod.db_live_bytes(conn)
+    cap = before // 2
+    freed = store_mod.trim_to_size(conn, _TIERS, cap, name="t.db")
+
+    assert freed > 0
+    assert store_mod.db_live_bytes(conn) <= cap
+    for table in ("a", "b"):
+        rows = conn.execute(f"SELECT ts FROM {table} ORDER BY ts").fetchall()
+        assert rows, f"{table} must not be emptied wholesale"
+        # The survivors are the newest: the last inserted row is still there and
+        # the first is gone.
+        assert rows[-1][0] == "2026-01-01T00:0399"
+        assert rows[0][0] > "2026-01-01T00:0000"
+    # Tables outside the list are untouched.
+    assert conn.execute("SELECT COUNT(*) FROM current_state").fetchone()[0] == 1
+
+
+def test_trim_to_size_shrinks_the_file_on_disk(tmp_path):
+    # Regression guard on the VACUUM/checkpoint order: in WAL mode a checkpoint
+    # before the VACUUM leaves the reclaimed pages unmerged and the file large.
+    path = tmp_path / "t.db"
+    conn = _sized_db(path)
+
+    def on_disk():
+        return sum(f.stat().st_size for f in tmp_path.glob("t.db*"))
+
+    cap = store_mod.db_live_bytes(conn) // 2
+    store_mod.trim_to_size(conn, _TIERS, cap, name="t.db")
+    assert on_disk() <= cap * 1.2
+
+
+def test_trim_to_size_noop_when_unlimited_or_under_cap(tmp_path):
+    conn = _sized_db(tmp_path / "t.db", rows_per_table=20)
+
+    def counts():
+        return [
+            conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t, _ in _FLAT
+        ]
+
+    original = counts()
+
+    assert store_mod.trim_to_size(conn, _TIERS, 0, name="t.db") == 0
+    assert store_mod.trim_to_size(conn, _TIERS, 1 << 30, name="t.db") == 0
+    assert counts() == original
+
+
+def test_db_live_bytes_ignores_reclaimable_pages(tmp_path):
+    conn = _sized_db(tmp_path / "t.db")
+    full = store_mod.db_live_bytes(conn)
+    conn.execute("DELETE FROM a")
+    conn.commit()
+    # Deleted pages go to the freelist; the file has not shrunk, but the live
+    # size has — that is what the cap is measured against.
+    assert store_mod.db_live_bytes(conn) < full
+
+
+def test_trim_to_size_spares_later_tiers(tmp_path):
+    # Table `a` is the bulky per-sample tier, `b` the compact summaries. Trimming
+    # `a` alone frees plenty, so `b` must come through untouched — the whole point
+    # of tiering: never sacrifice years of coarse trends for a rounding error.
+    conn = sqlite3.connect(str(tmp_path / "t.db"))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE a (ts TEXT, blob TEXT)")
+    conn.execute("CREATE TABLE b (ts TEXT, blob TEXT)")
+    for i in range(2000):
+        conn.execute("INSERT INTO a VALUES (?, ?)", (f"2026-01-01T{i:05d}", "x" * 512))
+    for i in range(50):
+        conn.execute("INSERT INTO b VALUES (?, ?)", (f"2026-01-01T{i:05d}", "y"))
+    conn.commit()
+
+    tiers = ((("a", "ts"),), (("b", "ts"),))
+    cap = store_mod.db_live_bytes(conn) // 2
+    store_mod.trim_to_size(conn, tiers, cap, name="t.db")
+
+    assert store_mod.db_live_bytes(conn) <= cap
+    assert conn.execute("SELECT COUNT(*) FROM a").fetchone()[0] < 2000  # trimmed
+    assert conn.execute("SELECT COUNT(*) FROM b").fetchone()[0] == 50  # spared
+
+
+def test_trim_to_size_reaches_later_tiers_when_needed(tmp_path):
+    # A cap so small the whole first tier can't satisfy it: the second must give
+    # too, or the cap wouldn't be a cap.
+    conn = sqlite3.connect(str(tmp_path / "t.db"))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE a (ts TEXT, blob TEXT)")
+    conn.execute("CREATE TABLE b (ts TEXT, blob TEXT)")
+    for i in range(500):
+        conn.execute("INSERT INTO a VALUES (?, ?)", (f"2026-01-01T{i:05d}", "x" * 2048))
+        conn.execute("INSERT INTO b VALUES (?, ?)", (f"2026-01-01T{i:05d}", "y" * 2048))
+    conn.commit()
+
+    tiers = ((("a", "ts"),), (("b", "ts"),))
+    store_mod.trim_to_size(conn, tiers, 64 * 1024, name="t.db")
+
+    assert store_mod.db_live_bytes(conn) <= 64 * 1024
+    assert conn.execute("SELECT COUNT(*) FROM b").fetchone()[0] < 500

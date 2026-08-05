@@ -38,6 +38,7 @@ _PAGE = 500  # max page size of the backend's /jobs and /audit
 _RECENT_CAP = 2000  # incremental job pull ceiling per cycle (transitions + new)
 _EVENT_BACKOFF = 5.0  # seconds between SSE reconnect attempts
 _SCHED_MIN_REFRESH = 1.0  # coalesce event-driven schedules re-pulls per server
+_TRIM_INTERVAL = 3600.0  # min seconds between cache size-cap trims (VACUUM is costly)
 
 
 def _norm_job(row: dict) -> dict:
@@ -77,6 +78,11 @@ class FleetIngest:
         self._snapshot_interval = settings.snapshot_interval_seconds
         self._backfill_limit = settings.backfill_limit
         self._retention_days = settings.retention_days
+        self._max_bytes = settings.max_bytes
+        # Loop-clock of the last size trim. Every server's reconcile loop calls
+        # _prune(), so the trim (which VACUUMs under an exclusive lock) is rate
+        # limited to _TRIM_INTERVAL rather than run per server per cycle.
+        self._last_trim = 0.0
         self._tasks: list[asyncio.Task] = []
         # Last event-driven schedules re-pull per server (loop-clock seconds).
         self._schedules_refreshed: dict[str, float] = {}
@@ -252,13 +258,19 @@ class FleetIngest:
         return bool(states)
 
     async def _prune(self) -> None:
-        if not self._retention_days:
+        if self._retention_days:
+            cutoff = (
+                datetime.datetime.now(datetime.UTC)
+                - datetime.timedelta(days=self._retention_days)
+            ).isoformat()
+            await asyncio.to_thread(self._cache.prune_before, cutoff)
+        if not self._max_bytes:
             return
-        cutoff = (
-            datetime.datetime.now(datetime.UTC)
-            - datetime.timedelta(days=self._retention_days)
-        ).isoformat()
-        await asyncio.to_thread(self._cache.prune_before, cutoff)
+        now = asyncio.get_running_loop().time()
+        if now - self._last_trim < _TRIM_INTERVAL:
+            return
+        self._last_trim = now
+        await asyncio.to_thread(self._cache.trim, self._max_bytes)
 
     # -- loops --------------------------------------------------------------
 

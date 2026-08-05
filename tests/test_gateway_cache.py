@@ -15,6 +15,7 @@ import httpx2 as httpx
 
 from nc_backup.gateway.cache import FleetCache
 from nc_backup.gateway.ingest import FleetIngest
+from nc_backup.store import db_live_bytes
 from nc_backup.security import ASSERTION_HEADER
 
 
@@ -27,6 +28,7 @@ def _settings(**over):
         snapshot_interval_seconds=300,
         backfill_limit=5000,
         retention_days=None,
+        max_bytes=512 * 1024**2,
     )
     base.update(over)
     return types.SimpleNamespace(**base)
@@ -161,6 +163,37 @@ def test_cache_audit_append_only(tmp_path):
     c.upsert_audit("a", [row])
     c.upsert_audit("a", [row])  # idempotent re-ingest
     assert len(c.recent_audit()) == 1
+    c.close()
+
+
+def test_cache_trim_enforces_size_cap_dropping_oldest(tmp_path):
+    c = FleetCache(tmp_path / "c.db")
+    payload = "x" * 2048  # fat commands blob, so a few hundred jobs fill pages
+    c.upsert_jobs(
+        "a",
+        [
+            {
+                "id": f"j{n:04d}",
+                "created_at": f"2026-07-01T{n:04d}",
+                "status": "succeeded",
+                "commands": payload,
+            }
+            for n in range(600)
+        ],
+    )
+    c.upsert_vm_states("a", [{"uuid": "u1", "name": "vm1", "state": "running"}])
+
+    before = db_live_bytes(c._conn)
+    cap = before // 2
+    assert c.trim(cap) > 0
+    assert db_live_bytes(c._conn) <= cap
+
+    ids = sorted(j["id"] for j in c.list_jobs(limit=1000))
+    assert ids and ids[-1] == "j0599"  # newest survive
+    assert "j0000" not in ids  # oldest dropped
+    # Current state is not history — untouched by the cap.
+    assert [v["uuid"] for v in c.vm_states()] == ["u1"]
+    assert c.trim(0) == 0  # 0 = unlimited
     c.close()
 
 

@@ -180,6 +180,7 @@ def _run_prune(app: FastAPI) -> None:
             fine_before=_cutoff(now, syscfg.metrics_fine_retention_days),
             meta_before=_cutoff(now, syscfg.metrics_retention_days),
         )
+        store.trim(syscfg.metrics_max_bytes)  # size backstop behind the day tiers
     job_cut = _cutoff(now, syscfg.job_retention_days)
     if job_cut is not None:
         app.state.jobs.prune_history(job_cut)

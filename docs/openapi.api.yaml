@@ -6065,6 +6065,12 @@ components:
           minimum: 0.0
           title: Job Retention Days
           default: 1095
+        metrics_max_bytes:
+          type: integer
+          minimum: 0.0
+          title: Metrics Max Bytes
+          default: 2147483648
+          unit: bytes
         mount_dir:
           type: string
           format: path

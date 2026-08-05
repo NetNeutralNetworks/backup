@@ -22,7 +22,7 @@ import threading
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from ..store import open_db, upsert_sql
+from ..store import open_db, trim_to_size, upsert_sql
 from ..util import escape_like, iso_to_epoch
 from ..util import utcnow_iso as _now
 
@@ -273,6 +273,17 @@ def _bind(value: Any) -> Any:
         return json.dumps(value)
     return value
 
+
+# Mirrored history, with its time column — what retention deletes.
+# vm_state/chain_stats/schedules are current state and stay out.
+_HISTORY_TABLES = (("jobs", "created_at"), ("backup_summary", "ts"), ("audit", "ts"))
+# Size-cap tiers, cheapest-to-lose first: job rows carry the bulky `commands`
+# blob, while the summaries (fleet trend charts) and the mirrored audit trail are
+# compact — reached only if dropping the job history isn't enough.
+_HISTORY_TIERS = (
+    (("jobs", "created_at"),),
+    (("backup_summary", "ts"), ("audit", "ts")),
+)
 
 _JOB_UPSERT = upsert_sql("jobs", _JOB_COLS, ("server_id", "id"))
 _SUMMARY_UPSERT = upsert_sql("backup_summary", _SUMMARY_COLS, ("server_id", "job_id"))
@@ -627,10 +638,21 @@ class FleetCache:
         vm_state/chain_stats/schedules are current-state, not history — kept.
         """
         with self._lock:
-            self._conn.execute("DELETE FROM jobs WHERE created_at < ?", (cutoff_iso,))
-            self._conn.execute("DELETE FROM backup_summary WHERE ts < ?", (cutoff_iso,))
-            self._conn.execute("DELETE FROM audit WHERE ts < ?", (cutoff_iso,))
+            for table, col in _HISTORY_TABLES:
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE {col} < ?", (cutoff_iso,)
+                )
             self._conn.commit()
+
+    def trim(self, max_bytes: int) -> int:
+        """Enforce the size cap after `prune_before`: drop the oldest job rows
+        until the cache fits `max_bytes` (0 = unlimited), reaching the summaries
+        and audit only if that isn't enough. Takes an exclusive lock for the
+        VACUUM, so callers should throttle it."""
+        with self._lock:
+            return trim_to_size(
+                self._conn, _HISTORY_TIERS, max_bytes, name="fleet-cache.db"
+            )
 
     def close(self) -> None:
         with self._lock:

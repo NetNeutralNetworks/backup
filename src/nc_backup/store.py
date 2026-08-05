@@ -197,6 +197,102 @@ def open_db(
     return conn
 
 
+# Trim to a little under the cap so the next cycle doesn't immediately re-trim,
+# and bound the passes so a pathological table can't spin. Passes allow for
+# working down the tiers when the first one can't free enough on its own.
+_TRIM_TARGET = 0.9
+_TRIM_PASSES = 8
+
+
+def db_live_bytes(conn: sqlite3.Connection) -> int:
+    """Bytes the database would occupy after a VACUUM: (page_count - freelist)
+    * page_size. Using live pages rather than the file size means space already
+    reclaimable from an earlier trim doesn't trigger another one."""
+    page = conn.execute("PRAGMA page_size").fetchone()[0]
+    pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    return int((pages - free) * page)
+
+
+def _drop_oldest(
+    conn: sqlite3.Connection, table: str, col: str, fraction: float
+) -> None:
+    """Delete the oldest `fraction` of `table` by `col`. Identifiers come from the
+    caller's schema literals, never request data — only cutoffs are bound."""
+    total = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    drop = int(total * fraction)
+    if drop <= 0:
+        return
+    row = conn.execute(
+        f"SELECT {col} FROM {table} ORDER BY {col} LIMIT 1 OFFSET ?", (drop,)
+    ).fetchone()
+    if row is None:
+        conn.execute(f"DELETE FROM {table}")
+    else:
+        conn.execute(f"DELETE FROM {table} WHERE {col} < ?", (row[0],))
+
+
+def trim_to_size(
+    conn: sqlite3.Connection,
+    tiers: Sequence[Sequence[tuple[str, str]]],
+    max_bytes: int,
+    *,
+    name: str = "database",
+) -> int:
+    """Drop the oldest rows until the live size fits `max_bytes`; returns the
+    bytes reclaimed. A backstop behind time-based retention, not a replacement.
+
+    `tiers` is an ordered sequence of ((table, timestamp_column), ...) groups,
+    cheapest-to-lose first: a tier is only touched once the earlier ones can no
+    longer free enough. That matters because the bulky per-sample series dwarf
+    the compact summaries — trimming both proportionally would sacrifice years
+    of coarse trends to reclaim a rounding error. Within a tier the same
+    fraction comes off every table, so recent history survives across all of
+    them. Current-state tables must not appear at all.
+    0 (or a database already under the cap) is a no-op.
+    """
+    if max_bytes <= 0:
+        return 0
+    before = db_live_bytes(conn)
+    if before <= max_bytes:
+        return 0
+    target = int(max_bytes * _TRIM_TARGET)
+    for tier in tiers:
+        # Bite repeatedly at this tier, and only fall through to the next once it
+        # is exhausted. One bite is capped at 90%, so a tier that could satisfy
+        # the cap on its own always does — later tiers stay whole.
+        for _ in range(_TRIM_PASSES):
+            live = db_live_bytes(conn)
+            if live <= target:
+                break
+            if not any(
+                conn.execute(f"SELECT EXISTS(SELECT 1 FROM {t})").fetchone()[0]
+                for t, _ in tier
+            ):
+                break  # nothing left here — the next tier has to give
+            for table, col in tier:
+                _drop_oldest(conn, table, col, min(0.9, 1.0 - target / live))
+            conn.commit()
+            # DELETEs move pages to the freelist, so the live size drops without
+            # vacuuming here; the file is reclaimed once, at the end.
+        if db_live_bytes(conn) <= target:
+            break
+    # VACUUM before the checkpoint: in WAL mode it rewrites the database into the
+    # WAL, so checkpointing first would leave the shrunk pages unmerged and the
+    # main file no smaller.
+    conn.execute("VACUUM")
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    after = db_live_bytes(conn)
+    logger.warning(
+        "%s exceeded its %d-byte cap: dropped the oldest rows (%d -> %d bytes)",
+        name,
+        max_bytes,
+        before,
+        after,
+    )
+    return before - after
+
+
 def open_versioned(
     conn: sqlite3.Connection,
     *,

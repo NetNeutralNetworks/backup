@@ -74,6 +74,10 @@ gateway:
     snapshot_interval_seconds: 300 # slower per-VM state + chain-stats snapshot cadence
     backfill_limit: 5000          # max jobs pulled on the first sync per server
     retention_days:               # unset → keep as long as the origin does
+    # Size cap enforced after the day retention: over budget the oldest job rows
+    # go first (they carry the command blobs), and the compact summaries and
+    # mirrored audit only if that isn't enough. 0 → unlimited.
+    max_bytes: 536870912          # 512 MiB
     # Least-privilege mirror identity. Jobs, metrics and audit are all mirrored
     # unconditionally, so this role must hold audit.read (the `cache` role does).
     ingest_role: cache            # all.read + metrics.read + audit.read

@@ -69,6 +69,7 @@ class FleetSystemPatch(_Section):
     metrics_fine_retention_days: int | None = Field(default=None, ge=0)
     metrics_retention_days: int | None = Field(default=None, ge=0)
     job_retention_days: int | None = Field(default=None, ge=0)
+    metrics_max_bytes: int | None = Field(default=None, ge=0)
 
 
 class FleetRunnerPatch(_Section):

@@ -230,6 +230,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
                 hypervisor_status_ttl_seconds,
                 metrics_enabled, metrics_sample_seconds,
                 metrics_fine_retention_days, metrics_retention_days, job_retention_days,
+                metrics_max_bytes,
                 mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
     backup:   { retention, min_free_percent, misfire_grace_time }
     runner:   { backup_command, restore_command, map_command, virsh_command,
@@ -317,6 +318,7 @@ backup_server:
       metrics_fine_retention_days: 183          # fine resource series (≈6 months)
       metrics_retention_days: 365               # repository usage + backup summaries
       job_retention_days: 1095                  # job rows + logs (≈3 years); 0 = keep forever
+      metrics_max_bytes: 2147483648             # metrics.db size cap (2 GiB); 0 = unlimited
     backup:
       retention: { count: 2, unit: months }     # omit → 2 months; null → keep forever
       min_free_percent: 10                      # refuse a backup that would breach this; 0 disables
@@ -391,6 +393,7 @@ gateway:
     snapshot_interval_seconds: 300              # slower vm-state/chain snapshot cadence
     backfill_limit: 5000                        # max jobs pulled on first sync per server
     retention_days:                             # unset = keep as long as the origin does
+    max_bytes: 536870912                        # size cap (512 MiB); over budget the oldest rows go; 0 = unlimited
     ingest_role: cache                          # least-privilege mirror identity; mirrors jobs+metrics+audit (needs audit.read)
     ingest_user: "nc-backup-gateway (cache)"    # actor label the backend audit records
 ```
@@ -1043,6 +1046,15 @@ return 503 and nothing records).
 - Retention: fine series (resource/host/detail) per
   `metrics_fine_retention_days`; summaries/usage per `metrics_retention_days`;
   `vm_state`/`chain_stats` are reconciled, not time-pruned.
+- Size cap: behind the day tiers, `metrics_max_bytes` bounds the database. Over
+  budget, the daily prune drops the oldest **fine** samples until it fits, then
+  vacuums; summaries and repository usage are reached only if discarding every
+  fine sample still isn't enough. They are ~0.3% of the bytes but the only
+  surviving record of a backup's duration, compression and stored size, so they
+  are never traded away for space the fine series can supply. The gateway's
+  `fleet-cache.db` is bounded the same way by `cache.max_bytes` — job rows first
+  (they carry the command blobs), then summaries and mirrored audit — checked
+  hourly, since a vacuum locks the file.
 
 **Serving.**
 - JSON series under `/api/v1/metrics/*` (repository/VM usage, per-job series,

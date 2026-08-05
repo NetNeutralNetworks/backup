@@ -521,6 +521,12 @@ class SystemConfig(_Model):
     metrics_fine_retention_days: int = Field(default=183, ge=0)
     metrics_retention_days: int = Field(default=365, ge=0)
     job_retention_days: int = Field(default=1095, ge=0)
+    # Hard size cap on the metrics database, enforced after the day tiers: over
+    # budget, the oldest FINE samples are dropped until it fits — summaries and
+    # repository usage only if that isn't enough. 0 = unlimited.
+    metrics_max_bytes: int = Field(
+        default=2 * 1024**3, ge=0, json_schema_extra={"unit": "bytes"}
+    )
     # Read-only file-restore mounts. The host needs the nbd module loaded with
     # partition support (`modprobe nbd max_part=16`) and /dev/nbd* in the container.
     mount_dir: pathlib.Path = pathlib.Path("/var/tmp/nc-backup-mounts")
@@ -809,6 +815,10 @@ class FleetCacheConfig(_Model):
     backfill_limit: int = Field(default=5000, ge=0)
     # Prune cached history older than this; None keeps it as long as the origin.
     retention_days: int | None = Field(default=None, ge=1)
+    # Hard size cap on the cache database, enforced after the day retention: over
+    # budget, the oldest job rows go until it fits — the compact summaries and
+    # mirrored audit only if that isn't enough. 0 = unlimited.
+    max_bytes: int = Field(default=512 * 1024**2, ge=0)
     # Read-only fleet-mirror identity (all.read + metrics.read + audit.read).
     ingest_role: str = "cache"
     ingest_user: str = "nc-backup-gateway (cache)"

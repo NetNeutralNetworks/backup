@@ -29,7 +29,7 @@ import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .store import open_db, upsert_sql
+from .store import open_db, trim_to_size, upsert_sql
 from .util import offer_drop_oldest
 
 logger = logging.getLogger(__name__)
@@ -459,6 +459,26 @@ _CHAIN_SIZE_COLS = (
 )
 # JSON-encoded list columns on chain_stats (decoded on read).
 _CHAIN_JSON_COLS = ("restore_points", "disks")
+
+# Time-series history, all keyed on `ts`. The fine tier is per-sample series, the
+# meta tier summaries + repository usage — separate retention tiers (see prune),
+# one pool for the size cap (see trim). vm_state/chain_stats are reconciled
+# current state and appear in neither.
+_FINE_TABLES = (
+    "resource_samples",
+    "host_samples",
+    "host_disk_samples",
+    "host_net_samples",
+    "host_fs_samples",
+)
+_META_TABLES = ("repository_samples", "backup_summary")
+# Size-cap tiers, cheapest-to-lose first. The fine series are ~99% of the bytes
+# and the most redundant; the meta tier is the long-term trend history (a few MB
+# a year) and is only touched if dropping every fine sample still isn't enough.
+_HISTORY_TIERS = (
+    tuple((t, "ts") for t in _FINE_TABLES),
+    tuple((t, "ts") for t in _META_TABLES),
+)
 
 
 def _decode_chain_json(d: dict[str, Any]) -> dict[str, Any]:
@@ -1181,23 +1201,25 @@ class MetricsStore:
         cutoff disables pruning that tier (retention 'keep forever')."""
         with self._lock:
             if fine_before is not None:
-                for table in (
-                    "resource_samples",
-                    "host_samples",
-                    "host_disk_samples",
-                    "host_net_samples",
-                    "host_fs_samples",
-                ):
+                for table in _FINE_TABLES:
                     self._conn.execute(
                         f"DELETE FROM {table} WHERE ts < ?", (fine_before,)
                     )
             if meta_before is not None:
-                self._conn.execute(
-                    "DELETE FROM repository_samples WHERE ts < ?", (meta_before,)
-                )
-                self._conn.execute(
-                    "DELETE FROM backup_summary WHERE ts < ?", (meta_before,)
-                )
+                for table in _META_TABLES:
+                    self._conn.execute(
+                        f"DELETE FROM {table} WHERE ts < ?", (meta_before,)
+                    )
             self._conn.commit()
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._conn.execute("VACUUM")
+
+    def trim(self, max_bytes: int) -> int:
+        """Enforce the size cap after `prune`: drop the oldest fine samples until
+        the database fits `max_bytes` (0 = unlimited), reaching the summaries and
+        repository usage only if that isn't enough. vm_state/chain_stats are
+        reconciled current state, so they're excluded here as they are there."""
+        with self._lock:
+            return trim_to_size(
+                self._conn, _HISTORY_TIERS, max_bytes, name="metrics.db"
+            )
