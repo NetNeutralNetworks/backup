@@ -64,6 +64,8 @@ RUN --mount=type=bind,from=downloader,source=/downloads,target=/downloads apt-ge
         # qemu+ssh:// transport to the hypervisors
         openssh-client \
         ca-certificates \
+        # HTTPS/mTLS liveness probes (see the compose.yaml healthchecks)
+        curl \
         # init/PID 1 that reaps orphaned ssh/virtnbdbackup grandchildren
         tini \
     # nbdkit-plugin-python hard-depends on python3-boto3, dragging in

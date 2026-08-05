@@ -1,61 +1,44 @@
-# nc-backup — split into two containers from one image:
-#   nc-backup-api : control-plane API + scheduler (does the backups)   :8443
-#   nc-backup-gateway : gateway — web UI + reverse proxy to the API     :9443
+# nc-backup — two containers from one image:
+#   nc-backup-api     : control-plane API + scheduler (does the backups)  :8443
+#   nc-backup-gateway : web UI + reverse proxy to the API                 :9443
 #
 #   mkdir -p ../volumes/{tls,api,gateway,state-api,state-gateway} /mnt/NFS/Backup/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
 #   cp gateway.config.example.yaml ../volumes/gateway/config.yaml
-#   export COMPOSE_PROFILES=api,gateway                    # both services are
-#       profiled, so a bare `docker compose up` starts nothing; set this once (or
-#       pass --profile api --profile gateway) and select a single one per host
+#   export COMPOSE_PROFILES=api,gateway    # both services are profiled, so a bare
+#                                          # `docker compose up` starts nothing
 #   docker compose up -d --build
 #   docker compose logs -f
-#   docker compose down                                    # volume dirs stay
+#   docker compose down                    # volume dirs stay
 #
-# Layout under /etc/ncubed/nc-backup is split into three volumes:
-#   tls         server cert/key + the CA that signed it (cacert.pem) — the
-#               shared HTTPS identity                (both containers)
-#   api         config.yaml, private client PKI (client CA + admin/gateway/
-#               metrics certs), qemu-ssh, qemu-tls   (API only)
-#   gateway     config.yaml + the gateway's mTLS client bundle  (API writes the
-#               bundle, gateway reads both)
-# Each service reads its own config.yaml from its own volume; only `tls` is shared.
-# The API also gets a `state-api` volume at /var/lib/nc-backup for its SQLite
-# job/audit history + metrics DBs (disposable read-models, but worth persisting
-# so history/charts survive a container recreate). The gateway gets its own
-# `state-gateway` volume at the same path for its SQLite store (OAuth refresh
-# tokens + the gateway sign-in audit log) — separate DB, separate volume, so it
-# also persists across a container recreate (else logins/sign-in history reset).
+# Volumes under /etc/ncubed/nc-backup:
+#   tls       server cert/key + cacert.pem — the shared HTTPS identity   (both)
+#   api       config.yaml, private client PKI, qemu-ssh, qemu-tls    (API only)
+#   gateway   config.yaml + the gateway's mTLS bundle (API writes, gateway reads)
+# Only `tls` is shared; each service reads its own config.yaml. Each also gets its
+# own SQLite volume at /var/lib/nc-backup (state-api: job/audit/metrics history;
+# state-gateway: OAuth refresh tokens + sign-in audit) so both survive a recreate.
 #
-# The gateway talks to the API over mTLS with the non-admin `gateway` client cert.
-# The API owns the CA, so on start it stages JUST the gateway bundle + cacert.pem
-# into the `gateway` volume (/etc/ncubed/nc-backup/gateway/mtls) — the gateway
-# never sees the API's private PKI (admin cert). Enroll the API into the gateway
-# ("nbctl pki export-gateway | nbctl gateway servers add -" in the API container,
-# which mounts the gateway volume) to write gateway/mtls/<id>/ and the servers[]
-# entry. The API therefore mounts `gateway` (to write bundles); the gateway
-# mounts it (to read them + its own config).
+# The gateway reaches the API over mTLS with the non-admin `gateway` cert. The API
+# owns the CA and stages only that bundle into the `gateway` volume, so the gateway
+# never sees the admin cert. Enroll a server at any time from the API container (it
+# mounts the gateway volume); this writes gateway/mtls/<id>/ + the servers[] entry:
+#   nbctl pki export-gateway | nbctl gateway servers add -
 #
 # Before the first start, in ../volumes/api/config.yaml:
 #   - repositories: dir /mnt/backup
 #   - api.host: "::"                                       # bind all interfaces
-#   - tls.server_names: ["nc-backup-api"]                 # add the API's service
-#         name to the server cert's SANs, or the gateway's hostname check fails
+#   - tls.server_names: ["nc-backup-api"]
 # and in ../volumes/gateway/config.yaml:
-#   - gateway.host: "::"                                   # bind all interfaces
-#   - tls.server_names: ["nc-backup-api", "<public fqdn>"] # every name the shared
-#         cert must carry: whichever container mints it first reads only the
-#         config(s) it can see, so list them in both files
-#   - gateway.servers[].url: "https://nc-backup-api:8443"  # reach the API by
-#         its compose service name (each server's bundle lives at
-#         gateway/mtls/<id>/, written by enrollment)
-# With NC_BACKUP_INIT_CERTS both entrypoints generate the shared server cert on
-# first start (`nbctl tls init`, lock-serialized on the tls volume — whichever
-# container starts first mints it, the other reuses it) and the API additionally
-# generates the client PKI (`nbctl pki init`). The gateway hashes its password /
-# writes a session secret. Startup order is not enforced (the two services sit in
-# separate profiles so a gateway-only host can run alone): a gateway that starts
-# first serves the UI and reports its backends unreachable until the API answers.
+#   - gateway.host: "::"
+#   - tls.server_names: ["nc-backup-api", "<public fqdn>"]
+# List every name the shared cert must carry in BOTH files (the gateway's hostname
+# check fails otherwise): whichever container mints it reads only the config it sees.
+#
+# With NC_BACKUP_INIT_CERTS both entrypoints mint the shared server cert on first
+# start (`nbctl tls init`, lock-serialized on the tls volume) and the API also mints
+# the client PKI (`nbctl pki init`). Startup order is not enforced — a gateway that
+# starts first serves the UI, reporting its backends unreachable until the API answers.
 
 name: nc-backup
 
@@ -77,20 +60,16 @@ services:
       NC_BACKUP_INIT_CERTS: "1"
     ports:
       - "8443:8443" # control-plane API (mTLS HTTPS)
-    # Read-only file-restore mounts (Browse files): virtnbdmap maps a chain to an
-    # NBD block device and the API mounts it read-only. That needs CAP_SYS_ADMIN
-    # and an unconfined AppArmor profile (mount() is otherwise blocked).
-    #
-    # We do NOT list the nbd nodes under `devices:` — the base /dev/nbdN only
-    # exists once the host loads the module, and the PARTITION nodes (/dev/nbdNpM)
-    # are created dynamically by the host per map, so neither can be statically
-    # mapped. Instead grant the whole nbd block major (43) via a cgroup rule (it
-    # doesn't require the node to pre-exist) and bind-mount the host's /dev, so the
-    # base devices and their partition nodes are visible live as udev creates them.
-    # The host must load the module with partition support (persist via modules-load.d):
+    # Read-only file-restore mounts (Browse files): virtnbdmap maps a chain to an NBD
+    # device that the API mounts read-only — needs CAP_SYS_ADMIN and unconfined
+    # AppArmor (mount() is blocked otherwise). `devices:` cannot express this:
+    # /dev/nbdN exists only once the host loads the module, and partition nodes
+    # (/dev/nbdNpM) appear per map — so grant the whole nbd major by cgroup rule and
+    # bind-mount /dev, making both visible live. The host needs partition support
+    # (persist via modules-load.d):
     #   modprobe nbd max_part=16       # setup-hypervisor.sh does this
-    # Remove the two keys below (+ the /dev bind) to disable the feature; mount
-    # opens then fail cleanly (4xx) and backups/restores are unaffected.
+    # Drop the keys below (+ the /dev bind) to disable: mount opens then fail 4xx,
+    # backups/restores unaffected.
     cap_add:
       - SYS_ADMIN
     security_opt:
@@ -105,24 +84,25 @@ services:
       - state-api:/var/lib/nc-backup # SQLite job/audit history + metrics DBs
       - backup:/mnt/backup # backup storage (match backup.dir)
     healthcheck:
-      # mTLS liveness probe. The API is mandatory-mTLS, so the probe must present
-      # a CA-signed client cert — the client CLI does that itself with the
-      # bootstrapped admin bundle (no curl/openssl needed). A pass means the API
-      # is up AND serving mTLS. Explicit --url/--cert/--cacert keep it independent
-      # of config's gateway.servers.
+      # CERT_REQUIRED at the TLS handshake, so even /health needs the admin client
+      # cert — a pass means up AND serving mTLS. -f fails on HTTP >= 400; --cacert
+      # (never -k) pins server trust to the private CA.
       test:
         [
           "CMD",
-          "nbctl",
-          "--url",
-          "https://localhost:8443",
+          "curl",
+          "-sf",
+          "--max-time",
+          "5",
+          "-o",
+          "/dev/null",
           "--cert",
           "/etc/ncubed/nc-backup/api/pki/admin.pem",
           "--key",
           "/etc/ncubed/nc-backup/api/pki/admin.key",
           "--cacert",
           "/etc/ncubed/nc-backup/tls/cacert.pem",
-          "status",
+          "https://localhost:8443/health",
         ]
       interval: 15s
       timeout: 10s
@@ -164,20 +144,21 @@ services:
       - gateway:/etc/ncubed/nc-backup/gateway # config.yaml (writes pw hash / session_secret) + mTLS bundle
       - state-gateway:/var/lib/nc-backup # SQLite: OAuth refresh tokens + gateway sign-in audit
     healthcheck:
-      # Liveness probe over the gateway's own HTTPS listener (no curl in the image;
-      # nbctl speaks it natively). The gateway never verifies client certs, so the
-      # probe needs no identity — only the CA that signed its server cert. Explicit
-      # --url/--cacert keep it independent of config. An operator-supplied cert with
-      # no localhost SAN needs --url pointed at a name it carries (or --server-cert).
+      # The gateway's own /health, not a proxy hop: this covers this container only.
+      # No client certs are verified, so no identity — just the CA that signed the
+      # server cert. An operator cert without a localhost SAN needs a URL it carries.
       test:
         [
           "CMD",
-          "nbctl",
-          "--url",
-          "https://localhost:9443",
+          "curl",
+          "-sf",
+          "--max-time",
+          "5",
+          "-o",
+          "/dev/null",
           "--cacert",
           "/etc/ncubed/nc-backup/tls/cacert.pem",
-          "health",
+          "https://localhost:9443/health",
         ]
       interval: 15s
       timeout: 10s
