@@ -1,6 +1,6 @@
 /* ---------------- repositories ---------------- */
 
-import { vmNames } from "./state.js";
+import { availableServers } from "./state.js";
 import {
   $,
   api,
@@ -22,9 +22,10 @@ import {
   toast,
   usageClass,
   vmCell,
+  vmShort,
 } from "./core.js";
 import { C_TERRA, ncChart, ratePoints } from "./charts.js";
-import { openModal, wireForm } from "./components.js";
+import { openModal, serverOptionsHtml, wireForm } from "./components.js";
 import { route } from "./main.js";
 
 /* Usage bar + used/free line for a repository. */
@@ -119,7 +120,8 @@ export async function renderRepositories(opts = {}) {
     e.target.textContent = "Refreshing…";
     renderRepositories({ refresh: true });
   });
-  $("#repo-add-btn")?.addEventListener("click", () => repositoryEditDialog(null));
+  $("#repo-add-btn")?.addEventListener("click", () =>
+    repositoryEditDialog(null, { pickServer: allScope }));
   main.querySelectorAll(".repo-card").forEach((card) => {
     card.addEventListener("click", (e) => {
       const server = card.dataset.server;
@@ -178,10 +180,16 @@ export async function renderRepositoryDetail(name) {
 }
 
 /* Add (POST) or edit (PUT) a repository. On edit the name is fixed (it keys the
- * URL and VMs reference it); dir + max_concurrent are editable. Admin only. */
-function repositoryEditDialog(repo) {
+ * URL and VMs reference it); dir + max_concurrent are editable. Admin only.
+ * opts.pickServer (all-scope add): choose the backup server it lands on. */
+function repositoryEditDialog(repo, opts = {}) {
   const isNew = !repo;
+  const pick = isNew && opts.pickServer && availableServers.length > 1;
   const backdrop = openModal(isNew ? "Add repository" : `Edit repository ${repo.name}`, `
+    ${pick
+      ? `<label class="field"><span>Server</span>
+          <select id="r-server">${serverOptionsHtml()}</select></label>`
+      : ""}
     ${isNew
       ? `<label class="field"><span>Name</span>
           <input type="text" id="r-name" class="mono" placeholder="primary" autocomplete="off"></label>`
@@ -202,6 +210,7 @@ function repositoryEditDialog(repo) {
     if (!name) throw new Error("name is required");
     if (!dir) throw new Error("directory is required");
     const body = { name, dir, max_concurrent: Number(maxRaw) };
+    if (pick) focusServer($("#r-server", backdrop).value);
     if (isNew) await api("/repositories", { method: "POST", body });
     else await api(`/repositories/${encodeURIComponent(name)}`, { method: "PUT", body });
     backdrop.remove();
@@ -316,7 +325,7 @@ function loadRepoChart(name, vms) {
         let j = 0, last = 0;
         return {
           key: v.uuid,
-          label: vmNames[v.uuid] || v.uuid.slice(0, 8),
+          label: vmShort(v.uuid),
           points: grid.map((x) => {
             while (j < pts.length && pts[j].x <= x) last = pts[j++].y;
             return { x, y: last }; // 0 before the VM's first sample

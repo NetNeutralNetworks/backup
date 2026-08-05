@@ -27,12 +27,13 @@ import {
   restorePointOptions,
   scopeContextHtml,
   serverBase,
+  serverLabel,
   sinceQ,
   srvChip,
   toast,
   vmCell,
 } from "./core.js";
-import { C_GOLD, C_GREEN, C_TERRA, fmtSecs, ncChart } from "./charts.js";
+import { C_GOLD, C_GREEN, C_TERRA, backupBarLabel, fmtSecs, ncChart } from "./charts.js";
 import { ROTATION_HELP, SCHEDULE_HELP, cronFieldHtml, cronShort, logView, openModal, serverOptionsHtml, wireCronField, wireForm, wireTypedConfirm } from "./components.js";
 import { segmentedHtml, wireViewToggle } from "./inventory.js";
 import { jobsTable, scheduleDialog } from "./jobs.js";
@@ -244,92 +245,126 @@ function thresholdValue(backdrop, prefix) {
 }
 
 /* Add VMs to a cluster: discover the hypervisors' domains, check the ones to
- * add, give them shared backup properties, POST as one batch. */
-export async function vmAddDialog(clusterName) {
-  const backdrop = openModal(`Add VMs to ${clusterName}`, `<p class="muted">discovering domains on the cluster's hypervisors…</p>`);
-  const [backupCfg, units] = await Promise.all([
-    api("/config/backup").catch(() => null),
-    retentionUnits(),
-  ]);
-  let data;
-  try {
-    data = await api(`/clusters/${encodeURIComponent(clusterName)}/discover`);
-  } catch (err) {
-    data = { domains: [], errors: [err.message] };
-  }
-  if (!backdrop.isConnected) return; // dialog closed while discovering
-  const available = (data.domains || []).filter((d) => !d.configured);
+ * add, give them shared backup properties, POST as one batch.
+ *
+ * `opts.clusters` ([{name, server}], from the VMs page) turns the target into a
+ * picker; without it the cluster is fixed and this behaves as the Clusters-page
+ * fold button always has. Changing the pick rebuilds the whole form, since both
+ * the discovered domains and the default retention come from that cluster's
+ * server. */
+export async function vmAddDialog(clusterName, opts = {}) {
+  const picks = opts.clusters?.length ? opts.clusters : null;
+  let sel = picks ? Math.max(0, picks.findIndex((c) => c.name === clusterName)) : 0;
+  let seq = 0;  // drops a slow discovery superseded by another pick
 
-  $(".modal-body", backdrop).innerHTML = `
-    ${data.errors?.length ? `<div class="form-error" style="margin:0 0 10px">${data.errors.map((e) => `⚠ ${esc(e)}`).join("<br>")}</div>` : ""}
-    ${available.length ? `
-      <span class="field-label">Domains not yet configured — check to add</span>
-      <div class="domain-list">
-        ${available.map((d, i) => `
-          <label class="check">
-            <input type="checkbox" data-dom="${i}">
-            <b>${esc(d.name)}</b>
-            <span class="pill ${d.state === "running" ? "pill-running" : "pill-neutral"}">${esc(d.state)}</span>
-            <span class="muted small">${esc(d.hypervisor)}</span>
-            <span class="mono small muted">${esc(d.uuid)}</span>
-          </label>`).join("")}
-      </div>`
+  const backdrop = openModal(picks ? "Add VMs" : `Add VMs to ${clusterName}`,
+    `<p class="muted">loading…</p>`);
+
+  const pickerHtml = () => (picks
+    ? `<label class="field"><span>Cluster</span>
+        <select id="a-cluster">${picks.map((c, i) =>
+      `<option value="${i}"${i === sel ? " selected" : ""}>${esc(c.name)}${c.server ? ` · ${esc(serverLabel(c.server))}` : ""}</option>`).join("")}</select></label>`
+    : "");
+  const wirePicker = () => {
+    const el = $("#a-cluster", backdrop);
+    if (el) el.addEventListener("change", () => { sel = Number(el.value); renderBody(); });
+  };
+
+  async function renderBody() {
+    const target = picks ? picks[sel] : { name: clusterName, server: null };
+    const mine = ++seq;
+    focusServer(target.server);  // no-op per-server
+    $(".modal-body", backdrop).innerHTML =
+      `${pickerHtml()}<p class="muted">discovering domains on ${esc(target.name)}…</p>`;
+    wirePicker();
+
+    const [backupCfg, units] = await Promise.all([
+      api("/config/backup").catch(() => null),
+      retentionUnits(),
+    ]);
+    let data;
+    try {
+      data = await api(`/clusters/${encodeURIComponent(target.name)}/discover`);
+    } catch (err) {
+      data = { domains: [], errors: [err.message] };
+    }
+    if (!backdrop.isConnected || mine !== seq) return;  // closed, or superseded
+    const available = (data.domains || []).filter((d) => !d.configured);
+
+    $(".modal-body", backdrop).innerHTML = `
+      ${pickerHtml()}
+      ${data.errors?.length ? `<div class="form-error" style="margin:0 0 10px">${data.errors.map((e) => `⚠ ${esc(e)}`).join("<br>")}</div>` : ""}
+      ${available.length ? `
+        <span class="field-label">Domains not yet configured — check to add</span>
+        <div class="domain-list">
+          ${available.map((d, i) => `
+            <label class="check">
+              <input type="checkbox" data-dom="${i}">
+              <b>${esc(d.name)}</b>
+              <span class="pill ${d.state === "running" ? "pill-running" : "pill-neutral"}">${esc(d.state)}</span>
+              <span class="muted small">${esc(d.hypervisor)}</span>
+              <span class="mono small muted">${esc(d.uuid)}</span>
+            </label>`).join("")}
+        </div>`
       : `<p class="muted small">No unconfigured domains were discovered.</p>`}
-    <label class="field"><span>Manual UUIDs (comma-separated, optional)</span>
-      <input type="text" id="a-uuids" class="mono" autocomplete="off"></label>
+      <label class="field"><span>Manual UUIDs (comma-separated, optional)</span>
+        <input type="text" id="a-uuids" class="mono" autocomplete="off"></label>
 
-    <h2 class="muted small">Shared properties for all added VMs</h2>
-    <label class="field"><span>Type</span>
-      <select id="a-type">
-        <option value="auto">auto (full + incremental chain)</option>
-        <option value="copy">copy (standalone full)</option>
-      </select></label>
-    ${cronFieldHtml("a-schedule", "Schedule", "", "0 2 * * *", SCHEDULE_HELP, "schedule")}
-    <div id="a-rotation-row">${cronFieldHtml("a-rotation", "Rotation", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP, "rotation")}</div>
-    <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
-      <input type="text" id="a-threshold"></label>
-    ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
-    <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
-    ${compressLevelFieldHtml("a", null)}
-    <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
-    <label class="check"><input type="checkbox" class="toggle" id="a-verify" checked> verify each backup after it completes</label>
-    <div class="form-error" id="a-error"></div>
-    <div class="modal-actions">
-      <button data-cancel>Cancel</button>
-      <button class="primary" data-go>Add selected</button>
-    </div>`;
-  wireCronField(backdrop, "a-schedule", "schedule");
-  wireCronField(backdrop, "a-rotation", "rotation");
-  wireRetentionField(backdrop, "a");
-  wireRotationToggle(backdrop, "a");
-  wireCompressToggle(backdrop, "a");
-  wireForm(backdrop, async () => {
-    const threshold = thresholdValue(backdrop, "a");
-    const addType = $("#a-type", backdrop).value;
-    const shared = {
-      type: addType,
-      schedule: $("#a-schedule", backdrop).value.trim() || null,
-      rotation: addType === "copy" ? null : ($("#a-rotation", backdrop).value.trim() || null),
-      compress: $("#a-compress", backdrop).checked,
-      compress_level: $("#a-compress", backdrop).checked ? Number($("#a-clevel", backdrop).value) : null,
-      raw: $("#a-raw", backdrop).checked,
-      verify: $("#a-verify", backdrop).checked,
-      disks: [],
-      threshold,
-      retention: collectRetention(backdrop, "a"),
-    };
-    const checked = available.filter((_, i) => $(`[data-dom="${i}"]`, backdrop)?.checked);
-    const manual = $("#a-uuids", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
-    const batch = [
-      ...checked.map((d) => ({ uuid: d.uuid, name: d.name, ...shared })),
-      ...manual.map((uuid) => ({ uuid, name: null, ...shared })),
-    ];
-    if (!batch.length) throw new Error("check at least one domain or enter a UUID");
-    await api(`/clusters/${encodeURIComponent(clusterName)}/vms`, { method: "POST", body: batch });
-    backdrop.remove();
-    toast(`${batch.length} VM${batch.length === 1 ? "" : "s"} added to ${clusterName}`, "success");
-    route();
-  });
+      <h2 class="muted small">Shared properties for all added VMs</h2>
+      <label class="field"><span>Type</span>
+        <select id="a-type">
+          <option value="auto">auto (full + incremental chain)</option>
+          <option value="copy">copy (standalone full)</option>
+        </select></label>
+      ${cronFieldHtml("a-schedule", "Schedule", "", "0 2 * * *", SCHEDULE_HELP, "schedule")}
+      <div id="a-rotation-row">${cronFieldHtml("a-rotation", "Rotation", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP, "rotation")}</div>
+      <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
+        <input type="text" id="a-threshold"></label>
+      ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
+      <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
+      ${compressLevelFieldHtml("a", null)}
+      <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
+      <label class="check"><input type="checkbox" class="toggle" id="a-verify" checked> verify each backup after it completes</label>
+      <div class="form-error" id="a-error"></div>
+      <div class="modal-actions">
+        <button data-cancel>Cancel</button>
+        <button class="primary" data-go>Add selected</button>
+      </div>`;
+    wirePicker();
+    wireCronField(backdrop, "a-schedule", "schedule");
+    wireCronField(backdrop, "a-rotation", "rotation");
+    wireRetentionField(backdrop, "a");
+    wireRotationToggle(backdrop, "a");
+    wireCompressToggle(backdrop, "a");
+    wireForm(backdrop, async () => {
+      const threshold = thresholdValue(backdrop, "a");
+      const addType = $("#a-type", backdrop).value;
+      const shared = {
+        type: addType,
+        schedule: $("#a-schedule", backdrop).value.trim() || null,
+        rotation: addType === "copy" ? null : ($("#a-rotation", backdrop).value.trim() || null),
+        compress: $("#a-compress", backdrop).checked,
+        compress_level: $("#a-compress", backdrop).checked ? Number($("#a-clevel", backdrop).value) : null,
+        raw: $("#a-raw", backdrop).checked,
+        verify: $("#a-verify", backdrop).checked,
+        disks: [],
+        threshold,
+        retention: collectRetention(backdrop, "a"),
+      };
+      const checked = available.filter((_, i) => $(`[data-dom="${i}"]`, backdrop)?.checked);
+      const manual = $("#a-uuids", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
+      const batch = [
+        ...checked.map((d) => ({ uuid: d.uuid, name: d.name, ...shared })),
+        ...manual.map((uuid) => ({ uuid, name: null, ...shared })),
+      ];
+      if (!batch.length) throw new Error("check at least one domain or enter a UUID");
+      await api(`/clusters/${encodeURIComponent(target.name)}/vms`, { method: "POST", body: batch });
+      backdrop.remove();
+      toast(`${batch.length} VM${batch.length === 1 ? "" : "s"} added to ${target.name}`, "success");
+      route();
+    });
+  }
+  renderBody();
 }
 
 /* opts.pickServer (all-scope): choose the backup server the cluster lands on. */
@@ -445,7 +480,8 @@ function lastBackupCell(job) {
  * through the same table: the config entry (type/schedule/rotation) plus
  * `server`, live `state`, and the last/next backup hints. Per-server reads the
  * active server; all-scope reads every server through the shared fan-out. The
- * only rendered difference is the leading Server column. */
+ * only rendered difference is the leading Server column. `clusters` is the
+ * uniform [{name, server}] the Add VM picker targets. */
 async function loadVms() {
   if (!isAllScope()) {
     const [{ clusters, vms }, orphans, status] = await Promise.all([
@@ -456,7 +492,7 @@ async function loadVms() {
     const discovered = await discoverByVm([...new Set(vms.map((v) => v.cluster))]);
     const nextRuns = status?.scheduler?.next_runs || {};
     return {
-      clusters,
+      clusters: clusters.map((c) => ({ name: c.name, server: null })),
       asOf: null,
       vms: vms.map((vm) => ({ ...vm, ...discovered[vm.uuid], next: nextRuns[vm.uuid] })),
       orphans,
@@ -492,7 +528,8 @@ async function loadVms() {
     )
   );
   return {
-    clusters: [],
+    clusters: cfg.flatMap((r) =>
+      (r.clusters || []).map((c) => ({ name: c.name, server: r.server_id }))),
     asOf: state.as_of,
     vms,
     orphans: orphanResults.flatMap((r) =>
@@ -586,17 +623,21 @@ window.openVm = (server, uuid) => {
 
 export async function renderVms() {
   const allScope = isAllScope();
-  const { vms, orphans, asOf } = await loadVms();
+  const { vms, orphans, asOf, clusters } = await loadVms();
   const simple = vmView === "simple";
   main.innerHTML = `
     <div class="toolbar"><h1>VMs</h1><span class="spacer"></span>
       ${segmentedHtml("vm-view", simple)}
+      <button class="primary" data-perm="inventory.write" id="vm-add"
+        ${clusters.length ? "" : `disabled title="add a cluster first"`}>Add VM…</button>
     </div>
     ${scopeContextHtml(asOf)}
     <div class="panel table-wrap">
       ${vms.length ? vmsTableHtml(vms, simple, allScope) : `<div class="empty">no VMs configured</div>`}
     </div>
     ${orphansPanelHtml(orphans, allScope)}`;
+  $("#vm-add")?.addEventListener("click", () =>
+    vmAddDialog(clusters[0].name, { clusters }));
   wireBackupButtons();
   wireVmEditButtons(vms);
   wireVmRemoveButtons(vms);
@@ -1421,14 +1462,6 @@ function restoreDialog(uuid, chains, opts = {}) {
 /* ---------------- metrics chart loaders ---------------- */
 /* Each fills a placeholder after its page renders; a metrics failure (or metrics
  * disabled → 503) just leaves an empty note, never breaking the page. */
-
-/* Compact category label for per-backup bars: "MM-DD HH:MM · level". */
-function backupBarLabel(iso, level) {
-  const d = new Date(iso);
-  const p = (n) => String(n).padStart(2, "0");
-  const when = `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-  return level ? `${when} · ${level}` : when;
-}
 
 function loadVmCharts(uuid) {
   const el = document.getElementById("vm-metrics");

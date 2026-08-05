@@ -15,6 +15,7 @@ import {
   fmtRate,
   fmtTime,
   isAllScope,
+  loadFleetVmNames,
   loadVmNames,
   main,
   repoCapacity,
@@ -26,7 +27,7 @@ import {
 } from "./core.js";
 import { C_GOLD, C_GREEN, C_TERRA, bySrvSeries, fmtSecs, ncChart, ratePoints } from "./charts.js";
 import { connectFleetMetricsStream, scheduleLiveRedraw } from "./live.js";
-import { fleetBackupsLoader, fleetSuccessLoader } from "./charts.js";
+import { fleetBackupBarsLoader, fleetSuccessLoader } from "./charts.js";
 import { onCleanup } from "./main.js";
 
 /* Cross-server metrics: only backup-level series are mirrored to the fleet
@@ -52,6 +53,7 @@ function fleetRepoSummaryHtml(repos) {
 }
 
 async function renderMetricsAll() {
+  await loadFleetVmNames();  // so the per-backup bars name VMs in their tooltip
   main.innerHTML = `
     <div class="pagehead"><h1>Metrics</h1><div class="sub">Across all backup servers.</div></div>
     ${fanoutCtxHtml()}
@@ -68,8 +70,12 @@ async function renderMetricsAll() {
   // --- Backup activity (cache-backed) ---
   const el = $("#m-fleet");
   ncChart(el, fleetSuccessLoader, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
-  ncChart(el, fleetBackupsLoader("duration_seconds"), { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
-  ncChart(el, fleetBackupsLoader("stored_bytes"), { title: "Stored data per backup", defaultRange: 2592000, fmtY: fmtBytes });
+  ncChart(el, fleetBackupBarsLoader("duration_seconds"), {
+    type: "bar", title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs
+  });
+  ncChart(el, fleetBackupBarsLoader("stored_bytes"), {
+    type: "bar", title: "Stored data per backup", defaultRange: 2592000, fmtY: fmtBytes
+  });
 
   // --- Host + service (live fan-out, per-server overlays) ---
   const hostEl = $("#m-host-all");

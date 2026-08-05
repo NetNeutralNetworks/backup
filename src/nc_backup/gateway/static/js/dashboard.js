@@ -20,7 +20,7 @@ import {
   usageClass,
   vmCell,
 } from "./core.js";
-import { fleetBackupsLoader, fleetSuccessLoader, fmtSecs, ncChart, successBucket, svgGauge } from "./charts.js";
+import { backupBars, fleetBackupBarsLoader, fleetSuccessLoader, fmtSecs, ncChart, successBucket, svgGauge } from "./charts.js";
 import { connectFleetMetricsStream, openFleetStream, upsertJobEvent } from "./live.js";
 import { srvCell, srvHead } from "./vms.js";
 import { jobsTable } from "./jobs.js";
@@ -231,7 +231,9 @@ function loadDashboardTrends(repos) {
   // volume metrics aren't mirrored, so only backup-level trends aggregate).
   if (isAllScope()) {
     ncChart(el, fleetSuccessLoader, { title: "Backup success rate", defaultRange: 2592000, fmtY: fmtPct });
-    ncChart(el, fleetBackupsLoader("duration_seconds", 500), { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs });
+    ncChart(el, fleetBackupBarsLoader("duration_seconds", 500), {
+      type: "bar", title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs
+    });
     return;
   }
 
@@ -262,13 +264,13 @@ function loadDashboardTrends(repos) {
     type: "stacked", connectGaps: true, live: true, kind: "repository"
   });
 
-  // Backup duration trend across all VMs.
+  // One bar per backup across all VMs, oldest left.
   ncChart(el, async (since) => {
     const d = await cachedApi(`/metrics/backups?kind=backup&limit=200${sinceQ(since, "&")}`)
       .catch(() => ({ samples: [] }));
-    const pts = (d.samples || []).filter((s) => s.duration_seconds != null)
-      .map((s) => ({ x: Date.parse(s.ts), y: s.duration_seconds }))
-      .sort((a, b) => a.x - b.x);
-    return [{ label: "duration", points: pts }];
-  }, { title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs, live: true, kind: "summary" });
+    return backupBars(d.samples, "duration_seconds");
+  }, {
+    type: "bar", title: "Backup duration", defaultRange: 2592000, fmtY: fmtSecs,
+    live: true, kind: "summary"
+  });
 }

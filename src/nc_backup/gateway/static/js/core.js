@@ -154,6 +154,23 @@ export function fmtRate(bps) {
   return `${fmtBytes(bps)}/s`;
 }
 
+// Byte count as the shortest string parseSize() maps back to the SAME number —
+// for size *inputs*, where fmtBytes' rounding would silently rewrite the stored
+// value on a save the user never touched. Falls back to the plain integer when
+// no unit divides it exactly.
+const _EXACT_UNITS = [
+  ["TiB", 1024 ** 4], ["GiB", 1024 ** 3], ["MiB", 1024 ** 2], ["KiB", 1024],
+  ["TB", 1e12], ["GB", 1e9], ["MB", 1e6], ["KB", 1e3],
+];
+export function fmtSize(n) {
+  if (n == null) return "";
+  if (n === 0) return "0";
+  for (const [unit, size] of _EXACT_UNITS) {
+    if (n % size === 0) return `${n / size}${unit}`;
+  }
+  return String(n);
+}
+
 /* Storage-pressure coloring shared by every usage bar/tile. */
 export function usageClass(pct) { return pct > 90 ? "err" : pct > 75 ? "warn" : ""; }
 
@@ -429,6 +446,11 @@ export async function loadVmNames() {
 export function vmCell(name, uuid) {
   const u = `<span class="mono small muted">${esc(uuid || "")}</span>`;
   return name ? `${esc(name)}<br>${u}` : `<span class="mono small">${esc(uuid || "—")}</span>`;
+}
+
+/* Compact VM label for chart legends/tooltips: the known name, else a short uuid. */
+export function vmShort(uuid) {
+  return vmNames[uuid] || (uuid || "").slice(0, 8);
 }
 
 export async function callerPerms() {

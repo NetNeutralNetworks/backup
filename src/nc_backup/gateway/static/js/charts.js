@@ -1,7 +1,7 @@
 /* Chart series colors — the single source for every hardcoded series color. */
 
 import { liveCharts } from "./state.js";
-import { esc, fleet, serverLabel, sinceQ } from "./core.js";
+import { esc, fleet, serverLabel, sinceQ, vmShort } from "./core.js";
 export const C_BLUE = "#4a90d9", C_TERRA = "#e2725b", C_GREEN = "#5cb85c", C_GOLD = "#c9a227";
 const C_RED = "#e05a4e";  // matches --err (dark)
 const _CHART_PALETTE = [C_BLUE, C_TERRA, C_GREEN, C_GOLD];
@@ -27,10 +27,37 @@ export async function fleetSuccessLoader(since) {
   const d = await fleet(`/metrics/success?bucket=${successBucket(since)}${sinceQ(since, "&")}`);
   return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s.total ? Math.round((100 * s.succeeded) / s.total) : null }));
 }
-export function fleetBackupsLoader(field, limit = 1000) {
+export function fleetBackupBarsLoader(field, limit = 1000) {
   return async (since) => {
     const d = await fleet(`/metrics/backups?kind=backup&limit=${limit}${sinceQ(since, "&")}`);
-    return bySrvSeries(d.samples, (s) => ({ x: Date.parse(s.ts), y: s[field] }));
+    return backupBars(d.samples, field, { server: true });
+  };
+}
+
+/* Compact category label for per-backup bars: "MM-DD HH:MM · level". */
+export function backupBarLabel(iso, level) {
+  const d = new Date(iso);
+  const p = (n) => String(n).padStart(2, "0");
+  const when = `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return level ? `${when} · ${level}` : when;
+}
+
+/* Backup-summary rows -> per-backup bars: one bar per backup, oldest left, on a
+ * category axis — so a burst of backups and a quiet night take the same width.
+ * Both `/metrics/backups` (no uuid) and the fleet cache return rows newest-first,
+ * hence the sort. The identity (server · VM · level) goes in each category's
+ * `sub`, which buildBarOption renders in the tooltip, keeping the axis short. */
+export function backupBars(samples, field, opts = {}) {
+  const rows = (samples || [])
+    .filter((s) => s[field] != null)
+    .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+  return {
+    categories: rows.map((s) => ({
+      label: backupBarLabel(s.ts),
+      sub: [opts.server && s.server_id ? serverLabel(s.server_id) : null,
+        vmShort(s.uuid), s.level].filter(Boolean).join(" · "),
+    })),
+    series: [{ label: opts.label || field.replace(/_.*/, ""), color: opts.color, data: rows.map((s) => s[field]) }],
   };
 }
 
@@ -302,10 +329,13 @@ function buildTimeOption(series, opts, domainMin, domainMax) {
 }
 
 /* Build the ECharts option for a category bar / grouped-bar chart.
- * data = {categories:[{label,sub?}], series:[{label?,color?,data:[num|null]}]} */
+ * data = {categories:[{label,sub?}], series:[{label?,color?,data:[num|null]}]}
+ * `sub` is per-bar detail too long for the axis (e.g. server · VM · level); it
+ * shows under the label in the tooltip. */
 function buildBarOption(data, opts) {
   const fy = _NUMFMT(opts.fmtY);
   const cats = (data.categories || []).map((c) => c.label);
+  const subs = (data.categories || []).map((c) => c.sub || "");
   const many = cats.length > 40;
   const ecSeries = (data.series || []).map((s, i) => {
     const color = s.color || _CHART_PALETTE[i % _CHART_PALETTE.length];
@@ -327,7 +357,18 @@ function buildBarOption(data, opts) {
       : { show: false },
     tooltip: {
       trigger: "axis", axisPointer: { type: "shadow" }, confine: true,
-      valueFormatter: (v) => fy(v)
+      // Hand-built (not valueFormatter) so `sub` gets its own line. Everything
+      // interpolated here is data — escape it.
+      formatter: (ps) => {
+        const i = ps[0]?.dataIndex ?? 0;
+        const rows = ps.filter((p) => p.value != null)
+          .map((p) => `${p.marker}${esc(p.seriesName)} <b>${esc(fy(p.value))}</b>`);
+        return [
+          esc(cats[i] || ""),
+          subs[i] ? `<span style="opacity:.7">${esc(subs[i])}</span>` : "",
+          ...rows,
+        ].filter(Boolean).join("<br>");
+      },
     },
     xAxis: { type: "category", data: cats, axisLabel: { hideOverlap: true, interval: "auto" } },
     yAxis: { type: "value", min: 0, axisLabel: { formatter: (v) => fy(v) }, splitNumber: 3 },
