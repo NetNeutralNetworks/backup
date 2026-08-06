@@ -3908,6 +3908,11 @@ components:
           - type: string
           - type: 'null'
           title: Last Backup Job Id
+        last_backup_ok_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Ok At
       type: object
       required:
       - uuid
@@ -3919,6 +3924,7 @@ components:
       - last_backup_status
       - last_backup_level
       - last_backup_job_id
+      - last_backup_ok_at
       title: DiscoveredDomain
     HTTPValidationError:
       properties:
@@ -6519,6 +6525,11 @@ components:
           - type: string
           - type: 'null'
           title: Last Backup Job Id
+        last_backup_ok_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Ok At
         last_verify_at:
           anyOf:
           - type: string
@@ -6582,6 +6593,7 @@ components:
       - last_backup_status
       - last_backup_level
       - last_backup_job_id
+      - last_backup_ok_at
       - last_verify_at
       - last_verify_status
       - last_verify_job_id

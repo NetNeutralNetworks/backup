@@ -191,6 +191,7 @@ def test_succeeded_backup_records_summary_and_last_backup(tmp_path, monkeypatch)
     vm = store.get_vm("a1a1a1a1-1111-1111-1111-111111111111")
     assert vm["last_backup_status"] == "succeeded"
     assert vm["last_backup_job_id"] == job.id
+    assert vm["last_backup_ok_at"] == job.ended_at  # anchor advanced
     assert vm["hypervisor"] == "h"  # recorded on locate
     # A summary row exists for the succeeded backup.
     assert store.get_summary(job.id) is not None
@@ -255,10 +256,9 @@ def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):
 
     job = asyncio.run(scenario())
     assert job.status == "failed"
-    assert (
-        store.get_vm("a1a1a1a1-1111-1111-1111-111111111111")["last_backup_status"]
-        == "failed"
-    )
+    vm = store.get_vm("a1a1a1a1-1111-1111-1111-111111111111")
+    assert vm["last_backup_status"] == "failed"
+    assert vm["last_backup_ok_at"] is None  # a failure never anchors staleness
     assert store.get_summary(job.id) is None  # no summary for a failed backup
 
 

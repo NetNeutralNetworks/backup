@@ -13,6 +13,7 @@
   --on-accent: #08111c;
   --ok: #3fb96a;
   --warn: #e0a63a;
+  --alert: #e0803a;
   --err: #e05a4e;
   --run: #4da3ff;
   /* soft tints for pills/badges */
@@ -36,6 +37,7 @@
   --on-accent: #ffffff;
   --ok: #1f9d54;
   --warn: #b0741a;
+  --alert: #c2551a;
   --err: #cf3b2f;
   --run: #2563eb;
   --accent-soft: rgba(37, 99, 235, .12);
@@ -57,6 +59,7 @@
     --on-accent: #ffffff;
     --ok: #1f9d54;
     --warn: #b0741a;
+    --alert: #c2551a;
     --err: #cf3b2f;
     --run: #2563eb;
     --accent-soft: rgba(37, 99, 235, .12);
@@ -251,8 +254,10 @@ h1 .crumb { color: var(--text-dim); font-weight: 400; }
 .bar-fill.warn { background: var(--warn); }
 .bar-fill.err { background: var(--err); }
 
-/* health status accents (dashboard tiles, ages) */
+/* health status accents (dashboard tiles, ages); warn → alert → err escalates
+   with the number of scheduled backups missed */
 .status-warn { color: var(--warn); }
+.status-alert { color: var(--alert); }
 .status-err { color: var(--err); }
 
 /* tables */

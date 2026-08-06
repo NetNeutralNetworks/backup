@@ -294,6 +294,7 @@ class VmStateRow(_Row):
     last_backup_status: str | None
     last_backup_level: str | None
     last_backup_job_id: str | None
+    last_backup_ok_at: str | None  # last succeeded/skipped backup
     last_verify_at: str | None
     last_verify_status: str | None
     last_verify_job_id: str | None

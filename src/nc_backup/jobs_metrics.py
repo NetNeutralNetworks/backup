@@ -212,6 +212,19 @@ class JobMetricsMixin:
     @staticmethod
     def _record_last_backup(metrics: MetricsStore, job: Job) -> None:
         JobMetricsMixin._record_last(metrics, job, "backup")
+        # `last_backup_at` moves on every terminal backup, so it can't tell
+        # "protected" from "failing nightly". Anchor staleness on the last good
+        # one instead; `skipped` is good — below-threshold means the existing
+        # chain is still current.
+        if job.status in ("succeeded", "skipped"):
+            metrics.upsert_last_backup_ok(
+                {
+                    "uuid": job.uuid,
+                    "cluster": job.cluster,
+                    "name": job.name,
+                    "last_backup_ok_at": job.ended_at,
+                }
+            )
 
     @staticmethod
     def _record_last_restore(metrics: MetricsStore, job: Job) -> None:

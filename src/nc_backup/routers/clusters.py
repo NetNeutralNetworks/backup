@@ -92,6 +92,7 @@ class DiscoveredDomain(BaseModel):
     last_backup_status: str | None
     last_backup_level: str | None
     last_backup_job_id: str | None
+    last_backup_ok_at: str | None  # last succeeded/skipped backup
 
 
 class DiscoverList(BaseModel):

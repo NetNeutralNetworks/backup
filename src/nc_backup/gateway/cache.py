@@ -99,6 +99,7 @@ _VM_STATE_COLS = (
     "last_backup_status",
     "last_backup_level",
     "last_backup_job_id",
+    "last_backup_ok_at",
     "last_verify_at",
     "last_verify_status",
     "last_verify_job_id",
@@ -197,6 +198,7 @@ _SCHEMA = """
       last_restore_at TEXT, last_restore_status TEXT, last_restore_level TEXT,
       last_restore_job_id TEXT,
       last_mount_at TEXT, last_mount_status TEXT, last_mount_job_id TEXT,
+      last_backup_ok_at TEXT,  -- column order tracks the ALTER deltas
       PRIMARY KEY (server_id, uuid)
     );
 
@@ -252,10 +254,15 @@ _MIGRATION_V2 = """
       PRIMARY KEY (server_id, id)
     );
 """
-_VERSION = 2
-_BASELINE = 0
-# A fresh DB runs _SCHEMA; deltas adopt pre-existing files (v1 → +schedules).
-_MIGRATIONS: tuple[str, ...] = (_SCHEMA, _MIGRATION_V2)
+_MIGRATION_V3 = """
+    ALTER TABLE vm_state ADD COLUMN last_backup_ok_at TEXT;
+"""
+_VERSION = 3
+_BASELINE = 1  # the cache has always been versioned; nothing predates v1
+# A fresh DB runs _SCHEMA; deltas upgrade existing files (v1 → +schedules,
+# v2 → +last_backup_ok_at). _SCHEMA is deliberately not a delta: it tracks the
+# current shape, so replaying it would collide with the ALTERs that follow.
+_MIGRATIONS: tuple[str, ...] = (_MIGRATION_V2, _MIGRATION_V3)
 
 
 def _epoch_to_iso(epoch: float) -> str:

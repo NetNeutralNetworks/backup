@@ -157,6 +157,32 @@ def test_cache_upsert_and_scope(tmp_path):
     c.close()
 
 
+def test_cache_upgrades_an_existing_db_in_place(tmp_path):
+    """An older cache file is migrated, not recreated: mirrored rows survive and
+    the new column is added. Simulated by rolling a current DB back a version."""
+    import sqlite3
+
+    from nc_backup.gateway import cache as cache_mod
+
+    path = tmp_path / "c.db"
+    c = FleetCache(path)
+    c.upsert_vm_states("a", [{"uuid": "u1", "last_backup_status": "failed"}])
+    c.close()
+
+    conn = sqlite3.connect(path)  # rewind to v2: drop the v3 column
+    conn.executescript(
+        "BEGIN;\nALTER TABLE vm_state DROP COLUMN last_backup_ok_at;\n"
+        f"PRAGMA user_version = {cache_mod._VERSION - 1};\nCOMMIT;"
+    )
+    conn.close()
+
+    c = FleetCache(path)
+    row = c.vm_states()[0]
+    assert row["last_backup_status"] == "failed"  # mirrored data kept
+    assert row["last_backup_ok_at"] is None  # new column, not yet written
+    c.close()
+
+
 def test_cache_audit_append_only(tmp_path):
     c = FleetCache(tmp_path / "c.db")
     row = {"id": 7, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}

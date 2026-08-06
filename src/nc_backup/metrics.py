@@ -46,7 +46,8 @@ _SCHEMA = """
       last_verify_at TEXT, last_verify_status TEXT, last_verify_job_id TEXT,
       last_restore_at TEXT, last_restore_status TEXT, last_restore_level TEXT,
       last_restore_job_id TEXT,
-      last_mount_at TEXT, last_mount_status TEXT, last_mount_job_id TEXT
+      last_mount_at TEXT, last_mount_status TEXT, last_mount_job_id TEXT,
+      last_backup_ok_at TEXT  -- column order tracks the ALTER deltas
     );
 
     CREATE TABLE IF NOT EXISTS repository_samples (
@@ -156,7 +157,7 @@ _SCHEMA = """
     CREATE INDEX IF NOT EXISTS idx_hostfs_ts ON host_fs_samples(ts);
     CREATE INDEX IF NOT EXISTS idx_hostfs_mount_ts ON host_fs_samples(mount, ts);
 """
-_VERSION = 5  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 6  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see store.open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION (see store.py for the
@@ -313,6 +314,10 @@ _MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE vm_state ADD COLUMN last_mount_status TEXT;
     ALTER TABLE vm_state ADD COLUMN last_mount_job_id TEXT;
     """,
+    # 6 — last *good* backup, the anchor for schedule-aware staleness.
+    """
+    ALTER TABLE vm_state ADD COLUMN last_backup_ok_at TEXT;
+    """,
 )
 
 # Discovery columns owned by the discovery writer; last-backup/last-verify
@@ -324,6 +329,9 @@ _LAST_BACKUP_COLS = (
     "last_backup_level",
     "last_backup_job_id",
 )
+# Its own group, deliberately: `_upsert_vm_cols` writes `row.get(col)`, so folding
+# this into _LAST_BACKUP_COLS would null the anchor on every failed backup.
+_LAST_BACKUP_OK_COLS = ("last_backup_ok_at",)
 _LAST_VERIFY_COLS = ("last_verify_at", "last_verify_status", "last_verify_job_id")
 _LAST_RESTORE_COLS = (
     "last_restore_at",
@@ -576,6 +584,10 @@ class MetricsStore:
 
     def upsert_last_backup(self, row: dict[str, Any]) -> None:
         self._upsert_vm_cols(row, _LAST_BACKUP_COLS)
+
+    def upsert_last_backup_ok(self, row: dict[str, Any]) -> None:
+        """Advance the last-*good*-backup anchor (succeeded or skipped only)."""
+        self._upsert_vm_cols(row, _LAST_BACKUP_OK_COLS)
 
     def upsert_last_verify(self, row: dict[str, Any]) -> None:
         self._upsert_vm_cols(row, _LAST_VERIFY_COLS)

@@ -69,6 +69,43 @@ def test_vm_state_disjoint_writers_do_not_clobber(tmp_path):
     assert row["last_backup_status"] == "succeeded"
 
 
+def test_last_backup_ok_anchor_survives_later_failures(tmp_path):
+    """The last-*good*-backup anchor is what schedule-aware staleness counts
+    from, so a later failed backup must not move or clear it."""
+    store = MetricsStore(tmp_path / "m.db")
+    good = _iso(hours=3)
+    store.upsert_last_backup(
+        {
+            "uuid": "u1",
+            "cluster": "c1",
+            "name": "vm1",
+            "last_backup_at": good,
+            "last_backup_status": "succeeded",
+            "last_backup_level": "full",
+            "last_backup_job_id": "b1",
+        }
+    )
+    store.upsert_last_backup_ok(
+        {"uuid": "u1", "cluster": "c1", "name": "vm1", "last_backup_ok_at": good}
+    )
+    assert store.get_vm("u1")["last_backup_ok_at"] == good
+
+    store.upsert_last_backup(
+        {
+            "uuid": "u1",
+            "cluster": "c1",
+            "name": "vm1",
+            "last_backup_at": _iso(hours=1),
+            "last_backup_status": "failed",
+            "last_backup_level": "inc",
+            "last_backup_job_id": "b2",
+        }
+    )
+    row = store.get_vm("u1")
+    assert row["last_backup_status"] == "failed" and row["last_backup_job_id"] == "b2"
+    assert row["last_backup_ok_at"] == good  # anchor untouched
+
+
 def test_last_restore_and_mount_writers_are_disjoint(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
     store.upsert_last_backup(

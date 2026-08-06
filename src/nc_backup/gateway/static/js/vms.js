@@ -34,7 +34,7 @@ import {
   vmCell,
 } from "./core.js";
 import { C_GOLD, C_GREEN, C_TERRA, backupBarLabel, fmtSecs, ncChart } from "./charts.js";
-import { ROTATION_HELP, SCHEDULE_HELP, cronFieldHtml, cronShort, logView, openModal, serverOptionsHtml, wireCronField, wireForm, wireTypedConfirm } from "./components.js";
+import { ROTATION_HELP, SCHEDULE_HELP, cronFieldHtml, cronNextFires, cronShort, logView, openModal, parseCron, serverOptionsHtml, wireCronField, wireForm, wireTypedConfirm } from "./components.js";
 import { segmentedHtml, wireViewToggle } from "./inventory.js";
 import { jobsTable, scheduleDialog } from "./jobs.js";
 import { configSchema, schemaDef } from "./config.js";
@@ -468,12 +468,39 @@ export function hypervisorRemoveDialog(clusterName, hvName) {
   });
 }
 
-/* Last-backup status cell: outcome pill + when it ended, colored by age. */
-function lastBackupCell(job) {
+/* Scheduled backups that have come and gone since the last *good* one (cap 3).
+ * `last_backup_at` moves on every terminal job, so age alone can't see a VM
+ * failing nightly; anchoring on the last succeeded/skipped run can. No
+ * schedule → no cadence to miss → no color. */
+function backupStrikes(vm) {
+  if (!vm.schedule) return 0;
+  if (!vm.last_backup_ok_at) return 3;  // scheduled, never a good backup
+  let c;
+  try { c = parseCron(vm.schedule); } catch { return 0; }
+  const now = Date.now();
+  return cronNextFires(c, 3, new Date(vm.last_backup_ok_at))
+    .filter((t) => t.getTime() <= now).length;
+}
+const STRIKE_CLASS = ["", "status-warn", "status-alert", "status-err"];
+
+/* Plain-text explanation of the color; empty when there is nothing to explain. */
+function strikeLabel(vm, n) {
+  if (!n) return "";
+  const since = vm.last_backup_ok_at
+    ? `since the last good backup (${fmtTime(vm.last_backup_ok_at)})`
+    : "— no successful backup on record";
+  return `${n}${n > 2 ? "+" : ""} scheduled backup${n === 1 ? "" : "s"} missed ${since}`;
+}
+
+/* Last-backup status cell: outcome pill + when it ended, colored by strikes. */
+function lastBackupCell(vm) {
+  const job = vm.last;
   if (!job) return `<span class="muted">never</span>`;
   const at = job.ended_at || job.started_at;
-  const cls = ageClass(at) || "muted";
-  return `${pill(job.status)} <span class="${cls} small">${fmtTime(at)}</span>`;
+  const n = backupStrikes(vm);
+  const cls = STRIKE_CLASS[n] || "muted";
+  const title = n ? ` title="${esc(strikeLabel(vm, n))}"` : "";
+  return `${pill(job.status)} <span class="${cls} small"${title}>${fmtTime(at)}</span>`;
 }
 
 /* VM rows for the current scope, normalized to ONE shape so both scopes render
@@ -522,6 +549,7 @@ async function loadVms() {
           last: live?.last_backup_at
             ? { status: live.last_backup_status, ended_at: live.last_backup_at }
             : null,
+          last_backup_ok_at: live?.last_backup_ok_at,
           next: nextRuns.get(key(r.server_id, vm.uuid)),
         };
       })
@@ -538,7 +566,7 @@ async function loadVms() {
   };
 }
 
-/* uuid -> {state, hypervisor, last} from each cluster's libvirt discovery. */
+/* uuid -> {state, hypervisor, last, last_backup_ok_at} per cluster discovery. */
 async function discoverByVm(clusterNames) {
   const lists = await Promise.all(
     clusterNames.map((n) =>
@@ -554,6 +582,7 @@ async function discoverByVm(clusterNames) {
         last: d.last_backup_status
           ? { status: d.last_backup_status, ended_at: d.last_backup_at }
           : null,
+        last_backup_ok_at: d.last_backup_ok_at,
       };
   return map;
 }
@@ -581,7 +610,7 @@ function vmsTableHtml(vms, simple, allScope) {
         <td>${esc(vm.type)}</td>
         <td class="mono small" title="${esc(vm.schedule || "manual")}">${simple ? esc(cronShort(vm.schedule)) : esc(vm.schedule || "manual")}</td>
         ${simple ? "" : `<td class="small">${esc(vm.state || "—")}</td>`}
-        <td>${lastBackupCell(vm.last)}</td>
+        <td>${lastBackupCell(vm)}</td>
         ${simple ? "" : `<td class="small">${vm.next ? fmtTime(vm.next) : "—"}</td>`}
         ${vmActionsCell(vm, vm.server)}
       </tr>`).join("")}</tbody></table>`;
@@ -745,7 +774,7 @@ export async function renderVmDetail(uuid) {
     <div class="panel">${jobsTable(jobs)}</div>`;
 
   loadVmCharts(uuid);
-  loadVmHealth(uuid);
+  loadVmHealth(uuid, vm?.schedule);
   wireBackupButtons();
   $("#locate-link")?.addEventListener("click", async (e) => {
     e.preventDefault();
@@ -1556,23 +1585,20 @@ function loadVmCharts(uuid) {
   });
 }
 
-/* Age-based coloring for "last backup/verify" values: stale = attention. */
-function ageClass(iso) {
-  if (!iso) return "";
-  const days = (Date.now() - Date.parse(iso)) / 86400000;
-  return days > 2 ? "status-err" : days > 1 ? "status-warn" : "";
-}
 
 /* VM-page health header: last backup/verify, success rate, compression —
  * one read-model call, no filesystem walk. Silent when metrics are off. */
-async function loadVmHealth(uuid) {
+async function loadVmHealth(uuid, schedule) {
   const r = await cachedApi(`/metrics/vms?uuid=${encodeURIComponent(uuid)}`).catch(() => null);
   const d = r?.vms?.[0];
   if (!d) return;
   const s = d.state || {};
   const backupEl = document.getElementById("vm-last-backup");
   if (backupEl && s.last_backup_at) {
-    backupEl.className = ageClass(s.last_backup_at);
+    const vm = { schedule, last_backup_ok_at: s.last_backup_ok_at };
+    const n = backupStrikes(vm);
+    backupEl.className = STRIKE_CLASS[n];
+    backupEl.title = strikeLabel(vm, n);
     backupEl.innerHTML = `${pill(s.last_backup_status || "?")} ${fmtTime(s.last_backup_at)}
       <span class="muted small">${esc(s.last_backup_level || "")}</span>`;
   }

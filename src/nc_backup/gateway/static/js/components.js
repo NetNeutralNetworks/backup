@@ -75,7 +75,7 @@ function cronDayMatches(c, day) {
 }
 
 /* Next `count` fire times strictly after `from` (scans up to two years). */
-function cronNextFires(c, count = 3, from = new Date()) {
+export function cronNextFires(c, count = 3, from = new Date()) {
   const fires = [];
   const hours = [...c.hour].sort((a, b) => a - b);
   const minutes = [...c.minute].sort((a, b) => a - b);
