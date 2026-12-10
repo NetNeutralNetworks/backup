@@ -2,7 +2,7 @@
 #   nc-backup-api     : control-plane API + scheduler (does the backups)  :8443
 #   nc-backup-gateway : web UI + reverse proxy to the API                 :9443
 #
-#   mkdir -p ../volumes/{tls,api,gateway,state-api,state-gateway} /mnt/NFS/Backup/nc-backup
+#   mkdir -p ../volumes/{tls,api,gateway,state-api,state-gateway} /mnt/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
 #   cp gateway.config.example.yaml ../volumes/gateway/config.yaml
 #   export COMPOSE_PROFILES=api,gateway    # both services are profiled, so a bare
