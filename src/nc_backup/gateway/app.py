@@ -231,6 +231,7 @@ def _ssl_context(cert: str, key: str, cacert: str) -> ssl.SSLContext:
     (httpx can't combine ``verify=<cafile>`` with ``cert=``.)
     """
     ctx = ssl.create_default_context(cafile=cacert)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(certfile=cert, keyfile=key)
     return ctx
 

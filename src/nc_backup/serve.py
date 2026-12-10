@@ -161,7 +161,7 @@ def https_config(
 
     `mtls=False` (the gateway) still serves HTTPS from the same cert/key but
     lets clients in without a certificate — browsers authenticate per-session
-    instead."""
+    instead. Both listeners accept TLS 1.3 only."""
     mtls_kwargs: dict[str, object] = (
         {
             "ssl_ca_certs": str(client_ca_cert()),
@@ -171,7 +171,7 @@ def https_config(
         if mtls
         else {}
     )
-    return uvicorn.Config(
+    config = uvicorn.Config(
         app,
         host=host,
         port=port,
@@ -187,6 +187,9 @@ def https_config(
         timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
         **mtls_kwargs,
     )
+    config.load()  # builds config.ssl, which uvicorn then serves as-is
+    config.ssl.minimum_version = ssl.TLSVersion.TLSv1_3
+    return config
 
 
 def _require_tls_present(*, mtls: bool = False) -> None:

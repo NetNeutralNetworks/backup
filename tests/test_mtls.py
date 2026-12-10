@@ -149,6 +149,19 @@ def test_https_without_client_cert_refused(certs):
                 c.get(f"https://127.0.0.1:{port}/health")
 
 
+@pytest.mark.parametrize("mtls", [True, False])  # API and gateway listeners
+def test_https_refuses_tls12(certs, mtls):
+    _serve_https(_app(), certs)  # stage the PKI
+    sock, port = _tcp_socket()
+    cfg = https_config(_app(), "127.0.0.1", port, "warning", mtls=mtls)
+    with _ServerThread(cfg, [sock]):
+        ctx = _ctx(certs, "admin")
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        with httpx.Client(verify=ctx) as c:
+            with pytest.raises((httpx.ConnectError, httpx.TransportError)):
+                c.get(f"https://127.0.0.1:{port}/health")
+
+
 def test_split_cas_verify_independently(certs):
     """With distinct server and client CAs, the listener presents a cert from
     the server CA and authenticates clients against the client CA — neither

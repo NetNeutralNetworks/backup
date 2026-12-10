@@ -80,6 +80,7 @@ def _ssl_context(args: argparse.Namespace) -> ssl.SSLContext:
                 f"--insecure"
             )
         ctx = ssl.create_default_context(cafile=cafile)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     identity = _client_identity(args)
     if identity:
         ctx.load_cert_chain(certfile=identity[0], keyfile=identity[1])
@@ -358,6 +359,7 @@ def _verify_backend(entry: Any) -> bool:
     """
     bundle = config.server_bundle(entry.id)
     ctx = ssl.create_default_context(cafile=str(bundle.cacert))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(certfile=str(bundle.cert), keyfile=str(bundle.key))
     try:
         with httpx.Client(verify=ctx, timeout=10.0) as client:
@@ -492,6 +494,7 @@ def _fleet_send(servers: list[Any]):
     for entry in servers:
         bundle = config.server_bundle(entry.id)
         ctx = ssl.create_default_context(cafile=str(bundle.cacert))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.load_cert_chain(certfile=str(bundle.cert), keyfile=str(bundle.key))
         key = OKPKey.import_key(bundle.key.read_bytes())
         host = (urlsplit(str(entry.url)).hostname or "").lower()
