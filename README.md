@@ -26,6 +26,52 @@ truth for configuration.
 
 ## Installation
 
+nc-backup runs in Docker (`compose.yaml`) and is managed with `make` (`make
+help` lists the targets), with the layout the other ncubed servers use: the repo
+in `/opt/ncubed/servers/nc-backup/app`, make's settings in `../env/.env`, and
+configs, PKI, state and backups in `../volumes`.
+
+```bash
+mkdir -p /opt/ncubed/servers/nc-backup/app
+cd /opt/ncubed/servers/nc-backup/app
+git clone git@github.com:NetNeutralNetworks/backup.git .
+sudo make install            # or: sudo make install ROLE=all FQDN=backup1.example.com
+```
+
+`ROLE` picks the services: `api` (the backup server), `gateway` (the web UI,
+for remote backup servers) or `all`. It is asked once and saved in `../env/.env`.
+`make install` then installs Docker (if missing), loads the `nbd` module for
+file-restore mounts (now and at boot), creates the bind-mount folders, writes
+minimal service configs (`../volumes/api/config.yaml`,
+`../volumes/gateway/config.yaml`; existing ones are kept) and starts the stack:
+the API on `:8443`, the web UI on `:9443`. The web UI's `admin` password is
+printed once; for OIDC logins set `auth.mode: oauth` in the gateway config (see
+`gateway.config.example.yaml`). With `ROLE=all` the local API is enrolled in the
+gateway as server `local` while the gateway has no servers yet.
+
+Then put the SSH key that logs in to the hypervisors as root in
+`../volumes/api/qemu-ssh/` (`id_ed25519`) and add clusters in the web UI or with
+`nbctl` in the API container (`docker exec -it nc-backup-api nbctl clusters add
+…`). Host keys are managed by the service — see **SSH host keys** below.
+
+Site specifics (Traefik labels, host networking, other ports) go in an untracked
+`compose.override.yaml`: make runs plain `docker compose`, which merges it.
+
+**Updates.** `sudo make deploy` backs up, then runs `make update`: `git pull
+--ff-only`, build, and restart. It refuses while the API has active jobs
+(backups, restores, file-restore mounts), as a restart kills them; `FORCE=1`
+restarts anyway. `sudo make backup` writes configs, PKI and databases to
+`../volumes/backups/` (the archive holds private keys); to roll back, check out
+the previous tag and `sudo make restore FILE=<archive> CONFIRM=yes`.
+
+**Remote backup servers.** On the backup server (`ROLE=api`), `docker exec
+nc-backup-api nbctl pki export-gateway --stdout` prints its enrollment string.
+Add it in the web UI, or on the gateway host with `docker exec -i
+nc-backup-gateway nbctl gateway servers add -` (paste the string, then Ctrl-D),
+then `sudo make restart`.
+
+### Without Docker
+
 1. Install the tools on the backup server:
 
    ```bash
@@ -52,7 +98,7 @@ truth for configuration.
    Fill in at least one `backup_server.repositories.repositories` entry and one
    cluster in the API file.
 
-4. Run the services (or use `compose.yaml`):
+4. Run the services:
 
    ```bash
    nc-backup serve-api --config-file /etc/ncubed/nc-backup/api/config.yaml
