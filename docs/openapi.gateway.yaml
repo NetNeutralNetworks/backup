@@ -73,6 +73,7 @@ paths:
       responses:
         "302": { description: Session established; redirect to / }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { description: IdP unreachable; use the break-glass login }
 
   /auth/login:
     get:
@@ -81,13 +82,10 @@ paths:
       security: []
       responses:
         "302": { description: Redirect to OIDC provider (oauth mode) }
-        "200":
-          description: Login form context (local mode)
-          content:
-            application/json: { schema: { type: object } }
+        "503": { description: IdP unreachable; use the break-glass login }
     post:
       tags: [auth]
-      summary: Submit credentials (local mode)
+      summary: Submit credentials (local mode, or break-glass in oauth mode)
       security: []
       requestBody:
         required: true
@@ -109,7 +107,12 @@ paths:
                 properties:
                   user: { type: string }
                   role: { type: string }
+        "400": { description: Body is not a JSON object }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "429":
+          description: Too many failed logins for this user and source; retry after `Retry-After` seconds
+          headers:
+            Retry-After: { schema: { type: integer } }
 
   /auth/logout:
     post:
@@ -155,6 +158,9 @@ paths:
                 properties:
                   detail: { type: string, example: not authenticated }
                   mode: { $ref: "#/components/schemas/AuthMode" }
+                  breakglass:
+                    type: boolean
+                    description: oauth mode with local break-glass users configured
 
   /fleet/audit:
     get:

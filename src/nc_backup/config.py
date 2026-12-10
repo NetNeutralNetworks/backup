@@ -945,7 +945,7 @@ def _harden_gateway(gateway: GatewayConfig, path: pathlib.Path) -> None:
     a restart. Best-effort on write."""
     changed = False
     local = gateway.auth.local
-    if gateway.auth.mode == AuthMode.LOCAL and local is not None:
+    if local is not None:  # local users, or break-glass users under oauth
         hashed = 0
         for user in local.users:
             if not is_hashed(user.password):

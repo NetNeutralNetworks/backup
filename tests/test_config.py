@@ -745,7 +745,16 @@ def test_load_api_config_initialize_writes_default(tmp_path):
     assert svc.backup_server.config.api.port == 8443  # defaults populated
 
 
-def test_load_gateway_config_initialize_hardens_gateway(tmp_path):
+_OIDC = {
+    "issuer": "https://idp.example",
+    "client_id": "c",
+    "client_secret": "x",
+    "redirect_base": "https://ui.example",
+}
+
+
+@pytest.mark.parametrize("mode", ["local", "oauth"])  # oauth: break-glass users
+def test_load_gateway_config_initialize_hardens_gateway(tmp_path, mode):
     import yaml
     from nc_backup import passwords
 
@@ -756,10 +765,11 @@ def test_load_gateway_config_initialize_hardens_gateway(tmp_path):
                 {
                     "gateway": {
                         "auth": {
-                            "mode": "local",
+                            "mode": mode,
                             "local": {
                                 "users": [{"username": "a", "password": "changeme"}]
                             },
+                            "oauth": _OIDC if mode == "oauth" else None,
                         }
                     },
                 }

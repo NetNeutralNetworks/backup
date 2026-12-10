@@ -371,26 +371,27 @@ export function renderLogin() {
   disconnectMetricsStream();
   disposeCharts(true);
   showAppChrome(false);
-  // Fetch mode if we don't know it yet (first load lands here on 401).
-  const modePromise = authMode !== "none"
-    ? Promise.resolve(authMode)
-    : fetch("/auth/me").then((r) => r.status === 401 ? r.json().then((d) => d.mode || "local").catch(() => "local") : "local").catch(() => "local");
-  Promise.resolve(modePromise).then((mode) => {
-    setAuthMode(mode);
-    const body = mode === "oauth"
-      ? `<p class="muted">Sign in to continue.</p>
-         <button class="primary" id="sso-btn" style="width:100%">Sign in with SSO</button>`
-      : `<label class="field"><span>Username</span><input type="text" id="login-user" autocomplete="username"></label>
-         <label class="field"><span>Password</span><input type="password" id="login-pass" autocomplete="current-password"></label>
-         <div class="form-error" id="login-error"></div>
-         <button class="primary" id="login-btn" style="width:100%">Sign in</button>`;
-    main.innerHTML = `<div class="login-wrap"><div class="panel login-card">
-      <div class="brand" style="justify-content:center; padding-top:0">
-        <span class="brand-mark">nc</span><span class="brand-name">backup</span>
-      </div>${body}</div></div>`;
-    if (mode === "oauth") {
-      $("#sso-btn").onclick = () => { location.href = "/auth/login"; };
-    } else {
+  fetch("/auth/me")
+    .then((r) => r.status === 401 ? r.json() : {})
+    .catch(() => ({}))
+    .then((d) => {
+      const mode = d.mode || "local";
+      setAuthMode(mode);
+      const form = `<label class="field"><span>Username</span><input type="text" id="login-user" autocomplete="username"></label>
+           <label class="field"><span>Password</span><input type="password" id="login-pass" autocomplete="current-password"></label>
+           <div class="form-error" id="login-error"></div>
+           <button class="primary" id="login-btn" style="width:100%">Sign in</button>`;
+      const body = mode === "oauth"
+        ? `<p class="muted">Sign in to continue.</p>
+           <button class="primary" id="sso-btn" style="width:100%">Sign in with SSO</button>
+           ${d.breakglass ? `<details style="margin-top:1rem"><summary class="muted">Break-glass login</summary>${form}</details>` : ""}`
+        : form;
+      main.innerHTML = `<div class="login-wrap"><div class="panel login-card">
+        <div class="brand" style="justify-content:center; padding-top:0">
+          <span class="brand-mark">nc</span><span class="brand-name">backup</span>
+        </div>${body}</div></div>`;
+      if (mode === "oauth") $("#sso-btn").onclick = () => { location.href = "/auth/login"; };
+      if (!$("#login-btn")) return;
       const submit = async () => {
         const username = $("#login-user").value.trim();
         const password = $("#login-pass").value;
@@ -401,8 +402,8 @@ export function renderLogin() {
             body: JSON.stringify({ username, password }),
           });
           if (!resp.ok) {
-            const d = await resp.json().catch(() => ({}));
-            $("#login-error").textContent = d.detail || "sign-in failed";
+            const e = await resp.json().catch(() => ({}));
+            $("#login-error").textContent = e.detail || "sign-in failed";
             return;
           }
           boot();
@@ -412,14 +413,13 @@ export function renderLogin() {
       };
       $("#login-btn").onclick = submit;
       $("#login-pass").onkeydown = (e) => { if (e.key === "Enter") submit(); };
-      $("#login-user").focus();
-    }
-  });
+      if (mode !== "oauth") $("#login-user").focus();
+    });
 }
 
 async function logout() {
   await fetch("/auth/logout", { method: "POST" }).catch(() => { });
-  setAuthMode("none");  // force renderLogin to re-derive mode from /auth/me
+  setAuthMode("none");
   setCallerPerms({});  // drop cached per-server permissions
   renderLogin();
 }

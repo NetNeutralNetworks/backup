@@ -606,12 +606,17 @@ def test_auth_audit_is_admin_only(monkeypatch):
         assert c.get("/auth/audit").status_code == 403  # non-admin denied
 
 
-def _oauth_cfg(default_role=None):
+def _oauth_cfg(default_role=None, breakglass=False):
     return GatewayConfig.model_validate(
         {
             "session_secret": "s",
             "auth": {
                 "mode": "oauth",
+                "local": (
+                    {"users": [{"username": "bg", "password": "pw", "role": "admin"}]}
+                    if breakglass
+                    else None
+                ),
                 "oauth": {
                     "issuer": "https://idp.example",
                     "client_id": "c",
@@ -639,15 +644,23 @@ def _stub_oauth(monkeypatch, token):
         def __init__(self):
             self.refresh_result = None  # dict → success; None → raise
             self.refresh_calls = []
+            self.down = False  # True → every IdP call fails like a DNS outage
+
+        def _check(self):
+            if self.down:
+                raise sys.modules["httpx"].ConnectError("name resolution failed")
 
         async def authorize_access_token(self, request):
+            self._check()
             return token
 
         async def authorize_redirect(self, request, uri):
+            self._check()
             return None
 
         async def fetch_access_token(self, **kwargs):
             self.refresh_calls.append(kwargs)
+            self._check()
             if self.refresh_result is None:
                 raise RuntimeError("refresh failed")
             return self.refresh_result
@@ -751,6 +764,83 @@ def test_oauth_refresh_failure_forces_relogin(monkeypatch):
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").status_code == 401
+
+
+def test_oauth_refresh_keeps_session_when_idp_unreachable(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 10,
+            "refresh_token": "rt-1",
+        },
+    )
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        client.down = True
+        assert c.get("/auth/me").json()["role"] == "operator"
+        # Retried later, not on every request.
+        assert c.get("/auth/me").status_code == 200
+        assert len(client.refresh_calls) == 1
+
+
+@pytest.mark.parametrize("path", ["/auth/login", "/auth/callback"])
+def test_oidc_idp_unreachable_is_503(monkeypatch, path):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e"}})
+    client.down = True
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        r = c.get(path)
+        assert r.status_code == 503
+        assert "break-glass" in r.text
+
+
+def test_breakglass_login_under_oauth(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(monkeypatch, {})
+    client.down = True
+    app = gateway_app.create_app(_oauth_cfg(breakglass=True))
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/auth/me").json()["breakglass"] is True
+        r = c.post("/auth/login", json={"username": "bg", "password": "pw"})
+        assert r.status_code == 200
+        assert c.get("/auth/me").json()["role"] == "admin"
+        events = c.get("/auth/audit").json()
+        assert any(e["mechanism"] == "breakglass" for e in events)
+
+
+def test_no_breakglass_without_local_users(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, {})
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/auth/me").json()["breakglass"] is False
+        r = c.post("/auth/login", json={"username": "bg", "password": "pw"})
+        assert r.status_code == 401
+
+
+def test_failed_logins_back_off(app):
+    with TestClient(app, base_url="https://testserver") as c:
+        bad = {"username": "admin", "password": "wrong"}
+        for _ in range(3):
+            assert c.post("/auth/login", json=bad).status_code == 401
+        r = c.post("/auth/login", json=bad)
+        assert r.status_code == 429
+        assert int(r.headers["Retry-After"]) >= 1
+        # Throttled even with the right password; no other user is affected.
+        good = {"username": "admin", "password": "pw"}
+        assert c.post("/auth/login", json=good).status_code == 429
+        other = {"username": "nobody", "password": "x"}
+        assert c.post("/auth/login", json=other).status_code == 401
+
+
+def test_login_rejects_non_object_body(app):
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.post("/auth/login", content=b"[1]").status_code == 400
+        assert c.post("/auth/login", content=b"{bad").status_code == 400
 
 
 def test_a_missing_bundle_skips_the_server_instead_of_crashing():
