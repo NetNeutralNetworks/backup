@@ -117,6 +117,9 @@ gateway:
   `pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>`.
 - **`mode: oauth`** is OIDC Authorization-Code (register `{redirect_base}/auth/callback`
   at your provider); `group_roles` maps the user's groups to a backend role.
+  Keep at least one `local.users` entry as a **break-glass** account: the login
+  page offers it for when the IdP is unreachable (e.g. DNS is down). Signed-in
+  SSO sessions survive an IdP outage until their idle timeout.
 - Backup servers — co-located or remote — are enrolled (below); enrollment
   writes each server's bundle to its derived `<root>/gateway/mtls/<id>/`
   directory. There are no bundle paths to configure.

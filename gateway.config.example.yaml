@@ -34,7 +34,9 @@ gateway:
       # Each user gets a backend role (viewer | operator | admin, or a custom role
       # defined in the API file's backup_server.config.api.rbac). Enter a plaintext
       # password; on first `serve-gateway` start it is hashed (pbkdf2) and written back,
-      # so the plaintext never lingers in the file.
+      # so the plaintext never lingers in the file. With mode: oauth these users are
+      # break-glass accounts for when the IdP is unreachable (e.g. a DNS outage);
+      # their logins are audited as `breakglass`.
       users:
         - username: admin
           password: "changeme"

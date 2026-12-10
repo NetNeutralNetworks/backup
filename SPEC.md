@@ -620,7 +620,16 @@ configured `role`, or an OIDC group mapped to a role.
 |---|---|
 | `none` | No login; every request is treated as authenticated with `auth.dev_role` (default `admin`; dev only). Enforced loopback-only — the gateway 401s `none`-mode requests from any non-loopback peer, whatever the bind address. |
 | `local` | A users list: `local.users = [{username, password, role}, …]`. |
-| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). |
+| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). Any `local.users` are **break-glass** accounts: they sign in with a password, for when the IdP is unreachable. |
+
+**IdP outage.** In `oauth` mode the gateway does not depend on the IdP once a
+user is signed in: when a token refresh fails because the IdP is unreachable
+(network error or 5xx), the session is kept and the refresh retried every
+minute; the idle timeout still applies. Only an IdP rejection (e.g.
+`invalid_grant`) ends the session. `GET /auth/login` and `/auth/callback`
+answer **503** when the IdP is unreachable, pointing to the break-glass login.
+Break-glass logins are logged at WARNING and audited with mechanism
+`breakglass`.
 
 **User assertion (gateway → backend).** On each proxied request the gateway
 attaches header `x-ncb-user-assertion`: a compact JWS, `alg` pinned to `Ed25519`
@@ -646,7 +655,7 @@ Authentication state is a `user` + `role` value stored in the session. OAuth
 refresh tokens are **not** kept in the cookie (Starlette signs it but does not
 encrypt it, so the client can read it): they live in a gateway-side SQLite store
 (`{state_dir}/gateway.db`) keyed by an opaque `sid` the cookie
-carries, and are evicted on logout and on a failed refresh.
+carries, and are evicted on logout and on a refresh the IdP rejects.
 
 **Idle timeout.** `gateway.session_idle_timeout_minutes` (default 30, 0
 disables) expires a session after that many minutes without a request. It is
@@ -666,16 +675,20 @@ included in `auth.oauth.scopes` by default.)
 16-byte salt). A plaintext password in the config is accepted and **hashed in
 place on first `serve-gateway` startup**. Verification is constant-time (an unknown
 username is checked against a dummy hash, so it can't be distinguished by
-timing) and accepts either a hash or plaintext.
+timing) and accepts either a hash or plaintext. After 3 failed logins for a
+username from one source, further attempts get **429** with `Retry-After`,
+doubling from 1 s up to 30 s; the count resets on success or after 15 minutes
+without a failure. There is no lockout.
 
 **Endpoints** (served by the gateway, not the backup API):
 
 | Method & path | Purpose |
 |---|---|
 | `GET /health` | gateway liveness, unauthenticated: `{"status":"ok"}`. Nothing about the session or the backends (that is `/fleet/servers`) |
-| `GET /auth/me` | current user + `role` + `mode` + this gateway's `version` (the UI's footer build tag) + configured `servers`; 401 if not authenticated |
-| `POST /auth/login` | `local`: `{username, password}` → sets the session with the user's role (401 on bad creds). `oauth`: redirects to the provider. |
-| `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` (`email`/`sub`) + the group-mapped `role` (401 if no group maps and no `default_role`). |
+| `GET /auth/me` | current user + `role` + `mode` + this gateway's `version` (the UI's footer build tag) + configured `servers`; 401 if not authenticated, with `mode` and `breakglass` (whether break-glass users exist) |
+| `POST /auth/login` | `{username, password}` → sets the session with the user's role (401 on bad creds, 429 while backing off). In `oauth` mode this is the break-glass login. |
+| `GET /auth/login` | `oauth`: redirects to the provider (503 if the IdP is unreachable). |
+| `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` (`email`/`sub`) + the group-mapped `role` (401 if no group maps and no `default_role`; 503 if the IdP is unreachable). |
 | `GET /audit` (proxied) | the backend audit log; needs `audit.read` |
 | `GET /auth/audit` | gateway sign-in log (login success/failure, logout, role assignment); **admin** session only |
 | `POST /auth/logout` | clears the session |

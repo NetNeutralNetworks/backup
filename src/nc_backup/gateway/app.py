@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import logging
+import math
 import pathlib
 import secrets
 import ssl
@@ -30,6 +31,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
+    HTMLResponse,
     JSONResponse,
     RedirectResponse,
     Response,
@@ -69,6 +71,54 @@ _MINT_SKEW = 30
 _TOKEN_REFRESH_SKEW = 60
 # Drop server-side refresh tokens untouched for this long (dead sessions).
 _TOKEN_RETENTION = timedelta(days=1)
+# While the IdP is unreachable, keep an OAuth session and retry the refresh
+# this often instead of logging the user out.
+_IDP_RETRY = 60
+
+_IDP_DOWN_PAGE = (
+    "<!doctype html><title>Sign-in unavailable</title>"
+    "<p>The identity provider is unreachable. Use the break-glass login, "
+    'or try again later.</p><p><a href="/">Back</a></p>'
+)
+
+
+class _LoginThrottle:
+    """Back-off after failed password logins, per (username, source): no
+    lockout, just a doubling wait (capped) between attempts once `_FREE`
+    failures are used up."""
+
+    _FREE = 3
+    _MAX_DELAY = 30
+    _FORGET = 900  # seconds after the last failure that the count resets
+    _CAP = 4096  # tracked keys; the oldest is dropped beyond this
+
+    def __init__(self) -> None:
+        self._fails: dict[tuple[str, str], tuple[int, float]] = {}
+
+    def _count(self, key: tuple[str, str], now: float) -> tuple[int, float]:
+        n, last = self._fails.get(key, (0, 0.0))
+        return (n, last) if now - last < self._FORGET else (0, 0.0)
+
+    def retry_after(self, key: tuple[str, str]) -> int:
+        """Seconds until `key` may try again (0 = now)."""
+        now = time.monotonic()
+        n, last = self._count(key, now)
+        if n < self._FREE:
+            return 0
+        delay = min(2 ** (n - self._FREE), self._MAX_DELAY)
+        return max(0, math.ceil(last + delay - now))
+
+    def failed(self, key: tuple[str, str]) -> None:
+        now = time.monotonic()
+        n, _ = self._count(key, now)
+        self._fails.pop(key, None)  # re-insert so dict order is oldest-first
+        if len(self._fails) >= self._CAP:
+            self._fails.pop(next(iter(self._fails)))
+        self._fails[key] = (n + 1, now)
+
+    def succeeded(self, key: tuple[str, str]) -> None:
+        self._fails.pop(key, None)
+
 
 # Never copied through: the hop-by-hop set, the inbound assertion (always
 # re-minted, so a browser can't smuggle one), and the browser's credentials —
@@ -352,12 +402,15 @@ def create_app(
 
     # OIDC client (prod). Registered lazily so `local`/`none` need no authlib.
     oauth_client = None
+    idp_error: type[Exception] = httpx.HTTPError
     if mode == AuthMode.OAUTH:
         # authlib's Starlette/OIDC client does a plain `import httpx`. We ship
         # httpx2 (aliased as httpx everywhere), so register it under the "httpx"
         # module name before importing authlib. setdefault: a real classic httpx
         # still wins if it's ever installed.
         sys.modules.setdefault("httpx", httpx)
+        # Network / 5xx failures reaching the IdP, from the module authlib uses.
+        idp_error = sys.modules["httpx"].HTTPError
         from authlib.integrations.starlette_client import OAuth
 
         oa = gateway.auth.oauth
@@ -388,6 +441,12 @@ def create_app(
 
     # Idle-session timeout (seconds) for local auth; 0 disables it.
     idle_timeout = gateway.session_idle_timeout_minutes * 60
+
+    throttle = _LoginThrottle()
+    # Local users alongside oauth are break-glass accounts.
+    breakglass = mode == AuthMode.OAUTH and bool(
+        gateway.auth.local and gateway.auth.local.users
+    )
 
     def _authed(request: Request) -> bool:
         """Whether the request carries a still-valid session.
@@ -421,9 +480,10 @@ def create_app(
         """Silently renew the OAuth access token when it's near expiry.
 
         Uses the refresh token captured at login (oauth mode only). Returns False
-        (and clears the session) only when a refresh was needed but failed — so
-        the caller re-authenticates; a revoked/expired refresh token can't be
-        recovered. True when nothing was due or the refresh succeeded.
+        (and clears the session) only when the IdP rejected the refresh — so the
+        caller re-authenticates; a revoked/expired refresh token can't be
+        recovered. True when nothing was due, the refresh succeeded, or the IdP
+        was unreachable (retried after `_IDP_RETRY`).
         """
         if mode != AuthMode.OAUTH or not request.session.get("user"):
             return True
@@ -440,7 +500,15 @@ def create_app(
             token = await oauth_client.fetch_access_token(
                 grant_type="refresh_token", refresh_token=refresh
             )
-        except Exception as exc:  # network / invalid_grant / revoked
+        except idp_error as exc:
+            # IdP unreachable: keep the session (idle timeout still applies) and
+            # retry later, so an IdP or DNS outage doesn't log everyone out.
+            logger.warning("oauth token refresh failed, IdP unreachable: %s", exc)
+            request.session["token_expires_at"] = (
+                int(time.time()) + _TOKEN_REFRESH_SKEW + _IDP_RETRY
+            )
+            return True
+        except Exception as exc:  # invalid_grant / revoked
             logger.info("oauth token refresh failed, clearing session: %s", exc)
             store.delete_session(sid)
             request.session.clear()
@@ -633,9 +701,14 @@ def create_app(
     async def auth_me(request: Request) -> Response:
         if not await _authed_ok(request):
             # Include mode so the logged-out SPA knows to show the SSO button
-            # (oauth) vs. the username/password form (local).
+            # (oauth) vs. the username/password form (local), and whether the
+            # break-glass form applies.
             return JSONResponse(
-                {"detail": "not authenticated", "mode": mode.value},
+                {
+                    "detail": "not authenticated",
+                    "mode": mode.value,
+                    "breakglass": breakglass,
+                },
                 status_code=HTTPStatus.UNAUTHORIZED,
             )
         return JSONResponse(
@@ -653,57 +726,99 @@ def create_app(
             }
         )
 
-    async def auth_login(request: Request) -> Response:
-        if mode == AuthMode.LOCAL:
+    async def password_login(request: Request) -> Response:
+        """Local username/password login: the `local` mode's login, and the
+        break-glass login in `oauth` mode (for when the IdP is unreachable)."""
+        try:
             body = await request.json()
-            username = str(body.get("username", ""))
-            users = gateway.auth.local.users if gateway.auth.local else []
-            user = next((u for u in users if u.username == username), None)
-            # Verify against the user's hash, or a fixed dummy when the username
-            # is unknown, so a bad username and a bad password cost the same time.
-            stored = user.password if user is not None else _DUMMY_PW_HASH
-            ok = verify_password(str(body.get("password", "")), stored)
-            client_host = request.client.host if request.client else "?"
-            if user is None or not ok:
-                logger.warning(
-                    "failed login for user '%s' from %s", username, client_host
-                )
-                store.record_auth(
-                    "login.failure",
-                    actor=username,
-                    mechanism="local",
-                    detail=f"from {client_host}",
-                )
-                return JSONResponse(
-                    {"detail": "invalid credentials"},
-                    status_code=HTTPStatus.UNAUTHORIZED,
-                )
-            request.session["user"] = user.username
-            request.session["role"] = user.role
-            request.session["last_seen"] = int(time.time())  # start the idle clock
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"detail": "expected a JSON object"},
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        username = str(body.get("username", ""))
+        client_host = request.client.host if request.client else "?"
+        mechanism = "local" if mode == AuthMode.LOCAL else "breakglass"
+        key = (username, client_host)
+        wait = throttle.retry_after(key)
+        if wait:
+            return JSONResponse(
+                {"detail": f"too many failed logins, retry in {wait}s"},
+                status_code=HTTPStatus.TOO_MANY_REQUESTS,
+                headers={"Retry-After": str(wait)},
+            )
+        users = gateway.auth.local.users if gateway.auth.local else []
+        user = next((u for u in users if u.username == username), None)
+        # Verify against the user's hash, or a fixed dummy when the username
+        # is unknown, so a bad username and a bad password cost the same time.
+        stored = user.password if user is not None else _DUMMY_PW_HASH
+        ok = verify_password(str(body.get("password", "")), stored)
+        if user is None or not ok:
+            throttle.failed(key)
+            logger.warning(
+                "failed %s login for user '%s' from %s",
+                mechanism,
+                username,
+                client_host,
+            )
             store.record_auth(
-                "login.success",
-                actor=user.username,
-                role=user.role,
-                mechanism="local",
+                "login.failure",
+                actor=username,
+                mechanism=mechanism,
                 detail=f"from {client_host}",
             )
-            return JSONResponse({"user": user.username, "role": user.role})
-        if mode == AuthMode.OAUTH:
-            redirect_uri = (
-                gateway.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
+            return JSONResponse(
+                {"detail": "invalid credentials"},
+                status_code=HTTPStatus.UNAUTHORIZED,
             )
-            return await oauth_client.authorize_redirect(request, redirect_uri)
-        return JSONResponse(
-            {"detail": "auth disabled"}, status_code=HTTPStatus.BAD_REQUEST
+        throttle.succeeded(key)
+        if mechanism == "breakglass":
+            logger.warning(
+                "break-glass login for user '%s' from %s", user.username, client_host
+            )
+        request.session.clear()
+        request.session["user"] = user.username
+        request.session["role"] = user.role
+        request.session["last_seen"] = int(time.time())  # start the idle clock
+        store.record_auth(
+            "login.success",
+            actor=user.username,
+            role=user.role,
+            mechanism=mechanism,
+            detail=f"from {client_host}",
         )
+        return JSONResponse({"user": user.username, "role": user.role})
+
+    async def auth_login(request: Request) -> Response:
+        if mode == AuthMode.NONE:
+            return JSONResponse(
+                {"detail": "auth disabled"}, status_code=HTTPStatus.BAD_REQUEST
+            )
+        if mode == AuthMode.LOCAL or request.method == "POST":
+            return await password_login(request)
+        redirect_uri = gateway.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
+        try:
+            return await oauth_client.authorize_redirect(request, redirect_uri)
+        except idp_error as exc:
+            logger.warning("OIDC login failed, IdP unreachable: %s", exc)
+            return HTMLResponse(
+                _IDP_DOWN_PAGE, status_code=HTTPStatus.SERVICE_UNAVAILABLE
+            )
 
     async def auth_callback(request: Request) -> Response:
         if mode != AuthMode.OAUTH:
             return JSONResponse(
                 {"detail": "auth disabled"}, status_code=HTTPStatus.BAD_REQUEST
             )
-        token = await oauth_client.authorize_access_token(request)
+        try:
+            token = await oauth_client.authorize_access_token(request)
+        except idp_error as exc:
+            logger.warning("OIDC callback failed, IdP unreachable: %s", exc)
+            return HTMLResponse(
+                _IDP_DOWN_PAGE, status_code=HTTPStatus.SERVICE_UNAVAILABLE
+            )
         claims = token.get("userinfo") or {}
         role = _oidc_role(claims)
         if role is None:
