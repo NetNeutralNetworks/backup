@@ -564,7 +564,9 @@ def test_sigkill_escalation_runs_recovery(tmp_path, monkeypatch):
         jm = JobManager(lambda: cfg, notifier=FakeNotifier(), recover=recover)
         cluster = cfg.clusters[0]
         job = await jm.submit_backup(cluster, cluster.vms[0], "full")
-        while job.status != "running":
+        # Wait for the stub's own output, not just the job status: only then is
+        # its SIGTERM trap installed, so the cancel has to escalate.
+        while "running" not in job.lines and not job.done.is_set():
             await asyncio.sleep(0.02)
         await jm.cancel(job.id)
         await asyncio.wait_for(job.done.wait(), timeout=15)
