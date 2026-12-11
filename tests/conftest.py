@@ -6,9 +6,13 @@
 - `fake_locate`: canonical discovery stub — the VM lives on the first
   hypervisor and its domain name is its uuid. Import it from conftest instead
   of redefining it per test file.
+- `json_log`: a stub-script line that logs like the virtnbd* tools' `--json`.
 """
 
 from __future__ import annotations
+
+import json
+import shlex
 
 import pytest
 
@@ -44,6 +48,27 @@ def _isolated_paths(monkeypatch, tmp_path_factory):
     """
     monkeypatch.setenv("NC_BACKUP_ROOT", str(tmp_path_factory.mktemp("root")))
     monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path_factory.mktemp("state")))
+
+
+def json_record(message: str, level: str = "INFO", **extra: str) -> str:
+    """One `--json` log record, as virtnbdbackup/virtnbdrestore/virtnbdmap emit."""
+    return json.dumps(
+        {
+            "time": "[2026-01-01 00:00:00]",
+            "level": level,
+            "name": "root",
+            "module": "virtnbdbackup",
+            "function": "main",
+            "thread": "main",
+            "message": message,
+            **extra,
+        }
+    )
+
+
+def json_log(message: str, level: str = "INFO") -> str:
+    """A shell line for a stub tool: log one `--json` record to stderr."""
+    return f"echo {shlex.quote(json_record(message, level))} >&2\n"
 
 
 @pytest.fixture(autouse=True)

@@ -24,7 +24,6 @@ import json
 import logging
 import os
 import pathlib
-import re
 import shutil
 import signal
 import stat
@@ -37,7 +36,7 @@ from typing import Any
 
 from . import catalog, engine
 from .config import AppConfig
-from .engine import ANSI_RE, PROGRESS_RE, iter_output
+from .engine import ANSI_RE, PROGRESS_RE, iter_output, parse_log_record
 from .util import offer_drop_oldest, replay_then_follow
 from .util import utcnow_iso as _now
 
@@ -47,9 +46,9 @@ logger = logging.getLogger(__name__)
 # waiting for the device. The overall wait is bounded by the configurable
 # system.mount_ready_timeout_seconds (0 = wait while the mapper stays alive).
 _DEVICE_POLL_INTERVAL = 0.25
-# virtnbdmap announces success with "Done mapping backup image to [/dev/nbdN]".
-# We wait for this (rather than guessing) and take the device it actually used.
-_MAP_DONE_RE = re.compile(r"mapping backup image to \[([^\]]+)\]")
+# virtnbdmap's log message once the device is usable ("Done mapping backup
+# image to [/dev/nbdN]"). We wait for this record rather than guessing.
+_MAP_DONE = "Done mapping backup image"
 # Cap the retained per-session log so a chatty/looping mapper can't grow it unbounded.
 _LOG_MAX = 1000
 # nbdkit's TCP port base. Each mount uses _MAP_PORT_BASE + its device index, so
@@ -115,9 +114,6 @@ class MountSession:
     commands: list[str] = field(default_factory=list)  # commands run, for visibility
     log: list[str] = field(default_factory=list)  # captured virtnbdmap/mount output
     filesystems: list[_Filesystem] = field(default_factory=list)
-    # The device virtnbdmap actually reported (may differ from the requested one);
-    # used for mounting + teardown once known.
-    mapped_device: str | None = None
     released: bool = False  # resources freed → excluded from the device pool
     proc: asyncio.subprocess.Process | None = None  # the live virtnbdmap process
     drain_task: asyncio.Task[None] | None = None  # streams proc output into `log`
@@ -129,7 +125,7 @@ class MountSession:
 
     @property
     def device(self) -> str:
-        return self.mapped_device or f"/dev/nbd{self.device_index}"
+        return f"/dev/nbd{self.device_index}"
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -651,7 +647,7 @@ class MountManager:
         session.drain_task = asyncio.create_task(
             self._drain(session), name=f"mount-drain-{session.id}"
         )
-        await self._await_ready(session)  # sets session.mapped_device from the log
+        await self._await_ready(session)
         session.mount_root.mkdir(parents=True, exist_ok=True)
         for dev, fstype in await self._scan_partitions_settled(session):
             name = pathlib.Path(dev).name
@@ -682,22 +678,28 @@ class MountManager:
             raise MountError("no browsable filesystem found in the backup image")
 
     async def _drain(self, session: MountSession) -> None:
-        """Stream the mapper's output live: commit lines to the log, forward tqdm
-        redraws as 'progress', and note the mapped device — reusing the job output
-        parser so a mount's progress bar streams exactly like a backup's."""
+        """Stream the mapper's output live: commit its log records (and any plain
+        text) to the log, forward tqdm redraws as 'progress', and note when it
+        reports the device mapped — reusing the job output parser so a mount's
+        progress bar streams exactly like a backup's."""
         stream = session.proc.stdout if session.proc is not None else None
         if stream is None:
             return
         with contextlib.suppress(Exception):  # ends when the process stdout closes
             async for text, term in iter_output(stream):
                 clean = ANSI_RE.sub("", text)
-                if term == "\r" or PROGRESS_RE.search(clean):
-                    self._publish(session, "progress", clean)
+                record = parse_log_record(clean)
+                if record is None:
+                    kind = (
+                        "progress"
+                        if term == "\r" or PROGRESS_RE.search(clean)
+                        else "line"
+                    )
+                    self._publish(session, kind, clean)
                     continue
-                self._publish(session, "line", clean)
-                m = _MAP_DONE_RE.search(clean)
-                if m:
-                    session.mapped_device = m.group(1).strip()
+                for line in record.text.splitlines():
+                    self._publish(session, "line", line)
+                if record.message.startswith(_MAP_DONE):
                     session.ready_event.set()
 
     async def _await_ready(self, session: MountSession) -> None:

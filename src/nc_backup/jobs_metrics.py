@@ -268,10 +268,10 @@ class JobMetricsMixin:
             backup_dir=job.repository_dir or pathlib.Path("/"),
             uuid=job.uuid,
         )
-        dump: str | None = None
+        dump: list[dict[str, Any]] | None = None
         try:
             result = subprocess.run(argv, capture_output=True, text=True, timeout=600)
-            dump = result.stdout if result.returncode == 0 else None
+            dump = catalog.parse_dump(result.stdout) if result.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             logger.debug("job %s: chain dump failed", job.id, exc_info=True)
         stats = catalog.parse_dump_stats(dump)

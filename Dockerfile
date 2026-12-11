@@ -7,7 +7,8 @@
 #   docker run ... nc-backup gateway   # gateway only
 #
 # virtnbdbackup comes from its own pinned .deb, not the Ubuntu archive, which
-# lags behind --ssh-private-key (2.47) and qemu+tls (2.48). Installed via apt so
+# lags behind --ssh-private-key (2.47), qemu+tls (2.48) and --json (2.53).
+# Installed via apt so
 # its compiled deps resolve from the archive. It runs on the system Python;
 # nc-backup only shells out to it, so the service gets its own venv.
 
@@ -37,8 +38,8 @@ RUN pip install --no-cache-dir /build \
 ########################################################################
 FROM ubuntu:26.04 AS downloader
 
-# Pinned release, must be >= 2.48. Override: --build-arg VIRTNBDBACKUP_VERSION=x
-ARG VIRTNBDBACKUP_VERSION=2.48
+# Pinned release, must be >= 2.53. Override: --build-arg VIRTNBDBACKUP_VERSION=x
+ARG VIRTNBDBACKUP_VERSION=2.55
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb
 
 

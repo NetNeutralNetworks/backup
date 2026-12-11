@@ -13,7 +13,6 @@ orphans keep a display name; `{backup_dir}/state/` (the job DB) is reserved.
 
 from __future__ import annotations
 
-import ast
 import calendar
 import contextlib
 import datetime
@@ -27,7 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid as uuidlib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import storage
@@ -473,10 +472,12 @@ def chain_detail(
         ({"name": name, "size_bytes": size} for name, size, _ in stats),
         key=lambda f: str(f["name"]),
     )
-    dump: str | None = None
+    dump: list[dict[str, Any]] | None = None
     try:
-        result = runner(shlex.split(restore_command) + ["-i", str(cdir), "-o", "dump"])
-        dump = result.stdout if result.returncode == 0 else None
+        result = runner(
+            shlex.split(restore_command) + ["--json", "-i", str(cdir), "-o", "dump"]
+        )
+        dump = parse_dump(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         dump = None
     matches = _parse_data_files(str(f["name"]) for f in files)  # parse names once
@@ -496,49 +497,29 @@ def chain_detail(
     }
 
 
-def _iter_dict_literals(text: str) -> Iterator[dict[str, Any]]:
-    """Python-dict literals embedded in `text` (brace-matched, best-effort).
-
-    `virtnbdrestore -o dump` prints one dict repr per data file among free-text
-    log lines; the repr may span lines. Anything that doesn't literal_eval to a
-    dict is skipped.
-    """
-    i = 0
-    while (start := text.find("{", i)) != -1:
-        depth = 0
-        end = -1
-        for j in range(start, min(len(text), start + 65536)):
-            c = text[j]
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    end = j
-                    break
-        if end == -1:
-            return
-        with contextlib.suppress(ValueError, SyntaxError, MemoryError, RecursionError):
-            rec = ast.literal_eval(text[start : end + 1])
-            if isinstance(rec, dict):
-                yield rec
-        i = end + 1
+def parse_dump(stdout: str | None) -> list[dict[str, Any]] | None:
+    """The records `virtnbdrestore -o dump` prints on stdout: a JSON array with
+    one object per data file. None when the output isn't that."""
+    try:
+        data = json.loads(stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+        return None
+    return data
 
 
-def parse_dump_stats(dump: str | None) -> dict[str, Any] | None:
-    """Aggregate logical sizes from `virtnbdrestore -o dump` output.
+def parse_dump_stats(dump: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """Aggregate logical sizes from `virtnbdrestore -o dump` records.
 
     Sums `dataSize` (logical backed-up bytes) across every data-file record and
-    takes each disk's largest `virtualSize`. The dump format is a Python-dict
-    repr, not a stable API — parse defensively and return None when nothing
-    usable parses (callers store NULL, never fail).
+    takes each disk's largest `virtualSize`. Returns None when no record is
+    usable (callers store NULL, never fail).
     """
-    if not dump:
-        return None
     logical = 0
     virtual: dict[str, int] = {}
     found = False
-    for rec in _iter_dict_literals(dump):
+    for rec in dump or []:
         size = rec.get("dataSize")
         disk = rec.get("diskName")
         if not isinstance(size, int) or disk is None:

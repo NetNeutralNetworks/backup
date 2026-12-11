@@ -313,7 +313,7 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
     monkeypatch.setattr(
         jobs_metrics.subprocess,
         "run",
-        _FakeDump("{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}"),
+        _FakeDump('[{"dataSize": 300, "diskName": "vda", "virtualSize": 1000}]'),
     )
     first = jm._record_chain_sizes(store, job)
     assert first == {
@@ -335,8 +335,8 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
         jobs_metrics.subprocess,
         "run",
         _FakeDump(
-            "{'dataSize': 300, 'diskName': 'vda', 'virtualSize': 1000}\n"
-            "{'dataSize': 80, 'diskName': 'vda', 'virtualSize': 1000}"
+            '[{"dataSize": 300, "diskName": "vda", "virtualSize": 1000},'
+            ' {"dataSize": 80, "diskName": "vda", "virtualSize": 1000}]'
         ),
     )
     job2, _ = _chain_job(tmp_path, job_id="j2")
