@@ -162,9 +162,9 @@ _CSP = "; ".join(
         "form-action 'self'",
     )
 )
-# The docs viewer (`/s/{server}/docs`, vendored ReDoc) needs a blob: worker for its
-# search index and injects styles at runtime. Set per-response on that page only;
-# SecurityHeadersMiddleware skips headers a response already set.
+# The docs viewer (`/s/{server}/docs`, vendored ReDoc) runs no inline script, so
+# its page drops 'unsafe-inline' from script-src. Set per-response on that page
+# only; SecurityHeadersMiddleware skips headers a response already set.
 _DOCS_CSP = "; ".join(
     (
         "default-src 'self'",
@@ -175,7 +175,6 @@ _DOCS_CSP = "; ".join(
         "font-src 'self'",
         "style-src 'self' 'unsafe-inline'",
         "script-src 'self'",
-        "worker-src blob:",
         "connect-src 'self'",
         "form-action 'self'",
     )

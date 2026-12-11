@@ -49,6 +49,8 @@ ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VE
 FROM ubuntu:26.04
 
 RUN --mount=type=bind,from=downloader,source=/downloads,target=/downloads apt-get update \
+    # the published base lags behind the archive's security updates
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         # backup/restore runner; apt resolves its compiled deps from the archive
         /downloads/virtnbdbackup.deb \
