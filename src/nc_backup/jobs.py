@@ -47,12 +47,14 @@ from .engine import (
     ANSI_RE,
     PROGRESS_RE,
     BackupSpec,
+    LogRecord,
     RestoreSpec,
     build_backup_argv,
     build_local_chain_argv,
     build_restore_argv,
     chain_dir_name,
     iter_output,
+    parse_log_record,
     redact_argv,
     rotation_dir_name,
     with_nbd_port,
@@ -66,8 +68,8 @@ from .util import utcnow_iso as _now
 logger = logging.getLogger(__name__)
 
 TERMINAL = {"succeeded", "failed", "cancelled", "skipped"}
-# virtnbdbackup's log line when an increment is below --threshold (exit 0, no
-# data written). Its exact text is the only signal that a backup was skipped.
+# virtnbdbackup's log message when an increment is below --threshold (exit 0,
+# no data written). Its text is the only signal that a backup was skipped.
 _SKIPPED_RE = re.compile(r"skipping backup", re.IGNORECASE)
 
 
@@ -88,8 +90,8 @@ class _FailureClass:
     remediation: str | None = None
 
 
-# Matched (in order) against a failed backup/restore's captured output to turn
-# the exit code into an actionable reason — and, for the remediable cases, to
+# Matched (in order) against each message a backup/restore logs, to turn a
+# failure's exit code into an actionable reason — and, for the remediable cases, to
 # drive a single automatic recovery + retry. Mirrors how virsh host-key errors
 # are classified in discovery.py. See the virtnbdbackup troubleshooting docs.
 _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
@@ -274,6 +276,10 @@ class Job:
     # copied at submit time).
     verify: bool = True
     lines: list[str] = field(default_factory=list)
+    # Read from the tool's log records as they stream (in-memory only): the
+    # newest recognised failure, and whether virtnbdbackup skipped the run.
+    failure: _FailureClass | None = None
+    threshold_skipped: bool = False
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
     # accumulated — so a late subscriber sees the current bar once, not a flood.
@@ -1521,19 +1527,23 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             # isn't enough.
             async for text, term in iter_output(proc.stdout):
                 # Strip ANSI control sequences (tqdm multi-bar emits cursor-move
-                # escapes like ESC[A even with --nocolor), else they show up as
-                # literal "[A" in the log/stream.
+                # escapes like ESC[A), else they show up as literal "[A" in the
+                # log/stream.
                 text = ANSI_RE.sub("", text)
-                if term == "\r" or PROGRESS_RE.search(text):
-                    if text.strip():  # skip empty / escape-only frames
-                        self._publish(job, "progress", text)
-                    continue
                 if not text.strip():
-                    continue  # drop tqdm clear/padding (blank) lines
-                if log_file is not None:
-                    # Block-buffered: a memcpy; disk writes per ~8 KiB.
-                    log_file.write(text + "\n")
-                self._publish(job, "line", text)
+                    continue  # drop tqdm clear/padding (blank) frames and lines
+                # The tools log one JSON record per line; anything else is a
+                # progress frame or plain text from outside their logging.
+                record = parse_log_record(text)
+                if record is None and (term == "\r" or PROGRESS_RE.search(text)):
+                    self._publish(job, "progress", text)
+                    continue
+                self._note_output(job, record.message if record else text, record)
+                for line in (record.text if record else text).splitlines():
+                    if log_file is not None:
+                        # Block-buffered: a memcpy; disk writes per ~8 KiB.
+                        log_file.write(line + "\n")
+                    self._publish(job, "line", line)
             return await proc.wait()
 
         consume_task = asyncio.create_task(consume())
@@ -1559,37 +1569,28 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         return rc, timed_out
 
     @staticmethod
-    def _threshold_skipped(job: Job) -> bool:
-        """True if virtnbdbackup skipped the backup (increment below --threshold),
-        detected from its output line since it exits 0 either way. Only this run's
-        lines are present here, before any verify phase."""
-        return any(_SKIPPED_RE.search(line) for line in job.lines)
+    def _note_output(job: Job, message: str, record: LogRecord | None) -> None:
+        """Note what one output message means for the job.
+
+        A known failure signature sets `job.failure` (the newest wins, so a
+        retry's failure replaces the first attempt's; plain-text output counts
+        too, e.g. a traceback). virtnbdbackup's "below --threshold" record sets
+        `job.threshold_skipped` — it exits 0 either way.
+        """
+        text = (
+            f"{message}\n{record.exception}" if record and record.exception else message
+        )
+        for cls in _FAILURE_CLASSES:
+            if cls.pattern.search(text):
+                job.failure = cls
+                break
+        if record is not None and _SKIPPED_RE.search(record.message):
+            job.threshold_skipped = True
 
     @staticmethod
-    def _classify_failure(job: Job) -> _FailureClass | None:
-        """Match the job's captured output against known failure signatures.
-
-        Returns the first `_FailureClass` whose pattern appears anywhere in the
-        output, or None. Scanned newest-line-first so that when a retry appended
-        a second attempt's output, its failure wins.
-        """
-        for line in reversed(job.lines):
-            for cls in _FAILURE_CLASSES:
-                if cls.pattern.search(line):
-                    return cls
-        return None
-
-    def _failure_reason(
-        self, job: Job, rc: int, failure: "_FailureClass | None" = None
-    ) -> str:
-        """An actionable error for a failed job — the classifier hint, or the code.
-
-        Pass `failure` to reuse an already-computed classification for the same
-        `job.lines`; omit it to classify on demand.
-        """
-        if failure is None:
-            failure = self._classify_failure(job)
-        return failure.hint if failure is not None else f"exit code {rc}"
+    def _failure_reason(job: Job, rc: int) -> str:
+        """An actionable error for a failed job — the classifier hint, or the code."""
+        return job.failure.hint if job.failure is not None else f"exit code {rc}"
 
     async def _remediate_and_retry(
         self,
@@ -1759,21 +1760,17 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                 # retry, so a crashed prior run or a stranded bitmap doesn't make the
                 # operator wait for the next scheduled backup. One retry only — a
                 # failure surviving it is real, and reported via the classifier hint.
-                classified: "_FailureClass | None" = None
                 if (
                     phase == "backup"
                     and rc != 0
                     and not timed_out
                     and job.status != "cancelling"
+                    and job.failure is not None
+                    and job.failure.remediation is not None
                 ):
-                    classified = self._classify_failure(job)
-                    if classified is not None and classified.remediation is not None:
-                        rc, timed_out = await self._remediate_and_retry(
-                            job, argv, phase, log_file, classified, nbd_host
-                        )
-                        classified = (
-                            None  # retry appended output — reclassify on demand
-                        )
+                    rc, timed_out = await self._remediate_and_retry(
+                        job, argv, phase, log_file, job.failure, nbd_host
+                    )
                 job.exit_code = rc
                 if job.status == "cancelling":
                     job.status = "cancelled"
@@ -1781,7 +1778,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                     # Stay `running` until every phase of this job has finished;
                     # `succeeded` is set only at the very end, so a mid-job phase
                     # (verify, per-disk restore) never surfaces as done.
-                    if phase == "backup" and self._threshold_skipped(job):
+                    if phase == "backup" and job.threshold_skipped:
                         # virtnbdbackup exits 0 without writing anything when an
                         # increment's dirty data is below the VM's --threshold.
                         # Not a real backup: mark `skipped`, don't verify (no new
@@ -1825,7 +1822,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                             job.status = "succeeded"
                 else:
                     job.status = "failed"
-                    job.error = job.error or self._failure_reason(job, rc, classified)
+                    job.error = job.error or self._failure_reason(job, rc)
                 if job.status == "cancelling":
                     # A cancel that landed after the initial phase — during verify
                     # or a later restore phase — still resolves to cancelled, not

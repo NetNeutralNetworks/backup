@@ -109,7 +109,8 @@ class ChainDetail(BaseModel):
     restore_points: list[str]
     restore_point_times: dict[str, str]
     disks: list[str]
-    dump: str | None  # raw `virtnbdrestore -o dump`; None if the tool failed
+    # `virtnbdrestore -o dump`: one record per data file; None if the tool failed
+    dump: list[dict[str, Any]] | None
 
 
 class RepositoryUsage(BaseModel):

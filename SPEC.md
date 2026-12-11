@@ -26,8 +26,9 @@ and configuration.
 
 ### Requirements
 
-- `virtnbdbackup` **≥ 2.47** on whatever host runs the runner (needed for
-  `--ssh-private-key`; ≥ 2.30 for broken-chain auto-fallback-to-full).
+- `virtnbdbackup` **≥ 2.53** on whatever host runs the runner (needed for
+  `--json` log output, which every run uses; ≥ 2.47 for `--ssh-private-key`,
+  ≥ 2.30 for broken-chain auto-fallback-to-full).
 - `libvirt-clients` (`virsh`) for discovery and recovery.
 - Python ≥ 3.12. Runtime deps: `fastapi`, `uvicorn` (+ `uvloop` for the event
   loop; not the full `[standard]`), `httpx2`, `apscheduler` (3.11.x), `croniter`,
@@ -158,7 +159,7 @@ to stdout/stderr instead of logging.
   `list_domains`; concurrent per-hypervisor probes with a configurable timeout.
 - `engine.py` — pure backup/restore argv construction from the runner template
   (placeholder substitution + standard args); rotation/chain folder naming;
-  argv secret redaction.
+  argv secret redaction; parsing of the tools' `--json` log records.
 - `jobs.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
   output pub/sub (progress classification), failure/recovery/retention
   orchestration. Mixes in `jobs_metrics.py` (sampling, summaries, chain sizes,
@@ -793,7 +794,8 @@ least-privilege `metrics` identity). Nothing is stored.
 - **`skipped`** (a clean no-op, not a failure — no alert, no recovery, chain
   untouched, and the previous run isn't treated as broken): a scheduled backup
   for a VM that already has a running job, or an increment below the VM's
-  `threshold` (virtnbdbackup exits 0 without writing; detected from its output).
+  `threshold` (virtnbdbackup exits 0 without writing; detected from its
+  "skipping backup" log record).
 - Optional `runner.job_timeout` (seconds) bounds a run; on expiry it is torn down
   via the normal cancellation path and marked `failed`.
 
@@ -861,8 +863,8 @@ for any chain (§9).
 
 #### Failure classification & auto-retry
 
-A failed backup/restore's captured output is matched against known
-virtnbdbackup/libvirt failure signatures (`_FAILURE_CLASSES`, akin to how
+Each message a backup/restore logs (and any plain-text output) is matched
+against known virtnbdbackup/libvirt failure signatures (`_FAILURE_CLASSES`, akin to how
 `discovery` classifies host-key errors). This drives two things:
 
 - **Actionable error:** the job's `error` becomes a specific remediation hint
@@ -897,11 +899,19 @@ distinct `command` events on the stream; suppressed by
 
 ## 7. Progress streaming, history & logs
 
-- Subprocess output is read splitting on both `\n` and `\r`. A frame is treated
-  as a **progress redraw** when `\r`-terminated *or* it matches a tqdm bar
-  signature (`\d{1,3}%\|`) — covering virtnbdbackup's positioned multi-disk bars
-  which end each frame with `\n`. ANSI control sequences are stripped; blank
-  clear/padding lines are dropped.
+- virtnbdbackup, virtnbdrestore and virtnbdmap run with `--json`: each log
+  message is one JSON object per line (`time`, `level`, `module`, `function`,
+  `thread`, `message`, optional `exception`). `engine.parse_log_record` reads
+  it; the log and stream show it in the tools' plain-text layout. Decisions
+  read the record's `message`: the threshold skip, failure classification, the
+  `--printonly` size estimate and virtnbdmap's "Done mapping" signal.
+  `virtnbdrestore -o dump` prints a JSON array on stdout, parsed as such.
+- Subprocess output is read splitting on both `\n` and `\r`. A segment that is
+  not a log record is a **progress redraw** when `\r`-terminated *or* it matches
+  a tqdm bar signature (`\d{1,3}%\|`) — covering virtnbdbackup's positioned
+  multi-disk bars which end each frame with `\n` — and otherwise plain text
+  from outside the tools' logging (kept as a line). ANSI control sequences are
+  stripped; blank clear/padding lines are dropped.
 - **Progress frames** stream live as `progress` events but are **never
   persisted** to the log. Committed lines are appended to the per-job log file
   and streamed as `line` events. The pub/sub keeps only the latest progress
@@ -1315,7 +1325,7 @@ behaviour.
 
 ## 15. Deployment
 
-- Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.47
+- Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.55
   `.deb` + `libvirt-clients` + `qemu-utils`; entrypoint runs `both` / `api` / `gateway`.
 - Or install the package (`pip install .`) and run `serve-api` / `serve-gateway`.
 - `scripts/setup-hypervisor.sh` turns a machine into a libvirt/qemu lab

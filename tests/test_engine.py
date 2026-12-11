@@ -24,6 +24,7 @@ def test_build_map_argv_joins_files_and_has_no_until_flag():
     # virtnbdmap takes the chain as one comma-separated -f value (no -u flag).
     assert argv == [
         "virtnbdmap",
+        "--json",
         "-f",
         "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
         "-d",
@@ -33,6 +34,7 @@ def test_build_map_argv_joins_files_and_has_no_until_flag():
     # A single (full-only) map is just the one file.
     assert build_map_argv("virtnbdmap", [Path("/x/vda.full.data")], "/dev/nbd9") == [
         "virtnbdmap",
+        "--json",
         "-f",
         "/x/vda.full.data",
         "-d",
@@ -183,7 +185,7 @@ def test_verify_argv():
     )
     assert argv == [
         "virtnbdrestore",
-        "--nocolor",
+        "--json",
         "-i",
         "/b/a1a1a1a1-1111-1111-1111-111111111111/rot/chain",
         "-o",
@@ -356,3 +358,52 @@ def test_redact_argv_masks_secretish_flags_generically():
         "-d",
         "vm",
     ]
+
+
+# ---- --json log records ------------------------------------------------------
+
+
+def test_parse_log_record_reads_a_json_record():
+    from nc_backup.engine import parse_log_record
+
+    rec = parse_log_record(
+        '  {"time": "[2026-01-01 00:00:00]", "level": "ERROR", "name": "root", '
+        '"module": "disk", "function": "backup", "thread": "vda", '
+        '"message": "boom", "exception": "Traceback\\nValueError: x"}\n'
+    )
+    assert rec is not None
+    assert (rec.level, rec.message, rec.module, rec.thread) == (
+        "ERROR",
+        "boom",
+        "disk",
+        "vda",
+    )
+    assert rec.exception == "Traceback\nValueError: x"
+    assert rec.text == (
+        "[2026-01-01 00:00:00] ERROR disk - backup [vda]: boom\n"
+        "Traceback\nValueError: x"
+    )
+
+
+def test_parse_log_record_rejects_everything_else():
+    from nc_backup.engine import parse_log_record
+
+    for line in (
+        "",
+        "plain text",
+        "saving disk vda:  50%|OO  | 1/2",
+        "{not json",
+        "[1, 2]",
+        '{"level": "INFO"}',  # no message
+        '{"message": "x"}',  # no level
+        '{"level": 1, "message": "x"}',
+        '{"level": "INFO", "message": ["x"]}',
+    ):
+        assert parse_log_record(line) is None, line
+
+
+def test_parse_log_records_keeps_only_records():
+    from nc_backup.engine import parse_log_records
+
+    out = 'noise\n{"level": "INFO", "message": "a"}\n\n{"level": "INFO", "message": "b"}\n'
+    assert [r.message for r in parse_log_records(out)] == ["a", "b"]

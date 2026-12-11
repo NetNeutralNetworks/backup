@@ -1,14 +1,16 @@
 import asyncio
 import datetime
 import os
+import shlex
 import socket
 from types import SimpleNamespace
 
 import pytest
-from conftest import fake_locate
+from conftest import fake_locate, json_log, json_record
 
 from nc_backup import discovery
 from nc_backup.config import AppConfig, Vm
+from nc_backup.engine import parse_log_record
 from nc_backup.job_errors import JobError
 from nc_backup.jobs import Job, JobManager
 from nc_backup.routers.common import sse_events
@@ -534,13 +536,70 @@ def test_port_in_use_classified_ahead_of_the_apparmor_hint(tmp_path):
     wording as the apparmor denial — the port case must win, and be remediable."""
     jm = _mgr(tmp_path)
     job = _port_job(20000)
-    job.lines.append(
-        "ERROR failed: Failed to bind socket to 10.0.0.1:20000: Address already in use"
-    )
-    failure = jm._classify_failure(job)
+    message = "Failed to bind socket to 10.0.0.1:20000: Address already in use"
+    jm._note_output(job, message, parse_log_record(json_record(message, "ERROR")))
+    failure = job.failure
     assert failure is not None
     assert failure.name == "nbd-port-in-use"
     assert failure.remediation == "reallocate-port-retry"
+
+
+def test_exec_phase_reads_json_log_records(tmp_path):
+    """The tools log one JSON record per line (`--json`). Records become log
+    lines in the tools' plain layout; progress bars and other plain text still
+    stream as before; the skip record and failure signatures are noted."""
+    stub = tmp_path / "vnb"
+    stub.write_text(
+        "#!/bin/bash\n"
+        + json_log(
+            "Backup size [1] does not meet required threshold [9], skipping backup."
+        )
+        + "printf 'saving disk vda:  50%%|OO  | 1/2\\r' >&2\n"
+        + "echo "
+        + shlex.quote(
+            json_record(
+                "Failed to start backup",
+                "ERROR",
+                exception="Traceback (most recent call last):\n"
+                "libvirt.libvirtError: cannot acquire state change lock",
+            )
+        )
+        + " >&2\n"
+        "echo 'plain text from outside the logger' >&2\n"
+        'echo \'{"not": "a log record"}\' >&2\n'
+    )
+    stub.chmod(0o755)
+    jm = _mgr(tmp_path)
+    job = _port_job(20000)
+    job.status = "running"
+
+    rc, timed_out = asyncio.run(jm._exec_phase(job, [str(stub)], "backup", None))
+    assert (rc, timed_out) == (0, False)
+    assert job.lines == [
+        "[2026-01-01 00:00:00] INFO virtnbdbackup - main [main]: Backup size [1] "
+        "does not meet required threshold [9], skipping backup.",
+        "[2026-01-01 00:00:00] ERROR virtnbdbackup - main [main]: Failed to start "
+        "backup",
+        "Traceback (most recent call last):",
+        "libvirt.libvirtError: cannot acquire state change lock",
+        "plain text from outside the logger",
+        '{"not": "a log record"}',
+    ]
+    assert job.progress == "saving disk vda:  50%|OO  | 1/2"
+    assert job.threshold_skipped
+    assert job.failure is not None and job.failure.name == "state-change-lock"
+
+
+def test_skip_needs_a_log_record_but_failures_match_plain_text_too(tmp_path):
+    jm = _mgr(tmp_path)
+    job = _port_job(20000)
+    jm._note_output(job, "skipping backup.", None)  # plain text: not the tool's log
+    assert not job.threshold_skipped
+    jm._note_output(job, "libvirtError: cannot acquire state change lock", None)
+    assert job.failure is not None and job.failure.name == "state-change-lock"
+    # The newest signature wins (a retry's failure replaces the first attempt's).
+    jm._note_output(job, "Bitmap already exists: virtnbdbackup.0", None)
+    assert job.failure.name == "dangling-bitmap"
 
 
 def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):
@@ -1055,7 +1114,7 @@ def test_iter_output_flushes_unterminated_tail():
 
 
 def test_ansi_escapes_stripped_from_output():
-    # tqdm multi-bar emits cursor moves (ESC[A) even with --nocolor; they must
+    # tqdm multi-bar emits cursor moves (ESC[A); they must
     # be stripped so captured lines aren't littered with literal "[A".
     from nc_backup.engine import ANSI_RE
 

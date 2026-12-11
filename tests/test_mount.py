@@ -11,8 +11,10 @@ to reach past them.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
+from conftest import json_record
 
 from nc_backup import mount
 from nc_backup.config import AppConfig
@@ -394,6 +396,47 @@ def test_failed_mount_persists_its_captured_log(tmp_path, monkeypatch):
 
     summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
     assert "nbdkit" in mgr._jobs.logs[summary["id"]]
+
+
+# ---- mapper output -----------------------------------------------------------
+
+
+def test_drain_reads_json_records_and_marks_ready(tmp_path):
+    """virtnbdmap logs JSON records (`--json`): they land in the session log as
+    text, and its "Done mapping" record signals the device is ready. Plain text
+    saying the same does not."""
+    mgr = make_manager(tmp_path)
+
+    def drain(*lines: str) -> mount.MountSession:
+        session = make_session(tmp_path)
+
+        async def scenario():
+            reader = asyncio.StreamReader()
+            reader.feed_data(("\n".join(lines) + "\n").encode())
+            reader.feed_eof()
+            session.proc = SimpleNamespace(stdout=reader)
+            await mgr._drain(session)
+
+        asyncio.run(scenario())
+        return session
+
+    session = drain(
+        json_record("Target device: /dev/nbd4"),
+        "nbdkit: debug: plain text",
+        "writing blockmap:  50%|OO  | 1/2",
+        json_record("Done mapping backup image to [/dev/nbd4]"),
+    )
+    assert session.ready_event.is_set()
+    assert session.log == [
+        "[2026-01-01 00:00:00] INFO virtnbdbackup - main [main]: Target device: "
+        "/dev/nbd4",
+        "nbdkit: debug: plain text",
+        "[2026-01-01 00:00:00] INFO virtnbdbackup - main [main]: Done mapping "
+        "backup image to [/dev/nbd4]",
+    ]
+    assert session.progress == "writing blockmap:  50%|OO  | 1/2"
+
+    assert not drain("Done mapping backup image to [/dev/nbd4]").ready_event.is_set()
 
 
 # ---- readiness timeout -------------------------------------------------------

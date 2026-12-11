@@ -1074,7 +1074,10 @@ def _catalog_app(tmp_path, restore_cmd="true"):
 
 
 def test_backups_list_and_detail(tmp_path):
-    app = _catalog_app(tmp_path, restore_cmd=_stub(tmp_path, "echo DUMP\nexit 0\n"))
+    app = _catalog_app(
+        tmp_path,
+        restore_cmd=_stub(tmp_path, 'echo \'[{"diskName": "vda"}]\'\nexit 0\n'),
+    )
     _seed_chain(
         tmp_path / "b",
         "a1a1a1a1-1111-1111-1111-111111111111",
@@ -1090,7 +1093,7 @@ def test_backups_list_and_detail(tmp_path):
         "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups/20240701_000000/20240701_000000"
     ).json()
     assert any(f["name"] == "vda.full.data" for f in detail["files"])
-    assert "DUMP" in (detail["dump"] or "")
+    assert detail["dump"] == [{"diskName": "vda"}]
     assert (
         c.get(
             "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups/x/y"

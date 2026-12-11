@@ -235,11 +235,13 @@ def test_chain_detail_with_dump(tmp_path):
     _seed(tmp_path, "u1", "r", "c")
 
     def runner(argv):
-        assert argv[-2:] == ["-o", "dump"]
-        return subprocess.CompletedProcess(argv, 0, stdout="DUMP", stderr="")
+        assert argv[-2:] == ["-o", "dump"] and "--json" in argv
+        return subprocess.CompletedProcess(
+            argv, 0, stdout='[{"diskName": "vda", "dataSize": 1}]', stderr=""
+        )
 
     detail = catalog.chain_detail(tmp_path, "u1", "r", "c", runner=runner)
-    assert detail["dump"] == "DUMP"
+    assert detail["dump"] == [{"diskName": "vda", "dataSize": 1}]
     assert any(f["name"] == "vda.full.data" for f in detail["files"])
 
 
@@ -529,28 +531,43 @@ def test_retention_all_keeps_overall_newest_functional(tmp_path):
 
 
 def test_parse_dump_stats_sums_data_sizes():
-    dump = (
-        "INFO some log line\n"
-        "{'checkpointName': 'virtnbdbackup.0', 'dataSize': 100,"
-        " 'diskName': 'vda', 'incremental': False, 'virtualSize': 1000}\n"
-        "{'checkpointName': 'virtnbdbackup.1', 'dataSize': 40,"
-        " 'diskName': 'vda', 'incremental': True, 'virtualSize': 1000}\n"
-        "{'dataSize': 60, 'diskName': 'vdb', 'virtualSize': 500}\n"
-        "trailing text\n"
-    )
+    dump = [
+        {
+            "checkpointName": "virtnbdbackup.0",
+            "dataSize": 100,
+            "diskName": "vda",
+            "incremental": False,
+            "virtualSize": 1000,
+        },
+        {
+            "checkpointName": "virtnbdbackup.1",
+            "dataSize": 40,
+            "diskName": "vda",
+            "incremental": True,
+            "virtualSize": 1000,
+        },
+        {"dataSize": 60, "diskName": "vdb", "virtualSize": 500},
+    ]
     stats = catalog.parse_dump_stats(dump)
     assert stats == {"logical_bytes": 200, "virtual_bytes": 1500}
 
 
-def test_parse_dump_stats_multiline_and_garbage():
-    dump = "header\n{'dataSize': 10,\n 'diskName': 'vda',\n 'virtualSize': 100}\nx"
-    assert catalog.parse_dump_stats(dump)["logical_bytes"] == 10
+def test_parse_dump_stats_without_usable_records():
     # Nothing usable → None (never a fabricated zero).
-    assert catalog.parse_dump_stats("no dicts here") is None
-    assert catalog.parse_dump_stats("{'unbalanced': ") is None
-    assert catalog.parse_dump_stats("{'diskName': 'vda'}") is None  # no dataSize
+    assert catalog.parse_dump_stats([{"diskName": "vda"}]) is None  # no dataSize
+    assert catalog.parse_dump_stats([{"dataSize": "10", "diskName": "vda"}]) is None
+    assert catalog.parse_dump_stats([]) is None
     assert catalog.parse_dump_stats(None) is None
-    assert catalog.parse_dump_stats("") is None
+
+
+def test_parse_dump_reads_the_json_array():
+    assert catalog.parse_dump('[\n {"dataSize": 10, "diskName": "vda"}\n]') == [
+        {"dataSize": 10, "diskName": "vda"}
+    ]
+    assert catalog.parse_dump("[]") == []
+    # Anything but an array of objects → None.
+    for bad in (None, "", "not json", '{"dataSize": 1}', "[1, 2]", '[{"a": 1}'):
+        assert catalog.parse_dump(bad) is None
 
 
 def test_chain_meta_roundtrip_and_absent(tmp_path):

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import enum
+import json
 import re
 import shlex
 from collections.abc import AsyncIterator
@@ -138,7 +139,7 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
     argv += [
         "--uri",
         spec.uri,
-        "--nocolor",
+        "--json",
         "-i",
         str(spec.input_dir),
         "-o",
@@ -196,13 +197,14 @@ def build_local_chain_argv(
     """virtnbdrestore argv for a local chain operation (`-o verify` / `-o dump`).
 
     `verify` checks a chain in place; `dump` reads the sparsestream headers and
-    reports per data file the disk name, `dataSize` and `virtualSize`. Both read
-    local files only, so unlike a restore they need no hypervisor, NBD or SSH.
+    prints a JSON array on stdout: per data file the disk name, `dataSize` and
+    `virtualSize`. Both read local files only, so unlike a restore they need no
+    hypervisor, NBD or SSH.
     """
     prefix = command_template.format(
         backup_dir=backup_dir, ssh_dir=ssh_dir, hostname="", uuid=uuid
     )
-    return shlex.split(prefix) + ["--nocolor", "-i", str(chain_dir), "-o", op]
+    return shlex.split(prefix) + ["--json", "-i", str(chain_dir), "-o", op]
 
 
 def build_map_argv(
@@ -232,6 +234,7 @@ def build_map_argv(
         backup_dir=backup_dir, ssh_dir=Path("/"), hostname="", uuid=uuid
     )
     argv = shlex.split(prefix) + [
+        "--json",
         "-f",
         ",".join(str(f) for f in data_files),
         "-d",
@@ -266,7 +269,7 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
         uuid=spec.uuid,
     )
     argv = shlex.split(prefix)
-    argv += ["--uri", spec.uri, "--nocolor", "--level", spec.level]
+    argv += ["--uri", spec.uri, "--json", "--level", spec.level]
     # Only for a real NBD endpoint (remote/TCP). A local qemu:///system backup
     # has no nbd_ip and uses a unix socket — emitting an empty --nbd-ip is wrong.
     if spec.nbd_ip:
@@ -309,13 +312,71 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
 
 
 # ---- subprocess output parsing (virtnbdbackup/virtnbdrestore/virtnbdmap) ----
+#
+# All three run with `--json` (virtnbdbackup >= 2.53): every log message is one
+# JSON object per line. Progress bars (tqdm) and anything printed outside the
+# tools' logging (argparse errors, tracebacks, child processes) stay plain text.
+
+
+@dataclass(frozen=True)
+class LogRecord:
+    """One `--json` log record."""
+
+    level: str
+    message: str
+    time: str = ""
+    module: str = ""
+    function: str = ""
+    thread: str = ""
+    exception: str | None = None
+
+    @property
+    def text(self) -> str:
+        """The record as log text, in the tools' plain-text layout."""
+        line = (
+            f"{self.time} {self.level} {self.module} - {self.function} "
+            f"[{self.thread}]: {self.message}"
+        )
+        return f"{line}\n{self.exception}" if self.exception else line
+
+
+def parse_log_record(line: str) -> LogRecord | None:
+    """The `--json` record in `line`, or None when it is not one (plain text)."""
+    line = line.strip()
+    if not line.startswith("{"):
+        return None
+    try:
+        data = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    level, message = data.get("level"), data.get("message")
+    if not isinstance(level, str) or not isinstance(message, str):
+        return None
+    exception = data.get("exception")
+    return LogRecord(
+        level=level,
+        message=message,
+        time=str(data.get("time", "")),
+        module=str(data.get("module", "")),
+        function=str(data.get("function", "")),
+        thread=str(data.get("thread", "")),
+        exception=exception if isinstance(exception, str) else None,
+    )
+
+
+def parse_log_records(output: str) -> list[LogRecord]:
+    """Every `--json` record in captured output; other lines are dropped."""
+    return [r for line in output.splitlines() if (r := parse_log_record(line))]
+
 
 # Read size for draining a subprocess pipe (see iter_output).
 _READ_CHUNK = 65536
 
-# ANSI CSI escape sequences (cursor moves, line clears, colors). tqdm emits
-# cursor-up (ESC[A) between concurrent progress bars even with --nocolor;
-# stripped from captured output so they don't render as literal "[A".
+# ANSI CSI escape sequences (cursor moves, line clears). tqdm emits cursor-up
+# (ESC[A) between concurrent progress bars; stripped from captured output so
+# they don't render as literal "[A".
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 # A tqdm progress-bar frame, by its "<pct>%|" signature (e.g. "  3%|▎   |").

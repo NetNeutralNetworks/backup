@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from . import discovery, storage
 from .config import Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir
-from .engine import BackupSpec, build_backup_argv
+from .engine import BackupSpec, build_backup_argv, parse_log_records
 from .job_errors import JobError
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# virtnbdbackup --printonly logs "Estimated checkpoint backup size: [N] Bytes".
 _ESTIMATE_RE = re.compile(r"Estimated checkpoint backup size:\s*\[(\d+)\]")
 
 
@@ -73,8 +74,10 @@ class JobSpaceMixin:
                 result.stderr.strip()[:200],
             )
             return None
-        match = _ESTIMATE_RE.search(result.stdout)
-        return int(match.group(1)) if match else None
+        for record in parse_log_records(result.stderr):
+            if match := _ESTIMATE_RE.search(record.message):
+                return int(match.group(1))
+        return None
 
     def _disk_size_estimate(
         self,

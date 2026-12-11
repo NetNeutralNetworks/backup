@@ -2,6 +2,7 @@
 
 import asyncio
 
+from conftest import json_log
 from nc_backup import discovery, jobs, jobs_space, recovery
 from nc_backup.config import AppConfig
 from nc_backup.jobs import JobManager
@@ -293,8 +294,10 @@ def test_state_change_lock_is_retried_and_can_succeed(tmp_path, monkeypatch):
         "#!/bin/bash\n"
         'flag="$(dirname "$0")/tried"\n'
         'if [ ! -e "$flag" ]; then touch "$flag"\n'
-        '  echo "ERROR Timed out during operation: cannot acquire state change lock"\n'
-        "  exit 1\n"
+        + json_log(
+            "Timed out during operation: cannot acquire state change lock", "ERROR"
+        )
+        + "  exit 1\n"
         "fi\n"
         'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
         'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n'
@@ -326,8 +329,10 @@ def test_state_change_lock_retry_that_still_fails_is_classified(tmp_path, monkey
     stub = tmp_path / "vnb-lock-stuck"
     stub.write_text(
         "#!/bin/bash\n"
-        'echo "ERROR Timed out during operation: cannot acquire state change lock"\n'
-        "exit 1\n"
+        + json_log(
+            "Timed out during operation: cannot acquire state change lock", "ERROR"
+        )
+        + "exit 1\n"
     )
     stub.chmod(0o755)
     cfg = _config(tmp_path, str(stub))
@@ -358,9 +363,12 @@ def test_qcow2_v2_failure_is_classified_without_retry(tmp_path, monkeypatch):
     stub = tmp_path / "vnb-qcow2v2"
     stub.write_text(
         "#!/bin/bash\n"
-        'echo "ERROR internal error: unable to execute QEMU command dirty '
-        'bitmaps in qcow2 v2 files"\n'
-        "exit 1\n"
+        + json_log(
+            "internal error: unable to execute QEMU command dirty bitmaps in "
+            "qcow2 v2 files",
+            "ERROR",
+        )
+        + "exit 1\n"
     )
     stub.chmod(0o755)
     cfg = _config(tmp_path, str(stub))
@@ -389,10 +397,13 @@ def test_checkpoint_redefine_failure_is_classified(tmp_path, monkeypatch):
     stub = tmp_path / "vnb-redefine"
     stub.write_text(
         "#!/bin/bash\n"
-        'echo "ERROR checkpoint - redefine: checkpoint inconsistent: missing or '
-        "broken bitmap 'virtnbdbackup.0' for disk 'vda'\"\n"
-        'echo "ERROR virtnbdbackup - main: Failed to redefine checkpoints."\n'
-        "exit 1\n"
+        + json_log(
+            "checkpoint inconsistent: missing or broken bitmap 'virtnbdbackup.0' "
+            "for disk 'vda'",
+            "ERROR",
+        )
+        + json_log("Failed to redefine checkpoints.", "ERROR")
+        + "exit 1\n"
     )
     stub.chmod(0o755)
     cfg = _config(tmp_path, str(stub))
@@ -420,8 +431,10 @@ def test_dangling_bitmap_is_cleared_and_retry_succeeds(tmp_path, monkeypatch):
         "#!/bin/bash\n"
         'flag="$(dirname "$0")/tried-bm"\n'
         'if [ ! -e "$flag" ]; then touch "$flag"\n'
-        '  echo "ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]"\n'
-        "  exit 1\n"
+        + json_log(
+            "Failed to start backup: [Bitmap already exists: virtnbdbackup.0]", "ERROR"
+        )
+        + "  exit 1\n"
         "fi\n"
         'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
         'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n'
@@ -454,8 +467,10 @@ def test_dangling_bitmap_retry_that_still_fails_is_classified(tmp_path, monkeypa
     stub = tmp_path / "vnb-bitmap-stuck"
     stub.write_text(
         "#!/bin/bash\n"
-        'echo "ERROR Failed to start backup: [Bitmap already exists: virtnbdbackup.0]"\n'
-        "exit 1\n"
+        + json_log(
+            "Failed to start backup: [Bitmap already exists: virtnbdbackup.0]", "ERROR"
+        )
+        + "exit 1\n"
     )
     stub.chmod(0o755)
     cfg = _config(tmp_path, str(stub))
@@ -843,14 +858,40 @@ def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):
     assert not [c for c in job.commands if c["phase"] == "backup"]  # never launched
 
 
+def test_printonly_estimate_reads_the_json_log_record(tmp_path, monkeypatch):
+    """`--printonly` logs the estimate as a JSON record on stderr; anything
+    else (plain text, a failed run) yields no estimate."""
+    from types import SimpleNamespace
+
+    from conftest import json_record
+
+    jm = JobManager(lambda: _config(tmp_path, "virtnbdbackup"))
+    monkeypatch.setattr(jobs_space, "build_backup_argv", lambda spec: ["vnb"])
+
+    def run(stderr, rc=0):
+        monkeypatch.setattr(
+            jobs_space.subprocess,
+            "run",
+            lambda argv, **kw: SimpleNamespace(returncode=rc, stdout="", stderr=stderr),
+        )
+        return jm._printonly_estimate(None)
+
+    record = json_record("Estimated checkpoint backup size: [4096] Bytes")
+    assert run(json_record("Version: 2.55") + "\n" + record + "\n") == 4096
+    assert run("Estimated checkpoint backup size: [4096] Bytes\n") is None
+    assert run(record, rc=1) is None
+
+
 def test_threshold_skip_marks_job_skipped(tmp_path, monkeypatch):
     """An increment below --threshold: virtnbdbackup logs a skip line and exits
     0. The job is `skipped` (not succeeded), verify does NOT run, no alert."""
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     cfg = _verify_cfg(
         tmp_path,
-        'echo "Backup size [10] does not meet required threshold [999], '
-        'skipping backup."\nexit 0\n',
+        json_log(
+            "Backup size [10] does not meet required threshold [999], skipping backup."
+        )
+        + "exit 0\n",
         "exit 0\n",
     )
     notifier, recover = FakeNotifier(), FakeRecover()

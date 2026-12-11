@@ -3437,7 +3437,10 @@ components:
           title: Disks
         dump:
           anyOf:
-          - type: string
+          - items:
+              additionalProperties: true
+              type: object
+            type: array
           - type: 'null'
           title: Dump
       type: object
