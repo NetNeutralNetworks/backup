@@ -139,7 +139,7 @@ update: _env _configs ## git pull, build, restart when no job runs (FORCE=1 skip
 	@git diff --quiet && git diff --cached --quiet || \
 	  { echo "Uncommitted changes in the tree: commit or stash them first."; exit 1; }
 	git pull --ff-only
-	$(COMPOSE) build $(MAIN_SERVICE)
+	$(COMPOSE) build --pull $(MAIN_SERVICE)
 	@$(MAKE) --no-print-directory _idle
 	$(COMPOSE) up -d --wait
 	@$(MAKE) --no-print-directory _enroll ps

@@ -175,9 +175,11 @@ def test_api_docs_page_and_schema_proxy(app):
         page = tc.get("/s/a/docs")
         assert page.status_code == 200
         assert page.headers["content-type"].startswith("text/html")
-        # The docs page carries its own CSP (ReDoc worker); global CSP elsewhere.
-        assert "worker-src blob:" in page.headers["content-security-policy"]
-        assert "worker-src" not in tc.get("/auth/me").headers["content-security-policy"]
+        # The docs page carries its own CSP (no inline script); global CSP elsewhere.
+        assert "script-src 'self';" in page.headers["content-security-policy"]
+        assert "script-src 'self' 'unsafe-inline'" in tc.get("/auth/me").headers.get(
+            "content-security-policy"
+        )
         # The assets the shell references resolve through the static mount.
         for asset in ("/vendor/redoc.standalone.js", "/js/docs.js"):
             assert tc.get(asset).status_code == 200, asset

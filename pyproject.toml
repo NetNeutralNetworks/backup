@@ -10,33 +10,33 @@ requires-python = ">=3.12"
 # One install pulls everything: the CLI, the backup API service, and the
 # gateway (which serves the web UI).
 dependencies = [
-    "pydantic>=2",
+    "pydantic>=2.14",
     "PyYAML>=6.0.3",
-    "croniter>=6.2.3",
-    "httpx2>=2.5.0",
-    "fastapi>=0.139.0",
+    "croniter>=7.0",
+    "httpx2>=2.18",
+    "fastapi>=0.167",
     # Upper-bounded: security.ClientCertProtocol subclasses uvicorn's private
     # H11Protocol to lift the mTLS peer cert into the ASGI scope, so a version
     # that could change those internals is a deliberate, test-gated upgrade.
-    "uvicorn>=0.51.0,<0.53",
+    "uvicorn>=0.56.0,<0.57",
     # Faster event loop for the many concurrent SSE streams. Unconditional: the
     # service is Linux-only (libvirt/virtnbdbackup/nbd/systemd/Docker), where
     # uvloop is always available; serve.py's loop="auto" falls back to asyncio.
-    "uvloop>=0.21",
+    "uvloop>=0.24",
     "APScheduler>=3.11,<4",
-    "cryptography>=44",
-    "starlette>=0.40",
+    "cryptography>=51",
+    "starlette>=1.10",
     # authlib is the OIDC client only; joserfc (its RFC-strict successor for
     # JOSE) signs/verifies the gateway→backend user assertions with Ed25519.
-    "authlib>=1.6",
-    "joserfc>=1.0",
+    "authlib>=1.9",
+    "joserfc>=1.8",
     "itsdangerous>=2.2",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=9.1.1",
-    "ruff>=0.15",
+    "pytest>=9.2",
+    "ruff>=0.17",
     "types-PyYAML>=6.0.12",
 ]
 
@@ -59,3 +59,7 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py312"
 line-length = 88
+
+[tool.ruff.lint]
+# Explicit, so a ruff upgrade cannot change the rule set on its own.
+select = ["E4", "E7", "E9", "F"]

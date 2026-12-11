@@ -616,7 +616,7 @@ paths:
       description: |
         HTML shell rendering the backend's schema (fetched same-origin from
         /s/{server}/openapi.json) with a locally served ReDoc bundle. Carries a
-        page-specific CSP allowing ReDoc's blob: search worker.
+        page-specific CSP without inline script.
       parameters: [ { $ref: "#/components/parameters/Server" } ]
       responses:
         "200":
