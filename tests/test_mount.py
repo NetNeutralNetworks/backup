@@ -163,6 +163,39 @@ def test_open_denies_compressed_chain(tmp_path):
     assert mgr._alloc_device() == 8  # denied before the device pool was touched
 
 
+def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
+    """The chain's engine picks the mapper; everything after is the same."""
+    import sys
+
+    from nc_backup import catalog, rbdmap
+
+    cdir = _chain(tmp_path, "vda")
+    catalog.write_chain_meta(cdir, False, None, engine="rbd", disks={"vda": "p/i"})
+    mgr = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
+    session = make_session(tmp_path)
+
+    class Launched(Exception):
+        pass
+
+    async def launch(*argv, **kwargs):
+        raise Launched(argv)
+
+    monkeypatch.setattr(mount.pathlib.Path, "exists", lambda self: True)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    with pytest.raises(Launched) as launched:
+        asyncio.run(mgr._map_and_mount(session, tmp_path, [cdir / "vda.full.data"]))
+    assert launched.value.args[0] == (
+        sys.executable,
+        rbdmap.__file__,
+        "-f",
+        str(cdir / "vda.full.data"),
+        "-d",
+        "/dev/nbd8",
+        "-p",
+        str(mount._MAP_PORT_BASE + 8),
+    )
+
+
 def test_open_allows_uncompressed_marked_chain(tmp_path, monkeypatch):
     from nc_backup import catalog
 

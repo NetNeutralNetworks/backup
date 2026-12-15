@@ -29,7 +29,7 @@ import uuid as uuidlib
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from . import storage
+from . import rbddiff, storage
 from .util import make_runner
 
 logger = logging.getLogger(__name__)
@@ -156,20 +156,32 @@ def chain_path(
 
 
 def write_chain_meta(
-    chain_dir: pathlib.Path | str, compress: bool, compress_level: int | None
+    chain_dir: pathlib.Path | str,
+    compress: bool,
+    compress_level: int | None,
+    *,
+    engine: str = "virtnbd",
+    disks: dict[str, str] | None = None,
 ) -> None:
-    """Record a chain's compression in its `chain.meta.json` (best-effort).
+    """Record how a chain was written in its `chain.meta.json` (best-effort).
 
-    Written when the chain's base full/copy is created. Read back by
-    `chain_is_compressed` to deny mounts of compressed chains and to force a new
-    chain when compression is toggled. Atomic (tmp + rename); never raises — a
-    marker is an optimisation over virtnbdmap's own compressed-image guard, not a
-    correctness dependency, so a write hiccup must not fail the backup.
+    Written when the chain's base full/copy is created: the engine, the
+    compression (read by `chain_is_compressed` to deny mounts of compressed
+    chains and to force a new chain when compression is toggled) and, for an
+    RBD chain, each disk's image. Atomic (tmp + rename); never raises, so a
+    write hiccup can't fail the backup — an unmarked chain reads as an
+    uncompressed-unknown virtnbd chain.
     """
     chain_dir = pathlib.Path(chain_dir)
     if not chain_dir.is_dir():
         return
-    payload = {"compress": bool(compress), "compress_level": compress_level}
+    payload: dict[str, Any] = {
+        "engine": engine,
+        "compress": bool(compress),
+        "compress_level": compress_level,
+    }
+    if disks is not None:
+        payload["disks"] = disks
     try:
         _persist_meta(chain_dir, payload, _CHAIN_META)
     except OSError as exc:
@@ -177,7 +189,7 @@ def write_chain_meta(
 
 
 def read_chain_meta(chain_dir: pathlib.Path | str) -> dict[str, Any] | None:
-    """A chain's compression marker, or None if absent/unreadable."""
+    """A chain's marker (engine, compression), or None if absent/unreadable."""
     path = pathlib.Path(chain_dir) / _CHAIN_META
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -201,6 +213,12 @@ def chain_is_compressed(chain_dir: pathlib.Path | str) -> bool | None:
         return None
     val = meta.get("compress")
     return bool(val) if isinstance(val, bool) else None
+
+
+def chain_engine(chain_dir: pathlib.Path | str) -> str:
+    """The engine that wrote a chain: "rbd", else "virtnbd" (also when unmarked)."""
+    meta = read_chain_meta(chain_dir)
+    return "rbd" if meta is not None and meta.get("engine") == "rbd" else "virtnbd"
 
 
 # virtnbdbackup data files: <disk>.<level>[.<checkpointName>].data — full/copy
@@ -228,6 +246,48 @@ def _disks_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
 def chain_disks(names: Iterable[str]) -> list[str]:
     """Target dev names present in a chain, from its .data filenames (sorted)."""
     return _disks_from_matches(_parse_data_files(names))
+
+
+def last_point(chain_dir: pathlib.Path) -> int | None:
+    """Number of a chain's newest restore point (0 = only the base), or None
+    when it has no base."""
+    try:
+        matches = _parse_data_files(f.name for f in chain_dir.iterdir())
+    except OSError:
+        return None
+    if not any(m.group("level") in ("full", "copy") for m in matches):
+        return None
+    points = [0]
+    for m in matches:
+        with contextlib.suppress(IndexError, ValueError):
+            points.append(int((m.group("cpt") or "").rsplit(".", 1)[1]))
+    return max(points)
+
+
+def rbd_dump(chain_dir: pathlib.Path) -> list[dict[str, Any]]:
+    """An RBD chain's data files as `virtnbdrestore -o dump`-shaped records, so
+    size accounting reads both engines the same way. Unreadable files are left
+    out."""
+    records: list[dict[str, Any]] = []
+    for f in sorted(chain_dir.iterdir()):
+        m = _DATA_FILE_RE.match(f.name)
+        if not m:
+            continue
+        try:
+            diff = rbddiff.read(f)
+        except (OSError, rbddiff.DiffError):
+            continue
+        records.append(
+            {
+                "diskName": m.group("disk"),
+                "dataSize": diff.data_bytes,
+                "virtualSize": diff.size,
+                "fromSnapshot": diff.from_snap,
+                "toSnapshot": diff.to_snap,
+                "file": f.name,
+            }
+        )
+    return records
 
 
 def _points_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
@@ -418,6 +478,7 @@ def list_chains(
                     ).items()
                 },
                 "disks": _disks_from_matches(matches),
+                "engine": chain_engine(chain.path),
                 "modified": _iso(mtime),
                 "mtime": mtime,  # cache/read-model key (see ChainSizeCache)
             }
@@ -455,7 +516,8 @@ def chain_detail(
     *,
     runner: Runner = _default_runner,
 ) -> dict[str, Any] | None:
-    """Per-chain detail: file listing + authoritative `virtnbdrestore -o dump`."""
+    """Per-chain detail: file listing + per-file records (`virtnbdrestore -o
+    dump`, or `rbd_dump` for an RBD chain)."""
     if not _components_safe(uuid, rotation, chain):
         return None
     cdir = chain_path(backup_dir, uuid, rotation, chain)
@@ -473,13 +535,17 @@ def chain_detail(
         key=lambda f: str(f["name"]),
     )
     dump: list[dict[str, Any]] | None = None
-    try:
-        result = runner(
-            shlex.split(restore_command) + ["--json", "-i", str(cdir), "-o", "dump"]
-        )
-        dump = parse_dump(result.stdout) if result.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError):
-        dump = None
+    engine = chain_engine(cdir)
+    if engine == "rbd":
+        dump = rbd_dump(cdir)
+    else:
+        try:
+            result = runner(
+                shlex.split(restore_command) + ["--json", "-i", str(cdir), "-o", "dump"]
+            )
+            dump = parse_dump(result.stdout) if result.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            dump = None
     matches = _parse_data_files(str(f["name"]) for f in files)  # parse names once
     return {
         "rotation": rotation,
@@ -493,6 +559,7 @@ def chain_detail(
             ).items()
         },
         "disks": _disks_from_matches(matches),
+        "engine": engine,
         "dump": dump,
     }
 

@@ -270,8 +270,14 @@ class JobMetricsMixin:
         )
         dump: list[dict[str, Any]] | None = None
         try:
-            result = subprocess.run(argv, capture_output=True, text=True, timeout=600)
-            dump = catalog.parse_dump(result.stdout) if result.returncode == 0 else None
+            if job.rbd is not None:
+                dump = catalog.rbd_dump(out_dir)
+            else:
+                result = subprocess.run(
+                    argv, capture_output=True, text=True, timeout=600
+                )
+                if result.returncode == 0:
+                    dump = catalog.parse_dump(result.stdout)
         except (OSError, subprocess.SubprocessError):
             logger.debug("job %s: chain dump failed", job.id, exc_info=True)
         stats = catalog.parse_dump_stats(dump)

@@ -52,6 +52,7 @@ class ChainRow(BaseModel):
     restore_points: list[str]  # `--until` checkpoint tokens, oldest → newest
     restore_point_times: dict[str, str]
     disks: list[str]
+    engine: str = "virtnbd"  # what wrote the chain: virtnbd | rbd
     modified: str
     mtime: float
 
@@ -109,7 +110,9 @@ class ChainDetail(BaseModel):
     restore_points: list[str]
     restore_point_times: dict[str, str]
     disks: list[str]
-    # `virtnbdrestore -o dump`: one record per data file; None if the tool failed
+    engine: str = "virtnbd"
+    # One record per data file: `virtnbdrestore -o dump` (None if the tool
+    # failed), or the rbd diff headers of an RBD chain.
     dump: list[dict[str, Any]] | None
 
 

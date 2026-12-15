@@ -850,7 +850,7 @@ export async function renderVmDetail(uuid) {
         body.innerHTML = `
           <table class="small"><thead><tr><th>File</th><th>Size</th></tr></thead>
           <tbody>${detail.files.map((f) => `<tr><td class="mono">${esc(f.name)}</td><td>${fmtBytes(f.size_bytes)}</td></tr>`).join("")}</tbody></table>
-          ${detail.dump ? `<h2 class="muted small">virtnbdrestore dump</h2><pre class="json">${esc(JSON.stringify(detail.dump, null, 2))}</pre>` : ""}
+          ${detail.dump ? `<h2 class="muted small">${detail.engine === "rbd" ? "rbd diff records" : "virtnbdrestore dump"}</h2><pre class="json">${esc(JSON.stringify(detail.dump, null, 2))}</pre>` : ""}
           <button class="slim danger" style="margin-top:8px" data-del>Delete chain…</button>`;
         $("[data-del]", body).onclick = () => deleteChainDialog(uuid, node.dataset.rotation, node.dataset.chain);
       } catch (err) {
@@ -864,6 +864,7 @@ function chainRow(uuid, chain) {
   return `<details class="chain" data-rotation="${esc(chain.rotation)}" data-chain="${esc(chain.chain)}">
     <summary>
       <span class="mono">${esc(chain.rotation)} / <b>${esc(chain.chain)}</b></span>
+      ${chain.engine === "rbd" ? `<span class="pill pill-neutral" title="Ceph RBD backup">rbd</span>` : ""}
       <span class="muted small">${chain.points} point${chain.points === 1 ? "" : "s"}</span>
       <span class="muted small">${fmtBytes(chain.size_bytes)}</span>
       <span class="muted small">modified ${fmtTime(chain.modified)}</span>

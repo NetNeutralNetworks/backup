@@ -14,6 +14,8 @@ from dataclasses import dataclass
 
 # Snapshots this service creates. Nothing outside this prefix is ever removed.
 SNAP_PREFIX = "ncbackup-"
+# Restore-point token in chain file names: `<dev>.inc.ncbackup.<N>.data`.
+POINT_NAME = "ncbackup"
 
 # A pool, namespace, image, snapshot or cephx user name: no leading '-' (would
 # parse as an option) or '.', no separators ('/', '@') or shell metacharacters.
@@ -36,6 +38,10 @@ mons=$1 user=$2 secret=$3
 shift 3
 [ -n "$secret" ] || exec rbd "$@"
 [ -z "$mons" ] || set -- -m "$mons" "$@"
+# No ceph.conf to read: say so, or rbd complains on every call.
+[ -e /etc/ceph/ceph.conf ] || set -- --no-config-file "$@"
+# Key files a killed run left behind.
+find /run -maxdepth 1 -name 'nc-backup-ceph.*' -mmin +1440 -delete 2>/dev/null || :
 keyfile=$(mktemp /run/nc-backup-ceph.XXXXXX)
 trap 'rm -f "$keyfile"' EXIT
 trap 'exit 143' HUP INT TERM
@@ -106,6 +112,20 @@ class Image:
 def snap_name(chain: str, point: int) -> str:
     """The snapshot behind restore point `point` of chain folder `chain`."""
     return _checked("snapshot", f"{SNAP_PREFIX}{chain}-{point}")
+
+
+def data_file(dev: str, level: str, point: int) -> str:
+    """Chain file holding disk `dev` at restore point `point` (the catalog's
+    `.data` naming; point 0 is the full or copy)."""
+    _checked("disk", dev)
+    if point == 0:
+        return f"{dev}.{level}.data"
+    return f"{dev}.inc.{POINT_NAME}.{point}.data"
+
+
+def config_file(point: int) -> str:
+    """Chain file holding the domain XML saved with restore point `point`."""
+    return f"vmconfig.{POINT_NAME}.{point}.xml"
 
 
 def _own_snap(snap: str) -> str:

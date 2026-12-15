@@ -577,7 +577,7 @@ def test_chain_meta_roundtrip_and_absent(tmp_path):
 
     catalog.write_chain_meta(d, compress=True, compress_level=12)
     meta = catalog.read_chain_meta(d)
-    assert meta == {"compress": True, "compress_level": 12}
+    assert meta == {"engine": "virtnbd", "compress": True, "compress_level": 12}
     assert catalog.chain_is_compressed(d) is True
 
     catalog.write_chain_meta(d, compress=False, compress_level=None)
@@ -650,3 +650,62 @@ def test_list_chains_entries_carry_mtime(tmp_path):
     d = _seed(tmp_path, "u1", "r", "c")
     entry = catalog.list_chains(tmp_path, "u1")[0]
     assert entry["mtime"] == d.stat().st_mtime
+
+
+# ---- Ceph RBD chains ---------------------------------------------------------
+
+
+def _rbd_diff(path, to_snap, from_snap=None, data=b"abcd"):
+    import struct
+
+    def name(tag, value):
+        return tag + struct.pack("<I", len(value)) + value.encode()
+
+    path.write_bytes(
+        b"rbd diff v1\n"
+        + (name(b"f", from_snap) if from_snap else b"")
+        + name(b"t", to_snap)
+        + b"s"
+        + struct.pack("<Q", 4096)
+        + b"w"
+        + struct.pack("<QQ", 0, len(data))
+        + data
+        + b"e"
+    )
+
+
+def test_rbd_chain_is_listed_and_dumped_like_any_other(tmp_path):
+    d = _seed(tmp_path, "u1", "r", "c", files=())
+    _rbd_diff(d / "vda.full.data", "ncbackup-c-0")
+    _rbd_diff(d / "vda.inc.ncbackup.1.data", "ncbackup-c-1", "ncbackup-c-0", b"xy")
+    (d / "vda.inc.ncbackup.2.data").write_bytes(b"torn")  # unreadable: left out
+    assert catalog.chain_engine(d) == "virtnbd"  # unmarked
+    catalog.write_chain_meta(d, False, None, engine="rbd", disks={"vda": "p/i"})
+    assert catalog.chain_engine(d) == "rbd"
+    assert catalog.read_chain_meta(d)["disks"] == {"vda": "p/i"}
+    assert catalog.last_point(d) == 2
+
+    (row,) = catalog.list_chains(tmp_path, "u1")
+    assert row["engine"] == "rbd" and row["disks"] == ["vda"]
+
+    def no_tool(argv):
+        raise AssertionError("an RBD chain is not dumped with virtnbdrestore")
+
+    detail = catalog.chain_detail(tmp_path, "u1", "r", "c", runner=no_tool)
+    assert detail["engine"] == "rbd"
+    assert [(r["file"], r["dataSize"], r["fromSnapshot"]) for r in detail["dump"]] == [
+        ("vda.full.data", 4, None),
+        ("vda.inc.ncbackup.1.data", 2, "ncbackup-c-0"),
+    ]
+    assert catalog.parse_dump_stats(detail["dump"]) == {
+        "logical_bytes": 6,
+        "virtual_bytes": 4096,
+    }
+
+
+def test_last_point(tmp_path):
+    d = _seed(tmp_path, "u1", "r", "c", files=("vmconfig.xml",))
+    assert catalog.last_point(d) is None  # no base
+    (d / "vda.full.data").touch()
+    assert catalog.last_point(d) == 0
+    assert catalog.last_point(tmp_path / "missing") is None

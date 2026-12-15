@@ -2912,7 +2912,9 @@ paths:
 
         default: it is defined under a unique `<name>-restored-<timestamp>` name so
 
-        repeated restores don''t clash. `redefine` overwrites the original name.'
+        repeated restores don''t clash. `redefine` overwrites the original name.
+
+        A Ceph RBD chain answers 501: restore it with `rbd import-diff`.'
       operationId: trigger_restore_api_v1_vms__uuid__restore_post
       parameters:
       - name: uuid
@@ -3195,6 +3197,10 @@ components:
             type: string
           type: array
           title: Disks
+        engine:
+          type: string
+          title: Engine
+          default: virtnbd
         modified:
           type: string
           title: Modified
@@ -3435,6 +3441,10 @@ components:
             type: string
           type: array
           title: Disks
+        engine:
+          type: string
+          title: Engine
+          default: virtnbd
         dump:
           anyOf:
           - items:
@@ -3565,6 +3575,10 @@ components:
             type: string
           type: array
           title: Disks
+        engine:
+          type: string
+          title: Engine
+          default: virtnbd
         modified:
           type: string
           title: Modified

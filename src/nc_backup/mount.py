@@ -34,7 +34,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import catalog, engine
+from . import catalog, engine, rbdmap
 from .config import AppConfig
 from .engine import ANSI_RE, PROGRESS_RE, iter_output, parse_log_record
 from .util import offer_drop_oldest, replay_then_follow
@@ -624,14 +624,18 @@ class MountManager:
                 f"{requested} is missing — is the nbd kernel module loaded "
                 "(modprobe nbd max_part=16) and /dev/nbd* exposed to the container?"
             )
-        argv = engine.build_map_argv(
-            self._config().config.runner.map_command,
-            data_files,
-            str(requested),
-            listen_port=_MAP_PORT_BASE + session.device_index,
-            backup_dir=backup_dir,
-            uuid=session.uuid,
-        )
+        port = _MAP_PORT_BASE + session.device_index
+        if catalog.chain_engine(data_files[0].parent) == "rbd":
+            argv = rbdmap.argv(data_files, str(requested), port)
+        else:
+            argv = engine.build_map_argv(
+                self._config().config.runner.map_command,
+                data_files,
+                str(requested),
+                listen_port=port,
+                backup_dir=backup_dir,
+                uuid=session.uuid,
+            )
         self._publish(session, "command", " ".join(argv))
         # virtnbdmap runs for the mount's lifetime (it holds the nbdkit server
         # backing the device), so keep the handle and kill it on close while a drain
@@ -720,7 +724,7 @@ class MountManager:
             if session.proc is not None and session.proc.returncode is not None:
                 raise MountError(
                     self._fail(
-                        session, f"virtnbdmap exited (rc={session.proc.returncode})"
+                        session, f"the mapper exited (rc={session.proc.returncode})"
                     )
                 )
             await asyncio.sleep(_DEVICE_POLL_INTERVAL)

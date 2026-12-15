@@ -76,3 +76,55 @@ def test_read_full_has_no_from_snap(tmp_path):
 def test_read_rejects_malformed(tmp_path, records, magic, message):
     with pytest.raises(rbddiff.DiffError, match=message):
         rbddiff.read(_file(tmp_path, *records, magic=magic))
+
+
+# ---- ChainImage ---------------------------------------------------------------
+
+
+def _layer(tmp_path, name, size, *records):
+    path = tmp_path / name
+    path.write_bytes(rbddiff.MAGIC + _size(size) + b"".join(records) + b"e")
+    return path
+
+
+def test_chain_image_latest_write_or_zero_wins(tmp_path):
+    full = _layer(tmp_path, "full", 32, _write(0, b"AAAAAAAA"), _write(16, b"BBBBBBBB"))
+    inc1 = _layer(tmp_path, "inc1", 32, _write(4, b"cccc"), _zero(16, 4))
+    inc2 = _layer(tmp_path, "inc2", 32, _write(6, b"dd"), _write(28, b"eeee"))
+    image = rbddiff.ChainImage([full, inc1, inc2])
+    try:
+        assert image.size == 32
+        whole = image.pread(0, 32)
+        assert whole == (
+            b"AAAAccdd" + bytes(8) + bytes(4) + b"BBBB" + bytes(4) + b"eeee"
+        )
+        # Any window reads the same bytes; a read past the end is cut short.
+        for offset in range(33):
+            for length in (1, 3, 9, 40):
+                assert image.pread(offset, length) == whole[offset : offset + length]
+    finally:
+        image.close()
+    # The chain up to an earlier point is an earlier state of the disk.
+    earlier = rbddiff.ChainImage([full, inc1])
+    assert (
+        earlier.pread(0, 8) == b"AAAAcccc"
+        and earlier.pread(16, 8) == bytes(4) + b"BBBB"
+    )
+    earlier.close()
+
+
+def test_chain_image_shrink_then_grow_reads_zero(tmp_path):
+    full = _layer(tmp_path, "full", 16, _write(0, b"A" * 16))
+    shrunk = _layer(tmp_path, "inc1", 8)
+    grown = _layer(tmp_path, "inc2", 16, _write(12, b"zz"))
+    image = rbddiff.ChainImage([full, shrunk, grown])
+    assert image.pread(0, 16) == b"A" * 8 + bytes(4) + b"zz" + bytes(2)
+    image.close()
+
+
+def test_chain_image_rejects_a_broken_file(tmp_path):
+    full = _layer(tmp_path, "full", 16, _write(0, b"A" * 16))
+    torn = tmp_path / "inc"
+    torn.write_bytes(rbddiff.MAGIC + _size(16))
+    with pytest.raises(rbddiff.DiffError):
+        rbddiff.ChainImage([full, torn])

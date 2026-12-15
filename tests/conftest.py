@@ -82,6 +82,23 @@ def _no_real_disk_sizes(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_list_disks(monkeypatch, request):
+    """A backup lists the VM's disks (`virsh dumpxml`) to pick its engine. Stub
+    it to "no disks" (→ virtnbd) so unit tests don't shell out; a call that
+    brings its own `runner` still reaches the real function, and so do the lab
+    tests, which have a hypervisor.
+    """
+    if request.node.path.parent.name == "lab":
+        return
+    real = discovery.list_disks
+
+    def list_disks(*args, **kwargs):
+        return real(*args, **kwargs) if kwargs.get("runner") else []
+
+    monkeypatch.setattr(discovery, "list_disks", list_disks)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_keyscan(monkeypatch):
     """Never spawn a real ssh-keyscan (hypervisor add/update auto-scans).
 
