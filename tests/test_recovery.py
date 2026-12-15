@@ -1,5 +1,4 @@
 import json
-import shlex
 import subprocess
 
 from nc_backup import recovery
@@ -203,23 +202,6 @@ def test_clear_dangling_bitmap_offline_via_qemu_img_on_local_hypervisor():
         "/var/lib/libvirt/images/a.qcow2",
         "virtnbdbackup.0",
     ]
-
-
-def test_qemu_img_argv_quotes_for_the_remote_shell():
-    """ssh joins trailing args and hands them to a remote shell, so disk paths
-    (which come from the domain XML) must be quoted; locally it's an execve."""
-    hostile = "/img/a.qcow2;touch /tmp/pwned"
-    assert recovery._qemu_img_argv([], ["info", hostile]) == [
-        "qemu-img",
-        "info",
-        hostile,
-    ]
-    remote = recovery._qemu_img_argv(["ssh", "--", "root@h"], ["info", hostile])
-    assert remote[:3] == ["ssh", "--", "root@h"]
-    assert len(remote) == 4  # one command word, not split
-    # A remote shell parses it back to exactly three words: the metacharacters
-    # are data, not syntax.
-    assert shlex.split(remote[3]) == ["qemu-img", "info", hostile]
 
 
 def test_recover_clears_checkpoint_store_when_abandoning(tmp_path):

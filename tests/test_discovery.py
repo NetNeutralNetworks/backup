@@ -125,7 +125,84 @@ def test_list_disks_parses_dumpxml():
         return _cp(0, xml)
 
     disks = discovery.list_disks(_hvs()[0], "u-1", runner=run)
-    assert disks == ["vda", "vdb"]  # cdrom excluded
+    assert [d.dev for d in disks] == ["vda", "vdb"]  # cdrom excluded
+    assert all(d.type == "file" and d.rbd is None for d in disks)
+
+
+_SECRET = "5f2a1c3e-0d4b-4a6f-9b7e-1c2d3e4f5a6b"
+
+
+def _list_disks_xml(devices: str):
+    xml = f"<domain><devices>{devices}</devices></domain>"
+    return discovery.list_disks(_hvs()[0], "u-1", runner=lambda argv: _cp(0, xml))
+
+
+def test_list_disks_detects_rbd():
+    (disk,) = _list_disks_xml(f"""
+        <disk type='network' device='disk'>
+          <driver name='qemu' type='raw'/>
+          <auth username='libvirt'><secret type='ceph' uuid='{_SECRET}'/></auth>
+          <source protocol='rbd' name='vms/disk-1'>
+            <host name='10.0.0.1' port='6789'/>
+            <host name='fd00::2'/>
+          </source>
+          <target dev='vda' bus='virtio'/>
+        </disk>""")
+    assert disk.type == "network" and disk.problem is None
+    assert disk.rbd.spec == "vms/disk-1"
+    assert disk.rbd.auth.mons == ("10.0.0.1:6789", "[fd00::2]")
+    assert (disk.rbd.auth.user, disk.rbd.auth.secret) == ("libvirt", _SECRET)
+
+
+def test_list_disks_rbd_auth_under_source_and_namespace():
+    (disk,) = _list_disks_xml(f"""
+        <disk type='network' device='disk'>
+          <source protocol='rbd' name='vms/tenant/disk-1'>
+            <auth username='libvirt'><secret type='ceph' uuid='{_SECRET}'/></auth>
+          </source>
+          <target dev='vda'/>
+        </disk>""")
+    assert disk.rbd.spec == "vms/tenant/disk-1"
+    assert disk.rbd.auth.mons == () and disk.rbd.auth.secret == _SECRET
+
+
+def test_list_disks_rbd_without_auth_uses_host_config():
+    (disk,) = _list_disks_xml("""
+        <disk type='network' device='disk'>
+          <source protocol='rbd' name='vms/disk-1'/><target dev='vda'/>
+        </disk>""")
+    assert disk.rbd.spec == "vms/disk-1" and disk.rbd.auth is None
+
+
+@pytest.mark.parametrize(
+    "source, auth",
+    [
+        ("vms/-rf", ""),  # would parse as an option
+        ("vms/a;reboot", ""),
+        ("vms", ""),  # no image
+        ("vms/disk-1", "<auth username='libvirt'><secret usage='x'/></auth>"),
+        ("vms/disk-1", "<auth username='-x'><secret uuid='%s'/></auth>" % _SECRET),
+    ],
+)
+def test_list_disks_flags_unusable_rbd_disk(source, auth):
+    """An rbd disk that can't be used safely is reported, not raised, and the
+    other disks still list."""
+    bad, good = _list_disks_xml(f"""
+        <disk type='network' device='disk'>{auth}
+          <source protocol='rbd' name='{source}'/><target dev='vda'/>
+        </disk>
+        <disk type='file' device='disk'><target dev='vdb'/></disk>""")
+    assert bad.rbd is None and bad.problem
+    assert good.dev == "vdb" and good.problem is None
+
+
+def test_list_disks_other_network_protocol_is_not_rbd():
+    (disk,) = _list_disks_xml("""
+        <disk type='network' device='disk'>
+          <source protocol='iscsi' name='iqn.2020-01.com.example/1'/>
+          <target dev='vda'/>
+        </disk>""")
+    assert disk.type == "network" and disk.rbd is None and disk.problem is None
 
 
 def test_disk_sizes_via_domblkinfo():

@@ -21,9 +21,8 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from . import discovery, hostkeys
+from . import discovery, remote
 from .config import Hypervisor
 from .discovery import (
     DomainAmbiguous,
@@ -516,46 +515,6 @@ def _image_bitmaps(qemu_img_info: dict) -> list[str]:
     ]
 
 
-def _qemu_img_prefix(hv: Hypervisor, ssh_dir: Path | None) -> list[str] | None:
-    """Command prefix to run qemu-img on the hypervisor: [] local, ssh wrapper for
-    a `+ssh` URI, or None when a remote run can't be set up (→ manual cleanup)."""
-    target = hostkeys.ssh_target(hv)
-    if target is None:
-        return []  # local hypervisor — run qemu-img directly
-    if ssh_dir is None:
-        return None
-    key = hostkeys.private_key(ssh_dir)
-    if key is None:
-        return None
-    host, port = target
-    user = urlsplit(hv.uri.format(fqdn=hv.fqdn or "")).username
-    dest = f"{user}@{host}" if user else host
-    return [
-        "ssh",
-        "-p",
-        str(port),
-        "-i",
-        str(key),
-        "-o",
-        f"UserKnownHostsFile={ssh_dir / hostkeys.KNOWN_HOSTS_NAME}",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "BatchMode=yes",
-        "--",
-        dest,  # stop option parsing: dest is never read as a flag
-    ]
-
-
-def _qemu_img_argv(prefix: list[str], args: list[str]) -> list[str]:
-    """qemu-img argv for `prefix`. Locally this is a plain execve; over ssh the
-    trailing words are joined by a remote *shell*, so quote them — disk paths
-    come from the domain XML, not from us."""
-    if not prefix:
-        return ["qemu-img", *args]
-    return [*prefix, shlex.join(["qemu-img", *args])]
-
-
 def _clear_bitmaps_offline(
     virsh_command: str,
     hv: Hypervisor,
@@ -574,7 +533,7 @@ def _clear_bitmaps_offline(
     images = _disk_images(listing.stdout)
     if not images:
         return
-    prefix = _qemu_img_prefix(hv, ssh_dir)
+    prefix = remote.ssh_prefix(hv, ssh_dir)
     if prefix is None:
         result.steps.append(
             "skipped offline bitmap cleanup (no ssh key/target); if a backup "
@@ -584,7 +543,9 @@ def _clear_bitmaps_offline(
         return
     for path in images:
         info = _run_recorded(
-            runner, record, _qemu_img_argv(prefix, ["info", "--output=json", path])
+            runner,
+            record,
+            remote.command(prefix, ["qemu-img", "info", "--output=json", path]),
         )
         if info.returncode != 0:
             continue
@@ -596,7 +557,7 @@ def _clear_bitmaps_offline(
             rm = _run_recorded(
                 runner,
                 record,
-                _qemu_img_argv(prefix, ["bitmap", "--remove", path, name]),
+                remote.command(prefix, ["qemu-img", "bitmap", "--remove", path, name]),
             )
             if rm.returncode == 0:
                 result.steps.append(f"removed dangling bitmap {name} from {path}")

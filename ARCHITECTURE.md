@@ -185,6 +185,10 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
 - `recovery.py` — conservative, idempotent hypervisor cleanup after a
   failure/cancel (`domjobabort`, `checkpoint-delete --metadata`, stale
   socket/scratch removal). Deliberately never touches qcow2 bitmaps.
+- `remote.py` — runs a command on a hypervisor (local execve, or ssh with the
+  pinned host keys); the one place that builds an ssh command line.
+- `rbd.py` / `rbddiff.py` — Ceph RBD command construction with name validation,
+  and the reader for `rbd export-diff` files. Pure, like `engine.py`.
 - `catalog.py` — filesystem-derived backup catalog: enumerate chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a chain, retention, orphan handling.
 - `storage.py` — volume free/total (`shutil.disk_usage`) and per-UUID used bytes.

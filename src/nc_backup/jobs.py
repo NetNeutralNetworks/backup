@@ -662,7 +662,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                     tls_dir=qemu_tls_dir(),
                 )
                 wanted = set(vm.disks)
-                exclude_disks = [d for d in all_disks if d not in wanted]
+                exclude_disks = [d.dev for d in all_disks if d.dev not in wanted]
             now = datetime.datetime.now(datetime.UTC)
             # Was the VM's last run broken? Read before this job is recorded,
             # so it reflects the *previous* job. Drives both pre-flight

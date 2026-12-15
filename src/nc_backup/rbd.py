@@ -1,0 +1,187 @@
+"""Ceph RBD command construction and output parsing.
+
+Pure, like `engine.py`: builds the `rbd` argv that runs on a hypervisor and
+parses its JSON output. Every name that ends up in a command is validated at
+construction (fail closed), so a crafted domain XML can't smuggle an option.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid as uuidlib
+from dataclasses import dataclass
+
+# Snapshots this service creates. Nothing outside this prefix is ever removed.
+SNAP_PREFIX = "ncbackup-"
+
+# A pool, namespace, image, snapshot or cephx user name: no leading '-' (would
+# parse as an option) or '.', no separators ('/', '@') or shell metacharacters.
+_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+# A monitor address: hostname, IPv4 or bracketed IPv6, with an optional port.
+_MON_RE = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9][A-Za-z0-9.-]*)(:\d{1,5})?$")
+
+# Runs `rbd` on the hypervisor. $1 monitors, $2 cephx user, $3 libvirt secret
+# UUID, then the rbd arguments. An empty $3 uses the host's own /etc/ceph.
+# Otherwise the key is read from libvirt into a 0600 file on tmpfs, so it never
+# leaves the host and never appears on a command line.
+HOST_SCRIPT = """\
+set -eu
+umask 077
+command -v rbd >/dev/null 2>&1 || {
+    echo 'nc-backup: rbd not found on this host (install ceph-common)' >&2
+    exit 127
+}
+mons=$1 user=$2 secret=$3
+shift 3
+[ -n "$secret" ] || exec rbd "$@"
+[ -z "$mons" ] || set -- -m "$mons" "$@"
+keyfile=$(mktemp /run/nc-backup-ceph.XXXXXX)
+trap 'rm -f "$keyfile"' EXIT
+trap 'exit 143' HUP INT TERM
+virsh -c qemu:///system secret-get-value "$secret" >"$keyfile"
+rbd --id "$user" --keyfile "$keyfile" "$@"
+"""
+
+
+class InvalidName(ValueError):
+    """A Ceph name or address that is not safe to put in a command."""
+
+
+def _checked(kind: str, value: str) -> str:
+    if not _NAME_RE.match(value):
+        raise InvalidName(f"invalid {kind} name {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class CephAuth:
+    """How the hypervisor authenticates to Ceph for one disk."""
+
+    mons: tuple[str, ...]  # host[:port]; empty → the host's ceph.conf
+    user: str  # cephx user, without the "client." prefix
+    secret: str  # UUID of the libvirt secret holding the key
+
+    def __post_init__(self) -> None:
+        for mon in self.mons:
+            if not _MON_RE.match(mon):
+                raise InvalidName(f"invalid monitor address {mon!r}")
+        _checked("cephx user", self.user)
+        try:
+            canonical = str(uuidlib.UUID(self.secret))
+        except ValueError:
+            raise InvalidName(f"invalid secret uuid {self.secret!r}") from None
+        object.__setattr__(self, "secret", canonical)
+
+
+@dataclass(frozen=True)
+class Image:
+    pool: str
+    name: str
+    namespace: str | None = None
+    auth: CephAuth | None = None  # None → the host's own /etc/ceph
+
+    def __post_init__(self) -> None:
+        _checked("pool", self.pool)
+        _checked("image", self.name)
+        if self.namespace is not None:
+            _checked("namespace", self.namespace)
+
+    @classmethod
+    def parse(cls, spec: str, auth: CephAuth | None = None) -> Image:
+        """From a libvirt source name: `pool/image` or `pool/namespace/image`."""
+        parts = spec.split("/")
+        if len(parts) == 2:
+            return cls(parts[0], parts[1], None, auth)
+        if len(parts) == 3:
+            return cls(parts[0], parts[2], parts[1], auth)
+        raise InvalidName(f"invalid image spec {spec!r}")
+
+    @property
+    def spec(self) -> str:
+        middle = f"{self.namespace}/" if self.namespace else ""
+        return f"{self.pool}/{middle}{self.name}"
+
+
+def snap_name(chain: str, point: int) -> str:
+    """The snapshot behind restore point `point` of chain folder `chain`."""
+    return _checked("snapshot", f"{SNAP_PREFIX}{chain}-{point}")
+
+
+def _own_snap(snap: str) -> str:
+    if not snap.startswith(SNAP_PREFIX):
+        raise InvalidName(f"not an nc-backup snapshot: {snap!r}")
+    return _checked("snapshot", snap)
+
+
+def snap_create(image: Image, snap: str) -> list[str]:
+    return ["snap", "create", "--no-progress", f"{image.spec}@{_own_snap(snap)}"]
+
+
+def snap_rm(image: Image, snap: str) -> list[str]:
+    return ["snap", "rm", "--no-progress", f"{image.spec}@{_own_snap(snap)}"]
+
+
+def snap_ls(image: Image) -> list[str]:
+    return ["snap", "ls", "--format", "json", image.spec]
+
+
+def export_diff(image: Image, snap: str, from_snap: str | None = None) -> list[str]:
+    """Write the diff up to `snap` to stdout: since `from_snap`, else since the
+    image was created (a full)."""
+    args = ["export-diff"]
+    if from_snap is not None:
+        args += ["--from-snap", _own_snap(from_snap)]
+    return [*args, f"{image.spec}@{_own_snap(snap)}", "-"]
+
+
+def diff(image: Image, from_snap: str) -> list[str]:
+    """Extents changed on the live image since `from_snap`."""
+    return ["diff", "--from-snap", _own_snap(from_snap), "--format", "json", image.spec]
+
+
+def du(image: Image) -> list[str]:
+    return ["du", "--format", "json", image.spec]
+
+
+def host_argv(image: Image, args: list[str]) -> list[str]:
+    """The argv that runs `rbd <args>` on the hypervisor (see HOST_SCRIPT)."""
+    auth = image.auth
+    credentials = (
+        [",".join(auth.mons), auth.user, auth.secret] if auth else ["", "", ""]
+    )
+    return ["sh", "-c", HOST_SCRIPT, "sh", *credentials, *args]
+
+
+# ---- output parsing (raise ValueError on anything unexpected) -----------------
+
+
+def _json_list(stdout: str) -> list[dict]:
+    data = json.loads(stdout)
+    if not isinstance(data, list) or not all(isinstance(e, dict) for e in data):
+        raise ValueError("expected a JSON list of objects")
+    return data
+
+
+def parse_snap_names(stdout: str) -> list[str]:
+    """Snapshot names from `rbd snap ls --format json`."""
+    return [str(e["name"]) for e in _json_list(stdout) if "name" in e]
+
+
+def parse_diff_bytes(stdout: str) -> int:
+    """Changed bytes from `rbd diff --format json` (zeroed extents carry no data)."""
+    return sum(
+        int(e["length"])
+        for e in _json_list(stdout)
+        if str(e.get("exists", "true")).lower() == "true"
+    )
+
+
+def parse_du_bytes(stdout: str) -> int:
+    """Used bytes from `rbd du --format json`: the image head plus one entry per
+    snapshot, each holding the data only it references."""
+    data = json.loads(stdout)
+    images = data.get("images") if isinstance(data, dict) else None
+    if not isinstance(images, list) or not images:
+        raise ValueError("expected a JSON object with images")
+    return sum(int(image["used_size"]) for image in images)

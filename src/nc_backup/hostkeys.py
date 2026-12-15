@@ -108,6 +108,17 @@ def ssh_target(hv: Hypervisor) -> tuple[str, int] | None:
     return parts.hostname, parts.port or 22
 
 
+def ssh_login(hv: Hypervisor) -> tuple[str | None, str, int] | None:
+    """(user, host, port) for running a command on the hypervisor over ssh, else
+    None (local). Unlike `ssh_target` this covers `+tls` hosts: their URI port
+    is libvirt's, so ssh uses 22."""
+    parts = urlsplit(hv.uri.format(fqdn=hv.fqdn or ""))
+    if not parts.hostname or not parts.scheme.endswith(("+ssh", "+tls")):
+        return None
+    port = (parts.port or 22) if parts.scheme.endswith("+ssh") else 22
+    return parts.username, parts.hostname, port
+
+
 def known_hosts_host(host: str, port: int) -> str:
     """The host field OpenSSH uses in known_hosts: bare, or [host]:port."""
     return host if port == 22 else f"[{host}]:{port}"
@@ -251,12 +262,15 @@ def scan(
     parsed_known = _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
 
     def probe(hv: Hypervisor) -> ScanResult:
-        target = ssh_target(hv)
-        if target is None:
+        # ssh_login, not ssh_target: a `+tls` host is reached over ssh too (for
+        # commands run on it), so its key must be confirmable.
+        login = ssh_login(hv)
+        if login is None:
             return ScanResult(hv.name, "", [], [], error="not an ssh URI")
-        kh_host = known_hosts_host(*target)
+        _user, host, port = login
+        kh_host = known_hosts_host(host, port)
         try:
-            scanned = _keyscan(target[0], target[1], keyscan_command, run)
+            scanned = _keyscan(host, port, keyscan_command, run)
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
             logger.warning(
                 "hostkeys: keyscan of '%s' (%s) failed: %s", hv.name, kh_host, exc
