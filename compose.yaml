@@ -67,7 +67,7 @@ services:
     # (/dev/nbdNpM) appear per map — so grant the whole nbd major by cgroup rule and
     # bind-mount /dev, making both visible live. The host needs partition support
     # (persist via modules-load.d):
-    #   modprobe nbd max_part=16       # setup-hypervisor.sh does this
+    #   modprobe nbd max_part=16       # make -C scripts nbd does this
     # Drop the keys below (+ the /dev bind) to disable: mount opens then fail 4xx,
     # backups/restores unaffected.
     cap_add:
