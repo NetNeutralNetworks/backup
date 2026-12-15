@@ -1,11 +1,11 @@
-# nc-backup API config for the hypervisor set up by setup-hypervisor.sh.
+# nc-backup API config for the hypervisor set up by scripts/Makefile.
 # Schema: shared tls + backup_server. Read by 'nc-backup serve-api'.
 #
-# setup-hypervisor.sh copies this file to <root>/api/config.yaml as-is, where
+# Its config target copies this file to <root>/api/config.yaml as-is, where
 # <root> is /etc/ncubed/nc-backup (NC_BACKUP_ROOT moves the whole tree). Values
-# match the script's defaults (guest UUIDs/names).
+# match the defaults in lab.sh (guest UUIDs/names).
 #
-# Certificates come from two commands, both run by setup-hypervisor.sh:
+# Certificates come from two commands, both run by the config target:
 # 'nbctl tls init' (server.pem/server.key + the CA that signed it, under
 # <root>/tls) and 'nbctl pki init' (the client CA + client certs under
 # <root>/api/pki). serve-api only consumes these files (it refuses to start if
@@ -17,7 +17,7 @@ backup_server:
   config:
     system:
       # The PKI, qemu-ssh and qemu-tls dirs are fixed under <root>/api/;
-      # setup-hypervisor.sh prepares the SSH key + known_hosts there.
+      # the ssh target prepares the SSH key + known_hosts there.
       # Cap simultaneous backups per hypervisor; excess backups queue (default 2).
       # A hypervisor entry can override this with its own max_concurrent_backups.
       max_concurrent_backups_per_hypervisor: 2

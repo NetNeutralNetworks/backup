@@ -1007,7 +1007,7 @@ distinct `command` events on the stream; suppressed by
   `system.mount_dir`. **Requires** the host to expose `/dev/nbd*` with the `nbd`
   module loaded (`modprobe nbd max_part=16`), `nbdkit` installed, and the API
   container to hold `CAP_SYS_ADMIN` with an unconfined AppArmor profile
-  (see the compose file / `scripts/setup-hypervisor.sh`); without them, mount opens
+  (see the compose file / the `nbd` target of `scripts/Makefile`); without them, mount opens
   fail cleanly and backups/restores are unaffected. LVM/LUKS guest layouts are
   currently skipped.
 - **Storage:** `GET /repositories` (per-repository volume total/used/free,
@@ -1328,9 +1328,19 @@ behaviour.
 - Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.55
   `.deb` + `libvirt-clients` + `qemu-utils`; entrypoint runs `both` / `api` / `gateway`.
 - Or install the package (`pip install .`) and run `serve-api` / `serve-gateway`.
-- `scripts/setup-hypervisor.sh` turns a machine into a libvirt/qemu lab
-  hypervisor with guest VMs exercising the backup paths, and writes an example
-  config (`scripts/hypervisor-config.yaml`).
+- `scripts/Makefile` builds a lab on a throwaway machine or CI runner, each
+  part by its own target (`make -C scripts help`):
+  - `hypervisor`: libvirt/qemu with guest VMs exercising the backup paths, SSH
+    to `root@localhost`, and the example configs
+    (`scripts/hypervisor-api-config.yaml`, `hypervisor-gateway-config.yaml`).
+  - `ceph`: a single-node Ceph cluster (MicroCeph snap; loop-file OSDs, or the
+    disks in `CEPH_OSD_DISKS`) with an RBD-backed guest, and a separate pool +
+    cephx user for CloudStack primary storage.
+  - `cloudstack`: a CloudStack management server and its database in two
+    containers (official packages, unprivileged), admin API keys from
+    `cloudstack-env`. No zone or host is deployed.
+- `.github/workflows/lab.yml` runs the `ceph` and `cloudstack` targets in
+  separate jobs; the `ceph` job also runs `tests/lab` against the cluster.
 
 ---
 
