@@ -174,8 +174,8 @@ to stdout/stderr instead of logging.
   output pub/sub (progress classification), failure/recovery/retention
   orchestration. Mixes in `jobs_metrics.py` (sampling, summaries, chain sizes,
   `vm_state`), `jobs_space.py` (free-space guard) and `jobs_rbd.py` (the Ceph
-  RBD backup and verify phases); `job_errors.py` holds
-  `JobConflict`/`JobError`/`JobUnsupported`, re-exported from `jobs.py`.
+  RBD backup, verify and restore phases); `job_errors.py` holds
+  `JobConflict`/`JobError`, re-exported from `jobs.py`.
 - `store.py` — `JobStore` (SQLite, WAL) with `PRAGMA user_version` migrations;
   keyset-paginated history.
 - `catalog.py` — filesystem-derived chain listing, chain detail
@@ -903,7 +903,18 @@ longer has the chain's newest snapshot.
   mapper. `ChainImage` (`rbddiff.py`) resolves each read to the newest write
   or zero record across the chain's files up to the chosen point, so nothing
   is copied.
-- **Not yet:** restore (501; by hand with `rbd import-diff`, see README).
+- **Restore** (§9): every disk goes into a new image
+  `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original pool or in the
+  request's `pool` (same Ceph cluster). On the target hypervisor: `rbd create`
+  for every disk first — it fails on a taken name, so an existing image is
+  never written — then `rbd import-diff -` per chain file in order, fed from
+  the repository over SSH, then the imported `ncbackup-*` snapshots are
+  removed. `define` rewrites the saved `vmconfig` as `virtnbdrestore -c`
+  does — no uuid, no MAC addresses, only the restored disks, on the new
+  images — and defines it (not started) as
+  `<name>-restored-<YYYYmmdd_HHMMSS>`, or with `redefine` as `<name>`, which
+  libvirt refuses while a VM of that name exists. A failed or cancelled restore removes the images it created, and
+  only those (`rbd rm` is refused for a name without `-restored-`).
 - **Anchor snapshots outlive the chain:** deleting a chain or removing the VM
   leaves the image's `ncbackup-*` snapshot; remove it with `rbd snap rm`.
 
@@ -1048,9 +1059,10 @@ distinct `command` events on the stream; suppressed by
   standalone `kind="verify"` job running `virtnbdrestore -o verify` on the chosen
   (default newest) chain, under the per-VM lock. Works for orphans too. 202. An
   RBD chain is checked in-process (§6).
-- **Restore:** `POST /vms/{uuid}/restore` — body: `pool` (required; a libvirt
+- **Restore:** `POST /vms/{uuid}/restore` — body: `pool` (a libvirt
   storage pool from `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools`, images land in
-  `<pool>/<uuid>`, never an arbitrary path), `rotation`+`chain` (default latest),
+  `<pool>/<uuid>`, never an arbitrary path; required unless the chain is Ceph
+  RBD, where it names the Ceph pool and defaults to each disk's own), `rotation`+`chain` (default latest),
   `repository` (disambiguates a chain in several), `until` (point-in-time
   checkpoint token, e.g. `virtnbdbackup.2`), `target_cluster` (default: the VM's
   own cluster; restores onto another cluster), `target_hypervisor` (default:
@@ -1060,7 +1072,7 @@ distinct `command` events on the stream; suppressed by
   to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
   subset runs it once per disk as sequential phases in the one job. Also restores
   orphans (explicit `target_cluster` or `target_hypervisor` required). A Ceph
-  RBD chain answers **501**.
+  RBD chain is restored with `rbd import-diff` (§6).
 - **Catalog** (filesystem-derived, works without the DB): list chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a whole chain (always requires
   `?force=true`; 409 if a job runs). Both listings expose a chain's

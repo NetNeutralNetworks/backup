@@ -1297,7 +1297,7 @@ def test_restore_runs(tmp_path, monkeypatch):
         )
 
 
-def test_restore_of_rbd_chain_is_not_implemented(tmp_path):
+def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path):
     from nc_backup import catalog
 
     uuid = "a1a1a1a1-1111-1111-1111-111111111111"
@@ -1314,28 +1314,23 @@ def test_restore_of_rbd_chain_is_not_implemented(tmp_path):
         ],
     )
     _seed_chain(tmp_path / "b", uuid, "r", "c")
-    catalog.write_chain_meta(
-        tmp_path / "b" / uuid / "r" / "c", False, None, engine="rbd", disks={}
-    )
+    body = {"rotation": "r", "chain": "c", "target_hypervisor": "hv1"}
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
-        resp = c.post(
-            f"/api/v1/vms/{uuid}/restore",
-            json={
-                "pool": "default",
-                "rotation": "r",
-                "chain": "c",
-                "target_hypervisor": "hv1",
-            },
+        resp = c.post(f"/api/v1/vms/{uuid}/restore", json=body)
+        assert resp.status_code == 400 and "'pool' is required" in resp.json()["detail"]
+        # An RBD chain has its own default; this one saved no VM definition.
+        catalog.write_chain_meta(
+            tmp_path / "b" / uuid / "r" / "c", False, None, engine="rbd", disks={}
         )
-        assert resp.status_code == 501
-        assert "rbd import-diff" in resp.json()["detail"]
         rows = c.get(f"/api/v1/backups?uuid={uuid}").json()["backups"]
         assert rows[0]["engine"] == "rbd"
-        # The VM is not left locked: a second request is answered the same way.
-        resp = c.post(f"/api/v1/vms/{uuid}/restore", json={"pool": "default"})
-        assert resp.status_code == 501
+        resp = c.post(f"/api/v1/vms/{uuid}/restore", json=body)
+        assert (
+            resp.status_code == 400
+            and "no usable VM definition" in resp.json()["detail"]
+        )
 
 
 def test_restore_isolated_name_is_unique_but_redefine_is_verbatim(
@@ -1600,12 +1595,12 @@ def test_restore_unknown_vm_and_missing_pool(tmp_path):
         ).status_code
         == 404
     )
-    # pool is required
+    # no backups to restore, so the pool is never looked at
     assert (
         c.post(
             "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/restore", json={}
         ).status_code
-        == 422
+        == 400
     )
 
 

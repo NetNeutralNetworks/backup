@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import sys
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -17,7 +18,6 @@ from conftest import fake_locate
 from nc_backup import catalog, discovery, jobs_rbd, rbd, rbddiff
 from nc_backup.config import AppConfig, state_dir
 from nc_backup.discovery import Disk
-from nc_backup.job_errors import JobUnsupported
 from nc_backup.jobs import JobManager
 
 UUID = "11111111-1111-1111-1111-111111111111"
@@ -65,6 +65,25 @@ elif cmd == "export-diff":
     data = f"{image}@{snap}".encode()
     out.write(b"w" + struct.pack("<QQ", 0, len(data)) + data + b"e")
     print("Exporting image: 100% complete...done.", file=sys.stderr)
+elif cmd in ("create", "rm"):
+    images_file = state / "images.json"
+    images = json.loads(images_file.read_text()) if images_file.exists() else []
+    if (target in images) is (cmd == "create"):
+        print(f"rbd: {cmd} error: image {'exists' if cmd == 'create' else 'missing'}", file=sys.stderr)
+        sys.exit(17)
+    images.append(target) if cmd == "create" else images.remove(target)
+    images_file.write_text(json.dumps(images))
+elif cmd == "import-diff":
+    if (state / "hang").exists():
+        time.sleep(60)
+    data = sys.stdin.buffer.read()
+    body = data[len(b"rbd diff v1\n"):]
+    if body[:1] == b"f":
+        body = body[5 + struct.unpack("<I", body[1:5])[0]:]
+    snap = body[5:5 + struct.unpack("<I", body[1:5])[0]].decode()
+    snaps.setdefault(target, []).append(snap)
+    with (state / "imports").open("a") as f:
+        f.write(f"{target} {snap} {len(data)}\n")
 elif cmd == "diff":
     changed = state / "changed"
     length = int(changed.read_text()) if changed.exists() else 4096
@@ -89,7 +108,24 @@ domstate = state / "domstate"
 if sub == "domstate":
     print(domstate.read_text() + "\n")
 elif sub == "dumpxml":
-    print("<domain type='kvm'><name>guest</name></domain>")
+    print('''<domain type='kvm'>
+  <name>guest</name>
+  <uuid>11111111-1111-1111-1111-111111111111</uuid>
+  <devices>
+    <disk type='file' device='cdrom'><source file='/iso'/><target dev='sda'/></disk>
+    <disk type='network' device='disk'>
+      <source protocol='rbd' name='libvirt/guest-vda'/><target dev='vda'/>
+    </disk>
+    <disk type='network' device='disk'>
+      <source protocol='rbd' name='libvirt/guest-vdb'/><target dev='vdb'/>
+    </disk>
+    <disk type='file' device='disk'><source file='/x.qcow2'/><target dev='vdc'/></disk>
+    <interface type='network'><mac address='52:54:00:00:00:01'/><source network='n'/></interface>
+  </devices>
+</domain>''')
+elif sub == "define":
+    (state / "defined.xml").write_text(open(sys.argv[4]).read())
+    print("Domain defined from /dev/stdin")
 elif sub == "suspend":
     domstate.write_text("paused")
 elif sub == "resume":
@@ -120,6 +156,17 @@ class Lab:
     def domstate(self) -> str:
         return (self.path / "domstate").read_text()
 
+    def images(self) -> list[str]:
+        images = self.path / "images.json"
+        return json.loads(images.read_text()) if images.exists() else []
+
+    def imports(self) -> list[list[str]]:
+        imports = self.path / "imports"
+        return [line.split() for line in imports.read_text().splitlines()]
+
+    def defined(self) -> ET.Element:
+        return ET.fromstring((self.path / "defined.xml").read_text())
+
 
 @pytest.fixture
 def lab(tmp_path, monkeypatch):
@@ -133,7 +180,7 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_STATE", str(state))
     monkeypatch.setattr(discovery, "locate", fake_locate)
-    monkeypatch.setattr(jobs_rbd, "_RELEASE_RETRY_SECONDS", 0)
+    monkeypatch.setattr(jobs_rbd, "_RETRY_SECONDS", 0)
     return Lab(state)
 
 
@@ -459,7 +506,7 @@ def test_diff_level_is_refused(tmp_path, monkeypatch, lab):
     assert jm._active == {}
 
 
-def test_verify_on_demand_and_restore_refused(tmp_path, monkeypatch, lab):
+def test_verify_on_demand(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda")
     jm, cfg = _manager(tmp_path)
     cluster = cfg.clusters[0]
@@ -474,8 +521,6 @@ def test_verify_on_demand_and_restore_refused(tmp_path, monkeypatch, lab):
         await _backup(jm, cfg)
         inc = await _backup(jm, cfg)
         good = await verify()
-        with pytest.raises(JobUnsupported, match="rbd import-diff"):
-            await jm.submit_restore(cluster, vm, pool="default")
         data = inc.output_dir / "vda.inc.ncbackup.1.data"
         raw = bytearray(data.read_bytes())
         raw[-5] ^= 0xFF  # flip one data byte: still a well-formed diff
@@ -509,3 +554,190 @@ def test_verify_files_checks_the_chain_links(tmp_path, monkeypatch, lab):
         [chain / "vda.full.data", inc], None, False, lambda: False, lines
     )
     assert problem.startswith("vda.full.data:")
+
+
+# ---- restore ------------------------------------------------------------------
+
+
+def _restore_scenario(jm, cfg, **request):
+    """Full + incremental of a two-disk VM, then one restore of that chain."""
+
+    async def scenario():
+        cluster = cfg.clusters[0]
+        full = await _backup(jm, cfg)
+        await _backup(jm, cfg)
+        job = await jm.submit_restore(cluster, cluster.vms[0], **request)
+        await job.done.wait()
+        return full.output_dir, job
+
+    return asyncio.run(scenario())
+
+
+def test_restore_into_new_images_and_define_a_copy(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path, name="web")
+    chain, job = _restore_scenario(jm, cfg)
+    assert (job.status, job.error, job.kind) == ("succeeded", None, "restore")
+    vda, vdb = lab.images()
+    assert vda.startswith("libvirt/guest-vda-restored-") and vda[-15:-7].isdigit()
+    assert vdb == vda.replace("guest-vda", "guest-vdb")
+    # Every file of each disk, the full first, read whole from the repository.
+    assert lab.imports() == [
+        [
+            vda,
+            f"ncbackup-{chain.name}-0",
+            str((chain / "vda.full.data").stat().st_size),
+        ],
+        [
+            vda,
+            f"ncbackup-{chain.name}-1",
+            str((chain / "vda.inc.ncbackup.1.data").stat().st_size),
+        ],
+        [
+            vdb,
+            f"ncbackup-{chain.name}-0",
+            str((chain / "vdb.full.data").stat().st_size),
+        ],
+        [
+            vdb,
+            f"ncbackup-{chain.name}-1",
+            str((chain / "vdb.inc.ncbackup.1.data").stat().st_size),
+        ],
+    ]
+    # The new images keep no backup snapshot; the source images keep their anchor.
+    anchor = [f"ncbackup-{chain.name}-1"]
+    assert lab.snaps() == {
+        "libvirt/guest-vda": anchor,
+        "libvirt/guest-vdb": anchor,
+        vda: [],
+        vdb: [],
+    }
+    assert not any(c.startswith("rbd rm") for c in lab.calls())
+    # The copy, as the qcow restore defines one: own name from the configured
+    # VM name, no uuid or MAC address, and only the restored disks (no vdc, no
+    # cdrom), on the new images.
+    domain = lab.defined()
+    assert domain.findtext("name") == "web" + vda.removeprefix("libvirt/guest-vda")
+    assert domain.find("uuid") is None
+    assert domain.find(".//interface") is not None and domain.find(".//mac") is None
+    disks = {
+        d.find("target").get("dev"): d.find("source").attrib
+        for d in domain.iter("disk")
+    }
+    assert disks == {
+        "vda": {"protocol": "rbd", "name": vda},
+        "vdb": {"protocol": "rbd", "name": vdb},
+    }
+    assert jm._active == {}
+
+
+def test_restore_to_another_pool_one_disk_files_only(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    chain, job = _restore_scenario(
+        jm, cfg, pool="scratch", mode="files_only", disks=["vdb"], until="ncbackup.0"
+    )
+    assert (job.status, job.error) == ("succeeded", None)
+    (image,) = lab.images()
+    assert image.startswith("scratch/guest-vdb-restored-")
+    assert [i[1] for i in lab.imports()] == [f"ncbackup-{chain.name}-0"]  # until
+    assert "virsh define" not in lab.calls()
+    assert any(f"restored vdb to {image}" in line for line in job.lines)
+
+
+def test_restore_redefine_keeps_the_name_only(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    _, job = _restore_scenario(jm, cfg, redefine=True)
+    assert job.status == "succeeded"
+    domain = lab.defined()
+    # Unnamed in the config, so the uuid is the name. Without a <uuid> libvirt
+    # refuses the definition while a VM of that name exists.
+    assert domain.findtext("name") == UUID
+    assert domain.find("uuid") is None
+    assert domain.find(".//disk/source[@protocol='rbd']").get("name") in lab.images()
+
+
+def test_restore_never_touches_an_existing_image(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    lab.fail("create", "libvirt/guest-vdb")  # as if that name were taken
+    jm, cfg = _manager(tmp_path)
+    _, job = _restore_scenario(jm, cfg)
+    assert (
+        job.status == "failed" and "rbd create libvirt/guest-vdb-restored" in job.error
+    )
+    # vda's new image was this run's, so it is removed; nothing else is.
+    removed = [c.split()[-1] for c in lab.calls() if c.startswith("rbd rm")]
+    assert len(removed) == 1 and removed[0].startswith("libvirt/guest-vda-restored-")
+    assert lab.images() == []
+    assert not any(c.startswith("rbd import-diff") for c in lab.calls())
+    assert not (lab.path / "defined.xml").exists()
+
+
+def test_failed_import_removes_the_new_images(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    lab.fail("import-diff", "libvirt/guest-vdb")
+    jm, cfg = _manager(tmp_path)
+    _, job = _restore_scenario(jm, cfg)
+    assert job.status == "failed" and "import-diff of vdb.full.data" in job.error
+    assert lab.images() == []
+    assert not (lab.path / "defined.xml").exists()
+    assert set(lab.snaps()) >= {"libvirt/guest-vda", "libvirt/guest-vdb"}
+    assert jm._active == {}
+
+
+def test_cancelled_restore_removes_the_new_images(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        await _backup(jm, cfg)
+        (lab.path / "hang").touch()
+        job = await jm.submit_restore(cluster, cluster.vms[0])
+        for _ in range(400):
+            if any(c.startswith("rbd import-diff") for c in lab.calls()):
+                break
+            await asyncio.sleep(0.01)
+        assert len(lab.images()) == 2
+        assert await jm.cancel(job.id) is True
+        await job.done.wait()
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "cancelled"
+    assert lab.images() == []
+    assert not (lab.path / "defined.xml").exists()
+    assert jm._active == {}
+
+
+def test_restore_requests_the_chain_cannot_serve(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        await _backup(jm, cfg)
+        await _backup(jm, cfg)
+        for request, message in (
+            ({"until": "ncbackup.7"}, "unknown restore point"),
+            ({"mode": "files_only", "disks": ["vdz"]}, "disk 'vdz' is not in this"),
+            ({"pool": "bad/pool"}, "invalid pool name"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                await jm.submit_restore(cluster, cluster.vms[0], **request)
+
+    asyncio.run(scenario())
+    assert lab.images() == [] and jm._active == {}
+
+
+def test_rbd_remove_only_takes_restored_images():
+    with pytest.raises(rbd.InvalidName, match="not a restored image"):
+        rbd.remove(rbd.Image("libvirt", "guest-vda"))
+    image = rbd.restore_target(
+        rbd.Image("libvirt", "guest-vda", "ns"), "20260101_000000"
+    )
+    assert image.spec == "libvirt/ns/guest-vda-restored-20260101_000000"
+    assert rbd.remove(image)[-1] == image.spec
+    other = rbd.restore_target(rbd.Image("libvirt", "guest-vda", "ns"), "s", "scratch")
+    assert other.spec == "scratch/guest-vda-restored-s"
