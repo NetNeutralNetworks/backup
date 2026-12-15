@@ -155,7 +155,8 @@ to stdout/stderr instead of logging.
 ### Modules (`src/nc_backup/`)
 
 - `config.py` — Pydantic models, YAML load + atomic write, secret redaction.
-- `discovery.py` — `virsh` UUID → (hypervisor, domain name, state); `list_disks`,
+- `discovery.py` — `virsh` UUID → (hypervisor, domain name, state); `list_disks`
+  (per disk: target dev, libvirt type, and the Ceph image + auth of an RBD disk),
   `list_domains`; concurrent per-hypervisor probes with a configurable timeout.
 - `engine.py` — pure backup/restore argv construction from the runner template
   (placeholder substitution + standard args); rotation/chain folder naming;
@@ -188,6 +189,13 @@ to stdout/stderr instead of logging.
   read-only, serves a path-guarded browse/download surface, and reaps idle
   sessions. Best-effort idempotent teardown; all mounts torn down on shutdown.
 - `recovery.py` — conservative hypervisor cleanup after failure/cancel.
+- `remote.py` — runs a command on a hypervisor: an execve when local, else ssh
+  with the pinned `known_hosts` and key, the command quoted for the remote shell.
+- `rbd.py` — pure Ceph RBD argv construction (snapshots, `export-diff`, `diff`,
+  `du`) and JSON parsing; validates every pool/image/snapshot/monitor name. Its
+  host script runs `rbd` on the hypervisor with the key read from the libvirt
+  secret into a 0600 file under `/run`.
+- `rbddiff.py` — reader and structure check for `rbd export-diff` (v1) files.
 - `scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
   recurring backups + per-request date triggers for one-off (future) backups,
   re-registered from the durable store on start/reload so they survive a restart.
@@ -574,7 +582,9 @@ the enrollment bundle pins the server CA.
 ### SSH host-key trust (`hostkeys.py`)
 
 Hypervisors are reached over `qemu+ssh://`; every connection verifies the host
-against `<root>/api/qemu-ssh/known_hosts`.
+against `<root>/api/qemu-ssh/known_hosts`. Commands run directly on a hypervisor
+(`remote.py`) use the same store, also for `qemu+tls://` hosts (ssh port 22, the
+URI's user), so `scan` covers those hosts too.
 Trust is **review-then-confirm**:
 
 - `scan` runs `ssh-keyscan` and classifies each key as trusted / **new** /

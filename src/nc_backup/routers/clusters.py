@@ -126,7 +126,7 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     (POST /api/v1/hostkeys/confirm). Returns None for non-ssh URIs; a scan
     failure is reported in the summary, never fails the CRUD operation.
     """
-    if hostkeys.ssh_target(hv) is None:
+    if hostkeys.ssh_login(hv) is None:
         return None
     cfg = state.config
     try:

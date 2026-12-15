@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-from . import hostkeys
+from . import hostkeys, rbd
 from .config import Hypervisor
 from .util import Runner, make_runner, probe_map
 
@@ -354,6 +354,46 @@ def list_domains(
     return list(seen.values()), errors
 
 
+@dataclass(frozen=True)
+class Disk:
+    dev: str  # target dev name
+    type: str  # libvirt disk type: file | block | network | volume
+    rbd: rbd.Image | None = None  # set for a usable Ceph RBD disk
+    # Why an rbd disk can't be backed up (unsafe name, no secret uuid). Kept on
+    # the disk instead of raised, so listing never fails for the other disks.
+    problem: str | None = None
+
+
+def _rbd_image(disk: ET.Element) -> rbd.Image | None:
+    """The Ceph image behind a `type='network'` rbd disk, else None. Raises
+    `rbd.InvalidName` on a name or address unsafe to use in a command."""
+    source = disk.find("source")
+    if (
+        disk.get("type") != "network"
+        or source is None
+        or source.get("protocol") != "rbd"
+    ):
+        return None
+    auth = None
+    # libvirt accepts <auth> under <disk> or under <source>.
+    auth_el = disk.find("auth")
+    if auth_el is None:
+        auth_el = source.find("auth")
+    if auth_el is not None:
+        secret = auth_el.find("secret")
+        secret_uuid = secret.get("uuid") if secret is not None else None
+        if not secret_uuid:
+            raise rbd.InvalidName("rbd disk auth has no secret uuid")
+        mons = []
+        for host in source.findall("host"):
+            name = host.get("name") or ""
+            name = f"[{name}]" if ":" in name else name  # IPv6 literal
+            port = host.get("port")
+            mons.append(f"{name}:{port}" if port else name)
+        auth = rbd.CephAuth(tuple(mons), auth_el.get("username") or "", secret_uuid)
+    return rbd.Image.parse(source.get("name") or "", auth)
+
+
 def list_disks(
     hv: Hypervisor,
     uuid: str,
@@ -364,8 +404,8 @@ def list_disks(
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
     tls_dir: pathlib.Path | None = None,
-) -> list[str]:
-    """Target dev names of a domain's `device='disk'` disks (via dumpxml)."""
+) -> list[Disk]:
+    """A domain's `device='disk'` disks (via dumpxml)."""
     run = _resolve_runner(runner, timeout)
     result = _virsh(
         virsh_command, resolve_uri(hv, ssh_dir, tls_dir), "dumpxml", uuid, run, record
@@ -373,14 +413,20 @@ def list_disks(
     if result.returncode != 0:
         raise DomainNotFound(uuid)
     root = ET.fromstring(result.stdout)
-    disks: list[str] = []
+    disks: list[Disk] = []
     for disk in root.findall("./devices/disk"):
         if disk.get("device") != "disk":
             continue  # skip cdrom/floppy
         target = disk.find("target")
         dev = target.get("dev") if target is not None else None
-        if dev:
-            disks.append(dev)
+        if not dev:
+            continue
+        image, problem = None, None
+        try:
+            image = _rbd_image(disk)
+        except rbd.InvalidName as exc:
+            problem = str(exc)
+        disks.append(Disk(dev, disk.get("type") or "", image, problem))
     return disks
 
 
@@ -429,7 +475,7 @@ def disk_sizes(
     )
     prefix = shlex.split(virsh_command)
     sizes: dict[str, int] = {}
-    for dev in devs:
+    for dev in (d.dev for d in devs):
         argv = prefix + ["-c", uri, "domblkinfo", "--bytes", uuid, dev]
         if record is not None:
             record(argv)

@@ -20,6 +20,7 @@ from nc_backup.hostkeys import (
     list_trusted,
     reject,
     scan,
+    ssh_login,
     ssh_target,
 )
 
@@ -78,6 +79,34 @@ def test_ssh_target_variants():
     # non-ssh transports are not scannable
     assert ssh_target(_hv(uri="qemu:///system")) is None
     assert ssh_target(_hv(uri="qemu+tls://{fqdn}/system")) is None
+
+
+def test_ssh_login_variants():
+    assert ssh_login(_hv()) == ("root", "h1.example.com", 22)
+    assert ssh_login(_hv(uri="qemu+ssh://{fqdn}:2222/system")) == (
+        None,
+        "h1.example.com",
+        2222,
+    )
+    # +tls: the URI port is libvirt's, never the ssh port
+    assert ssh_login(_hv(uri="qemu+tls://root@{fqdn}:16514/system")) == (
+        "root",
+        "h1.example.com",
+        22,
+    )
+    assert ssh_login(_hv(uri="qemu:///system")) is None
+
+
+def test_scan_covers_tls_hosts(tmp_path):
+    """A `+tls` host is reached over ssh for commands run on it, so its key is
+    staged for confirmation like any other."""
+    (r,) = scan(
+        [_hv(uri="qemu+tls://{fqdn}/system")],
+        tmp_path / "ssh",
+        runner=_keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_A)]}),
+        now="t0",
+    )
+    assert r.error is None and [p.key for p in r.pending] == [KEY_A]
 
 
 def test_known_hosts_host_field():
