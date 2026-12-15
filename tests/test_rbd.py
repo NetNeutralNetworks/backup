@@ -143,6 +143,9 @@ def test_host_script_reads_key_on_host_and_cleans_up(tmp_path):
     result = _run_script(script, env, IMAGE, rbd.snap_ls(IMAGE))
     assert result.returncode == 0, result.stderr
     args = (tmp_path / "args").read_text().splitlines()
+    # Passed when this machine has no /etc/ceph/ceph.conf.
+    assert ("--no-config-file" in args) is not os.path.exists("/etc/ceph/ceph.conf")
+    args = [a for a in args if a != "--no-config-file"]
     assert args[:2] == ["--id", "libvirt"] and args[2] == "--keyfile"
     assert args[4:6] == ["-m", "10.0.0.1:6789,[fd00::2]:3300"]
     assert args[6:] == rbd.snap_ls(IMAGE)
@@ -174,3 +177,25 @@ def test_host_script_reports_missing_rbd(tmp_path):
     # PATH holds only the fake dir, so a real rbd on the test machine isn't found.
     result = _run_script(script, env, IMAGE, ["du"], PATH=str(bindir))
     assert result.returncode == 127 and "ceph-common" in result.stderr
+
+
+def test_chain_file_names():
+    assert rbd.data_file("vda", "full", 0) == "vda.full.data"
+    assert rbd.data_file("vda", "copy", 0) == "vda.copy.data"
+    assert rbd.data_file("vdb", "inc", 3) == "vdb.inc.ncbackup.3.data"
+    assert rbd.config_file(3) == "vmconfig.ncbackup.3.xml"
+    with pytest.raises(rbd.InvalidName):
+        rbd.data_file("../vda", "full", 0)
+
+
+def test_wrapper_script_is_shortened_for_display():
+    from nc_backup import remote
+    from nc_backup.engine import redact_argv
+
+    image = rbd.Image("pool", "image")
+    local = rbd.host_argv(image, rbd.snap_ls(image))
+    over_ssh = remote.command(["ssh", "--", "root@hv"], local)
+    for argv in (local, over_ssh):
+        shown = " ".join(redact_argv(argv))
+        assert "<rbd-wrapper>" in shown and "snap ls" in shown
+        assert "mktemp" not in shown

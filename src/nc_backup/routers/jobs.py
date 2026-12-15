@@ -320,6 +320,7 @@ async def trigger_restore(
     `target_cluster` or `target_hypervisor`. The restored domain is isolated by
     default: it is defined under a unique `<name>-restored-<timestamp>` name so
     repeated restores don't clash. `redefine` overwrites the original name.
+    A Ceph RBD chain answers 501: restore it with `rbd import-diff`.
     """
     state = request.app.state
     cluster, vm = _restore_target_vm(

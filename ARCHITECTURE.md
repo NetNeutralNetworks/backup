@@ -116,6 +116,15 @@ one is a large change, not a tweak.
   nothing the backend's role model doesn't. See
   [SPEC §5 “Permissions & roles”](SPEC.md) and §5 below.
 
+- **Ceph RBD disks are backed up on the hypervisor, not from the backup
+  server.** `virtnbdbackup` skips network disks, so a VM on RBD gets snapshots
+  and `rbd export-diff`. `rbd` runs on the hypervisor over the existing SSH
+  channel and the diff streams back through it: the backup server holds no Ceph
+  key and needs no route to the Ceph network. The key is read from the libvirt
+  secret into a root-only file on the host for the length of one command. The
+  chain keeps the `.data` file naming, so catalog, retention and storage views
+  are engine-agnostic; only the chain marker says which engine wrote it.
+
 ---
 
 ## 3. Dependency policy
@@ -189,6 +198,12 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
   pinned host keys); the one place that builds an ssh command line.
 - `rbd.py` / `rbddiff.py` — Ceph RBD command construction with name validation,
   and the reader for `rbd export-diff` files. Pure, like `engine.py`.
+- `rbdmap.py` / `rbdmap_plugin.py` — maps an RBD chain to `/dev/nbdN` for file
+  restores: nbdkit serves the diff files through a Python plugin, nothing is
+  copied.
+- `jobs_rbd.py` — the Ceph RBD engine as a `JobManager` mixin: picks the engine
+  from the VM's disks, snapshots under one freeze, streams `rbd export-diff`
+  into the chain, keeps one anchor snapshot per image, verifies the files.
 - `catalog.py` — filesystem-derived backup catalog: enumerate chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a chain, retention, orphan handling.
 - `storage.py` — volume free/total (`shutil.disk_usage`) and per-UUID used bytes.
@@ -197,10 +212,10 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
   (`virtnbdmap` cannot map them), keyed off the chain's compression marker.
 - `jobs.py` — `JobManager`: the per-UUID mutex, live job registry, NBD-port
   allocation, cancellation handles, and the **progress pub/sub** feeding the
-  persisted log, an in-memory ring buffer, and SSE subscribers. Two mixins keep
+  persisted log, an in-memory ring buffer, and SSE subscribers. Mixins keep
   it to that core: `jobs_metrics.py` (resource sampling, the coarse per-job
-  summary, chain sizes and the `vm_state` read-model) and `jobs_space.py` (the
-  free-space estimate and guard). `job_errors.py` holds `JobConflict`/`JobError`
+  summary, chain sizes and the `vm_state` read-model), `jobs_space.py` (the
+  free-space estimate and guard) and `jobs_rbd.py`. `job_errors.py` holds `JobConflict`/`JobError`
   as a leaf both can raise; both are re-exported from `jobs.py`.
 - `store.py` — `JobStore` on SQLite (operational history only; `user_version`
   migrations).

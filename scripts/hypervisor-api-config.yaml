@@ -70,6 +70,11 @@ backup_server:
           type: auto
           raw: true                  # include the raw disk (always full-copied)
           schedule: "*/15 * * * *"
+        - uuid: cafe0000-0000-4000-8000-000000000005   # running, two Ceph RBD disks
+          name: guest-rbd
+          type: auto
+          # Exists after `make -C scripts ceph`. No schedule: back it up with
+          #   nbctl backup cafe0000-0000-4000-8000-000000000005
     - name: lab-local
       hypervisors:
         - name: localhost

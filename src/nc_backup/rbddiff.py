@@ -4,12 +4,17 @@ A header line, then tagged records: `f`/`t` (from/to snapshot name), `s` (image
 size), `w` (offset, length, data), `z` (offset, length: zeroed), `e` (end).
 Integers are little-endian. `read` walks one file without loading its data, so
 it doubles as the structure check: a truncated or malformed file raises.
+`ChainImage` reads a chain of them as the disk they add up to.
+
+Standard library only: the nbdkit plugin loads this file by path.
 """
 
 from __future__ import annotations
 
+import bisect
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -87,3 +92,47 @@ def read(path: Path | str) -> Diff:
     if any(e.offset + e.length > size for e in extents):
         raise DiffError("extent beyond the image size")
     return Diff(names.get(b"f"), names.get(b"t"), size, tuple(extents))
+
+
+class ChainImage:
+    """One disk as of the newest of its diff files (the full first). A read
+    resolves every byte to the latest write or zero record that covers it; no
+    data is copied up front."""
+
+    def __init__(self, paths: Sequence[Path | str]) -> None:
+        self.size = 0
+        # Per file, oldest first: (fd, extent start offsets, extents by offset).
+        self._layers: list[tuple[int, list[int], list[Extent]]] = []
+        for path in paths:
+            diff = read(path)
+            extents = sorted(diff.extents, key=lambda e: e.offset)
+            if diff.size < self.size:  # shrunk: what lay beyond is gone
+                extents.append(Extent(diff.size, self.size - diff.size, None))
+            fd = os.open(path, os.O_RDONLY)
+            self._layers.append((fd, [e.offset for e in extents], extents))
+            self.size = diff.size
+
+    def pread(self, offset: int, length: int) -> bytes:
+        end = min(offset + length, self.size)
+        buf = bytearray(max(0, end - offset))
+        for fd, starts, extents in self._layers:
+            i = max(bisect.bisect_right(starts, offset) - 1, 0)
+            while i < len(extents) and extents[i].offset < end:
+                extent = extents[i]
+                i += 1
+                lo = max(extent.offset, offset)
+                hi = min(extent.offset + extent.length, end)
+                if lo >= hi:
+                    continue
+                data = bytes(hi - lo)
+                if extent.data is not None:
+                    data = os.pread(fd, hi - lo, extent.data + lo - extent.offset)
+                    if len(data) != hi - lo:
+                        raise DiffError("short read from a diff file")
+                buf[lo - offset : hi - offset] = data
+        return bytes(buf)
+
+    def close(self) -> None:
+        for fd, _, _ in self._layers:
+            os.close(fd)
+        self._layers = []

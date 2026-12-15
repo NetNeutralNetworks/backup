@@ -1297,6 +1297,47 @@ def test_restore_runs(tmp_path, monkeypatch):
         )
 
 
+def test_restore_of_rbd_chain_is_not_implemented(tmp_path):
+    from nc_backup import catalog
+
+    uuid = "a1a1a1a1-1111-1111-1111-111111111111"
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": uuid}],
+            }
+        ],
+    )
+    _seed_chain(tmp_path / "b", uuid, "r", "c")
+    catalog.write_chain_meta(
+        tmp_path / "b" / uuid / "r" / "c", False, None, engine="rbd", disks={}
+    )
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        resp = c.post(
+            f"/api/v1/vms/{uuid}/restore",
+            json={
+                "pool": "default",
+                "rotation": "r",
+                "chain": "c",
+                "target_hypervisor": "hv1",
+            },
+        )
+        assert resp.status_code == 501
+        assert "rbd import-diff" in resp.json()["detail"]
+        rows = c.get(f"/api/v1/backups?uuid={uuid}").json()["backups"]
+        assert rows[0]["engine"] == "rbd"
+        # The VM is not left locked: a second request is answered the same way.
+        resp = c.post(f"/api/v1/vms/{uuid}/restore", json={"pool": "default"})
+        assert resp.status_code == 501
+
+
 def test_restore_isolated_name_is_unique_but_redefine_is_verbatim(
     tmp_path, monkeypatch
 ):

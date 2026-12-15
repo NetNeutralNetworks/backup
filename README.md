@@ -321,6 +321,32 @@ modprobe nbd
 virtnbdmap -f ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}/vda.full.data
 ```
 
+### Restoring a Ceph RBD backup
+
+An RBD chain holds one `rbd export-diff` file per disk and restore point. Apply
+them in order to a new image, on a host with `rbd` and access to the pool:
+
+```bash
+cd ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}
+cat chain.meta.json                               # disk → pool/image it came from
+sha256sum -c *.sha256                             # files are intact
+
+rbd create --size 1 ${POOL}/${NEW_IMAGE}          # import-diff resizes it
+rbd import-diff vda.full.data ${POOL}/${NEW_IMAGE}
+rbd import-diff vda.inc.ncbackup.1.data ${POOL}/${NEW_IMAGE}   # … up to the point wanted
+rbd snap purge ${POOL}/${NEW_IMAGE}               # drop the imported ncbackup-* snapshots
+```
+
+Repeat per disk, then define the VM from `vmconfig.ncbackup.<N>.xml` with its
+disks pointed at the new images.
+
+To pick out files instead, map a disk's files to a block device (needs
+`nbdkit` with its Python plugin, `qemu-nbd` and the `nbd` module):
+
+```bash
+python src/nc_backup/rbdmap.py -f vda.full.data,vda.inc.ncbackup.1.data -d /dev/nbd0 -p 10900
+```
+
 ## Development
 
 ```bash

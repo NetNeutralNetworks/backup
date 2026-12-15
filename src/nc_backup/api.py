@@ -31,7 +31,7 @@ from .discovery import (
     PoolNotFound,
     PoolQueryError,
 )
-from .jobs import JobConflict, JobManager
+from .jobs import JobConflict, JobManager, JobUnsupported
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .rbac import Permission
@@ -218,6 +218,11 @@ def create_api_app(
             await asyncio.to_thread(app.state.jobs.backfill_last_backup)
         except Exception:  # pragma: no cover - defensive
             logger.exception("vm_state last-backup backfill failed")
+        # A run that died between freeze and thaw left its guest quiesced.
+        try:
+            await asyncio.to_thread(app.state.jobs.release_frozen_guests)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("releasing frozen guests failed")
         # Daily retention prune of metrics + old job rows.
         prune_task = asyncio.create_task(_prune_loop(app), name="metrics-prune")
         # Reap idle file-restore mounts; also tears every mount down on shutdown.
@@ -313,6 +318,14 @@ def create_api_app(
         return JSONResponse(
             status_code=HTTPStatus.CONFLICT,
             content={"detail": {"message": str(exc), "running_job": exc.job_id}},
+        )
+
+    @app.exception_handler(JobUnsupported)
+    async def job_unsupported_to_501(
+        request: Request, exc: JobUnsupported
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=HTTPStatus.NOT_IMPLEMENTED, content={"detail": str(exc)}
         )
 
     # Discovery failures map to the same status everywhere, so map them once here

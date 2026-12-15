@@ -12,6 +12,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import datetime
+import functools
 import json
 import logging
 import os
@@ -23,9 +24,9 @@ import signal
 import threading
 import time
 import uuid as uuidlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 from urllib.parse import urlsplit
 
 from . import catalog, discovery, hostkeys, recovery
@@ -40,7 +41,7 @@ from .config import (
     qemu_tls_dir,
     state_dir,
 )
-from .job_errors import JobConflict, JobError
+from .job_errors import JobConflict, JobError, JobUnsupported
 from .jobs_metrics import JobMetricsMixin, _ResourceSampler
 from .jobs_space import JobSpaceMixin
 from .engine import (
@@ -59,6 +60,7 @@ from .engine import (
     rotation_dir_name,
     with_nbd_port,
 )
+from .jobs_rbd import RbdJobsMixin, RbdRun, rbd_disks
 from .metrics import MetricsStore
 from .notifications import Notifier
 from .store import JobStore
@@ -275,6 +277,8 @@ class Job:
     # Whether this backup runs the post-backup verify phase (per-VM setting,
     # copied at submit time).
     verify: bool = True
+    # Set for a backup the Ceph RBD engine runs (see jobs_rbd.py).
+    rbd: RbdRun | None = None
     lines: list[str] = field(default_factory=list)
     # Read from the tool's log records as they stream (in-memory only): the
     # newest recognised failure, and whether virtnbdbackup skipped the run.
@@ -317,7 +321,7 @@ class Job:
         return data
 
 
-class JobManager(JobMetricsMixin, JobSpaceMixin):
+class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
     def __init__(
         self,
         config_getter: Callable[[], AppConfig],
@@ -647,22 +651,22 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                 tls_dir=qemu_tls_dir(),
             )
             self._record_discovery(cluster.name, vm.uuid, location)
+            all_disks = await asyncio.to_thread(
+                discovery.list_disks,
+                location.hypervisor,
+                vm.uuid,
+                cfg.config.runner.virsh_command,
+                timeout=cfg.config.runner.discovery_timeout,
+                record=probes.append,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
+            )
             # "Back up only these disks" → exclude the complement (virtnbdbackup
             # --include is single-disk; --exclude takes a list).
-            exclude_disks: list[str] = []
-            if vm.disks:
-                all_disks = await asyncio.to_thread(
-                    discovery.list_disks,
-                    location.hypervisor,
-                    vm.uuid,
-                    cfg.config.runner.virsh_command,
-                    timeout=cfg.config.runner.discovery_timeout,
-                    record=probes.append,
-                    ssh_dir=qemu_ssh_dir(),
-                    tls_dir=qemu_tls_dir(),
-                )
-                wanted = set(vm.disks)
-                exclude_disks = [d.dev for d in all_disks if d.dev not in wanted]
+            wanted = set(vm.disks)
+            exclude_disks = [d.dev for d in all_disks if wanted and d.dev not in wanted]
+            # The disks pick the engine: all Ceph RBD → rbd, none → virtnbd.
+            images = rbd_disks([d for d in all_disks if d.dev not in exclude_disks])
             now = datetime.datetime.now(datetime.UTC)
             # Was the VM's last run broken? Read before this job is recorded,
             # so it reflects the *previous* job. Drives both pre-flight
@@ -673,35 +677,51 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             repo = cfg.repository_for(vm)
             if repo is None:
                 raise ValueError("no backup repository is configured")
-            # Pick the chain folder + effective level (new full vs continue chain).
-            output_dir, eff_level = await asyncio.to_thread(
-                self._resolve_chain, vm, level, now, preflight, repo.dir
-            )
-            # For a continuing inc/diff, snapshot the chain's existing checkpoints
-            # so a cancel can tell which checkpoint *this* run created and revert
-            # only that one (keeping the chain continuable). Full/copy start a
-            # fresh chain, so there's nothing to preserve.
+            spec: BackupSpec | None = None
+            run: RbdRun | None = None
             baseline_checkpoints: list[str] = []
-            if eff_level in ("inc", "diff"):
-                baseline_checkpoints = self._chain_checkpoints(
-                    output_dir, location.name
+            if images:
+                output_dir, eff_level, run, reserved = await asyncio.to_thread(
+                    self._rbd_plan,
+                    vm,
+                    level,
+                    location.hypervisor,
+                    images,
+                    now,
+                    preflight,
+                    repo.dir,
+                    probes.append,
                 )
-            allocated_port = self._alloc_port()
-            spec = self._build_spec(
-                location.hypervisor,
-                vm,
-                location.name,
-                output_dir,
-                eff_level,
-                allocated_port,
-                repo.dir,
-                exclude_disks,
-            )
-            # Estimate now (not at start) so this job's reservation is counted
-            # for backups queued behind it too — see the free-space guard.
-            reserved = await self._estimate_backup_size(
-                spec, eff_level, location.hypervisor, vm, exclude_disks, probes
-            )
+            else:
+                # Pick the chain folder + effective level (new full vs continue).
+                output_dir, eff_level = await asyncio.to_thread(
+                    self._resolve_chain, vm, level, now, preflight, repo.dir
+                )
+                # For a continuing inc/diff, snapshot the chain's existing
+                # checkpoints so a cancel can tell which checkpoint *this* run
+                # created and revert only that one (keeping the chain
+                # continuable). Full/copy start a fresh chain, so there's nothing
+                # to preserve.
+                if eff_level in ("inc", "diff"):
+                    baseline_checkpoints = self._chain_checkpoints(
+                        output_dir, location.name
+                    )
+                allocated_port = self._alloc_port()
+                spec = self._build_spec(
+                    location.hypervisor,
+                    vm,
+                    location.name,
+                    output_dir,
+                    eff_level,
+                    allocated_port,
+                    repo.dir,
+                    exclude_disks,
+                )
+                # Estimate now (not at start) so this job's reservation is counted
+                # for backups queued behind it too — see the free-space guard.
+                reserved = await self._estimate_backup_size(
+                    spec, eff_level, location.hypervisor, vm, exclude_disks, probes
+                )
         except BaseException:
             # BaseException on purpose: even a cancellation must release the
             # uuid reservation (and any allocated nbd port) before propagating,
@@ -721,13 +741,15 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             requested_by=requested_by,
             repository=repo.name,
             repository_dir=repo.dir,
-            nbd_port=spec.nbd_port,
+            nbd_port=allocated_port,
             reserved_bytes=reserved,
             output_dir=output_dir,
-            compress=vm.compress,
-            compress_level=vm.compress_level,
+            # compress and raw are virtnbdbackup options.
+            compress=vm.compress and run is None,
+            compress_level=vm.compress_level if run is None else None,
             raw=vm.raw,
             verify=vm.verify,
+            rbd=run,
         )
         job.baseline_checkpoints = baseline_checkpoints
         self._jobs[job.id] = job
@@ -737,8 +759,17 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             self._add_command(job, "discovery", argv)
         await self._persist_job(job)
         self._emit_event("job.queued", job)
-        job.run_task = asyncio.create_task(
-            self._run(
+        if spec is None:
+            # The RBD phase thaws and cleans up after an interrupted run itself.
+            work = self._run(
+                job,
+                [],
+                [output_dir],
+                "backup",
+                primary=functools.partial(self._rbd_backup, job),
+            )
+        else:
+            work = self._run(
                 job,
                 build_backup_argv(spec),
                 [spec.output_dir, spec.checkpoint_dir],
@@ -746,7 +777,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                 recover_preflight=preflight,
                 nbd_host=spec.nbd_ip,
             )
-        )
+        job.run_task = asyncio.create_task(work)
         return job
 
     async def record_failed_submission(
@@ -860,6 +891,15 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             src_repo, rot, ch = await asyncio.to_thread(
                 self._resolve_restore_target, vm.uuid, rotation, chain, repository
             )
+            if (
+                catalog.chain_engine(catalog.chain_path(src_repo.dir, vm.uuid, rot, ch))
+                == "rbd"
+            ):
+                raise JobUnsupported(
+                    f"chain {rot}/{ch} is a Ceph RBD backup; restore it by hand "
+                    "with `rbd import-diff` (see README, 'Restoring a Ceph RBD "
+                    "backup')"
+                )
             # Restore only ever writes inside a real, active libvirt storage pool
             # on the target hypervisor — never an arbitrary caller-supplied path.
             # Resolve the pool's target dir (over ssh, so off the loop) and land
@@ -968,7 +1008,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         repository: str | None = None,
         requested_by: str | None = None,
     ) -> Job:
-        """Verify a backup chain on demand (`virtnbdrestore -o verify`).
+        """Verify a backup chain on demand (`virtnbdrestore -o verify`; an RBD
+        chain's files are checked in-process).
 
         Runs read-only against the local backup files — no hypervisor, NBD port,
         or output dir. Takes the per-VM lock so it never verifies a chain that a
@@ -982,14 +1023,16 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             src_repo, rot, ch = await asyncio.to_thread(
                 self._resolve_restore_target, vm.uuid, rotation, chain, repository
             )
+            chain_dir = catalog.chain_path(src_repo.dir, vm.uuid, rot, ch)
             argv = build_local_chain_argv(
                 cfg.config.runner.restore_command,
-                catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
+                chain_dir,
                 "verify",
                 backup_dir=src_repo.dir,
                 ssh_dir=qemu_ssh_dir(),
                 uuid=vm.uuid,
             )
+            is_rbd = catalog.chain_engine(chain_dir) == "rbd"
         except BaseException:
             # See submit_backup: release the reservation even on cancellation.
             self._active.pop(vm.uuid, None)
@@ -1009,7 +1052,14 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         self._active[vm.uuid] = job.id
         await self._persist_job(job)
         self._emit_event("job.queued", job)
-        job.run_task = asyncio.create_task(self._run(job, argv, [], "verify"))
+        primary = None
+        if is_rbd:
+            primary = functools.partial(
+                self._rbd_verify_chain, job, src_repo.dir, rot, ch
+            )
+        job.run_task = asyncio.create_task(
+            self._run(job, argv, [], "verify", primary=primary)
+        )
         return job
 
     async def list_pools(self, hv: Hypervisor) -> "list[discovery.StoragePool]":
@@ -1137,14 +1187,16 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         now: datetime.datetime,
         last_broken: bool,
         backup_dir: pathlib.Path,
+        engine: str = "virtnbd",
     ) -> tuple[pathlib.Path, str]:
         """Choose the chain folder (under `backup_dir`, the VM's repository) +
         effective level.
 
         A new full (its own chain folder) is started when full/copy is requested,
         for `copy` VMs, when the rotation period has no chain yet, or when the
-        VM's last job was broken (`last_broken`, from `_last_job_broken`).
-        Otherwise the latest chain is continued (inc).
+        VM's last job was broken (`last_broken`, from `_last_job_broken`), or
+        when the latest chain was written by the other engine. Otherwise the
+        latest chain is continued (inc).
         """
         period = backup_dir / vm.uuid / rotation_dir_name(vm, now)
         requested = level_req or vm.type.value
@@ -1165,7 +1217,9 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         # rotates. Level-only changes are mappability-neutral, so compare on/off only.
         if latest is not None and not new_full:
             prev = catalog.chain_is_compressed(latest)
-            if prev is not None and prev != bool(vm.compress):
+            if catalog.chain_engine(latest) != engine:
+                new_full = True
+            elif engine == "virtnbd" and prev is not None and prev != vm.compress:
                 new_full = True
         if latest is None or new_full:
             output = period / chain_dir_name(now)
@@ -1282,6 +1336,12 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         only the state-change lock, leaving the chain's checkpoints intact (for
         an in-place retry — see the lock-timeout path in `_run`).
         """
+        if job.rbd is not None:
+            # The RBD phase thaws the guest and removes its own snapshots; only
+            # a partial chain folder is left.
+            if output_dir is not None:
+                self._remove_partial(job)
+            return None
         cfg = self._config()
         hypervisors = self._cluster_hypervisors(job.cluster)
         # The scratch dir is shared by all VMs and virtnbdbackup's scratch/
@@ -1484,8 +1544,12 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         argv: list[str],
         phase: str,
         log_file: "TextIO | None",
+        stdout: "BinaryIO | None" = None,
     ) -> tuple[int, bool]:
         """Launch one subprocess for `phase`, stream its output, return (rc, timed_out).
+
+        With `stdout` (a file the process writes its data to) only stderr is the
+        log stream; otherwise both are.
 
         Records the command, publishes lines/progress, and enforces
         runner.job_timeout via the SIGTERM→SIGKILL cancellation path. Lets a job
@@ -1504,8 +1568,9 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+                stdin=asyncio.subprocess.DEVNULL if stdout else None,
+                stdout=stdout or asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE if stdout else asyncio.subprocess.STDOUT,
                 start_new_session=True,  # own process group → addressable for cancel
             )
         except OSError as exc:
@@ -1519,13 +1584,14 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             job.kill_task = asyncio.create_task(self._kill_after_grace(job))
 
         async def consume() -> int:
-            assert proc.stdout is not None
+            output = proc.stderr if stdout else proc.stdout
+            assert output is not None
             # Progress bars stream live as "progress" but are NEVER persisted, else
             # the log and UI fill with thousands of near-identical frames. A frame is
             # a \r-redraw OR a tqdm bar line (its "<pct>%|" signature): virtnbdbackup's
             # positioned multi-disk bars end frames with \n, so the terminator alone
             # isn't enough.
-            async for text, term in iter_output(proc.stdout):
+            async for text, term in iter_output(output):
                 # Strip ANSI control sequences (tqdm multi-bar emits cursor-move
                 # escapes like ESC[A), else they show up as literal "[A" in the
                 # log/stream.
@@ -1639,10 +1705,11 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
     ) -> None:
         """Verify the just-written chain in place; a failure fails the job.
 
-        Runs `virtnbdrestore -o verify` on the chain dir (mkdirs[0]). On failure
-        the job is marked `failed` and flagged `verify_failed` so the finally
-        alerts but keeps the chain and skips hypervisor recovery (the backup
-        process exited cleanly — there's no leftover state to undo).
+        Runs `virtnbdrestore -o verify` on the chain dir (mkdirs[0]); an RBD
+        backup checks the files it wrote instead. On failure the job is marked
+        `failed` and flagged `verify_failed` so the finally alerts but keeps the
+        chain and skips hypervisor recovery (the backup process exited cleanly —
+        there's no leftover state to undo).
         """
         chain_dir = mkdirs[0] if mkdirs else None
         if chain_dir is None:
@@ -1661,8 +1728,13 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         # samples into its own series because its /proc counters restart at 0 and
         # must stay out of the backup phase's rates and summary math.
         sampler = self._start_sampler(job, "verify")
+        problem: str | None = None
         try:
-            rc, timed_out = await self._exec_phase(job, argv, "verify", log_file)
+            if job.rbd is not None:
+                problem = await self._rbd_verify_new(job, log_file)
+                rc, timed_out = int(problem is not None), False
+            else:
+                rc, timed_out = await self._exec_phase(job, argv, "verify", log_file)
         finally:
             if sampler is not None:
                 await sampler.stop()
@@ -1674,7 +1746,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             job.error = (
                 "backup verification failed"
                 if timed_out
-                else f"backup verification failed (exit code {rc})"
+                else f"backup verification failed ({problem or f'exit code {rc}'})"
             )
 
     async def _run(
@@ -1687,7 +1759,11 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
         recover_preflight: bool = False,
         extra_phases: list[list[str]] | None = None,
         nbd_host: str | None = None,
+        primary: "Callable[[TextIO | None], Awaitable[tuple[int, bool]]] | None" = None,
     ) -> None:
+        """Run a job to its terminal state. Its main phase is the subprocess
+        `argv`, or `primary` (given the log file, returning (rc, timed_out))
+        when the phase is more than one command."""
         log_file = None
         sampler: _ResourceSampler | None = None
         try:
@@ -1753,7 +1829,10 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                 # need one too — without a sampler no summary records.
                 if phase in ("backup", "restore", "verify"):
                     sampler = self._start_sampler(job, phase)
-                rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
+                if primary is not None:
+                    rc, timed_out = await primary(log_file)
+                else:
+                    rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
                 if sampler is not None:
                     await sampler.stop()
                 # A recoverable backup failure gets one automatic recovery + in-place
@@ -1869,6 +1948,9 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                         # A SIGKILL-escalated cancel already ran full hypervisor
                         # recovery (chain abandoned) — next backup is a full.
                         pass
+                    elif job.rbd is not None and job.level == "inc":
+                        # The RBD phase took its snapshot and files back itself.
+                        job.chain_intact = job.rbd.intact
                     elif job.level in ("inc", "diff") and job.output_dir is not None:
                         # Clean SIGTERM cancel of a chain-continuing inc/diff:
                         # surgically revert the interrupted leaf checkpoint so the
@@ -1898,7 +1980,12 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
                     # was written with, so mounts of a compressed chain can be
                     # denied and a later compression toggle forces a fresh chain.
                     # inc/diff continue an existing chain and must not overwrite.
-                    if job.level in ("full", "copy") and job.output_dir is not None:
+                    # An RBD chain is marked when its folder is created.
+                    if (
+                        job.level in ("full", "copy")
+                        and job.output_dir is not None
+                        and job.rbd is None
+                    ):
                         await asyncio.to_thread(
                             catalog.write_chain_meta,
                             job.output_dir,
@@ -1982,6 +2069,9 @@ class JobManager(JobMetricsMixin, JobSpaceMixin):
             and job.status == "cancelling"
             and job.run_task is not None
             and not job.run_task.done()
+            # A started RBD backup stops between its steps by itself; cancelling
+            # the task would abandon a step in flight.
+            and not (job.rbd is not None and job.started_at is not None)
         ):
             # Still parked on a concurrency gate with no process to signal: interrupt
             # the wait so it resolves to `cancelled` now rather than hanging until a

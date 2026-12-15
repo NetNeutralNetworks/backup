@@ -1,0 +1,511 @@
+"""RBD backup jobs end to end, against stand-in `rbd` and `virsh` commands.
+
+The stand-ins are on PATH, so the real wrapper script and argv run; their state
+(snapshots per image, domain state, the calls made) lives in a tmp dir.
+"""
+
+import asyncio
+import datetime
+import json
+import os
+import stat
+import sys
+
+import pytest
+
+from conftest import fake_locate
+from nc_backup import catalog, discovery, jobs_rbd, rbd, rbddiff
+from nc_backup.config import AppConfig, state_dir
+from nc_backup.discovery import Disk
+from nc_backup.job_errors import JobUnsupported
+from nc_backup.jobs import JobManager
+
+UUID = "11111111-1111-1111-1111-111111111111"
+
+_RBD = r"""
+import json, os, pathlib, struct, sys, time
+
+state = pathlib.Path(os.environ["FAKE_STATE"])
+args = sys.argv[1:]
+with (state / "calls").open("a") as f:
+    f.write("rbd " + " ".join(args) + "\n")
+cmd = "-".join(args[:2]) if args[0] == "snap" else args[0]
+# state/fail: the subcommands that fail, for the images named (else for all).
+fail = state / "fail"
+keys = fail.read_text().split() if fail.exists() else []
+target = args[-2] if cmd == "export-diff" else args[-1]
+images = [k for k in keys if "/" in k]
+if cmd in keys and (not images or any(target.startswith(k) for k in images)):
+    print(f"rbd: {cmd} failed", file=sys.stderr)
+    sys.exit(1)
+snaps_file = state / "snaps.json"
+snaps = json.loads(snaps_file.read_text()) if snaps_file.exists() else {}
+if cmd == "snap-ls":
+    print(json.dumps([{"id": i, "name": n} for i, n in enumerate(snaps.get(args[-1], []))]))
+elif cmd == "snap-create":
+    image, snap = args[-1].split("@")
+    snaps.setdefault(image, []).append(snap)
+elif cmd == "snap-rm":
+    image, snap = args[-1].split("@")
+    if snap not in snaps.get(image, []):
+        print("rbd: no such snapshot", file=sys.stderr)
+        sys.exit(2)
+    snaps[image].remove(snap)
+elif cmd == "export-diff":
+    if (state / "hang").exists():
+        time.sleep(60)
+    image, snap = args[-2].split("@")
+    parent = args[args.index("--from-snap") + 1] if "--from-snap" in args else None
+    out = sys.stdout.buffer
+    out.write(b"rbd diff v1\n")
+    if parent:
+        out.write(b"f" + struct.pack("<I", len(parent)) + parent.encode())
+    out.write(b"t" + struct.pack("<I", len(snap)) + snap.encode())
+    out.write(b"s" + struct.pack("<Q", 1 << 20))
+    data = f"{image}@{snap}".encode()
+    out.write(b"w" + struct.pack("<QQ", 0, len(data)) + data + b"e")
+    print("Exporting image: 100% complete...done.", file=sys.stderr)
+elif cmd == "diff":
+    changed = state / "changed"
+    length = int(changed.read_text()) if changed.exists() else 4096
+    print(json.dumps([{"offset": 0, "length": length, "exists": "true"}]))
+elif cmd == "du":
+    print(json.dumps({"images": [{"name": "image", "used_size": 1000}]}))
+snaps_file.write_text(json.dumps(snaps))
+"""
+
+_VIRSH = r"""
+import os, pathlib, sys
+
+state = pathlib.Path(os.environ["FAKE_STATE"])
+sub = sys.argv[3]  # -c URI <subcommand> <uuid>
+with (state / "calls").open("a") as f:
+    f.write(f"virsh {sub}\n")
+fail = state / "fail"
+if fail.exists() and sub in fail.read_text().split():
+    print(f"error: {sub} failed", file=sys.stderr)
+    sys.exit(1)
+domstate = state / "domstate"
+if sub == "domstate":
+    print(domstate.read_text() + "\n")
+elif sub == "dumpxml":
+    print("<domain type='kvm'><name>guest</name></domain>")
+elif sub == "suspend":
+    domstate.write_text("paused")
+elif sub == "resume":
+    if domstate.read_text() != "paused":
+        print("error: domain is already running", file=sys.stderr)
+        sys.exit(1)
+    domstate.write_text("running")
+"""
+
+
+class Lab:
+    """The stand-in hypervisor: its state dir and what was run against it."""
+
+    def __init__(self, path):
+        self.path = path
+        (path / "domstate").write_text("running")
+
+    def calls(self) -> list[str]:
+        calls = self.path / "calls"
+        return calls.read_text().splitlines() if calls.exists() else []
+
+    def snaps(self) -> dict[str, list[str]]:
+        return json.loads((self.path / "snaps.json").read_text())
+
+    def fail(self, *keys: str) -> None:
+        (self.path / "fail").write_text(" ".join(keys))
+
+    def domstate(self) -> str:
+        return (self.path / "domstate").read_text()
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    bin_dir, state = tmp_path / "bin", tmp_path / "lab"
+    bin_dir.mkdir()
+    state.mkdir()
+    for name, body in (("rbd", _RBD), ("virsh", _VIRSH)):
+        tool = bin_dir / name
+        tool.write_text(f"#!{sys.executable}\n{body}")
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_STATE", str(state))
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    monkeypatch.setattr(jobs_rbd, "_RELEASE_RETRY_SECONDS", 0)
+    return Lab(state)
+
+
+def _disks(monkeypatch, *devs: str, extra: list[Disk] | None = None) -> None:
+    disks = [Disk(dev, "network", rbd.Image("libvirt", f"guest-{dev}")) for dev in devs]
+    disks += extra or []
+    monkeypatch.setattr(discovery, "list_disks", lambda *a, **k: disks)
+
+
+def _manager(tmp_path, **vm) -> tuple[JobManager, AppConfig]:
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "uri": "qemu:///system"}],
+                "vms": [{"uuid": UUID, **vm}],
+            }
+        ],
+    )
+    return JobManager(lambda: cfg), cfg
+
+
+async def _backup(jm, cfg, level=None):
+    cluster = cfg.clusters[0]
+    job = await jm.submit_backup(cluster, cluster.vms[0], level)
+    await job.done.wait()
+    return job
+
+
+def _files(chain) -> set[str]:
+    return {p.name for p in chain.iterdir()}
+
+
+def test_full_then_incremental_then_skipped(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path, threshold=1000)
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        inc = await _backup(jm, cfg)
+        (lab.path / "changed").write_text("10")  # 2 disks × 10 B < threshold
+        return full, inc, await _backup(jm, cfg)
+
+    full, inc, skipped = asyncio.run(scenario())
+    assert (full.status, full.level, full.error) == ("succeeded", "full", None)
+    assert (inc.status, inc.level, inc.error) == ("succeeded", "inc", None)
+    assert skipped.status == "skipped"
+    chain = full.output_dir
+    assert inc.output_dir == chain and chain.parent.parent.name == UUID
+    assert _files(chain) == {
+        "chain.meta.json",
+        "vda.full.data",
+        "vda.full.data.sha256",
+        "vdb.full.data",
+        "vdb.full.data.sha256",
+        "vmconfig.ncbackup.0.xml",
+        "vda.inc.ncbackup.1.data",
+        "vda.inc.ncbackup.1.data.sha256",
+        "vdb.inc.ncbackup.1.data",
+        "vdb.inc.ncbackup.1.data.sha256",
+        "vmconfig.ncbackup.1.xml",
+    }
+    assert catalog.read_chain_meta(chain) == {
+        "engine": "rbd",
+        "compress": False,
+        "compress_level": None,
+        "disks": {"vda": "libvirt/guest-vda", "vdb": "libvirt/guest-vdb"},
+    }
+    # Only the newest point's snapshot stays on each image.
+    anchor = f"ncbackup-{chain.name}-1"
+    assert lab.snaps() == {"libvirt/guest-vda": [anchor], "libvirt/guest-vdb": [anchor]}
+    diff = rbddiff.read(chain / "vdb.inc.ncbackup.1.data")
+    assert (diff.from_snap, diff.to_snap) == (f"ncbackup-{chain.name}-0", anchor)
+    # Each run: freeze, snapshot every disk, thaw — and only then export.
+    calls = lab.calls()
+    freeze = calls.index("virsh domfsfreeze")
+    thaw = calls.index("virsh domfsthaw")
+    creates = [i for i, c in enumerate(calls) if c.startswith("rbd snap create")]
+    export = next(i for i, c in enumerate(calls) if c.startswith("rbd export-diff"))
+    assert freeze < creates[0] < creates[1] < thaw < export
+    assert calls.count("virsh domfsfreeze") == calls.count("virsh domfsthaw") == 2
+    assert not (state_dir() / "rbd-frozen" / f"{UUID}.json").exists()
+    assert jm._active == {}
+    # The catalog reads the chain like any other.
+    (row,) = catalog.list_chains(tmp_path / "b", UUID)
+    assert row["engine"] == "rbd" and row["points"] == 2
+    assert row["restore_points"] == ["ncbackup.0", "ncbackup.1"]
+    assert row["disks"] == ["vda", "vdb"]
+    # The wrapper script is not spelled out in the recorded commands.
+    recorded = [" ".join(c["argv"]) for c in full.commands]
+    assert any("<rbd-wrapper>" in c and "snap create" in c for c in recorded)
+    assert not any("mktemp" in c for c in recorded)
+
+
+def test_copy_keeps_no_snapshot(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path, type="copy")
+    job = asyncio.run(_backup(jm, cfg))
+    assert (job.status, job.level) == ("succeeded", "copy")
+    assert "vda.copy.data" in _files(job.output_dir)
+    assert lab.snaps() == {"libvirt/guest-vda": []}
+
+
+def test_shut_off_vm_is_not_frozen(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    (lab.path / "domstate").write_text("shut off")
+    jm, cfg = _manager(tmp_path)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "succeeded"
+    assert not any("freeze" in c or "suspend" in c for c in lab.calls())
+
+
+@pytest.mark.parametrize("devs,suspended", [(("vda",), False), (("vda", "vdb"), True)])
+def test_no_guest_agent(tmp_path, monkeypatch, lab, devs, suspended):
+    """Without an agent a single disk is snapshotted as it is; several disks
+    need one moment in time, so the VM is suspended for the snapshots."""
+    _disks(monkeypatch, *devs)
+    lab.fail("domfsfreeze", "domfsthaw")
+    jm, cfg = _manager(tmp_path)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "succeeded"
+    calls = lab.calls()
+    assert ("virsh suspend" in calls) is suspended
+    assert ("virsh resume" in calls) is suspended
+    assert lab.domstate() == "running"
+    assert any("guest agent did not freeze" in line for line in job.lines)
+    assert not (state_dir() / "rbd-frozen" / f"{UUID}.json").exists()
+
+
+def test_freeze_timeout_without_thaw_fails_and_keeps_the_marker(
+    tmp_path, monkeypatch, lab
+):
+    _disks(monkeypatch, "vda", "vdb")
+    lab.fail("domfsthaw")
+    jm, cfg = _manager(tmp_path)
+    real = jm._rbd_exec
+
+    def exec_with_hung_agent(argv, record):
+        result = real(argv, record)
+        if "domfsfreeze" in argv:
+            result.returncode = jobs_rbd._TIMED_OUT
+        return result
+
+    monkeypatch.setattr(jm, "_rbd_exec", exec_with_hung_agent)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "failed" and "did not answer the freeze" in job.error
+    assert (state_dir() / "rbd-frozen" / f"{UUID}.json").exists()
+    assert "virsh suspend" not in lab.calls()  # no further step on the guest
+    assert not any(c.startswith("rbd snap create") for c in lab.calls())
+
+
+def test_failed_snapshot_is_undone_and_guest_thawed(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    lab.fail("snap-create", "libvirt/guest-vdb")
+    jm, cfg = _manager(tmp_path)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "failed"
+    assert "rbd snap create libvirt/guest-vdb" in job.error
+    assert lab.snaps() == {"libvirt/guest-vda": []}  # vda's snapshot taken back
+    assert "virsh domfsthaw" in lab.calls()
+    assert not job.output_dir.exists()  # the new chain folder is gone
+    assert jm._active == {}
+
+
+def test_failed_incremental_keeps_the_chain(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        before = _files(full.output_dir)
+        lab.fail("export-diff", "libvirt/guest-vdb")
+        return full, before, await _backup(jm, cfg)
+
+    full, before, inc = asyncio.run(scenario())
+    assert (inc.status, inc.level) == ("failed", "inc")
+    assert "export-diff of libvirt/guest-vdb failed" in inc.error
+    assert _files(full.output_dir) == before  # no partial or half point
+    anchor = f"ncbackup-{full.output_dir.name}-0"
+    assert lab.snaps() == {"libvirt/guest-vda": [anchor], "libvirt/guest-vdb": [anchor]}
+
+
+def test_cancel_during_export(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        (lab.path / "hang").touch()
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], None)
+        for _ in range(400):
+            if any(c.startswith("rbd export-diff --from-snap") for c in lab.calls()):
+                break
+            await asyncio.sleep(0.01)
+        assert await jm.cancel(job.id) is True
+        await job.done.wait()
+        return full, job
+
+    full, job = asyncio.run(scenario())
+    assert job.status == "cancelled"
+    assert job.chain_intact is True  # the next backup continues the chain
+    assert lab.snaps() == {"libvirt/guest-vda": [f"ncbackup-{full.output_dir.name}-0"]}
+    assert not any(n.endswith(".partial") for n in _files(full.output_dir))
+    assert lab.calls().count("virsh domfsfreeze") == lab.calls().count(
+        "virsh domfsthaw"
+    )
+
+
+def test_guest_that_stays_frozen_fails_the_job_and_keeps_the_marker(
+    tmp_path, monkeypatch, lab
+):
+    _disks(monkeypatch, "vda")
+    lab.fail("domfsthaw")
+    jm, cfg = _manager(tmp_path)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "failed" and "still frozen" in job.error
+    marker = state_dir() / "rbd-frozen" / f"{UUID}.json"
+    assert json.loads(marker.read_text())["release"] == "domfsthaw"
+    assert lab.snaps() == {"libvirt/guest-vda": []}
+    # The next start (or backup) thaws it.
+    lab.fail()
+    jm.release_frozen_guests()
+    assert not marker.exists()
+
+
+def test_release_frozen_guests_resumes_only_a_paused_vm(tmp_path, lab):
+    jm, _ = _manager(tmp_path)
+    marker = state_dir() / "rbd-frozen" / f"{UUID}.json"
+    marker.parent.mkdir(parents=True)
+    payload = {"cluster": "c1", "hypervisor": "hv1", "release": "resume"}
+    marker.write_text(json.dumps(payload))
+    (lab.path / "domstate").write_text("paused")
+    jm.release_frozen_guests()
+    assert lab.domstate() == "running" and not marker.exists()
+    # Nothing to resume: the marker goes, the VM is left alone.
+    marker.write_text(json.dumps(payload))
+    jm.release_frozen_guests()
+    assert lab.domstate() == "running" and not marker.exists()
+    # A marker that names no known hypervisor is kept and never acted on.
+    marker.write_text(json.dumps({**payload, "hypervisor": "gone"}))
+    before = lab.calls()
+    jm.release_frozen_guests()
+    assert marker.exists() and lab.calls() == before
+
+
+def test_lost_anchor_snapshot_starts_a_new_chain(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+
+    async def scenario():
+        first = await _backup(jm, cfg)
+        (lab.path / "snaps.json").write_text("{}")  # someone removed the snapshot
+        await asyncio.sleep(1.1)  # chain folders are named to the second
+        return first, await _backup(jm, cfg)
+
+    first, second = asyncio.run(scenario())
+    assert (second.status, second.level) == ("succeeded", "full")
+    assert second.output_dir != first.output_dir
+    assert lab.snaps() == {
+        "libvirt/guest-vda": [f"ncbackup-{second.output_dir.name}-0"]
+    }
+
+
+def test_stale_snapshots_are_cleared_and_foreign_ones_kept(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    (lab.path / "snaps.json").write_text(
+        json.dumps({"libvirt/guest-vda": ["ncbackup-old-3", "operator-snap"]})
+    )
+    jm, cfg = _manager(tmp_path)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "succeeded"
+    assert lab.snaps() == {
+        "libvirt/guest-vda": ["operator-snap", f"ncbackup-{job.output_dir.name}-0"]
+    }
+
+
+def test_chain_of_the_other_engine_is_not_continued(tmp_path):
+    jm, cfg = _manager(tmp_path)
+    vm = cfg.clusters[0].vms[0]
+    now = datetime.datetime(2026, 5, 2, tzinfo=datetime.UTC)
+    chain = tmp_path / "b" / UUID / "20260501_000000" / "20260501_010000"
+    chain.mkdir(parents=True)
+    (chain / "vda.full.data").touch()
+    catalog.write_chain_meta(chain, False, None)  # a virtnbd chain
+    assert jm._resolve_chain(vm, None, now, False, tmp_path / "b") == (chain, "inc")
+    out, level = jm._resolve_chain(vm, None, now, False, tmp_path / "b", "rbd")
+    assert level == "full" and out != chain
+
+
+def test_mixed_and_unusable_disks_are_refused(tmp_path, monkeypatch, lab):
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def submit():
+        await jm.submit_backup(cluster, cluster.vms[0], None)
+
+    _disks(monkeypatch, "vda", extra=[Disk("vdb", "file")])
+    with pytest.raises(ValueError, match="Ceph RBD disks .vda. and other disks .vdb."):
+        asyncio.run(submit())
+    _disks(monkeypatch, extra=[Disk("vda", "network", None, "invalid pool name")])
+    with pytest.raises(ValueError, match="vda: invalid pool name"):
+        asyncio.run(submit())
+    assert jm._active == {}
+
+
+def test_disks_setting_picks_one_kind_of_a_mixed_vm(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", extra=[Disk("vdb", "file")])
+    jm, cfg = _manager(tmp_path, disks=["vda"])
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "succeeded" and job.rbd is not None
+    assert "vda.full.data" in _files(job.output_dir)
+
+
+def test_diff_level_is_refused(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    with pytest.raises(ValueError, match="differential"):
+        asyncio.run(_backup(jm, cfg, "diff"))
+    assert jm._active == {}
+
+
+def test_verify_on_demand_and_restore_refused(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+    vm = cluster.vms[0]
+
+    async def verify():
+        job = await jm.submit_verify(cluster, vm)
+        await job.done.wait()
+        return job
+
+    async def scenario():
+        await _backup(jm, cfg)
+        inc = await _backup(jm, cfg)
+        good = await verify()
+        with pytest.raises(JobUnsupported, match="rbd import-diff"):
+            await jm.submit_restore(cluster, vm, pool="default")
+        data = inc.output_dir / "vda.inc.ncbackup.1.data"
+        raw = bytearray(data.read_bytes())
+        raw[-5] ^= 0xFF  # flip one data byte: still a well-formed diff
+        data.write_bytes(raw)
+        return good, await verify()
+
+    good, bad = asyncio.run(scenario())
+    assert (good.status, good.error) == ("succeeded", None)
+    assert any("sha256 matches" in line for line in good.lines)
+    assert bad.status == "failed"
+    assert "vda.inc.ncbackup.1.data: sha256 differs" in bad.error
+    assert jm._active == {}
+
+
+def test_verify_files_checks_the_chain_links(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+
+    async def scenario():
+        await _backup(jm, cfg)
+        return await _backup(jm, cfg)
+
+    chain = asyncio.run(scenario()).output_dir
+    inc = chain / "vda.inc.ncbackup.1.data"
+    lines: list[str] = []
+    # The increment alone does not start where a full ends.
+    problem = jobs_rbd.verify_files([inc], None, False, lambda: False, lines)
+    assert "starts at snapshot" in problem
+    (chain / "vda.full.data").write_bytes(b"rbd diff v1\n")
+    problem = jobs_rbd.verify_files(
+        [chain / "vda.full.data", inc], None, False, lambda: False, lines
+    )
+    assert problem.startswith("vda.full.data:")

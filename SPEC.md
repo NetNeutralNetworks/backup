@@ -15,6 +15,9 @@ and configuration.
 - Backs up VMs on one or more libvirt hypervisors via `virtnbdbackup`
   (full / incremental / copy), restores them, browses and prunes backups, and
   reports storage usage.
+- VMs whose disks are **Ceph RBD** images are backed up with RBD snapshots and
+  `rbd export-diff` instead (§6 "Ceph RBD backups"); the engine is picked per
+  run from the VM's disks.
 - A VM is identified by its **libvirt domain UUID**, not a host — so its backup
   history survives the VM migrating between hypervisors in a cluster.
 - Runs as two independent processes: the **backup API** (`serve-api`) and the
@@ -30,6 +33,8 @@ and configuration.
   `--json` log output, which every run uses; ≥ 2.47 for `--ssh-private-key`,
   ≥ 2.30 for broken-chain auto-fallback-to-full).
 - `libvirt-clients` (`virsh`) for discovery and recovery.
+- For Ceph RBD VMs: `rbd` (`ceph-common`) **on the hypervisor**, reachable as
+  root over SSH. The backup server needs no Ceph packages, key or network.
 - Python ≥ 3.12. Runtime deps: `fastapi`, `uvicorn` (+ `uvloop` for the event
   loop; not the full `[standard]`), `httpx2`, `apscheduler` (3.11.x), `croniter`,
   `PyYAML`, `cryptography`, `starlette`, `authlib`, `itsdangerous`. `pydantic` is
@@ -94,6 +99,7 @@ clusters:
   {uuid}/
     {rotation}/{chain}/          # a backup chain: a full + its increments
       *.full.data, *.inc.*.data, *.chksum, *.qcow.json, vmconfig.*.xml …
+      chain.meta.json            # engine, compression, RBD disk → image map
     checkpoints/                 # virtnbdbackup --checkpointdir (chained VMs;
                                  # a `copy` uses its own per-backup dir instead)
     logs/{job_id}.log            # per-job captured output
@@ -123,16 +129,19 @@ new chain folder** when:
 - the VM's **last job was broken** (failed / cancelled / interrupted — chain
   suspect), or
 - the VM's **compression was toggled** on↔off versus the latest chain (a chain
-  mixing compressed and uncompressed data files is no longer mappable).
+  mixing compressed and uncompressed data files is no longer mappable), or
+- the latest chain was written by the **other engine** (the VM's disks moved
+  between Ceph RBD and file/block storage).
 
 Otherwise it **continues the latest chain** (incremental). A broken chain is
 superseded by a fresh full *without* discarding the earlier chain's good restore
 points; multiple chains coexist in one rotation period.
 
-Each chain's base (full/copy) records the compression it was written with in a
-`.nc_chain_meta.json` marker in the chain folder (`catalog.chain_is_compressed`).
-The marker drives the compression-toggle decision above and the compressed-chain
-mount guard below. A `compress_level` change alone keeps the chain (lz4 frames are
+Each chain's base (full/copy) records the engine (`virtnbd` | `rbd`) and the
+compression it was written with in a `chain.meta.json` marker in the chain
+folder (`catalog.chain_engine`, `catalog.chain_is_compressed`). The marker
+drives the engine and compression-toggle decisions above and the mount guards
+below; an unmarked chain reads as `virtnbd`. A `compress_level` change alone keeps the chain (lz4 frames are
 self-describing per file, so it stays restorable). Chains created before the
 marker existed read as "unknown" and are left unchanged until they next rotate.
 
@@ -164,12 +173,14 @@ to stdout/stderr instead of logging.
 - `jobs.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
   output pub/sub (progress classification), failure/recovery/retention
   orchestration. Mixes in `jobs_metrics.py` (sampling, summaries, chain sizes,
-  `vm_state`) and `jobs_space.py` (free-space guard); `job_errors.py` holds
-  `JobConflict`/`JobError`, re-exported from `jobs.py`.
+  `vm_state`), `jobs_space.py` (free-space guard) and `jobs_rbd.py` (the Ceph
+  RBD backup and verify phases); `job_errors.py` holds
+  `JobConflict`/`JobError`/`JobUnsupported`, re-exported from `jobs.py`.
 - `store.py` — `JobStore` (SQLite, WAL) with `PRAGMA user_version` migrations;
   keyset-paginated history.
 - `catalog.py` — filesystem-derived chain listing, chain detail
-  (`virtnbdrestore -o dump`), delete, retention, orphan handling.
+  (`virtnbdrestore -o dump`, or the rbd diff headers of an RBD chain), the
+  per-chain marker, delete, retention, orphan handling.
 - `storage.py` — volume `disk_usage`; per-VM used bytes (single-stat scandir walk).
 - `repository_cache.py` — `RepositoryCache`: background-refreshed per-VM
   repository snapshot (timer + `job.finished` debounce), mtime-keyed
@@ -185,7 +196,8 @@ to stdout/stderr instead of logging.
   plus host-wide collectors (`/proc/stat` incl. per-core, loadavg, meminfo
   with swap/cache, diskstats, net/dev, `statvfs`, own-process stats).
 - `mount.py` — `MountManager`: read-only file-restore mounts. Maps a chain to a
-  `/dev/nbdN` (from a device pool) with `virtnbdmap`, mounts its filesystems
+  `/dev/nbdN` (from a device pool) with `virtnbdmap` (`rbdmap.py` for an RBD
+  chain), mounts its filesystems
   read-only, serves a path-guarded browse/download surface, and reaps idle
   sessions. Best-effort idempotent teardown; all mounts torn down on shutdown.
 - `recovery.py` — conservative hypervisor cleanup after failure/cancel.
@@ -195,7 +207,11 @@ to stdout/stderr instead of logging.
   `du`) and JSON parsing; validates every pool/image/snapshot/monitor name. Its
   host script runs `rbd` on the hypervisor with the key read from the libvirt
   secret into a 0600 file under `/run`.
-- `rbddiff.py` — reader and structure check for `rbd export-diff` (v1) files.
+- `rbddiff.py` — reader and structure check for `rbd export-diff` (v1) files;
+  `ChainImage` reads a chain of them as one disk.
+- `rbdmap.py` + `rbdmap_plugin.py` — the mapper for RBD chains: an nbdkit Python
+  plugin over `ChainImage`, bound to `/dev/nbdN` with `qemu-nbd`. Both run
+  outside the service's interpreter and import nothing from the package.
 - `scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
   recurring backups + per-request date triggers for one-off (future) backups,
   re-registered from the durable store on start/reload so they survive a restart.
@@ -836,6 +852,61 @@ phase entirely: the job succeeds once the backup itself finishes and `vm_state`
 last-verify is not updated (no verify ran). Verify is also available on demand
 for any chain (§9).
 
+### Ceph RBD backups (`jobs_rbd.py`)
+
+`submit_backup` lists the VM's disks (limited to `disks` when set). All Ceph
+RBD → the RBD engine; none → virtnbdbackup; a mix, or an RBD disk with an
+unsafe name or no libvirt secret, is refused (400). `compress` and `raw` do not
+apply, and `diff` is refused. Every `rbd` and `virsh` call runs on the VM's
+hypervisor (`rbd` through the wrapper script in `rbd.py`: the cephx key is read
+from the libvirt secret into a 0600 file under `/run` and never leaves the
+host).
+
+One run, restore point `N` of chain `<chain>`:
+
+1. **Threshold** (incremental with `threshold`): `rbd diff --from-snap` summed
+   over the disks; below it the job ends `skipped`.
+2. **Clear** leftover `ncbackup-*` snapshots on every image, except the
+   incremental's parent — which must exist, or the job fails. Snapshots without
+   that prefix are never touched.
+3. **Freeze → snapshot → release**, as one uninterruptible step: `virsh
+   domfsfreeze`, `rbd snap create <image>@ncbackup-<chain>-<N>` per disk, `virsh
+   domfsthaw`. Without a guest agent a VM with several disks is `suspend`ed and
+   `resume`d instead (one moment across disks); a single disk is snapshotted as
+   it is (crash-consistent). A shut-off VM is not touched. The guest is released
+   before any data is copied.
+4. **Export** each disk: `rbd export-diff [--from-snap <parent>] <image>@<snap>
+   -`, stdout streamed to `<dev>.<level>[.ncbackup.<N>].data.partial`; all are
+   renamed once every disk is complete. The domain XML is saved as
+   `vmconfig.ncbackup.<N>.xml`.
+5. **Anchor:** the parent snapshot is removed, so each image keeps exactly one
+   `ncbackup-*` snapshot — the newest point's. A `copy` keeps none.
+
+A full writes the chain marker with `engine: rbd` and the disk → `pool/image`
+map. An incremental becomes a new full when that map changed or an image no
+longer has the chain's newest snapshot.
+
+- **Failure / cancel:** the run removes its own snapshots and partial files;
+  earlier points stay intact. A cancelled incremental leaves the chain
+  continuable; after a failure the next backup is a full (as for virtnbd). A
+  started RBD job is cancelled between its steps (or by SIGTERM to a running
+  export), never mid-freeze.
+- **Frozen guests:** before quiescing, the release command is written to
+  `<state dir>/rbd-frozen/<uuid>.json`; it is removed once the guest runs free.
+  The release is retried, a guest that stays frozen fails the job, and markers
+  left by a crashed process are acted on at startup and before the VM's next
+  RBD backup.
+- **Verify:** each new file is walked as an rbd diff (complete, starts at the
+  parent snapshot) and its SHA-256 written to `<file>.sha256`. On-demand verify
+  checks every file of the chain the same way and compares the checksums.
+- **File restore:** mounts work as for any chain (§9); `rbdmap.py` is the
+  mapper. `ChainImage` (`rbddiff.py`) resolves each read to the newest write
+  or zero record across the chain's files up to the chosen point, so nothing
+  is copied.
+- **Not yet:** restore (501; by hand with `rbd import-diff`, see README).
+- **Anchor snapshots outlive the chain:** deleting a chain or removing the VM
+  leaves the image's `ncbackup-*` snapshot; remove it with `rbd snap rm`.
+
 ### Cancellation (clean hypervisor teardown)
 
 1. Mark `cancelling`; **SIGTERM** the process group (virtnbdbackup traps it and
@@ -975,7 +1046,8 @@ distinct `command` events on the stream; suppressed by
   instead (§ scheduling).
 - **Verify (on demand):** `POST /vms/{uuid}/verify {rotation?, chain?}` — a
   standalone `kind="verify"` job running `virtnbdrestore -o verify` on the chosen
-  (default newest) chain, under the per-VM lock. Works for orphans too. 202.
+  (default newest) chain, under the per-VM lock. Works for orphans too. 202. An
+  RBD chain is checked in-process (§6).
 - **Restore:** `POST /vms/{uuid}/restore` — body: `pool` (required; a libvirt
   storage pool from `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools`, images land in
   `<pool>/<uuid>`, never an arbitrary path), `rotation`+`chain` (default latest),
@@ -987,14 +1059,15 @@ distinct `command` events on the stream; suppressed by
   (default false → isolated `{name}-restored`), `disks` (files-only: target devs
   to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
   subset runs it once per disk as sequential phases in the one job. Also restores
-  orphans (explicit `target_cluster` or `target_hypervisor` required).
+  orphans (explicit `target_cluster` or `target_hypervisor` required). A Ceph
+  RBD chain answers **501**.
 - **Catalog** (filesystem-derived, works without the DB): list chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a whole chain (always requires
   `?force=true`; 409 if a job runs). Both listings expose a chain's
   `restore_points` (`--until` tokens, derived from `.data` filenames: full = `0`,
   then each increment's checkpoint name; empty for single-backup chains) and its
-  `disks` (target devs). Raw disks are always full-copied (dirty bitmaps are
-  qcow2-only).
+  `disks` (target devs), and its `engine`. Raw disks are always full-copied
+  (dirty bitmaps are qcow2-only).
 - **File restore (read-only mount):** `POST /mounts {uuid, rotation, chain,
   point?, disk?}` maps one disk of a chain to a `/dev/nbdN` with `virtnbdmap`
   (nbdkit COW overlay — the backup files are never modified) and mounts its
@@ -1006,7 +1079,10 @@ distinct `command` events on the stream; suppressed by
   sessions. Local operation (no hypervisor). Refused (409) while a job runs for
   the VM — the newest increment may be mid-write. **Compressed chains are refused
   (400):** `virtnbdmap` cannot map compressed backups, so a chain whose marker
-  records compression is denied upfront (restore it instead of browsing).
+  records compression is denied upfront (restore it instead of browsing). A
+  Ceph RBD chain is mapped by `rbdmap.py` instead: nbdkit serves the chain's
+  diff files through a Python plugin under the same COW filter, and `qemu-nbd`
+  binds the export to the device.
   **Path safety:** every `path`
   is resolved and confined to the mount root (`..` and symlinks that escape,
   including guest-absolute ones, are rejected); listings never follow an escaping
