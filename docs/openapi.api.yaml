@@ -2914,7 +2914,12 @@ paths:
 
         repeated restores don''t clash. `redefine` overwrites the original name.
 
-        A Ceph RBD chain answers 501: restore it with `rbd import-diff`.'
+
+        A Ceph RBD chain is restored into new images, `<image>-restored-<timestamp>`,
+
+        in each disk''s original Ceph pool or in `pool`; an existing image is never
+
+        written to. `pool` is required for any other chain.'
       operationId: trigger_restore_api_v1_vms__uuid__restore_post
       parameters:
       - name: uuid
@@ -5618,7 +5623,9 @@ components:
     RestoreRequest:
       properties:
         pool:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Pool
         rotation:
           anyOf:
@@ -5664,8 +5671,6 @@ components:
           title: Disks
           default: []
       type: object
-      required:
-      - pool
       title: RestoreRequest
     RetentionPolicy:
       properties:

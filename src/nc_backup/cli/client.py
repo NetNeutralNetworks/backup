@@ -983,15 +983,9 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         )
         args.unwrap = "pools"
         return _emit(args, _api_request(args, "GET", path))
-    if not args.pool:
-        print("Error: --pool is required (or use --list-pools).", file=sys.stderr)
-        return 2
-    body: dict[str, Any] = {
-        "pool": args.pool,
-        "mode": args.mode,
-        "redefine": args.redefine,
-    }
+    body: dict[str, Any] = {"mode": args.mode, "redefine": args.redefine}
     for key, value in (
+        ("pool", args.pool),
         ("rotation", args.rotation),
         ("chain", args.chain),
         ("repository", getattr(args, "repository", None)),
@@ -1716,7 +1710,8 @@ def _add_restore_commands(subparsers: Any) -> None:
     restore.add_argument(
         "--pool",
         help="target libvirt storage pool (see --list-pools); "
-        "images land in <pool>/<uuid>",
+        "images land in <pool>/<uuid>. For a Ceph RBD backup: the Ceph pool "
+        "for the new images (default: each disk's original pool)",
     )
     restore.add_argument(
         "--list-pools",

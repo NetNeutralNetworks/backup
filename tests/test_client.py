@@ -415,12 +415,16 @@ def test_restore_sends_target_cluster(monkeypatch):
     assert captured["json"]["target_cluster"] == "c2"
 
 
-def test_restore_requires_pool(monkeypatch):
-    def _boom(*a, **k):
-        raise AssertionError("no request should be sent")
+def test_restore_without_pool_leaves_it_to_the_server(monkeypatch):
+    captured = {}
 
-    monkeypatch.setattr(client, "_api_request", _boom)
-    assert client._cmd_restore(_restore_args()) == 2  # neither --pool nor --list-pools
+    def fake_req(args, method, path, **kw):
+        captured.update(json=kw.get("json"))
+        return httpx.Response(202, json={"id": "abc123"})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    assert client._cmd_restore(_restore_args()) == 0
+    assert "pool" not in captured["json"]
 
 
 def test_restore_sends_pool_not_output_path(monkeypatch):

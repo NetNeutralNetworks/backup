@@ -203,7 +203,8 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
   copied.
 - `jobs_rbd.py` — the Ceph RBD engine as a `JobManager` mixin: picks the engine
   from the VM's disks, snapshots under one freeze, streams `rbd export-diff`
-  into the chain, keeps one anchor snapshot per image, verifies the files.
+  into the chain, keeps one anchor snapshot per image, verifies the files,
+  and restores a chain into new images with `rbd import-diff`.
 - `catalog.py` — filesystem-derived backup catalog: enumerate chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a chain, retention, orphan handling.
 - `storage.py` — volume free/total (`shutil.disk_usage`) and per-UUID used bytes.

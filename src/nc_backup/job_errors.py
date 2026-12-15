@@ -17,9 +17,5 @@ class JobConflict(Exception):
         self.job_id = job_id
 
 
-class JobUnsupported(Exception):
-    """The request is valid, but this kind of chain can't do it."""
-
-
 class JobError(Exception):
     """A job could not be prepared or run; the message is the failure reason."""

@@ -19,6 +19,7 @@ import shlex
 import subprocess
 import time
 import uuid as uuidlib
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TextIO
@@ -36,8 +37,9 @@ logger = logging.getLogger(__name__)
 # One file per guest that is frozen or suspended for its snapshots, so a run
 # that dies in between is undone at the next start (see release_frozen_guests).
 _MARKER_DIR = "rbd-frozen"
-_RELEASE_ATTEMPTS = 3
-_RELEASE_RETRY_SECONDS = 2.0
+# A guest release, or the removal of a half-restored image, that fails is retried.
+_RETRY_ATTEMPTS = 3
+_RETRY_SECONDS = 2.0
 _TIMED_OUT = 124
 _HASH_CHUNK = 1 << 20
 
@@ -58,6 +60,43 @@ class RbdRun:
     threshold: int | None = None  # skip an incremental below these changed bytes
     # The chain can be continued: the run completed, or was undone cleanly.
     intact: bool = False
+
+
+@dataclass
+class RbdRestore:
+    """What one restore of an RBD chain does. Set at submit, in memory only."""
+
+    hv: Hypervisor
+    # target dev → the new image and the chain files it is built from, full first
+    disks: dict[str, tuple[rbd.Image, list[pathlib.Path]]]
+    domain_xml: str | None  # define the VM from this; None = images only
+
+
+def restored_domain_xml(xml: str, images: dict[str, rbd.Image], name: str) -> str:
+    """A saved domain XML as `virtnbdrestore -c -N <name>` leaves one: named
+    `name`, without uuid and MAC addresses (libvirt assigns new ones), and with
+    only the restored disks, pointed at their new images. So the definition
+    never shares an image with the original VM, and can't replace a VM that
+    still exists."""
+    root = ET.fromstring(xml)
+    for uuid in root.findall("uuid"):
+        root.remove(uuid)
+    name_el = root.find("name")
+    if name_el is None:
+        raise ValueError("the saved VM definition has no name")
+    name_el.text = name
+    for devices in root.findall("devices"):
+        for interface in devices.findall("interface"):
+            for mac in interface.findall("mac"):
+                interface.remove(mac)
+        for disk in devices.findall("disk"):
+            target, source = disk.find("target"), disk.find("source")
+            image = images.get(target.get("dev") or "") if target is not None else None
+            if disk.get("device") != "disk" or image is None or source is None:
+                devices.remove(disk)
+            else:
+                source.set("name", image.spec)
+    return ET.tostring(root, encoding="unicode")
 
 
 def rbd_disks(disks: list[discovery.Disk]) -> dict[str, rbd.Image]:
@@ -163,14 +202,19 @@ class RbdJobsMixin:
     # ---- short commands on the hypervisor (sync; run off the loop) ----------
 
     def _rbd_exec(
-        self, argv: list[str], record: Record
+        self, argv: list[str], record: Record, stdin: str | None = None
     ) -> subprocess.CompletedProcess[str]:
         """Run one short command, bounded by `discovery_timeout`. Never raises."""
         record(argv)
         timeout = self._config().config.runner.discovery_timeout
         try:
             return subprocess.run(
-                argv, capture_output=True, text=True, timeout=timeout, check=False
+                argv,
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(
@@ -265,7 +309,8 @@ class RbdJobsMixin:
                         raise _failed(f"rbd snap rm {image.spec}@{name}", result)
 
     def _rbd_domain_xml(self, hv: Hypervisor, uuid: str, record: Record) -> str:
-        result = self._rbd_virsh(hv, record, "dumpxml", uuid)
+        # The persistent definition: what a restore defines the VM from.
+        result = self._rbd_virsh(hv, record, "dumpxml", "--inactive", uuid)
         if result.returncode != 0:
             raise _failed("virsh dumpxml", result)
         return result.stdout
@@ -505,9 +550,9 @@ class RbdJobsMixin:
                 created.append(image)
         finally:
             if release is not None:
-                for attempt in range(_RELEASE_ATTEMPTS):
+                for attempt in range(_RETRY_ATTEMPTS):
                     if attempt:
-                        time.sleep(_RELEASE_RETRY_SECONDS)
+                        time.sleep(_RETRY_SECONDS)
                     if self._rbd_release(run.hv, job.uuid, release, record):
                         break
                 else:
@@ -605,6 +650,157 @@ class RbdJobsMixin:
                     hv.name,
                     release,
                 )
+
+    # ---- restore --------------------------------------------------------------
+
+    def _rbd_restore_plan(
+        self,
+        hv: Hypervisor,
+        backup_dir: pathlib.Path,
+        uuid: str,
+        rotation: str,
+        chain: str,
+        *,
+        pool: str | None,
+        until: str | None,
+        name: str | None,
+        redefine: bool,
+        disks: list[str],
+    ) -> RbdRestore:
+        """What a restore of an RBD chain does: every disk into a new image
+        `<image>-restored-<timestamp>`, in its original pool or in `pool`; with
+        `name`, the VM is then defined under it (plus `-restored-<timestamp>`
+        unless `redefine`). Raises ValueError for a request the chain can't
+        serve."""
+        chain_dir = catalog.chain_path(backup_dir, uuid, rotation, chain)
+        point = catalog.last_point(chain_dir)
+        if until is not None:
+            if until not in catalog.restore_points(backup_dir, uuid, rotation, chain):
+                raise ValueError(f"unknown restore point {until!r} for this chain")
+            point = int(until.rsplit(".", 1)[1])
+        if point is None:
+            raise ValueError("the chain has no full backup")
+        # The saved definition names each disk's image and how to reach Ceph.
+        try:
+            xml = (chain_dir / rbd.config_file(point)).read_text(encoding="utf-8")
+            saved = discovery.parse_disks(xml)
+        except (OSError, ET.ParseError) as exc:
+            raise ValueError(
+                f"no usable VM definition saved with restore point {point}: {exc}"
+            ) from exc
+        sources = {d.dev: d.rbd for d in saved if d.rbd is not None}
+        in_chain = catalog.chain_disks(p.name for p in chain_dir.iterdir())
+        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+        targets: dict[str, tuple[rbd.Image, list[pathlib.Path]]] = {}
+        for dev in in_chain if name or not disks else disks:
+            files = catalog.chain_data_files(
+                backup_dir, uuid, rotation, chain, dev, until=until
+            )
+            if dev not in sources or not files:
+                raise ValueError(f"disk '{dev}' is not in this backup")
+            targets[dev] = (rbd.restore_target(sources[dev], stamp, pool), files)
+        domain_xml = None
+        if name:
+            images = {dev: image for dev, (image, _) in targets.items()}
+            if not redefine:
+                name += f"{rbd.RESTORE_TAG}{stamp}"
+            domain_xml = restored_domain_xml(xml, images, name)
+        return RbdRestore(hv, targets, domain_xml)
+
+    async def _rbd_restore(
+        self, job: Job, plan: RbdRestore, log_file: TextIO | None
+    ) -> tuple[int, bool]:
+        """The phase of an RBD restore: create the new images, apply the chain's
+        diffs to each in order, then define the VM. Returns (rc, timed_out) like
+        `_exec_phase`. A restore that does not complete removes the images it
+        created — and only those."""
+        hv = plan.hv
+        created: list[rbd.Image] = []
+        done = False
+        try:
+            # Create fails when a name is taken: an existing image is never
+            # written, and no data is copied before every name is known free.
+            for image, _ in plan.disks.values():
+                await self._rbd_thread(
+                    job, self._rbd_create, hv, image, phase="restore"
+                )
+                created.append(image)
+            for dev, (image, files) in plan.disks.items():
+                for path in files:
+                    argv = self._rbd_argv(hv, image, rbd.import_diff(image))
+                    with path.open("rb") as data:
+                        rc, timed_out = await self._exec_phase(
+                            job, argv, "restore", log_file, stdin=data
+                        )
+                    if timed_out or job.status == "cancelling":
+                        return rc, timed_out
+                    if rc != 0:
+                        raise JobError(
+                            f"rbd import-diff of {path.name} into {image.spec} "
+                            f"failed (exit code {rc})"
+                        )
+                # The diffs brought the backup's snapshots along.
+                await self._rbd_thread(
+                    job,
+                    self._rbd_clear_snapshots,
+                    hv,
+                    {dev: image},
+                    None,
+                    phase="restore",
+                )
+                self._rbd_say(
+                    job, log_file, f"[nc-backup] restored {dev} to {image.spec}"
+                )
+            if plan.domain_xml is not None:
+                name = await self._rbd_thread(
+                    job, self._rbd_define, hv, plan.domain_xml, phase="restore"
+                )
+                self._rbd_say(job, log_file, f"[nc-backup] {name}")
+            done = True
+            return 0, False
+        except _Cancelled:
+            return -1, False
+        finally:
+            if not done:
+                for failure in await self._rbd_thread(
+                    job, self._rbd_discard, hv, created, phase="recovery", always=True
+                ):
+                    self._rbd_say(job, log_file, f"[nc-backup] {failure}")
+
+    def _rbd_create(self, hv: Hypervisor, image: rbd.Image, record: Record) -> None:
+        result = self._rbd(hv, image, rbd.create(image), record)
+        if result.returncode != 0:
+            raise _failed(f"rbd create {image.spec}", result)
+
+    def _rbd_define(self, hv: Hypervisor, xml: str, record: Record) -> str:
+        uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
+        virsh = shlex.split(self._config().config.runner.virsh_command)
+        argv = [*virsh, "-c", uri, "define", "/dev/stdin"]
+        result = self._rbd_exec(argv, record, stdin=xml)
+        if result.returncode != 0:
+            raise _failed("virsh define", result)
+        return result.stdout.strip()
+
+    def _rbd_discard(
+        self, hv: Hypervisor, images: list[rbd.Image], record: Record
+    ) -> list[str]:
+        """Remove the images a failed restore created; returns what could not
+        be. An import that was just stopped may hold its image a moment longer."""
+        failures = []
+        for image in images:
+            for attempt in range(_RETRY_ATTEMPTS):
+                if attempt:
+                    time.sleep(_RETRY_SECONDS)
+                try:
+                    self._rbd_clear_snapshots(hv, {"": image}, None, record)
+                except JobError:
+                    pass  # the removal below reports what is wrong
+                result = self._rbd(hv, image, rbd.remove(image), record)
+                if result.returncode == 0:
+                    break
+            else:
+                failures.append(str(_failed(f"rbd rm {image.spec}", result)))
+        return failures
 
     # ---- verify --------------------------------------------------------------
 

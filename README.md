@@ -232,6 +232,7 @@ nbctl backups list <uuid>         # browse chains (across repositories)
 nbctl backups get <uuid> <rotation> <chain> [--repository <name>]
 nbctl restore <uuid> --list-pools    # eligible libvirt storage pools on the target
 nbctl restore <uuid> --pool <pool>   # restore into <pool>/<uuid> [--repository <src>]
+nbctl restore <uuid>                 # Ceph RBD backup: new images in the original pool
 nbctl storage                     # per-repository volume + per-VM usage
 nbctl cleanup [--delete]          # retention dry-run / apply
 nbctl orphans list                # backups whose VM left the config
@@ -323,8 +324,13 @@ virtnbdmap -f ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}/vda.full.data
 
 ### Restoring a Ceph RBD backup
 
-An RBD chain holds one `rbd export-diff` file per disk and restore point. Apply
-them in order to a new image, on a host with `rbd` and access to the pool:
+A restore writes every disk to a new image `<image>-restored-<timestamp>` in
+its original pool (`--pool` picks another) and defines the VM on those images
+as `<name>-restored-<timestamp>`. Existing images are never written.
+
+Without nc-backup: an RBD chain holds one `rbd export-diff` file per disk and
+restore point. Apply them in order to a new image, on a host with `rbd` and
+access to the pool:
 
 ```bash
 cd ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}

@@ -1350,8 +1350,11 @@ function restoreDialog(uuid, chains, opts = {}) {
     <label class="field"><span>Target hypervisor</span>
       <select id="r-target">${targetOptionsFor(opts.orphan ? "" : opts.defaultCluster)}</select>
     </label>
-    <label class="field"><span>Storage pool (images restore into &lt;pool&gt;/${esc(uuid.slice(0, 8))}…)</span>
+    <label class="field" id="r-pool-field"><span>Storage pool (images restore into &lt;pool&gt;/${esc(uuid.slice(0, 8))}…)</span>
       <select id="r-pool"><option value="">loading pools…</option></select>
+    </label>
+    <label class="field" id="r-ceph-pool-field"><span>Ceph pool (empty = each disk's original pool; restores into new images &lt;image&gt;-restored-&lt;time&gt;)</span>
+      <input id="r-ceph-pool" type="text" autocomplete="off" spellcheck="false">
     </label>
     <label class="field"><span>Mode</span>
       <select id="r-mode">
@@ -1397,8 +1400,15 @@ function restoreDialog(uuid, chains, opts = {}) {
     $("#r-disks-field", backdrop).style.display = filesOnly && disks.length ? "" : "none";
   };
   populateDisks();
+  // A Ceph RBD chain restores into a Ceph pool, any other into a libvirt pool.
+  const isRbd = () => selectedChain()?.engine === "rbd";
+  const showPoolField = () => {
+    $("#r-pool-field", backdrop).style.display = isRbd() ? "none" : "";
+    $("#r-ceph-pool-field", backdrop).style.display = isRbd() ? "" : "none";
+  };
+  showPoolField();
   $("#r-mode", backdrop).addEventListener("change", populateDisks);
-  $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); });
+  $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); showPoolField(); });
   // Rebuild the hypervisor list from the chosen cluster whenever it changes.
   const clusterSel = $("#r-cluster", backdrop);
   const targetSel = $("#r-target", backdrop);
@@ -1461,14 +1471,16 @@ function restoreDialog(uuid, chains, opts = {}) {
     const clusterName = clusterSel.value;
     if (!clusterName) throw new Error("pick a target cluster");
     if (!autoAllowed(clusterName) && !targetSel.value) throw new Error("pick a target hypervisor");
-    const pool = $("#r-pool", backdrop).value;
-    if (!pool) throw new Error("pick a storage pool");
+    const pool = isRbd()
+      ? $("#r-ceph-pool", backdrop).value.trim()
+      : $("#r-pool", backdrop).value;
+    if (!pool && !isRbd()) throw new Error("pick a storage pool");
     const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
     const body = {
-      pool,
       mode: $("#r-mode", backdrop).value,
       redefine: $("#r-redefine", backdrop).checked,
     };
+    if (pool) body.pool = pool;
     if (rotation) { body.rotation = rotation; body.chain = chain; }
     const until = $("#r-until", backdrop).value;
     if (until) body.until = until;

@@ -412,7 +412,12 @@ def list_disks(
     )
     if result.returncode != 0:
         raise DomainNotFound(uuid)
-    root = ET.fromstring(result.stdout)
+    return parse_disks(result.stdout)
+
+
+def parse_disks(xml: str) -> list[Disk]:
+    """The `device='disk'` disks of a domain XML."""
+    root = ET.fromstring(xml)
     disks: list[Disk] = []
     for disk in root.findall("./devices/disk"):
         if disk.get("device") != "disk":

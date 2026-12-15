@@ -16,6 +16,8 @@ from dataclasses import dataclass
 SNAP_PREFIX = "ncbackup-"
 # Restore-point token in chain file names: `<dev>.inc.ncbackup.<N>.data`.
 POINT_NAME = "ncbackup"
+# Images a restore creates carry this in their name. No other image is removed.
+RESTORE_TAG = "-restored-"
 
 # A pool, namespace, image, snapshot or cephx user name: no leading '-' (would
 # parse as an option) or '.', no separators ('/', '@') or shell metacharacters.
@@ -45,7 +47,7 @@ find /run -maxdepth 1 -name 'nc-backup-ceph.*' -mmin +1440 -delete 2>/dev/null |
 keyfile=$(mktemp /run/nc-backup-ceph.XXXXXX)
 trap 'rm -f "$keyfile"' EXIT
 trap 'exit 143' HUP INT TERM
-virsh -c qemu:///system secret-get-value "$secret" >"$keyfile"
+virsh -c qemu:///system secret-get-value "$secret" >"$keyfile" </dev/null
 rbd --id "$user" --keyfile "$keyfile" "$@"
 """
 
@@ -162,6 +164,33 @@ def diff(image: Image, from_snap: str) -> list[str]:
 
 def du(image: Image) -> list[str]:
     return ["du", "--format", "json", image.spec]
+
+
+def restore_target(source: Image, stamp: str, pool: str | None = None) -> Image:
+    """The new image a restore of `source` writes: in the same pool, or `pool`."""
+    same_pool = pool is None or pool == source.pool
+    return Image(
+        pool or source.pool,
+        f"{source.name}{RESTORE_TAG}{stamp}",
+        source.namespace if same_pool else None,
+        source.auth,
+    )
+
+
+def create(image: Image) -> list[str]:
+    """A new, empty image (import-diff sizes it). Fails when the name is taken."""
+    return ["create", "--size", "1", image.spec]
+
+
+def import_diff(image: Image) -> list[str]:
+    """Apply one diff file, read from stdin, to the image."""
+    return ["import-diff", "-", image.spec]
+
+
+def remove(image: Image) -> list[str]:
+    if RESTORE_TAG not in image.name:
+        raise InvalidName(f"not a restored image: {image.spec!r}")
+    return ["rm", "--no-progress", image.spec]
 
 
 def host_argv(image: Image, args: list[str]) -> list[str]:

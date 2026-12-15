@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -162,6 +163,93 @@ def test_backup_job_and_restore_by_hand(tmp_path):
         for dev, image in images.items():
             _rbd(scratch[dev], ["snap", "purge", scratch[dev].spec])
             _rbd(scratch[dev], ["rm", scratch[dev].spec])
+            for point in (0, 1):
+                _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, point)))
+    assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
+
+
+def _virsh(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["virsh", "-c", "qemu:///system", *args], capture_output=True, text=True
+    )
+
+
+def test_restore_job(tmp_path):
+    """Full then incremental, then a restore job: both disks land in new images
+    equal to the source at the newest snapshot, and a copy of the VM is defined
+    on them, not started. A `redefine` restore is refused by libvirt while the
+    VM exists, and leaves no image behind."""
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]},
+        clusters=[
+            {
+                "name": "lab",
+                "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                "vms": [{"uuid": GUEST_RBD, "name": "guest-rbd"}],
+            }
+        ],
+    )
+    jm = JobManager(lambda: cfg)
+    cluster = cfg.clusters[0]
+    domains_before = set(_virsh("list", "--all", "--name").stdout.split())
+
+    async def scenario():
+        vm = cluster.vms[0]
+        jobs = [await jm.submit_backup(cluster, vm, None)]
+        await jobs[-1].done.wait()
+        jobs.append(await jm.submit_backup(cluster, vm, None))
+        await jobs[-1].done.wait()
+        for redefine in (False, True):
+            jobs.append(await jm.submit_restore(cluster, vm, redefine=redefine))
+            await jobs[-1].done.wait()
+        return jobs
+
+    full, inc, restore, refused = asyncio.run(scenario())
+    chain, images = full.output_dir, full.rbd.disks
+    anchor = rbd.snap_name(chain.name, 1)
+    new_domains = set(_virsh("list", "--all", "--name").stdout.split()) - domains_before
+    restored: dict[str, rbd.Image] = {}
+    try:
+        for job in (full, inc, restore):
+            assert (job.status, job.error) == ("succeeded", None), job.lines[-5:]
+        assert refused.status == "failed" and "virsh define" in refused.error
+        (name,) = new_domains
+        guest = "guest-rbd"
+        assert name.startswith(f"{guest}{rbd.RESTORE_TAG}")
+        xml = _virsh("dumpxml", name).stdout
+        assert "<mac address=" in xml  # libvirt's own, not the guest's
+        assert not set(re.findall("<mac address='(.*?)'", xml)) & set(
+            re.findall("<mac address='(.*?)'", _virsh("dumpxml", guest).stdout)
+        )
+        assert _virsh("domstate", name).stdout.strip() == "shut off"
+        assert _virsh("domstate", GUEST_RBD).stdout.strip() == "running"
+        restored = {
+            d.dev: d.rbd for d in discovery.parse_disks(xml) if d.rbd is not None
+        }
+        assert restored.keys() == images.keys()
+        pool = _rbd(images["vda"], ["ls", images["vda"].pool]).stdout.decode()
+        assert sorted(n for n in pool.split() if rbd.RESTORE_TAG in n) == sorted(
+            image.name for image in restored.values()
+        )
+        for dev, image in images.items():
+            new = restored[dev]
+            assert (new.pool, new.name) == (
+                image.pool,
+                image.name + name.removeprefix(guest),
+            )
+            assert _rbd(new, rbd.snap_ls(new)).stdout.strip() in (b"", b"[]")
+            copy = _rbd(new, ["export", new.spec, "-"], check=True)
+            source = _rbd(image, ["export", f"{image.spec}@{anchor}", "-"], check=True)
+            assert source.stdout and (
+                hashlib.sha256(copy.stdout).digest()
+                == hashlib.sha256(source.stdout).digest()
+            )
+    finally:
+        for name in new_domains:
+            _virsh("undefine", name)
+        for dev, image in images.items():
+            if dev in restored:
+                _rbd(restored[dev], rbd.remove(restored[dev]))
             for point in (0, 1):
                 _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, point)))
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]

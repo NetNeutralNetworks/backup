@@ -31,7 +31,7 @@ from .discovery import (
     PoolNotFound,
     PoolQueryError,
 )
-from .jobs import JobConflict, JobManager, JobUnsupported
+from .jobs import JobConflict, JobManager
 from .metrics import MetricsBus, MetricsStore
 from .mount import MountConflict, MountError, MountManager, MountNotFound
 from .rbac import Permission
@@ -318,14 +318,6 @@ def create_api_app(
         return JSONResponse(
             status_code=HTTPStatus.CONFLICT,
             content={"detail": {"message": str(exc), "running_job": exc.job_id}},
-        )
-
-    @app.exception_handler(JobUnsupported)
-    async def job_unsupported_to_501(
-        request: Request, exc: JobUnsupported
-    ) -> JSONResponse:
-        return JSONResponse(
-            status_code=HTTPStatus.NOT_IMPLEMENTED, content={"detail": str(exc)}
         )
 
     # Discovery failures map to the same status everywhere, so map them once here

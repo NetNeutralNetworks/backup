@@ -41,7 +41,7 @@ from .config import (
     qemu_tls_dir,
     state_dir,
 )
-from .job_errors import JobConflict, JobError, JobUnsupported
+from .job_errors import JobConflict, JobError
 from .jobs_metrics import JobMetricsMixin, _ResourceSampler
 from .jobs_space import JobSpaceMixin
 from .engine import (
@@ -60,7 +60,7 @@ from .engine import (
     rotation_dir_name,
     with_nbd_port,
 )
-from .jobs_rbd import RbdJobsMixin, RbdRun, rbd_disks
+from .jobs_rbd import RbdJobsMixin, RbdRestore, RbdRun, rbd_disks
 from .metrics import MetricsStore
 from .notifications import Notifier
 from .store import JobStore
@@ -279,6 +279,9 @@ class Job:
     verify: bool = True
     # Set for a backup the Ceph RBD engine runs (see jobs_rbd.py).
     rbd: RbdRun | None = None
+    # The job's phase is a series of steps (`_run`'s `primary`) that stops
+    # between them when cancelled; its task is never cancelled once started.
+    stepwise: bool = False
     lines: list[str] = field(default_factory=list)
     # Read from the tool's log records as they stream (in-memory only): the
     # newest recognised failure, and whether virtnbdbackup skipped the run.
@@ -868,7 +871,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         cluster: Cluster,
         vm: Vm,
         *,
-        pool: str,
+        pool: str | None = None,
         rotation: str | None = None,
         chain: str | None = None,
         repository: str | None = None,
@@ -891,75 +894,87 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             src_repo, rot, ch = await asyncio.to_thread(
                 self._resolve_restore_target, vm.uuid, rotation, chain, repository
             )
-            if (
-                catalog.chain_engine(catalog.chain_path(src_repo.dir, vm.uuid, rot, ch))
-                == "rbd"
-            ):
-                raise JobUnsupported(
-                    f"chain {rot}/{ch} is a Ceph RBD backup; restore it by hand "
-                    "with `rbd import-diff` (see README, 'Restoring a Ceph RBD "
-                    "backup')"
+            plan: RbdRestore | None = None
+            chain_dir = catalog.chain_path(src_repo.dir, vm.uuid, rot, ch)
+            if catalog.chain_engine(chain_dir) == "rbd":
+                plan = await asyncio.to_thread(
+                    self._rbd_restore_plan,
+                    hv,
+                    src_repo.dir,
+                    vm.uuid,
+                    rot,
+                    ch,
+                    pool=pool,
+                    until=until,
+                    name=(vm.name or vm.uuid) if mode == "define" else None,
+                    redefine=redefine,
+                    disks=disks or [],
                 )
-            # Restore only ever writes inside a real, active libvirt storage pool
-            # on the target hypervisor — never an arbitrary caller-supplied path.
-            # Resolve the pool's target dir (over ssh, so off the loop) and land
-            # this VM's images in a per-VM subdir under it.
-            if not catalog._components_safe(vm.uuid):
-                raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
-            pool_path = await asyncio.to_thread(
-                discovery.resolve_pool_path,
-                hv,
-                pool,
-                cfg.config.runner.virsh_command,
-                timeout=cfg.config.runner.discovery_timeout,
-                record=probes.append,
-                ssh_dir=qemu_ssh_dir(),
-                tls_dir=qemu_tls_dir(),
-            )
-            output_dir = pool_path / vm.uuid
-            define = mode == "define"
-            name = None
-            if define:
-                base = vm.name or vm.uuid
-                if redefine:
-                    name = base  # overwrite the original domain
-                else:
-                    # Isolated (default): unique per restore so repeats don't clash.
-                    stamp = datetime.datetime.now(datetime.UTC).strftime(
-                        "%Y%m%d_%H%M%S"
-                    )
-                    name = f"{base}-restored-{stamp}"
-            uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
-            restore_ssh_user, restore_ssh_key = self._ssh_credentials(uri)
-            allocated_port = self._alloc_port()
-            rspec = RestoreSpec(
-                command_template=cfg.config.runner.restore_command,
-                uri=uri,
-                input_dir=catalog.chain_path(src_repo.dir, vm.uuid, rot, ch),
-                output_dir=output_dir,
-                nbd_ip=hv.nbd_ip or hv.fqdn,
-                nbd_port=allocated_port,
-                nbd_tls=hv.nbd_tls,
-                until=until,
-                define=define,
-                name=name,
-                raw=vm.raw,
-                backup_dir=src_repo.dir,
-                ssh_dir=qemu_ssh_dir(),
-                hostname=platform.node(),
-                uuid=vm.uuid,
-                ssh_user=restore_ssh_user,
-                ssh_private_key=restore_ssh_key,
-            )
-            # Per-disk file restore: virtnbdrestore's -d takes a single dev, so
-            # a subset of disks becomes one invocation per disk (all writing to
-            # the same output dir). Only meaningful for files-only restores;
-            # a define/full restore always runs once with every disk.
-            selected = [] if define else (disks or [])
-            if selected:
-                argvs = [build_restore_argv(replace(rspec, disk=d)) for d in selected]
+            elif pool is None:
+                raise ValueError("'pool' is required to restore this chain")
             else:
-                argvs = [build_restore_argv(rspec)]
+                # Restore only ever writes inside a real, active libvirt storage pool
+                # on the target hypervisor — never an arbitrary caller-supplied path.
+                # Resolve the pool's target dir (over ssh, so off the loop) and land
+                # this VM's images in a per-VM subdir under it.
+                if not catalog._components_safe(vm.uuid):
+                    raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
+                pool_path = await asyncio.to_thread(
+                    discovery.resolve_pool_path,
+                    hv,
+                    pool,
+                    cfg.config.runner.virsh_command,
+                    timeout=cfg.config.runner.discovery_timeout,
+                    record=probes.append,
+                    ssh_dir=qemu_ssh_dir(),
+                    tls_dir=qemu_tls_dir(),
+                )
+                output_dir = pool_path / vm.uuid
+                define = mode == "define"
+                name = None
+                if define:
+                    base = vm.name or vm.uuid
+                    if redefine:
+                        name = base  # overwrite the original domain
+                    else:
+                        # Isolated (default): unique per restore so repeats don't clash.
+                        stamp = datetime.datetime.now(datetime.UTC).strftime(
+                            "%Y%m%d_%H%M%S"
+                        )
+                        name = f"{base}-restored-{stamp}"
+                uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
+                restore_ssh_user, restore_ssh_key = self._ssh_credentials(uri)
+                allocated_port = self._alloc_port()
+                rspec = RestoreSpec(
+                    command_template=cfg.config.runner.restore_command,
+                    uri=uri,
+                    input_dir=chain_dir,
+                    output_dir=output_dir,
+                    nbd_ip=hv.nbd_ip or hv.fqdn,
+                    nbd_port=allocated_port,
+                    nbd_tls=hv.nbd_tls,
+                    until=until,
+                    define=define,
+                    name=name,
+                    raw=vm.raw,
+                    backup_dir=src_repo.dir,
+                    ssh_dir=qemu_ssh_dir(),
+                    hostname=platform.node(),
+                    uuid=vm.uuid,
+                    ssh_user=restore_ssh_user,
+                    ssh_private_key=restore_ssh_key,
+                )
+                # Per-disk file restore: virtnbdrestore's -d takes a single dev, so
+                # a subset of disks becomes one invocation per disk (all writing to
+                # the same output dir). Only meaningful for files-only restores;
+                # a define/full restore always runs once with every disk.
+                selected = [] if define else (disks or [])
+                if selected:
+                    argvs = [
+                        build_restore_argv(replace(rspec, disk=d)) for d in selected
+                    ]
+                else:
+                    argvs = [build_restore_argv(rspec)]
         except BaseException:
             # See submit_backup: release the reservation (and nbd port) even on
             # cancellation.
@@ -978,7 +993,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             requested_by=requested_by,
             repository=src_repo.name,
             repository_dir=src_repo.dir,
-            nbd_port=rspec.nbd_port,
+            nbd_port=allocated_port,
         )
         self._jobs[job.id] = job
         self._active[vm.uuid] = job.id
@@ -986,8 +1001,16 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             self._add_command(job, "discovery", argv)
         await self._persist_job(job)
         self._emit_event("job.queued", job)
-        job.run_task = asyncio.create_task(
-            self._run(
+        if plan is not None:
+            work = self._run(
+                job,
+                [],
+                [],
+                "restore",
+                primary=functools.partial(self._rbd_restore, job, plan),
+            )
+        else:
+            work = self._run(
                 job,
                 argvs[0],
                 [output_dir],
@@ -995,7 +1018,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                 extra_phases=argvs[1:],
                 nbd_host=rspec.nbd_ip,
             )
-        )
+        job.run_task = asyncio.create_task(work)
         return job
 
     async def submit_verify(
@@ -1545,11 +1568,12 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         phase: str,
         log_file: "TextIO | None",
         stdout: "BinaryIO | None" = None,
+        stdin: "BinaryIO | None" = None,
     ) -> tuple[int, bool]:
         """Launch one subprocess for `phase`, stream its output, return (rc, timed_out).
 
         With `stdout` (a file the process writes its data to) only stderr is the
-        log stream; otherwise both are.
+        log stream; otherwise both are. `stdin` is a file the process reads.
 
         Records the command, publishes lines/progress, and enforces
         runner.job_timeout via the SIGTERM→SIGKILL cancellation path. Lets a job
@@ -1568,7 +1592,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
-                stdin=asyncio.subprocess.DEVNULL if stdout else None,
+                stdin=stdin or (asyncio.subprocess.DEVNULL if stdout else None),
                 stdout=stdout or asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE if stdout else asyncio.subprocess.STDOUT,
                 start_new_session=True,  # own process group → addressable for cancel
@@ -1764,6 +1788,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         """Run a job to its terminal state. Its main phase is the subprocess
         `argv`, or `primary` (given the log file, returning (rc, timed_out))
         when the phase is more than one command."""
+        job.stepwise = primary is not None
         log_file = None
         sampler: _ResourceSampler | None = None
         try:
@@ -2069,9 +2094,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             and job.status == "cancelling"
             and job.run_task is not None
             and not job.run_task.done()
-            # A started RBD backup stops between its steps by itself; cancelling
-            # the task would abandon a step in flight.
-            and not (job.rbd is not None and job.started_at is not None)
+            # Cancelling the task would abandon a step in flight.
+            and not (job.stepwise and job.started_at is not None)
         ):
             # Still parked on a concurrency gate with no process to signal: interrupt
             # the wait so it resolves to `cancelled` now rather than hanging until a
