@@ -55,8 +55,10 @@ def _exact(f: BinaryIO, n: int) -> bytes:
     return data
 
 
-def read(path: Path | str) -> Diff:
-    """Parse one diff file; raises DiffError unless it is complete and valid."""
+def read(path: Path | str, *, header_only: bool = False) -> Diff:
+    """Parse one diff file; raises DiffError unless it is complete and valid.
+    `header_only` stops at the first extent: snapshot names and image size
+    without a walk of the file, no structure check and no extents."""
     names: dict[bytes, str] = {}
     size: int | None = None
     extents: list[Extent] = []
@@ -72,6 +74,8 @@ def read(path: Path | str) -> Diff:
                 names[tag] = _exact(f, n).decode("utf-8", errors="replace")
             elif tag == b"s":
                 (size,) = struct.unpack("<Q", _exact(f, 8))
+            elif header_only:
+                break
             elif tag in (b"w", b"z"):
                 offset, length = struct.unpack("<QQ", _exact(f, 16))
                 position = None
@@ -85,8 +89,9 @@ def read(path: Path | str) -> Diff:
                 raise DiffError("no end record (truncated)")
             else:
                 raise DiffError(f"unknown record {tag!r} at offset {f.tell() - 1}")
-        if f.read(1):
-            raise DiffError("data after the end record")
+        else:
+            if f.read(1):
+                raise DiffError("data after the end record")
     if size is None:
         raise DiffError("no image size record")
     if any(e.offset + e.length > size for e in extents):

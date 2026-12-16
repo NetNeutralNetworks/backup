@@ -693,11 +693,19 @@ def test_rbd_chain_is_listed_and_dumped_like_any_other(tmp_path):
 
     detail = catalog.chain_detail(tmp_path, "u1", "r", "c", runner=no_tool)
     assert detail["engine"] == "rbd"
-    assert [(r["file"], r["dataSize"], r["fromSnapshot"]) for r in detail["dump"]] == [
-        ("vda.full.data", 4, None),
-        ("vda.inc.ncbackup.1.data", 2, "ncbackup-c-0"),
+    # Headers only: no walk of the data.
+    assert [
+        (r["file"], r["fromSnapshot"], "dataSize" in r) for r in detail["dump"]
+    ] == [
+        ("vda.full.data", None, False),
+        ("vda.inc.ncbackup.1.data", "ncbackup-c-0", False),
     ]
-    assert catalog.parse_dump_stats(detail["dump"]) == {
+    dump = catalog.rbd_dump(d)
+    assert [(r["file"], r["dataSize"]) for r in dump] == [
+        ("vda.full.data", 4),
+        ("vda.inc.ncbackup.1.data", 2),
+    ]
+    assert catalog.parse_dump_stats(dump) == {
         "logical_bytes": 6,
         "virtual_bytes": 4096,
     }
