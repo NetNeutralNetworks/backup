@@ -23,7 +23,7 @@ from http import HTTPStatus
 from typing import Annotated, Any
 
 from fastapi import HTTPException, Path, Query
-from pydantic import AfterValidator, PlainSerializer, ValidationError
+from pydantic import AfterValidator, BaseModel, PlainSerializer, ValidationError
 from starlette.datastructures import State
 
 from ..repository import catalog
@@ -154,6 +154,15 @@ def find_vm(config: AppConfig, uuid: str) -> tuple[Cluster, Vm] | None:
             if vm.uuid == uuid:
                 return cluster, vm
     return None
+
+
+class JobCommand(BaseModel):
+    """A command a job or mount ran."""
+
+    phase: str
+    argv: list[str]  # redacted
+    started_at: str
+    duration_seconds: float | None = None
 
 
 def strip_commands_unless_exposed(state: State, record: dict) -> dict:

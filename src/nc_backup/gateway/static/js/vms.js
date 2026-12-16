@@ -1035,7 +1035,8 @@ export async function renderMountJob(job) {
 
   const cmdNode = $("#mount-commands");
   const addCommand = (c) => {
-    const d = document.createElement("div"); d.className = "cmd"; d.textContent = c;
+    const d = document.createElement("div"); d.className = "cmd";
+    d.textContent = `[${c.phase}] ${(c.argv || []).join(" ")}`;
     cmdNode.appendChild(d);
   };
 

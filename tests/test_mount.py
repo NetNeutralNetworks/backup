@@ -248,7 +248,7 @@ def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatc
     mgr = make_manager(tmp_path)
 
     async def boom(session, backup_dir, data_files):
-        session.commands.append("virtnbdmap -f … -d /dev/nbd8")
+        mgr._add_command(session, ["virtnbdmap", "-f", "…", "-d", "/dev/nbd8"])
         session.log.append("nbdkit: error: cannot open plugin")
         raise MountError("/dev/nbd8 did not become ready in time")
 
@@ -265,7 +265,9 @@ def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatc
     assert summary["id"] in mgr._sessions  # retained for inspection
     detail = mgr.detail(summary["id"])
     assert any("nbdkit" in line for line in detail["log"])
-    assert detail["commands"]
+    (cmd,) = detail["commands"]  # shaped like a job's
+    assert cmd["phase"] == "mount" and cmd["argv"][0] == "virtnbdmap"
+    assert cmd["started_at"]
     # The device was released, so the pool can hand it back out.
     assert mgr._alloc_device() == mgr._config().config.system.mount_nbd_first
     # A mount is a job row across its whole life: persisted from open (mapping)

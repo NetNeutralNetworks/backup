@@ -19,6 +19,7 @@ from ..repository import catalog
 from .common import (
     ChainComponent,
     VmUuid,
+    JobCommand,
     VmUuidFilter,
     audit,
     find_vm,
@@ -38,13 +39,6 @@ router = APIRouter(
 class RestoreMode(str, enum.Enum):
     FILES_ONLY = "files_only"
     DEFINE = "define"
-
-
-class JobCommand(BaseModel):
-    phase: str
-    argv: list[str]  # redacted
-    started_at: str
-    duration_seconds: float | None = None
 
 
 class JobRecord(BaseModel):

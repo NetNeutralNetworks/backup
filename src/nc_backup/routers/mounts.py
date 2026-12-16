@@ -28,6 +28,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from .common import (
     ChainComponent,
+    JobCommand,
     VmUuidField,
     VmUuidFilter,
     audit,
@@ -83,7 +84,7 @@ class MountList(BaseModel):
 
 
 class MountDetail(MountSummary):
-    commands: list[str] | None = None  # only when api.expose_commands allows
+    commands: list[JobCommand] | None = None  # only when api.expose_commands allows
     log: list[str]
 
 
