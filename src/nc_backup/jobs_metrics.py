@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import itertools
 import logging
 import pathlib
@@ -35,14 +36,25 @@ _EARLY_INTERVAL = 1.0
 _EARLY_WINDOW = 10.0
 
 
+def _carried(done: resource.Sample, now: resource.Sample) -> resource.Sample:
+    """`now` plus the totals of the processes before it (memory is no total)."""
+    summed = {
+        f.name: getattr(done, f.name) + getattr(now, f.name)
+        for f in dataclasses.fields(now)
+    }
+    return resource.Sample(**{**summed, "rss_bytes": now.rss_bytes})
+
+
 class _ResourceSampler:
     """Samples a running job's process resource counters into the metrics store.
 
     While the data-moving subprocess (`job.proc`) runs, reads `/proc/<pid>/io`
     and the process's socket byte totals every `interval` seconds, appending each
     reading to `resource_samples` and keeping them in memory for the per-job
-    summary. `/proc` counters are cumulative from process start, so the last
-    reading holds the run's totals. Best-effort: a failed read is skipped.
+    summary. `/proc` counters are cumulative from process start, and a job that
+    runs several processes in turn (an RBD backup: one per disk) carries the
+    earlier ones' totals along, so the last reading holds the run's totals.
+    Best-effort: a failed read is skipped.
     """
 
     def __init__(
@@ -62,6 +74,9 @@ class _ResourceSampler:
         self._t0 = time.monotonic()
         self.duration = 0.0
         self.samples: list[tuple[float, resource.Sample]] = []
+        self._proc: Any = None  # the process the last reading is of
+        self._last: resource.Sample | None = None  # ... and that reading
+        self._done = resource.Sample()  # totals of the processes before it
 
     def start(self) -> None:
         self._t0 = time.monotonic()
@@ -83,6 +98,12 @@ class _ResourceSampler:
             if s is None:
                 await asyncio.sleep(interval)
                 continue
+            if proc is not self._proc:
+                if self._last is not None:
+                    self._done = _carried(self._done, self._last)
+                self._proc = proc
+            self._last = s
+            s = _carried(self._done, s)
             self.samples.append((time.monotonic(), s))
             row = {
                 "ts": _now(),

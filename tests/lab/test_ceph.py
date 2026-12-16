@@ -401,6 +401,112 @@ def test_differential_restores_to_its_moment(tmp_path):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
+def test_image_in_a_ceph_namespace(tmp_path):
+    """A running VM whose disk is `pool/namespace/image`: full and incremental,
+    then a restore next to it (same pool and namespace; the copy starts) and
+    one into the other pool, which has no such namespace."""
+    name, ns = "labtest-ns", "labtest-ns"
+    guest = ET.fromstring(_virsh("dumpxml", "--inactive", GUEST_RBD).stdout)
+    disk = next(d for d in guest.iter("disk") if d.find("target").get("dev") == "vda")
+    template = next(d.rbd for d in discovery.parse_disks(ET.tostring(guest, "unicode")))
+    image = rbd.Image(template.pool, f"{name}-vda", ns, template.auth)
+    disk.find("source").set("name", image.spec)
+    for extra in disk.findall("address") + disk.findall("alias"):
+        disk.remove(extra)
+    definition = tmp_path / "domain.xml"
+    definition.write_text(
+        f"<domain type='kvm'><name>{name}</name><memory unit='MiB'>64</memory>"
+        "<os><type arch='x86_64' machine='q35'>hvm</type></os>"
+        f"<devices>{ET.tostring(disk, 'unicode')}</devices></domain>"
+    )
+    domains_before = set(_virsh("list", "--all", "--name").stdout.split())
+    other = rbd.Image(OTHER_POOL, "x", auth=template.auth)
+    chain = None
+    try:
+        _rbd(image, ["namespace", "create", f"{image.pool}/{ns}"], check=True)
+        _rbd(image, ["import", "-", image.spec], input=os.urandom(4 << 20), check=True)
+        assert _virsh("define", str(definition)).returncode == 0
+        started = _virsh("start", name)
+        assert started.returncode == 0, started.stderr
+        uuid = _virsh("domuuid", name).stdout.strip()
+        cfg = AppConfig(
+            repositories={
+                "repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]
+            },
+            clusters=[
+                {
+                    "name": "lab",
+                    "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                    "vms": [{"uuid": uuid, "name": name}],
+                }
+            ],
+        )
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+
+        async def scenario():
+            jobs = []
+            for submit, kwargs in (
+                (jm.submit_backup, {"level": None}),
+                (jm.submit_backup, {"level": None}),
+                (jm.submit_restore, {}),
+                (jm.submit_restore, {"pool": OTHER_POOL, "mode": "files_only"}),
+            ):
+                jobs.append(await submit(cluster, cluster.vms[0], **kwargs))
+                await jobs[-1].done.wait()
+            return jobs
+
+        full, inc, restore, elsewhere = asyncio.run(scenario())
+        chain = full.output_dir
+        for job in (full, inc, restore, elsewhere):
+            assert (job.status, job.error) == ("succeeded", None), job.lines[-5:]
+        assert full.rbd.disks == {"vda": image} and inc.level == "inc"
+        anchor = rbd.snap_name(chain.name, 1)
+        source = _rbd(image, ["export", f"{image.spec}@{anchor}", "-"], check=True)
+        assert len(source.stdout) == 4 << 20
+
+        # Next to the original: same pool, same namespace, and libvirt runs it.
+        (copy,) = (
+            set(_virsh("list", "--all", "--name").stdout.split())
+            - domains_before
+            - {name}
+        )
+        (new,) = (
+            d.rbd
+            for d in discovery.parse_disks(_virsh("dumpxml", copy).stdout)
+            if d.rbd is not None
+        )
+        assert (new.pool, new.namespace) == (image.pool, ns)
+        assert new.name.startswith(f"{image.name}{rbd.RESTORE_TAG}")
+        assert _rbd(new, ["export", new.spec, "-"], check=True).stdout == source.stdout
+        started = _virsh("start", copy)
+        assert started.returncode == 0, started.stderr
+
+        # In the other pool: no namespace there.
+        (moved,) = _rbd(other, ["ls", OTHER_POOL]).stdout.decode().split()
+        assert moved.startswith(f"{image.name}{rbd.RESTORE_TAG}")
+        there = rbd.Image(OTHER_POOL, moved, auth=template.auth)
+        assert (
+            _rbd(there, ["export", there.spec, "-"], check=True).stdout == source.stdout
+        )
+    finally:
+        for domain in set(_virsh("list", "--all", "--name").stdout.split()) - (
+            domains_before
+        ):
+            _virsh("destroy", domain)
+            _virsh("undefine", domain)
+        for pool_ns in (OTHER_POOL, f"{image.pool}/{ns}"):
+            for found in _rbd(other, ["ls", pool_ns]).stdout.decode().split():
+                if rbd.RESTORE_TAG in found:
+                    left = rbd.Image.parse(f"{pool_ns}/{found}", template.auth)
+                    _rbd(left, rbd.remove(left))
+        _rbd(image, ["snap", "purge", "--no-progress", image.spec])
+        removed = _rbd(image, ["rm", "--no-progress", image.spec])
+        gone = _rbd(image, ["namespace", "remove", f"{image.pool}/{ns}"])
+    assert (removed.returncode, gone.returncode) == (0, 0), removed.stderr + gone.stderr
+    assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
+
+
 def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
     """A never-started VM on its own image, with hand-made firmware, NVRAM and
     TPM state files: a backup saves them, and after the VM and its files are
