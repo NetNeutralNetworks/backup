@@ -223,6 +223,9 @@ class Job:
     cluster: str
     kind: str  # "backup" | "restore" | "verify"
     level: str
+    # "virtnbd" | "rbd": what backs up the VM, or wrote the chain a restore or
+    # verify reads. None for a job that ended before that was known.
+    engine: str | None = None
     name: str | None = None  # last-known VM display name (informational)
     hypervisor: str | None = None
     # The identity that requested this job (RBAC audit): a user "via nc-backup-gateway",
@@ -280,6 +283,9 @@ class Job:
     verify: bool = True
     # Set for a backup the Ceph RBD engine runs (see jobs/rbd.py).
     rbd: RbdRun | None = None
+    # Bytes of the data streams an RBD job has finished (exports written,
+    # imports read): the least its I/O totals can be. In memory only.
+    streamed_bytes: int = 0
     # The job's phase is a series of steps (`_run`'s `primary`) that stops
     # between them when cancelled; its task is never cancelled once started.
     stepwise: bool = False
@@ -311,6 +317,7 @@ class Job:
             "hypervisor",
             "kind",
             "level",
+            "engine",
             "status",
             "created_at",
             "started_at",
@@ -746,6 +753,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             cluster=cluster.name,
             kind="backup",
             level=eff_level,
+            engine="rbd" if run is not None else "virtnbd",
             hypervisor=location.hypervisor.name,
             requested_by=requested_by,
             repository=repo.name,
@@ -999,6 +1007,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             cluster=cluster.name,
             kind="restore",
             level=mode,
+            engine="rbd" if plan is not None else "virtnbd",
             hypervisor=hv.name,
             requested_by=requested_by,
             repository=src_repo.name,
@@ -1076,6 +1085,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             name=vm.name,
             cluster=cluster.name,
             kind="verify",
+            engine="rbd" if is_rbd else "virtnbd",
             requested_by=requested_by,
             repository=src_repo.name,
             repository_dir=src_repo.dir,
@@ -1201,7 +1211,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
     def _last_job_broken(self, uuid: str) -> bool:
         """True if the VM's most recent job didn't complete cleanly (chain suspect).
 
-        A cancel that surgically reverted its leaf checkpoint (`chain_intact`)
+        A run that took its own work back (`chain_intact`: a cancel that
+        reverted its leaf checkpoint, an RBD run that removed its snapshots)
         is *not* broken: its chain is continuable, so the next backup runs an
         incremental instead of a fresh full.
         """
@@ -1212,7 +1223,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         if not recent:
             return False
         last = recent[0]
-        if last["status"] == "cancelled" and last.get("chain_intact"):
+        if last["status"] in ("failed", "cancelled") and last.get("chain_intact"):
             return False
         return last["status"] in ("failed", "cancelled", "interrupted")
 
@@ -2007,6 +2018,9 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     # hypervisor recovery — the tool exited cleanly. Just alert.
                     await self._notify_failure(job)
                 elif job.status == "failed" and job.kind == "backup":
+                    if job.rbd is not None and job.level in ("inc", "diff"):
+                        # As for a cancel: the phase undid its own run.
+                        job.chain_intact = job.rbd.intact
                     if not job.recovered:  # not already done by a SIGKILL escalation
                         await self._run_recovery(job, output_dir=job.cleanup_output)
                     await self._notify_failure(job)

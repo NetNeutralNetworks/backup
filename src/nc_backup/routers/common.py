@@ -456,6 +456,28 @@ def require_backupable(state: State, cluster: Cluster, vms: list[Vm]) -> None:
             raise HTTPException(HTTPStatus.BAD_REQUEST, f"VM {vm.uuid}: {problem}")
 
 
+def drop_chain_anchors(
+    state: State, uuid: str, backup_dir: pathlib.Path, chain_dir: pathlib.Path
+) -> None:
+    """Best-effort, before a chain is deleted: remove the snapshots it kept on
+    its Ceph images. An orphan is asked for on the cluster its metadata names;
+    when that cluster is gone there is no host to ask."""
+    if catalog.chain_engine(chain_dir) != "rbd":
+        return
+    found = find_vm(state.config, uuid)
+    if found is not None:
+        cluster = found[0]
+    else:
+        name = (catalog.read_meta(backup_dir, uuid) or {}).get("cluster")
+        cluster = next((c for c in state.config.clusters if c.name == name), None)
+    if cluster is None:
+        logger.warning(
+            "chain %s: no cluster to remove its Ceph snapshots on", chain_dir
+        )
+        return
+    state.jobs.drop_rbd_anchors(cluster, chain_dir)
+
+
 def orphan_vm_backups(state: State, cluster: Cluster, vm: Vm) -> str | None:
     """Disk phase of a VM delete (see `catalog.orphan_vm`). Nothing continues
     the VM's chain from here, so the snapshot a Ceph RBD chain kept goes too."""

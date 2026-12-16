@@ -37,6 +37,8 @@ import { openFleetStream, upsertJobEvent } from "./live.js";
 import { renderMountJob } from "./vms.js";
 import { onCleanup } from "./main.js";
 
+const ENGINE_NAMES = { virtnbd: "virtnbdbackup", rbd: "Ceph RBD" };
+
 export function jobsTable(jobs, opts = {}) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
   const showServer = !!opts.showServer;
@@ -469,6 +471,7 @@ export async function renderJobDetail(jobId) {
     kv.innerHTML = `
       <dt>Status</dt><dd>${pill(j.status)}${j.error ? ` <span class="small" style="color:var(--err)">${esc(j.error)}</span>` : ""}</dd>
       <dt>Kind / level</dt><dd>${esc(j.kind)} · ${esc(j.level || "—")}</dd>
+      <dt>Engine</dt><dd>${esc(ENGINE_NAMES[j.engine] || "—")}</dd>
       <dt>VM</dt><dd>${vmField}</dd>
       <dt>Backup server</dt><dd>${esc(serverLabel(currentServer))}</dd>
       <dt>Cluster / hypervisor</dt><dd>${esc(j.cluster || "—")} · ${esc(j.hypervisor || "—")}</dd>

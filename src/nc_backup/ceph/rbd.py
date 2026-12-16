@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import re
 import uuid as uuidlib
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 # Snapshots this service creates. Nothing outside this prefix is ever removed.
 SNAP_PREFIX = "ncbackup-"
@@ -21,6 +23,16 @@ POINT_NAME = "ncbackup"
 _DIFF_FILE_RE = re.compile(rf"\.diff\.{POINT_NAME}\.(\d+-\d+)\.data$")
 # Images a restore creates carry this in their name. No other image is removed.
 RESTORE_TAG = "-restored-"
+# The image features `rbd create` is given. The others follow from an option
+# (striping, data-pool) or are state of the image.
+_CREATE_FEATURES = (
+    "layering",
+    "exclusive-lock",
+    "object-map",
+    "fast-diff",
+    "deep-flatten",
+    "journaling",
+)
 
 # A pool, namespace, image, snapshot or cephx user name: no leading '-' (would
 # parse as an option) or '.', no separators ('/', '@') or shell metacharacters.
@@ -196,9 +208,43 @@ def restore_target(source: Image, stamp: str, pool: str | None = None) -> Image:
     )
 
 
-def create(image: Image) -> list[str]:
-    """A new, empty image (import-diff sizes it). Fails when the name is taken."""
-    return ["create", "--size", "1", image.spec]
+def info_file(dev: str, ident: int | str) -> str:
+    """Chain file holding the `rbd info` of disk `dev`'s image at backup `ident`."""
+    return f"{dev}.{POINT_NAME}.{ident}.rbd.json"
+
+
+def _count(what: str, value: object) -> str:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"invalid {what} {value!r}")
+    return str(value)
+
+
+def create_options(info: dict[str, Any], *, data_pool: bool) -> list[str]:
+    """The `rbd create` options that build an image like the one `info` (its
+    `rbd info`) describes; its data pool only with `data_pool`. Raises
+    ValueError for a value that is not safe to put in a command."""
+    if not isinstance(info, dict):
+        raise ValueError("not the output of rbd info")
+    args: list[str] = []
+    if "object_size" in info:
+        args += ["--object-size", _count("object size", info["object_size"])]
+    saved = info.get("features", [])
+    if not isinstance(saved, list):
+        raise ValueError(f"invalid image features {saved!r}")
+    if features := [f for f in _CREATE_FEATURES if f in saved]:
+        args += ["--image-feature", ",".join(features)]
+    if "striping" in saved:
+        args += ["--stripe-unit", _count("stripe unit", info.get("stripe_unit"))]
+        args += ["--stripe-count", _count("stripe count", info.get("stripe_count"))]
+    if data_pool and info.get("data_pool") is not None:
+        args += ["--data-pool", _checked("data pool", str(info["data_pool"]))]
+    return args
+
+
+def create(image: Image, options: Sequence[str] = ()) -> list[str]:
+    """A new, empty image (import-diff sizes it), built with `options` (see
+    `create_options`). Fails when the name is taken."""
+    return ["create", "--size", "1", *options, image.spec]
 
 
 def import_diff(image: Image) -> list[str]:

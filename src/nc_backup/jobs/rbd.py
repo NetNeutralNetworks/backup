@@ -23,7 +23,7 @@ import time
 import uuid as uuidlib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
 from ..ceph import rbd, rbddiff
@@ -47,6 +47,7 @@ _RETRY_SECONDS = 2.0
 _TIMED_OUT = 124
 _SSH_FAILED = 255
 _HASH_CHUNK = 1 << 20
+_PROGRESS_SECONDS = 1.0  # between two progress frames of an import
 
 Record = Callable[[list[str]], None]
 
@@ -97,6 +98,9 @@ class RbdRestore:
     name: str | None = None  # define the VM under this name; None = images only
     libvirt_pools: tuple[str, ...] = ()  # the pools that take the images
     domain_xml: str | None = None  # ... from this definition
+    # target dev → `rbd create` options that build its image like the one
+    # backed up; a disk without saved image parameters is not in here
+    options: dict[str, list[str]] = field(default_factory=dict)
 
 
 def restored_domain_xml(xml: str, images: dict[str, rbd.Image], name: str) -> str:
@@ -689,7 +693,7 @@ class RbdJobsMixin:
                     job, self._rbd, hv, image, rbd.info(image)
                 )
                 if info.returncode == 0:
-                    name = vmstate.saved_name(dev, run.ident) + ".rbd.json"
+                    name = rbd.info_file(dev, run.ident)
                     _partial(chain / name, partials).write_text(info.stdout, "utf-8")
                 final = chain / rbd.data_file(dev, job.level, run.ident)
                 argv = self._rbd_argv(hv, image, rbd.export_diff(image, snap, parent))
@@ -752,6 +756,7 @@ class RbdJobsMixin:
                 except OSError as exc:
                     raise JobError(f"writing {partial.name}: {exc}") from exc
             await asyncio.to_thread(os.fsync, out.fileno())
+            job.streamed_bytes += out.tell()
         return rc, timed_out, digest
 
     async def _rbd_below_threshold(
@@ -1012,6 +1017,20 @@ class RbdJobsMixin:
                 )
             targets[dev] = (image, files[dev])
         plan = RbdRestore(hv, targets, xml, chain_dir, point)
+        for dev, (image, _) in targets.items():
+            # A data pool belongs to the pool the image was in.
+            same_pool = image.pool == sources[dev].pool
+            try:
+                saved_info = json.loads(
+                    (chain_dir / rbd.info_file(dev, point)).read_text("utf-8")
+                )
+                plan.options[dev] = rbd.create_options(saved_info, data_pool=same_pool)
+            except FileNotFoundError:
+                pass  # not saved with this backup: the pool's defaults
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"unusable image parameters saved for disk '{dev}': {exc}"
+                ) from exc
         plan.libvirt_pools = tuple(
             sorted({libvirt_pool[image.pool] for image, _ in targets.values()})
         )
@@ -1035,9 +1054,21 @@ class RbdJobsMixin:
         try:
             # Create fails when a name is taken: an existing image is never
             # written, and no data is copied before every name is known free.
-            for image, _ in plan.disks.values():
+            for dev, (image, _) in plan.disks.items():
+                if dev not in plan.options:
+                    self._rbd_say(
+                        job,
+                        log_file,
+                        f"[nc-backup] {dev}: no image parameters in this backup; "
+                        f"{image.spec} gets its pool's defaults",
+                    )
                 await self._rbd_thread(
-                    job, self._rbd_create, hv, image, phase="restore"
+                    job,
+                    self._rbd_create,
+                    hv,
+                    image,
+                    plan.options.get(dev, []),
+                    phase="restore",
                 )
                 created.append(image)
             for dev, (image, files) in plan.disks.items():
@@ -1049,9 +1080,16 @@ class RbdJobsMixin:
                         f"[nc-backup] importing {path.name} into {image.spec}",
                     )
                     with path.open("rb") as data:
-                        rc, timed_out = await self._exec_phase(
-                            job, argv, "restore", log_file, stdin=data
+                        progress = asyncio.ensure_future(
+                            self._rbd_import_progress(job, data, path.name)
                         )
+                        try:
+                            rc, timed_out = await self._exec_phase(
+                                job, argv, "restore", log_file, stdin=data
+                            )
+                        finally:
+                            progress.cancel()
+                        job.streamed_bytes += data.tell()
                     if timed_out or job.status == "cancelling":
                         return rc, timed_out
                     if rc != 0:
@@ -1059,6 +1097,9 @@ class RbdJobsMixin:
                             f"rbd import-diff of {path.name} into {image.spec} "
                             f"failed (exit code {rc})"
                         )
+                    self._publish(
+                        job, "progress", f"Importing {path.name}: 100% complete...done."
+                    )
                 # The diffs brought the backup's snapshots along.
                 await self._rbd_thread(
                     job,
@@ -1107,10 +1148,21 @@ class RbdJobsMixin:
                 ):
                     self._rbd_say(job, log_file, f"[nc-backup] {failure}")
 
-    def _rbd_create(self, hv: Hypervisor, image: rbd.Image, record: Record) -> None:
-        result = self._rbd(hv, image, rbd.create(image), record)
+    def _rbd_create(
+        self, hv: Hypervisor, image: rbd.Image, options: list[str], record: Record
+    ) -> None:
+        result = self._rbd(hv, image, rbd.create(image, options), record)
         if result.returncode != 0:
             raise _failed(f"rbd create {image.spec}", result)
+
+    async def _rbd_import_progress(self, job: Job, data: BinaryIO, name: str) -> None:
+        """Publish how far the import has read `data`, whose offset its reader
+        shares: `rbd import-diff` reports none for a stream."""
+        size = os.fstat(data.fileno()).st_size or 1
+        while True:
+            await asyncio.sleep(_PROGRESS_SECONDS)
+            done = os.lseek(data.fileno(), 0, os.SEEK_CUR) * 100 // size
+            self._publish(job, "progress", f"Importing {name}: {done}% complete...")
 
     def _rbd_define(self, hv: Hypervisor, xml: str, record: Record) -> str:
         uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())

@@ -39,6 +39,7 @@ _COLUMNS = (
     "commands",
     "requested_by",
     "chain_intact",
+    "engine",
 )
 
 # The CURRENT schema (version _VERSION), executed directly on a fresh DB — the
@@ -53,7 +54,8 @@ _SCHEMA = """
       exit_code INTEGER,
       commands TEXT,
       requested_by TEXT,
-      chain_intact INTEGER
+      chain_intact INTEGER,
+      engine TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_uuid ON jobs(uuid);
     CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
@@ -76,7 +78,7 @@ _SCHEMA = """
     );
     CREATE INDEX IF NOT EXISTS idx_oneoff_status ON oneoff_backups(status);
 """
-_VERSION = 7  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 8  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. `PRAGMA user_version` is
@@ -135,6 +137,9 @@ _MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX IF NOT EXISTS idx_oneoff_status ON oneoff_backups(status);
     """,
+    # 8 — the engine a job ran with (virtnbd | rbd); NULL when it never got
+    # that far.
+    "ALTER TABLE jobs ADD COLUMN engine TEXT",
 )
 
 # Non-terminal statuses: a row left in one of these by a crashed process is an

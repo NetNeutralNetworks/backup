@@ -83,6 +83,13 @@ def test_requested_by_persists(tmp_path):
     assert store.get("j1")["requested_by"] == "alice (via nc-backup-gateway)"
 
 
+def test_engine_persists(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    store.upsert({**_row("j1", "u1"), "engine": "rbd"})
+    store.upsert(_row("j2", "u1"))  # a job that never got to an engine
+    assert (store.get("j1")["engine"], store.get("j2")["engine"]) == ("rbd", None)
+
+
 def test_upsert_and_update(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     store.upsert(_row("j1", "u1", status="running"))

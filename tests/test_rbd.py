@@ -189,6 +189,49 @@ def test_chain_file_names():
         rbd.data_file("../vda", "full", 0)
 
 
+def test_create_builds_the_image_like_the_one_saved():
+    image = rbd.Image("libvirt", "guest-vda-restored-1")
+    assert rbd.create(image) == [
+        "create",
+        "--size",
+        "1",
+        "libvirt/guest-vda-restored-1",
+    ]
+    info = {
+        "size": 1 << 30,
+        "object_size": 1 << 20,
+        # striping and data-pool follow from their options; the rest is state
+        "features": ["fast-diff", "layering", "striping", "data-pool", "operations"],
+        "stripe_unit": 65536,
+        "stripe_count": 4,
+        "data_pool": "ec",
+    }
+    build = ["--object-size", "1048576", "--image-feature", "layering,fast-diff"]
+    build += ["--stripe-unit", "65536", "--stripe-count", "4"]
+    assert rbd.create_options(info, data_pool=True) == [*build, "--data-pool", "ec"]
+    assert rbd.create_options(info, data_pool=False) == build
+    assert rbd.create_options({}, data_pool=True) == []
+    assert rbd.create(image, build)[3:] == [*build, image.spec]
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        [],
+        {"object_size": "4194304 --image-shared"},
+        {"object_size": True},
+        {"object_size": -1},
+        {"features": "layering"},
+        {"features": ["striping"], "stripe_unit": 65536},  # no count
+        {"data_pool": "-p"},
+        {"data_pool": "a/b"},
+    ],
+)
+def test_create_options_refuse_unsafe_values(info):
+    with pytest.raises(ValueError):
+        rbd.create_options(info, data_pool=True)
+
+
 def test_wrapper_script_is_shortened_for_display():
     from nc_backup.hypervisor import remote
     from nc_backup.jobs.engine import redact_argv

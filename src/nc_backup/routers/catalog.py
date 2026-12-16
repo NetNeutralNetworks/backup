@@ -24,6 +24,7 @@ from .common import (
     VmUuidFilter,
     all_vm_uuids,
     audit,
+    drop_chain_anchors,
     find_vm,
     repositories_for_uuid,
     repositories_or_400,
@@ -53,6 +54,7 @@ class ChainRow(BaseModel):
     restore_point_times: dict[str, str]
     disks: list[str]
     engine: str = "virtnbd"  # what wrote the chain: virtnbd | rbd
+    ceph_pools: list[str] = []  # an RBD chain: the Ceph pools of its images
     modified: str
     mtime: float
 
@@ -243,6 +245,14 @@ def prune_vm_backups(
     if repository is not None:
         repository_or_404(state, repository)
     targets = [r for r in repos if repository is None or r.name == repository]
+    for r in targets:
+        for c in catalog.list_chains(r.dir, uuid):
+            drop_chain_anchors(
+                state,
+                uuid,
+                r.dir,
+                catalog.chain_path(r.dir, uuid, c["rotation"], c["chain"]),
+            )
     pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
     if not pruned:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"no backups on disk for '{uuid}'")
@@ -308,11 +318,9 @@ def delete_backup(
             raise HTTPException(
                 403, "catalog.purge required to delete a VM's last backup"
             )
-    found = find_vm(state.config, uuid)
-    if found is not None:  # an orphan has no hypervisor to ask
-        state.jobs.drop_rbd_anchors(
-            found[0], catalog.chain_path(backup_dir, uuid, rotation, chain)
-        )
+    drop_chain_anchors(
+        state, uuid, backup_dir, catalog.chain_path(backup_dir, uuid, rotation, chain)
+    )
     if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
         raise HTTPException(
             HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"

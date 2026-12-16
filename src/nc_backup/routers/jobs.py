@@ -59,6 +59,7 @@ class JobRecord(BaseModel):
     hypervisor: str | None = None
     kind: str | None = None
     level: str | None = None
+    engine: str | None = None  # virtnbd | rbd; None when the job never got to it
     status: str | None = None
     created_at: str | None = None
     started_at: str | None = None

@@ -95,7 +95,12 @@ elif cmd == "diff":
 elif cmd == "du":
     print(json.dumps({"images": [{"name": "image", "used_size": 1000}]}))
 elif cmd == "info":
-    print(json.dumps({"name": "image", "size": 8192}))
+    info = state / "info"
+    print(info.read_text() if info.exists() else json.dumps({
+        "name": "image", "size": 8192, "object_size": 1048576,
+        "features": ["layering", "striping", "exclusive-lock", "operations"],
+        "stripe_unit": 65536, "stripe_count": 4, "data_pool": "ec",
+    }))
 snaps_file.write_text(json.dumps(snaps))
 """
 
@@ -311,6 +316,12 @@ def test_full_then_incremental_then_skipped(tmp_path, monkeypatch, lab):
     # The catalog reads the chain like any other.
     (row,) = catalog.list_chains(tmp_path / "b", UUID)
     assert row["engine"] == "rbd" and row["points"] == 2
+    assert row["ceph_pools"] == ["libvirt"]
+    # The job knows its engine and what it streamed (its I/O totals at least).
+    assert full.summary()["engine"] == "rbd"
+    assert full.streamed_bytes == sum(
+        (chain / f"{dev}.full.data").stat().st_size for dev in ("vda", "vdb")
+    )
     assert row["restore_points"] == ["ncbackup.0", "ncbackup.1"]
     assert row["disks"] == ["vda", "vdb"]
     # The wrapper script is not spelled out in the recorded commands.
@@ -425,14 +436,46 @@ def test_failed_incremental_keeps_the_chain(tmp_path, monkeypatch, lab):
         full = await _backup(jm, cfg)
         before = _files(full.output_dir)
         lab.fail("export-diff", "libvirt/guest-vdb")
-        return full, before, await _backup(jm, cfg)
+        failed = await _backup(jm, cfg)
+        files, snaps = _files(full.output_dir), lab.snaps()
+        lab.fail()
+        return full, before, failed, files, snaps, await _backup(jm, cfg)
 
-    full, before, inc = asyncio.run(scenario())
+    full, before, inc, files, snaps, retry = asyncio.run(scenario())
     assert (inc.status, inc.level) == ("failed", "inc")
     assert "export-diff of libvirt/guest-vdb failed" in inc.error
-    assert _files(full.output_dir) == before  # no partial or half point
+    assert files == before  # no partial or half point
     anchor = f"ncbackup-{full.output_dir.name}-0"
-    assert lab.snaps() == {"libvirt/guest-vda": [anchor], "libvirt/guest-vdb": [anchor]}
+    assert snaps == {"libvirt/guest-vda": [anchor], "libvirt/guest-vdb": [anchor]}
+    # The anchor is still there: the next backup continues the chain.
+    assert inc.chain_intact is True
+    assert (retry.status, retry.level) == ("succeeded", "inc")
+    assert retry.output_dir == full.output_dir
+    assert "vdb.inc.ncbackup.1.data" in _files(full.output_dir)
+    moved = f"ncbackup-{full.output_dir.name}-1"
+    assert lab.snaps() == {"libvirt/guest-vda": [moved], "libvirt/guest-vdb": [moved]}
+
+
+def test_failed_incremental_that_leaves_a_snapshot_is_followed_by_a_full(
+    tmp_path, monkeypatch, lab
+):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        lab.fail("export-diff", "snap-rm")
+        failed = await _backup(jm, cfg)
+        lab.fail()
+        await asyncio.sleep(1.1)  # chain folders are named to the second
+        return full, failed, await _backup(jm, cfg)
+
+    full, failed, retry = asyncio.run(scenario())
+    assert failed.status == "failed" and not failed.chain_intact
+    assert (retry.status, retry.level) == ("succeeded", "full")
+    assert retry.output_dir != full.output_dir
+    # The full cleared the leftover and the old anchor before taking its own.
+    assert lab.snaps() == {"libvirt/guest-vda": [f"ncbackup-{retry.output_dir.name}-0"]}
 
 
 def test_cancel_during_export(tmp_path, monkeypatch, lab):
@@ -792,6 +835,17 @@ def test_restore_into_new_images_and_define_a_copy(tmp_path, monkeypatch, lab):
     }
     assert not any(c.startswith("rbd rm") for c in lab.calls())
     assert lab.calls().count("virsh pool-refresh") == 1  # the host's pool for them
+    # Each image is built like the one backed up, not with the pool's defaults.
+    built = (
+        "--object-size 1048576 --image-feature layering,exclusive-lock "
+        "--stripe-unit 65536 --stripe-count 4 --data-pool ec"
+    )
+    assert [c for c in lab.calls() if c.startswith("rbd create")] == [
+        f"rbd create --size 1 {built} {image}" for image in (vda, vdb)
+    ]
+    assert job.progress == "Importing vdb.inc.ncbackup.1.data: 100% complete...done."
+    assert job.streamed_bytes == sum(int(size) for _, _, size in lab.imports())
+    assert job.summary()["engine"] == "rbd"
     # The copy, as the qcow restore defines one: own name from the configured
     # VM name, no uuid or MAC address, and only the restored disks (no vdc, no
     # cdrom), on the new images.
@@ -824,10 +878,62 @@ def test_restore_to_another_pool_one_disk_files_only(tmp_path, monkeypatch, lab)
     assert (job.status, job.error) == ("succeeded", None)
     (image,) = lab.images()
     assert image.startswith("scratch/guest-vdb-restored-")
+    # The data pool went with the original pool; the rest of the build stays.
+    (create,) = (c for c in lab.calls() if c.startswith("rbd create"))
+    assert "--object-size 1048576" in create and "--data-pool" not in create
     assert [i[1] for i in lab.imports()] == [f"ncbackup-{chain.name}-0"]  # until
     assert "virsh define" not in lab.calls()
     assert any(f"restored vdb to {image}" in line for line in job.lines)
     assert "virsh pool-refresh" in lab.calls()  # libvirt lists the new volume
+
+
+def test_restore_without_saved_image_parameters_says_so(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+
+    saved = asyncio.run(_backup(jm, cfg)).output_dir / "vda.ncbackup.0.rbd.json"
+
+    async def scenario():
+        cluster = cfg.clusters[0]
+        job = await jm.submit_restore(cluster, cluster.vms[0], mode="files_only")
+        await job.done.wait()
+        return job
+
+    saved.unlink()
+    job = asyncio.run(scenario())
+    assert (job.status, job.error) == ("succeeded", None)
+    (image,) = lab.images()
+    assert f"rbd create --size 1 {image}" in lab.calls()
+    assert any("no image parameters in this backup" in line for line in job.lines)
+    # Parameters that are no use in a command refuse the restore.
+    for bad in ("[]", '{"object_size": "4M; reboot"}', '{"data_pool": "-x"}'):
+        saved.write_text(bad)
+        with pytest.raises(ValueError, match="unusable image parameters"):
+            asyncio.run(scenario())
+    assert lab.images() == [image]
+
+
+def test_import_progress_follows_the_shared_file_offset(tmp_path, monkeypatch):
+    jm, _ = _manager(tmp_path)
+    monkeypatch.setattr(jobs_rbd, "_PROGRESS_SECONDS", 0.01)
+    frames = []
+    monkeypatch.setattr(jm, "_publish", lambda job, kind, data: frames.append(data))
+    path = tmp_path / "vda.full.data"
+    path.write_bytes(b"x" * 1000)
+
+    async def scenario():
+        with path.open("rb") as data:
+            task = asyncio.ensure_future(jm._rbd_import_progress(None, data, path.name))
+            reader = os.dup(data.fileno())  # what the import process holds
+            try:
+                os.read(reader, 250)
+                await asyncio.sleep(0.1)
+            finally:
+                os.close(reader)
+                task.cancel()
+
+    asyncio.run(scenario())
+    assert set(frames) == {"Importing vda.full.data: 25% complete..."}
 
 
 def test_restore_redefine_keeps_the_name_only(tmp_path, monkeypatch, lab):
@@ -1080,6 +1186,8 @@ def test_deleting_a_chain_drops_its_snapshots_only(tmp_path, monkeypatch, lab):
     assert lab.snaps() == {"libvirt/guest-vda": [*other, anchor]}
     jm.drop_rbd_anchors(cfg.clusters[0], chain)
     assert lab.snaps() == {"libvirt/guest-vda": other}
+    assert catalog.chain_ceph_pools(chain) == ["libvirt"]
+    assert catalog.chain_ceph_pools(chain.with_name("20200101_000001")) == []
     lab.fail("snap-ls")  # the image is gone: nothing to do, nothing raised
     jm.drop_rbd_anchors(cfg.clusters[0], chain)
 

@@ -1544,6 +1544,7 @@ def _add_job_commands(subparsers: Any) -> None:
             "id",
             "kind",
             "level",
+            "engine",
             "status",
             "uuid",
             "started_at",
