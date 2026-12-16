@@ -11,19 +11,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NCB_PY="${NCB_PY:-${SCRIPT_DIR}/../.venv/bin/python}"
 [ -x "$NCB_PY" ] || NCB_PY="python3"
 
-OFF_NAME="${OFF_NAME:-guest-off}";         OFF_UUID="${OFF_UUID:-cafe0000-0000-4000-8000-000000000001}"
-TWO_NAME="${TWO_NAME:-guest-twodisk}";     TWO_UUID="${TWO_UUID:-cafe0000-0000-4000-8000-000000000002}"
-RAW_NAME="${RAW_NAME:-guest-raw}";         RAW_UUID="${RAW_UUID:-cafe0000-0000-4000-8000-000000000003}"
-MAN_NAME="${MAN_NAME:-guest-manual}";      MAN_UUID="${MAN_UUID:-cafe0000-0000-4000-8000-000000000004}"
-RBD_NAME="${RBD_NAME:-guest-rbd}";         RBD_UUID="${RBD_UUID:-cafe0000-0000-4000-8000-000000000005}"
-FILE_GUESTS=("$OFF_NAME" "$TWO_NAME" "$RAW_NAME" "$MAN_NAME")
+# The same three guests on each storage: shut off, running, and running with
+# two disks. UUIDs: …1x on files, …2x on Ceph RBD.
+QCOW_OFF=qcow-off;      QCOW_OFF_UUID=cafe0000-0000-4000-8000-000000000011
+QCOW_ON=qcow-on;        QCOW_ON_UUID=cafe0000-0000-4000-8000-000000000012
+QCOW_TWO=qcow-twodisk;  QCOW_TWO_UUID=cafe0000-0000-4000-8000-000000000013
+RBD_OFF=rbd-off;        RBD_OFF_UUID=cafe0000-0000-4000-8000-000000000021
+RBD_ON=rbd-on;          RBD_ON_UUID=cafe0000-0000-4000-8000-000000000022
+RBD_TWO=rbd-twodisk;    RBD_TWO_UUID=cafe0000-0000-4000-8000-000000000023
+FILE_GUESTS=("$QCOW_OFF" "$QCOW_ON" "$QCOW_TWO")
+RBD_GUESTS=("$RBD_OFF" "$RBD_ON" "$RBD_TWO")
 
-GUEST_MEM_MIB="${GUEST_MEM_MIB:-256}"          # CirrOS wants >=128
-EXTRA_DISK_SIZE="${EXTRA_DISK_SIZE:-64M}"      # size of the secondary data disks
-MAN_DISK_SIZE="${MAN_DISK_SIZE:-2G}"           # guest-manual's data disk
-# Random data written into each vdb. Empty fills the whole disk, so a backup
-# moves data; set a size (e.g. 16M, <= disk size) to fill less.
-DATA_FILL="${DATA_FILL:-}"
+GUEST_MEM_MIB="${GUEST_MEM_MIB:-128}"          # CirrOS's minimum
+DATA_DISK_SIZE="${DATA_DISK_SIZE:-16M}"        # vdb, filled with random data
 CIRROS_VERSION="${CIRROS_VERSION:-0.6.2}"
 CIRROS_URL="${CIRROS_URL:-https://download.cirros-cloud.net/${CIRROS_VERSION}/cirros-${CIRROS_VERSION}-x86_64-disk.img}"
 URI="qemu:///system"
@@ -44,6 +44,8 @@ TLS_DIR="${NCB_ROOT}/tls"                # server cert/key + CA copy
 GATEWAY_MTLS_DIR="${NCB_ROOT}/gateway/mtls"
 # Backup storage (the default repository's dir in hypervisor-api-config.yaml).
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
+# A libvirt dir pool, where restores of file disks land.
+RESTORE_POOL="${RESTORE_POOL:-lab-restore}"
 
 SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/10-nc-backup.conf}"
 ROOT_KNOWN_HOSTS="${ROOT_KNOWN_HOSTS:-/root/.ssh/known_hosts}"
@@ -209,14 +211,13 @@ fill_disk() {  # <path> <fmt> <total-bytes>
   done
 }
 
-# Secondary disk (vdb), seeded with data before the domain exists: a fully
+# Secondary disk (vdb), filled with data before the domain exists: a fully
 # sparse disk reports zero allocation and virtnbdbackup skips it.
-data_disk() {  # <name> <fmt> [size]
-  local size="${3:-$EXTRA_DISK_SIZE}"
-  local path="${IMAGES_DIR}/$1-vdb.$2"
+data_disk() {  # <name>
+  local path="${IMAGES_DIR}/$1-vdb.qcow2"
   if [ ! -f "$path" ]; then
-    qemu-img create -f "$2" "$path" "$size" >/dev/null
-    fill_disk "$path" "$2" "$(to_bytes "${DATA_FILL:-$size}")"
+    qemu-img create -f qcow2 "$path" "$DATA_DISK_SIZE" >/dev/null
+    fill_disk "$path" qcow2 "$(to_bytes "$DATA_DISK_SIZE")"
   fi
   echo "$path"
 }
@@ -264,23 +265,26 @@ XML
   fi
 }
 
-# Full/incremental backups need a running domain with qcow2 dirty bitmaps, so
-# all but one guest are started.
+# A libvirt dir pool: the target of restores of file disks.
+dir_pool() {  # <name>
+  if ! virsh -c "$URI" pool-info "$1" >/dev/null 2>&1; then
+    virsh -c "$URI" pool-define-as "$1" dir --target "${IMAGES_DIR}/$1" >/dev/null
+    virsh -c "$URI" pool-build "$1" >/dev/null
+  fi
+  virsh -c "$URI" pool-autostart "$1" >/dev/null
+  virsh -c "$URI" pool-info "$1" | grep '^State: *running' >/dev/null || virsh -c "$URI" pool-start "$1" >/dev/null
+}
+
+# Full/incremental backups need a running domain with qcow2 dirty bitmaps; a
+# shut off one gets offline copies.
 step_guests() {
   ensure_base
   log "Defining guests…"
-  # shut off, single disk (offline 'copy' backups)
-  define_guest "$OFF_NAME" "$OFF_UUID" 0 \
-    "$(disk_xml vda qcow2 "$(boot_disk "$OFF_NAME")")"
-  # running, two qcow2 disks (multi-disk / disk selection)
-  define_guest "$TWO_NAME" "$TWO_UUID" 1 \
-    "$(disk_xml vda qcow2 "$(boot_disk "$TWO_NAME")")$(disk_xml vdb qcow2 "$(data_disk "$TWO_NAME" qcow2)")"
-  # running, qcow2 + a raw disk (--raw: raw disks full-copied)
-  define_guest "$RAW_NAME" "$RAW_UUID" 1 \
-    "$(disk_xml vda qcow2 "$(boot_disk "$RAW_NAME")")$(disk_xml vdb raw "$(data_disk "$RAW_NAME" raw)")"
-  # running, qcow2 + a larger data disk (manual backups, no schedule)
-  define_guest "$MAN_NAME" "$MAN_UUID" 1 \
-    "$(disk_xml vda qcow2 "$(boot_disk "$MAN_NAME")")$(disk_xml vdb qcow2 "$(data_disk "$MAN_NAME" qcow2 "$MAN_DISK_SIZE")")"
+  define_guest "$QCOW_OFF" "$QCOW_OFF_UUID" 0 "$(disk_xml vda qcow2 "$(boot_disk "$QCOW_OFF")")"
+  define_guest "$QCOW_ON" "$QCOW_ON_UUID" 1 "$(disk_xml vda qcow2 "$(boot_disk "$QCOW_ON")")"
+  define_guest "$QCOW_TWO" "$QCOW_TWO_UUID" 1 \
+    "$(disk_xml vda qcow2 "$(boot_disk "$QCOW_TWO")")$(disk_xml vdb qcow2 "$(data_disk "$QCOW_TWO")")"
+  dir_pool "$RESTORE_POOL"
   virsh -c "$URI" list --all
 }
 
@@ -501,10 +505,10 @@ step_summary() {
   cat <<EOF
 
 ==> Hypervisor ready.
-    ${OFF_NAME}  (${OFF_UUID})  $(virsh -c "$URI" domstate "$OFF_NAME" 2>/dev/null)   single disk
-    ${TWO_NAME}  (${TWO_UUID})  $(virsh -c "$URI" domstate "$TWO_NAME" 2>/dev/null)   vda+vdb qcow2
-    ${RAW_NAME}  (${RAW_UUID})  $(virsh -c "$URI" domstate "$RAW_NAME" 2>/dev/null)   vda qcow2 + vdb raw
-    ${MAN_NAME}  (${MAN_UUID})  $(virsh -c "$URI" domstate "$MAN_NAME" 2>/dev/null)   vda qcow2 + vdb ${MAN_DISK_SIZE} (manual)
+    ${QCOW_OFF}      (${QCOW_OFF_UUID})  $(virsh -c "$URI" domstate "$QCOW_OFF" 2>/dev/null)   vda qcow2
+    ${QCOW_ON}       (${QCOW_ON_UUID})  $(virsh -c "$URI" domstate "$QCOW_ON" 2>/dev/null)   vda qcow2
+    ${QCOW_TWO}  (${QCOW_TWO_UUID})  $(virsh -c "$URI" domstate "$QCOW_TWO" 2>/dev/null)   vda + vdb qcow2
+    restore pool:    ${RESTORE_POOL} (${IMAGES_DIR}/${RESTORE_POOL})
     api config:      ${API_CONFIG_OUT}
     gateway config:  ${GATEWAY_CONFIG_OUT}
     local URI:       qemu+ssh://root@localhost/system  (key + known_hosts in ${SSH_DIR})
@@ -515,13 +519,13 @@ Back them up with nc-backup (sudo: the ssh client key is root-only):
   sudo python -m nc_backup serve-api --config-file ${API_CONFIG_OUT} &   # API on https://localhost:8443
   # Optional web UI (via the gateway): https://localhost:9443
   # sudo python -m nc_backup serve-gateway --config-file ${GATEWAY_CONFIG_OUT} &
-  sudo python -m nc_backup.cli backup ${OFF_UUID} --level copy    # offline copy
-  sudo python -m nc_backup.cli backup ${TWO_UUID} --level full    # then --level inc
+  sudo python -m nc_backup.cli backup ${QCOW_OFF_UUID} --level copy    # offline copy
+  sudo python -m nc_backup.cli backup ${QCOW_ON_UUID} --level full     # then --level inc
 EOF
 }
 
-# Guests + disks, backup storage, the generated certificates, and every host
-# change above. Keeps packages, libvirtd/sshd, the SSH keys, the config files
+# Guests + disks, the restore pool, backup storage, the generated certificates,
+# and every host change above. Keeps packages, libvirtd/sshd, the SSH keys, the config files
 # and the CirrOS image.
 step_teardown() {
   local name dir
@@ -529,8 +533,11 @@ step_teardown() {
     log "Destroying + undefining ${name}…"
     virsh -c "$URI" destroy "$name" 2>/dev/null || true
     virsh -c "$URI" undefine "$name" 2>/dev/null || true
-    rm -f "${IMAGES_DIR}/${name}".qcow2 "${IMAGES_DIR}/${name}"-*.qcow2 "${IMAGES_DIR}/${name}"-*.raw
+    rm -f "${IMAGES_DIR}/${name}.qcow2" "${IMAGES_DIR}/${name}-vdb.qcow2"
   done
+  virsh -c "$URI" pool-destroy "$RESTORE_POOL" >/dev/null 2>&1 || true
+  virsh -c "$URI" pool-undefine "$RESTORE_POOL" >/dev/null 2>&1 || true
+  rm -rf "${IMAGES_DIR:?}/${RESTORE_POOL:?}"
   # ${QEMU_TLS_DIR} is kept: operator-supplied. Guarded so an empty or root
   # override can never remove the filesystem.
   for dir in "$BACKUP_DIR" "$PKI_DIR" "$TLS_DIR" "$GATEWAY_MTLS_DIR"; do
@@ -563,7 +570,7 @@ ceph_pools_and_user() {  # <user> <pool>…
   local user="$1" pool osd=""
   shift
   for pool in "$@"; do
-    if ! "$CEPH" osd pool ls | grep -qxF "$pool"; then
+    if ! "$CEPH" osd pool ls | grep -xF "$pool" >/dev/null; then
       log "Creating RBD pool ${pool}…"
       "$CEPH" osd pool create "$pool" >/dev/null
     fi
@@ -596,7 +603,7 @@ EOF
     rm -f "$xml"
   fi
   virsh -c "$URI" pool-autostart "$1" >/dev/null
-  virsh -c "$URI" pool-info "$1" | grep -q '^State: *running' \
+  virsh -c "$URI" pool-info "$1" | grep '^State: *running' >/dev/null \
     || virsh -c "$URI" pool-start "$1" >/dev/null
 }
 
@@ -722,21 +729,24 @@ rbd_disk_xml() {  # <dev> <image> <monitor>
     "$CEPH_USER" "$CEPH_SECRET_UUID" "$CEPH_POOL" "$2" "$3" "$1"
 }
 
-# Running guest with its boot and data disk on RBD (librbd network disks).
-step_ceph_guest() {
-  local mon raw
+# The file guests' three on RBD (librbd network disks).
+step_ceph_guests() {
+  local mon raw name
   mon="$(ceph_mon)"
   [ -n "$mon" ] || die "no Ceph cluster on this host."
   ensure_base
   raw="$(mktemp)"
   qemu-img convert -f qcow2 -O raw "$BASE" "$raw"
-  cat "$raw" | rbd_import "${RBD_NAME}-vda"
+  # Through a pipe: the snap may not read a host file, even as its stdin.
+  for name in "${RBD_GUESTS[@]}"; do cat "$raw" | rbd_import "${name}-vda"; done
   rm -f "$raw"
   # Random data, so the disk has allocated extents to back up.
-  head -c "$(to_bytes "${DATA_FILL:-$EXTRA_DISK_SIZE}")" /dev/urandom | rbd_import "${RBD_NAME}-vdb"
-  define_guest "$RBD_NAME" "$RBD_UUID" 1 \
-    "$(rbd_disk_xml vda "${RBD_NAME}-vda" "$mon")$(rbd_disk_xml vdb "${RBD_NAME}-vdb" "$mon")"
-  log "${RBD_NAME} (${RBD_UUID}) $(virsh -c "$URI" domstate "$RBD_NAME")"
+  head -c "$(to_bytes "$DATA_DISK_SIZE")" /dev/urandom | rbd_import "${RBD_TWO}-vdb"
+  define_guest "$RBD_OFF" "$RBD_OFF_UUID" 0 "$(rbd_disk_xml vda "${RBD_OFF}-vda" "$mon")"
+  define_guest "$RBD_ON" "$RBD_ON_UUID" 1 "$(rbd_disk_xml vda "${RBD_ON}-vda" "$mon")"
+  define_guest "$RBD_TWO" "$RBD_TWO_UUID" 1 \
+    "$(rbd_disk_xml vda "${RBD_TWO}-vda" "$mon")$(rbd_disk_xml vdb "${RBD_TWO}-vdb" "$mon")"
+  for name in "${RBD_GUESTS[@]}"; do log "${name} $(virsh -c "$URI" domstate "$name")"; done
 }
 
 # The path nc-backup takes: the host's own rbd, as the lab user, with the key
@@ -755,31 +765,36 @@ step_ceph_check() {
   health="$("$CEPH" health)"
   case "$health" in HEALTH_ERR*) die "Ceph: ${health}" ;; esac
   images="$(rbd_as_lab_user ls "$CEPH_POOL" || true)"
-  grep -qxF "${RBD_NAME}-vda" <<<"$images" \
-    || die "client.${CEPH_USER} cannot list ${RBD_NAME}-vda in pool ${CEPH_POOL}."
+  grep -qxF "${RBD_TWO}-vdb" <<<"$images" \
+    || die "client.${CEPH_USER} cannot list ${RBD_TWO}-vdb in pool ${CEPH_POOL}."
   rbd_as_lab_user ls "$CEPH_RESTORE_POOL" >/dev/null \
     || die "client.${CEPH_USER} cannot use pool ${CEPH_RESTORE_POOL}."
   ! rbd_as_lab_user ls "$CS_POOL" >/dev/null \
     || die "client.${CEPH_USER} can read pool ${CS_POOL}: its caps are too wide."
-  [ "$(virsh -c "$URI" domstate "$RBD_NAME")" = running ] || die "${RBD_NAME} is not running."
-  log "Ceph OK: ${health}; client.${CEPH_USER} confined to ${CEPH_POOL} and ${CEPH_RESTORE_POOL}; ${RBD_NAME} running."
+  local name
+  for name in "$RBD_ON" "$RBD_TWO"; do
+    [ "$(virsh -c "$URI" domstate "$name")" = running ] || die "${name} is not running."
+  done
+  log "Ceph OK: ${health}; client.${CEPH_USER} confined to ${CEPH_POOL} and ${CEPH_RESTORE_POOL}; guests running."
 }
 
-# guest-rbd, its images, the libvirt pools and the libvirt secret. The cluster
-# stays.
+# The RBD guests, their images, the libvirt pools and the libvirt secret. The
+# cluster stays.
 step_ceph_teardown() {
-  local dev pool
-  virsh -c "$URI" destroy "$RBD_NAME" 2>/dev/null || true
-  virsh -c "$URI" undefine "$RBD_NAME" 2>/dev/null || true
+  local name image pool
+  for name in "${RBD_GUESTS[@]}"; do
+    virsh -c "$URI" destroy "$name" 2>/dev/null || true
+    virsh -c "$URI" undefine "$name" 2>/dev/null || true
+  done
   for pool in "$CEPH_POOL" "$CEPH_RESTORE_POOL"; do
     virsh -c "$URI" pool-destroy "$pool" >/dev/null 2>&1 || true
     virsh -c "$URI" pool-undefine "$pool" >/dev/null 2>&1 || true
   done
   if [ -x "$RBD" ]; then
-    for dev in vda vdb; do
+    for image in "${RBD_OFF}-vda" "${RBD_ON}-vda" "${RBD_TWO}-vda" "${RBD_TWO}-vdb"; do
       # Snapshots first (nc-backup leaves one per image), or the image stays.
-      "$RBD" snap purge --no-progress "${CEPH_POOL}/${RBD_NAME}-${dev}" >/dev/null 2>&1 || true
-      "$RBD" rm --no-progress "${CEPH_POOL}/${RBD_NAME}-${dev}" >/dev/null 2>&1 || true
+      "$RBD" snap purge --no-progress "${CEPH_POOL}/${image}" >/dev/null 2>&1 || true
+      "$RBD" rm --no-progress "${CEPH_POOL}/${image}" >/dev/null 2>&1 || true
     done
   fi
   virsh -c "$URI" secret-undefine "$CEPH_SECRET_UUID" >/dev/null 2>&1 || true

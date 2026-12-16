@@ -1,8 +1,9 @@
-"""Runs against the lab's Ceph cluster (`sudo make -C scripts ceph`), as root:
-set NC_BACKUP_LAB=ceph. Skipped otherwise. The browse test also needs the nbd
-module (`make -C scripts nbd`): NC_BACKUP_LAB=ceph,nbd. With `ssh` in the list
-the job tests run a second time with the host reached as root@localhost, as a
-remote hypervisor is (`make -C scripts ssh`; NC_BACKUP_ROOT as given to make)."""
+"""Runs against the lab's Ceph cluster and its RBD guests (`sudo make -C
+scripts ceph`), as root: set NC_BACKUP_LAB=ceph. Skipped otherwise. The browse
+test also needs the nbd module (`make -C scripts nbd`): NC_BACKUP_LAB=ceph,nbd.
+With `ssh` in the list the job tests run a second time with the host reached as
+root@localhost, as a remote hypervisor is (`make -C scripts ssh`;
+NC_BACKUP_ROOT as given to make)."""
 
 import asyncio
 import hashlib
@@ -17,52 +18,30 @@ import types
 import xml.etree.ElementTree as ET
 
 import pytest
+from .labenv import LAB, needs_nbd
+from .labenv import virsh as _virsh
 
 from nc_backup.ceph import rbd, rbddiff, rbdmap
-from nc_backup.config import AppConfig, Hypervisor, qemu_ssh_dir, root
+from nc_backup.config import AppConfig, Hypervisor
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs.manager import JobManager
 from nc_backup.repository import catalog
 from nc_backup.repository.mount import MountManager
 from nc_backup.routers import common
 
-LAB = os.environ.get("NC_BACKUP_LAB", "").split(",")
-# The lab's key and known_hosts, read before each test gets its own root.
-LAB_SSH_DIR = root() / "api" / "qemu-ssh"
-
 pytestmark = pytest.mark.skipif(
     "ceph" not in LAB, reason="needs the lab's Ceph cluster (NC_BACKUP_LAB=ceph)"
 )
 
-
-@pytest.fixture(
-    params=[
-        "local",
-        pytest.param(
-            "ssh",
-            marks=pytest.mark.skipif(
-                "ssh" not in LAB, reason="needs root@localhost (NC_BACKUP_LAB=…,ssh)"
-            ),
-        ),
-    ]
-)
-def hypervisor(request) -> dict:
-    """The lab host as a cluster's hypervisor: reached directly, or over ssh
-    with the lab's key and known_hosts."""
-    if request.param == "local":
-        return {"name": "local", "uri": "qemu:///system"}
-    qemu_ssh_dir().parent.mkdir(parents=True, exist_ok=True)
-    qemu_ssh_dir().symlink_to(LAB_SSH_DIR)
-    return {"name": "ssh", "fqdn": "localhost", "uri": "qemu+ssh://root@{fqdn}/system"}
-
-
-GUEST_RBD = "cafe0000-0000-4000-8000-000000000005"
+RBD_OFF = "cafe0000-0000-4000-8000-000000000021"
+RBD_ON = "cafe0000-0000-4000-8000-000000000022"
+RBD_TWO = "cafe0000-0000-4000-8000-000000000023"
 OTHER_POOL = "libvirt-restore"  # the lab's second pool, also a libvirt rbd pool
 
 
 def test_snapshot_and_export_of_a_guest_disk(tmp_path):
     hv = Hypervisor(name="local", uri="qemu:///system")
-    disks = discovery.list_disks(hv, GUEST_RBD)
+    disks = discovery.list_disks(hv, RBD_TWO)
     assert [(d.dev, d.type, d.problem) for d in disks] == [
         ("vda", "network", None),
         ("vdb", "network", None),
@@ -120,7 +99,7 @@ def test_backup_job_and_restore_by_hand(tmp_path, hypervisor):
             {
                 "name": "lab",
                 "hypervisors": [hypervisor],
-                "vms": [{"uuid": GUEST_RBD}],
+                "vms": [{"uuid": RBD_TWO}],
             }
         ],
     )
@@ -153,7 +132,7 @@ def test_backup_job_and_restore_by_hand(tmp_path, hypervisor):
         assert (full.level, inc.level, inc.output_dir) == ("full", "inc", chain)
         assert any("VM is suspended" in line for line in full.lines)
         state = subprocess.run(
-            ["virsh", "-c", "qemu:///system", "domstate", GUEST_RBD],
+            ["virsh", "-c", "qemu:///system", "domstate", RBD_TWO],
             capture_output=True,
             text=True,
         )
@@ -164,7 +143,7 @@ def test_backup_job_and_restore_by_hand(tmp_path, hypervisor):
             )
             assert [n for n in names if n.startswith(rbd.SNAP_PREFIX)] == [anchor]
             files = catalog.chain_data_files(
-                tmp_path / "repo", GUEST_RBD, chain.parent.name, chain.name, dev
+                tmp_path / "repo", RBD_TWO, chain.parent.name, chain.name, dev
             )
             assert [f.name for f in files] == [
                 f"{dev}.full.data",
@@ -202,10 +181,44 @@ def test_backup_job_and_restore_by_hand(tmp_path, hypervisor):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
-def _virsh(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["virsh", "-c", "qemu:///system", *args], capture_output=True, text=True
+def test_backup_of_a_shut_off_guest(tmp_path, hypervisor):
+    """A shut off guest is snapshotted as it is: no freeze, no suspend, and it
+    stays shut off. Its unchanged disk gives an incremental without data."""
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]},
+        clusters=[
+            {"name": "lab", "hypervisors": [hypervisor], "vms": [{"uuid": RBD_OFF}]}
+        ],
     )
+    jm = JobManager(lambda: cfg)
+    cluster = cfg.clusters[0]
+
+    async def backups():
+        jobs = []
+        for _ in range(2):
+            job = await jm.submit_backup(cluster, cluster.vms[0], None)
+            await job.done.wait()
+            jobs.append(job)
+        return jobs
+
+    full, inc = asyncio.run(backups())
+    chain = full.output_dir
+    image = full.rbd.disks["vda"]
+    try:
+        for job in (full, inc):
+            assert (job.status, job.error) == ("succeeded", None), job.lines[-5:]
+        assert (full.level, inc.level, inc.output_dir) == ("full", "inc", chain)
+        assert not any("guest agent" in line for line in full.lines + inc.lines)
+        assert _virsh("domstate", RBD_OFF).stdout.strip() == "shut off"
+        assert not rbddiff.read(chain / "vda.inc.ncbackup.1.data").extents
+        snaps = rbd.parse_snap_names(_rbd(image, rbd.snap_ls(image), text=True).stdout)
+        assert [s for s in snaps if s.startswith(rbd.SNAP_PREFIX)] == [
+            rbd.snap_name(chain.name, 1)
+        ]
+    finally:
+        for point in (0, 1):
+            _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, point)))
+    assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
 def test_restore_job(tmp_path, hypervisor):
@@ -219,7 +232,7 @@ def test_restore_job(tmp_path, hypervisor):
             {
                 "name": "lab",
                 "hypervisors": [hypervisor],
-                "vms": [{"uuid": GUEST_RBD, "name": "guest-rbd"}],
+                "vms": [{"uuid": RBD_TWO, "name": "rbd-twodisk"}],
             }
         ],
     )
@@ -278,7 +291,7 @@ def test_restore_job(tmp_path, hypervisor):
         )
         assert refused.status == "failed" and "virsh define" in refused.error
         (name,) = new_domains
-        guest = "guest-rbd"
+        guest = "rbd-twodisk"
         assert name.startswith(f"{guest}{rbd.RESTORE_TAG}")
         xml = _virsh("dumpxml", name).stdout
         assert "<mac address=" in xml  # libvirt's own, not the guest's
@@ -286,7 +299,7 @@ def test_restore_job(tmp_path, hypervisor):
             re.findall("<mac address='(.*?)'", _virsh("dumpxml", guest).stdout)
         )
         assert _virsh("domstate", name).stdout.strip() == "shut off"
-        assert _virsh("domstate", GUEST_RBD).stdout.strip() == "running"
+        assert _virsh("domstate", RBD_TWO).stdout.strip() == "running"
         restored = {
             d.dev: d.rbd for d in discovery.parse_disks(xml) if d.rbd is not None
         }
@@ -336,7 +349,7 @@ def test_differential_restores_to_its_moment(tmp_path, hypervisor):
             {
                 "name": "lab",
                 "hypervisors": [hypervisor],
-                "vms": [{"uuid": GUEST_RBD}],
+                "vms": [{"uuid": RBD_TWO}],
             }
         ],
     )
@@ -352,7 +365,7 @@ def test_differential_restores_to_its_moment(tmp_path, hypervisor):
 
     def latest(chain, dev: str) -> list[str]:
         files = catalog.chain_data_files(
-            repo, GUEST_RBD, chain.parent.name, chain.name, dev
+            repo, RBD_TWO, chain.parent.name, chain.name, dev
         )
         return [f.name for f in files]
 
@@ -366,13 +379,13 @@ def test_differential_restores_to_its_moment(tmp_path, hypervisor):
         images.update(full.rbd.disks)
         first = await run(jm.submit_backup, "diff")
         await asyncio.sleep(1.1)  # differentials are named to the second
-        _virsh("suspend", GUEST_RBD)
+        _virsh("suspend", RBD_TWO)
         try:
             second = await run(jm.submit_backup, "diff")
             for image in images.values():
                 _rbd(image, ["snap", "create", f"{image.spec}@{ref}"], check=True)
         finally:
-            _virsh("resume", GUEST_RBD)
+            _virsh("resume", RBD_TWO)
         anchors = {dev: own_snaps(image) for dev, image in images.items()}
         files = {dev: latest(full.output_dir, dev) for dev in images}
         restore = await run(jm.submit_restore, pool=OTHER_POOL, mode="files_only")
@@ -395,7 +408,7 @@ def test_differential_restores_to_its_moment(tmp_path, hypervisor):
             "diff",
             "inc",
         ]
-        assert _virsh("domstate", GUEST_RBD).stdout.strip() == "running"
+        assert _virsh("domstate", RBD_TWO).stdout.strip() == "running"
         restored = _rbd(other, ["ls", OTHER_POOL]).stdout.decode().split()
         for dev, image in images.items():
             assert anchors[dev] == [rbd.snap_name(chain.name, 0)]
@@ -420,7 +433,7 @@ def test_differential_restores_to_its_moment(tmp_path, hypervisor):
             ]
         assert sum(".diff." in line for line in verify.lines) == 2 * len(images)
     finally:
-        _virsh("resume", GUEST_RBD)
+        _virsh("resume", RBD_TWO)
         for name in _rbd(other, ["ls", OTHER_POOL]).stdout.decode().split():
             if rbd.RESTORE_TAG in name:
                 leftover = rbd.Image(OTHER_POOL, name, auth=other.auth)
@@ -437,7 +450,7 @@ def test_image_in_a_ceph_namespace(tmp_path, hypervisor):
     then a restore next to it (same pool and namespace; the copy starts) and
     one into the other pool, which has no such namespace."""
     name, ns = "labtest-ns", "labtest-ns"
-    guest = ET.fromstring(_virsh("dumpxml", "--inactive", GUEST_RBD).stdout)
+    guest = ET.fromstring(_virsh("dumpxml", "--inactive", RBD_TWO).stdout)
     disk = next(d for d in guest.iter("disk") if d.find("target").get("dev") == "vda")
     template = next(d.rbd for d in discovery.parse_disks(ET.tostring(guest, "unicode")))
     image = rbd.Image(template.pool, f"{name}-vda", ns, template.auth)
@@ -547,7 +560,7 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
     name = "labtest-state"
     nvram = "/var/lib/libvirt/qemu/nvram"
     files = {f"{nvram}/{name}_CODE.fd": b"firmware", f"{nvram}/{name}_VARS.fd": b"vars"}
-    guest = ET.fromstring(_virsh("dumpxml", "--inactive", GUEST_RBD).stdout)
+    guest = ET.fromstring(_virsh("dumpxml", "--inactive", RBD_TWO).stdout)
     disk = next(d for d in guest.iter("disk") if d.find("target").get("dev") == "vda")
     template = next(d.rbd for d in discovery.parse_disks(ET.tostring(guest, "unicode")))
     image = rbd.Image(template.pool, f"{name}-vda", auth=template.auth)
@@ -679,7 +692,7 @@ def test_vm_with_a_tpm_starts_again_after_a_restore(tmp_path, hypervisor):
     """A running VM with an emulated TPM: its state is saved, and after the VM
     and that state are gone the restored copy starts on the restored state."""
     name = "labtest-tpm"
-    guest = ET.fromstring(_virsh("dumpxml", "--inactive", GUEST_RBD).stdout)
+    guest = ET.fromstring(_virsh("dumpxml", "--inactive", RBD_TWO).stdout)
     disk = next(d for d in guest.iter("disk") if d.find("target").get("dev") == "vda")
     template = next(d.rbd for d in discovery.parse_disks(ET.tostring(guest, "unicode")))
     image = rbd.Image(template.pool, f"{name}-vda", auth=template.auth)
@@ -763,10 +776,6 @@ def test_vm_with_a_tpm_starts_again_after_a_restore(tmp_path, hypervisor):
             shutil.rmtree(path, ignore_errors=True)
 
 
-@pytest.mark.skipif(
-    "nbd" not in os.environ.get("NC_BACKUP_LAB", "").split(","),
-    reason="needs /dev/nbd15 (NC_BACKUP_LAB=ceph,nbd)",
-)
 def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
     """A VM that left the config while its host could not be asked keeps its
     chain's snapshot. Deleting the chain asks the cluster its metadata names."""
@@ -778,7 +787,7 @@ def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
             clusters=[{"name": "lab", "hypervisors": [hypervisor], "vms": vms}],
         )
 
-    cfg = config([{"uuid": GUEST_RBD}])
+    cfg = config([{"uuid": RBD_TWO}])
     jm = JobManager(lambda: cfg)
 
     async def backup():
@@ -798,8 +807,8 @@ def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
         assert all(anchor in snaps(image) for image in images.values())
         catalog.write_meta(
             repo,
-            GUEST_RBD,
-            name="guest-rbd",
+            RBD_TWO,
+            name="rbd-twodisk",
             cluster="lab",
             raw=False,
             deleted_at="2026-01-01T00:00:00+00:00",
@@ -808,7 +817,7 @@ def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
         state = types.SimpleNamespace(
             config=orphaned, jobs=JobManager(lambda: orphaned)
         )
-        common.drop_chain_anchors(state, GUEST_RBD, repo, chain)
+        common.drop_chain_anchors(state, RBD_TWO, repo, chain)
         assert not any(anchor in snaps(image) for image in images.values())
     finally:
         for image in images.values():
@@ -816,8 +825,9 @@ def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
+@needs_nbd
 def test_browse_a_backup(tmp_path):
-    """The root disk's chain, mapped with rbdmap, reads back as the image at
+    """The running one-disk guest's chain, mapped with rbdmap, reads back as the image at
     its snapshot; through MountManager its filesystems mount and list."""
     cfg = AppConfig(
         config={
@@ -832,7 +842,7 @@ def test_browse_a_backup(tmp_path):
             {
                 "name": "lab",
                 "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
-                "vms": [{"uuid": GUEST_RBD, "disks": ["vda"]}],
+                "vms": [{"uuid": RBD_ON}],
             }
         ],
     )
@@ -848,7 +858,7 @@ def test_browse_a_backup(tmp_path):
         chain = jobs[0].output_dir
         mounts = MountManager(lambda: cfg, jm)
         summary = await mounts.open(
-            tmp_path / "repo", GUEST_RBD, chain.parent.name, chain.name
+            tmp_path / "repo", RBD_ON, chain.parent.name, chain.name
         )
         session = mounts._sessions[summary["id"]]
         try:
@@ -872,7 +882,7 @@ def test_browse_a_backup(tmp_path):
         assert mount["roots"] and any(entry["entries"] for entry in listing)
 
         files = catalog.chain_data_files(
-            tmp_path / "repo", GUEST_RBD, chain.parent.name, chain.name, "vda"
+            tmp_path / "repo", RBD_ON, chain.parent.name, chain.name, "vda"
         )
         mapper = subprocess.Popen(
             rbdmap.argv(files, "/dev/nbd15", 10915), stdout=subprocess.PIPE, text=True
