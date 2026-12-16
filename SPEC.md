@@ -651,6 +651,11 @@ Trust is **review-then-confirm**:
 - `hypervisor/remote.py`'s ssh calls (`rbd`, `qemu-img`, VM state files) pass
   the managed file as `UserKnownHostsFile` with `StrictHostKeyChecking=yes` and
   `BatchMode=yes`; `/etc/ssh/ssh_known_hosts` is read as well.
+- A Ceph RBD backup or restore is refused before its first command when the
+  managed `known_hosts` has no key for the hypervisor's ssh host
+  (`untrusted_login`), naming the host.
+- Scans run when a hypervisor is added or changed, from `nbctl hostkeys scan`,
+  and from a cluster's **Scan host keys** button on the web UI's clusters page.
 
 ### SSH authentication for the data path
 

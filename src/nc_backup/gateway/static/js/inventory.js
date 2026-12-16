@@ -328,6 +328,23 @@ function pendingKeysBanner(pending) {
     </div>`;
 }
 
+/* Collect a cluster's hypervisor host keys for review (trusts nothing); new
+ * ones then show in the banner above to confirm. */
+async function scanHostkeys(server, cluster) {
+  try {
+    const r = await apiOn(server || currentServer, "/hostkeys/scan", { method: "POST", body: { cluster } });
+    // A local hypervisor has no ssh host (and no error worth showing).
+    const failed = (r.results || []).filter((x) => x.error && x.host);
+    if (failed.length) toast(failed.map((x) => `${x.hypervisor}: ${x.error}`).join("; "), "error");
+    if (r.changed_total) toast(`${r.changed_total} host key(s) CHANGED — check before confirming`, "error");
+    else if (r.pending_total) toast(`${r.pending_total} host key(s) to confirm`, "info");
+    else if (!failed.length) toast("no new host keys", "success");
+    route();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
 function wireHostkeyButtons() {
   const post = (action, body, ok) => async () => {
     try {
@@ -396,6 +413,7 @@ function clusterFold(server, c, simple, open) {
       ${server ? srvChip(server) : ""}
       <span class="muted small">· ${(c.hypervisors || []).length} hypervisor${(c.hypervisors || []).length === 1 ? "" : "s"} · ${(c.vms || []).length} VM${(c.vms || []).length === 1 ? "" : "s"}</span>
       <span class="spacer"></span>
+      <button class="slim" data-perm="hostkey.scan"${tag} data-scan-keys="${esc(c.name)}">Scan host keys</button>
       <button class="slim" data-perm="inventory.write"${tag} data-add-hv="${esc(c.name)}">Add hypervisor…</button>
       <button class="slim" data-perm="inventory.write"${tag} data-add-vm="${esc(c.name)}">Add VM…</button>
       <button class="slim danger" data-perm="inventory.write"${tag} data-rm-cluster="${esc(c.name)}">Delete cluster…</button>
@@ -503,6 +521,8 @@ export async function renderClusters() {
   const noFold = (btn, fn) => btn.addEventListener("click", (e) => {
     e.preventDefault(); e.stopPropagation(); focusServer(btn.dataset.server); fn(btn);
   });
+  main.querySelectorAll("[data-scan-keys]").forEach((btn) =>
+    noFold(btn, () => scanHostkeys(btn.dataset.server, btn.dataset.scanKeys)));
   main.querySelectorAll("[data-add-hv]").forEach((btn) =>
     noFold(btn, () => hypervisorEditDialog(btn.dataset.addHv, { ...NEW_HYPERVISOR }, true)));
   main.querySelectorAll("[data-add-vm]").forEach((btn) =>

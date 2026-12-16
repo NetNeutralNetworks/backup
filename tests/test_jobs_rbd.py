@@ -611,6 +611,18 @@ def test_mixed_vm_is_refused_whatever_disks_selects(tmp_path, monkeypatch, lab):
     assert lab.calls() == []
 
 
+def test_unconfirmed_host_key_is_refused_before_any_command(tmp_path, monkeypatch, lab):
+    """A `qemu+tls` host still runs rbd over ssh: without its host key in
+    known_hosts the backup is refused up front, naming the host."""
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    hv = cfg.clusters[0].hypervisors[0]
+    hv.fqdn, hv.uri = "fd33::1", "qemu+tls://root@[{fqdn}]/system"
+    with pytest.raises(ValueError, match=r"'hv1' \(fd33::1\) is not confirmed"):
+        asyncio.run(_backup(jm, cfg))
+    assert lab.calls() == [] and jm._active == {}
+
+
 def test_differential_adds_to_the_anchor_and_leaves_it(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda", "vdb")
     jm, cfg = _manager(tmp_path)

@@ -180,9 +180,21 @@ def is_trusted(hv: Hypervisor, ssh_dir: Path) -> bool:
     Used to skip unsolicited SSH connections to hosts not yet trusted.
     """
     target = ssh_target(hv)
-    if target is None:
-        return True
-    field = known_hosts_host(*target)
+    return target is None or _known(known_hosts_host(*target), ssh_dir)
+
+
+def untrusted_login(hv: Hypervisor, ssh_dir: Path) -> str | None:
+    """The known_hosts host of a hypervisor that commands reach over ssh (`+tls`
+    hosts too) while its host key is not trusted; None when ssh would accept it
+    or isn't used."""
+    login = ssh_login(hv)
+    if login is None:
+        return None
+    field = known_hosts_host(login[1], login[2])
+    return None if _known(field, ssh_dir) else field
+
+
+def _known(field: str, ssh_dir: Path) -> bool:
     return any(
         _host_matches(host_field, field)
         for host_field, _kt, _key in _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
