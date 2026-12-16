@@ -8,11 +8,11 @@ from types import SimpleNamespace
 import pytest
 from conftest import fake_locate, json_log, json_record
 
-from nc_backup import discovery
 from nc_backup.config import AppConfig, Vm
-from nc_backup.engine import parse_log_record
-from nc_backup.job_errors import JobError
-from nc_backup.jobs import Job, JobManager
+from nc_backup.hypervisor import discovery
+from nc_backup.jobs.engine import parse_log_record
+from nc_backup.jobs.errors import JobError
+from nc_backup.jobs.manager import Job, JobManager
 from nc_backup.routers.common import sse_events
 
 _UTC = datetime.UTC
@@ -242,7 +242,7 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
 
 
 def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
-    from nc_backup import catalog
+    from nc_backup.repository import catalog
 
     jm = _mgr(tmp_path)
     chain = (
@@ -274,7 +274,7 @@ def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
 
 
 def test_resolve_chain_continues_when_compression_unchanged(tmp_path):
-    from nc_backup import catalog
+    from nc_backup.repository import catalog
 
     jm = _mgr(tmp_path)
     chain = (
@@ -605,7 +605,7 @@ def test_skip_needs_a_log_record_but_failures_match_plain_text_too(tmp_path):
 def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):
     """A cancel landing after the worker slot is acquired but before the phase
     launches must prevent the process from starting at all."""
-    from nc_backup.jobs import Job
+    from nc_backup.jobs.manager import Job
 
     jm = _mgr(tmp_path)
     job = Job(
@@ -630,7 +630,7 @@ def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
     """A job cancelled while still queued (parked on the worker semaphore, no
     process to signal) must resolve to `cancelled` promptly instead of hanging
     until a slot frees."""
-    from nc_backup.jobs import Job
+    from nc_backup.jobs.manager import Job
 
     cfg = AppConfig(
         config={"system": {"max_workers": 1}},
@@ -719,8 +719,8 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
 
 
 def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monkeypatch):
-    import nc_backup.jobs_space as jobs_space
-    from nc_backup.jobs import Job, JobError
+    import nc_backup.jobs.space as jobs_space
+    from nc_backup.jobs.manager import Job, JobError
 
     jm = _mgr(tmp_path)  # min_free_percent defaults to 10
     monkeypatch.setattr(
@@ -744,8 +744,8 @@ def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monke
 
 
 def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
-    import nc_backup.jobs_space as jobs_space
-    from nc_backup.jobs import Job
+    import nc_backup.jobs.space as jobs_space
+    from nc_backup.jobs.manager import Job
 
     jm = _mgr(tmp_path)
     monkeypatch.setattr(
@@ -768,8 +768,8 @@ def test_check_free_space_ignores_other_repositories(tmp_path, monkeypatch):
 
 
 def test_check_free_space_disabled_when_zero_percent(tmp_path, monkeypatch):
-    import nc_backup.jobs_space as jobs_space
-    from nc_backup.jobs import Job
+    import nc_backup.jobs.space as jobs_space
+    from nc_backup.jobs.manager import Job
 
     cfg = AppConfig(
         repositories={
@@ -851,7 +851,7 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
     """runner.job_timeout bounds a wedged run: past the ceiling it is torn
     down via the normal SIGTERM path and marked failed — the worker slot,
     per-VM lock and NBD port come back."""
-    from nc_backup import jobs as jobs_mod
+    from nc_backup.jobs import manager as jobs_mod
 
     monkeypatch.setattr(discovery, "locate", fake_locate)
     monkeypatch.setattr(jobs_mod, "_CANCEL_GRACE_SECONDS", 0.3)
@@ -922,7 +922,7 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
         await asyncio.wait_for(job.done.wait(), timeout=15)
         return job
 
-    from nc_backup import catalog
+    from nc_backup.repository import catalog
 
     job = asyncio.run(scenario())
     assert job.status == "succeeded", job.error
@@ -1002,7 +1002,7 @@ def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):
         ],
     )
 
-    from nc_backup import catalog
+    from nc_backup.repository import catalog
 
     async def run_one():
         jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
@@ -1068,7 +1068,7 @@ def test_ssh_credentials_no_key_when_none_in_qemu_ssh(tmp_path):
 
 
 async def _collect_output(data: bytes):
-    from nc_backup.engine import iter_output
+    from nc_backup.jobs.engine import iter_output
 
     reader = asyncio.StreamReader()
     reader.feed_data(data)
@@ -1090,7 +1090,7 @@ def test_iter_output_splits_cr_and_lf():
 
 
 def test_iter_output_holds_trailing_cr_across_chunks():
-    from nc_backup.engine import iter_output
+    from nc_backup.jobs.engine import iter_output
 
     async def scenario():
         reader = asyncio.StreamReader()
@@ -1116,7 +1116,7 @@ def test_iter_output_flushes_unterminated_tail():
 def test_ansi_escapes_stripped_from_output():
     # tqdm multi-bar emits cursor moves (ESC[A); they must
     # be stripped so captured lines aren't littered with literal "[A".
-    from nc_backup.engine import ANSI_RE
+    from nc_backup.jobs.engine import ANSI_RE
 
     assert ANSI_RE.sub("", "\x1b[Asaving disk vdb: 50%\x1b[A") == "saving disk vdb: 50%"
     assert ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
@@ -1127,7 +1127,7 @@ def test_ansi_escapes_stripped_from_output():
 def test_progress_regex_matches_tqdm_bars_only():
     # Bar frames (\r- or \n-terminated) are recognised by the "<pct>%|"
     # signature; ordinary log lines are not.
-    from nc_backup.engine import PROGRESS_RE
+    from nc_backup.jobs.engine import PROGRESS_RE
 
     assert PROGRESS_RE.search("saving disk vdb:   3%|OO   | 64.0M/2.00G")
     assert PROGRESS_RE.search("saving disk vda: 100%|OOOOO| 48.4M/48.4M")

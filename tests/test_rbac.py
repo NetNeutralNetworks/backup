@@ -1,17 +1,17 @@
-"""Unit tests for the permission/role model (nc_backup.rbac)."""
+"""Unit tests for the permission/role model (nc_backup.auth.rbac)."""
 
 from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
 
-from nc_backup.config import RbacConfig
-from nc_backup.rbac import (
+from nc_backup.auth.rbac import (
     ALL_PERMISSIONS,
     BUILTIN_ROLES,
     Permission,
     effective_roles,
 )
+from nc_backup.config import RbacConfig
 
 
 def test_builtin_role_presets():

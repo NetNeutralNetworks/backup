@@ -26,6 +26,7 @@ import uvicorn
 from pydantic import ValidationError
 
 from .api import create_api_app
+from .auth.security import ClientCertProtocol, server_cert_names
 from .config import (
     ca_cert,
     client_ca_cert,
@@ -35,7 +36,6 @@ from .config import (
     server_key,
     tls_files_present,
 )
-from .security import ClientCertProtocol, server_cert_names
 
 # Handler/format/level setup is central (__main__.configure_logging, called
 # once at startup); modules — this one included — only ever name themselves.

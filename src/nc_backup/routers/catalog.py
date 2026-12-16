@@ -14,10 +14,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import catalog, storage
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import RetentionPolicy
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm, resolve_identity
+from ..repository import catalog, storage
 from .common import (
     ChainComponent,
     VmUuid,

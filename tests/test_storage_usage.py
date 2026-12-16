@@ -1,6 +1,6 @@
 import os
 
-from nc_backup import storage
+from nc_backup.repository import storage
 
 
 def _fake_sys(tmp_path, *, device, partition=False, slaves=(), major=8, minor=1):

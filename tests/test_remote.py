@@ -2,8 +2,8 @@
 
 import shlex
 
-from nc_backup import remote
 from nc_backup.config import Hypervisor
+from nc_backup.hypervisor import remote
 
 
 def _hv(uri="qemu+ssh://root@{fqdn}/system"):

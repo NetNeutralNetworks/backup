@@ -25,8 +25,8 @@ from nc_backup.config import (
     CoreConfig,
     RbacConfig,
 )
-from nc_backup.rbac import ALL_PERMISSIONS, BUILTIN_ROLES, Permission
-from nc_backup.security import (
+from nc_backup.auth.rbac import ALL_PERMISSIONS, BUILTIN_ROLES, Permission
+from nc_backup.auth.security import (
     _TLS_CERT_EXT,
     _TLS_DER_EXT,
     ASSERTION_AUD,
@@ -141,7 +141,7 @@ def _mint(
 def test_client_cert_protocol_captures_and_injects_cert(monkeypatch):
     # The single transport adapter: connection_made captures the peer cert from
     # the transport, and the scope setter injects it into every per-request scope.
-    from nc_backup import security
+    from nc_backup.auth import security
 
     # Isolate our override from H11Protocol's own connection_made internals.
     monkeypatch.setattr(security.H11Protocol, "connection_made", lambda self, t: None)

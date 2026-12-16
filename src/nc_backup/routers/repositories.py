@@ -16,17 +16,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import storage
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import BackupRepository
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm, resolve_identity
-from .common import (
-    audit,
-    dump,
-    index_by,
-    require_body_matches,
-    save_repositories,
-)
+from ..repository import storage
+from .common import audit, dump, index_by, require_body_matches, save_repositories
 
 router = APIRouter(
     prefix="/api/v1",

@@ -26,7 +26,8 @@ from fastapi import HTTPException, Path, Query
 from pydantic import AfterValidator, PlainSerializer, ValidationError
 from starlette.datastructures import State
 
-from .. import catalog, discovery
+from ..repository import catalog
+from ..hypervisor import discovery
 from ..config import (
     AppConfig,
     BackupRepository,
@@ -39,8 +40,8 @@ from ..config import (
     qemu_tls_dir,
     save_service_section,
 )
-from ..jobs_rbd import rbd_disks
-from ..security import CallerIdentity
+from ..jobs.rbd import rbd_disks
+from ..auth.security import CallerIdentity
 
 logger = logging.getLogger(__name__)
 

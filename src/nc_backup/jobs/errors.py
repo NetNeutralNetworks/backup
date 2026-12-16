@@ -1,8 +1,8 @@
 """The job exceptions.
 
-A leaf module so `jobs.py` and the mixins it composes (`jobs_metrics`,
-`jobs_space`) can all raise these without importing each other. Both names are
-re-exported from `nc_backup.jobs`, which stays the import path callers use.
+A leaf module so `manager.py` and the mixins it composes (`metrics`,
+`space`) can all raise these without importing each other. Both names are
+re-exported from `nc_backup.jobs.manager`, which stays the import path callers use.
 """
 
 from __future__ import annotations

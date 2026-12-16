@@ -1,7 +1,7 @@
 """The small files a VM needs besides its disks: firmware, NVRAM, kernel,
 initrd and the state of an emulated TPM. What is saved, and under which names,
 follows virtnbdbackup, so a chain of either engine holds the same things.
-Pure, like `rbd.py`."""
+Pure, like `ceph/rbd.py`."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
-from .rbd import POINT_NAME
+from ..ceph.rbd import POINT_NAME
 
 MAX_BYTES = 256 * 1024 * 1024
 AUTOSTART = "autostart"

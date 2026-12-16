@@ -5,9 +5,9 @@ continuable), and `_last_job_broken` treats such a cancel as not-broken."""
 import json
 import subprocess
 
-from nc_backup import discovery, recovery
 from nc_backup.config import AppConfig, Hypervisor
-from nc_backup.jobs import JobManager
+from nc_backup.hypervisor import discovery, recovery
+from nc_backup.jobs.manager import JobManager
 from nc_backup.store import JobStore
 
 _UUID = "a1a1a1a1-1111-1111-1111-111111111111"

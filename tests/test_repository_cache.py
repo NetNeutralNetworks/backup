@@ -5,10 +5,10 @@ import asyncio
 import os
 import pathlib
 
-from nc_backup import catalog, storage
 from nc_backup.config import AppConfig
-from nc_backup.metrics import MetricsStore
-from nc_backup.repository_cache import RepositoryCache
+from nc_backup.metrics.store import MetricsStore
+from nc_backup.repository import catalog, storage
+from nc_backup.repository.cache import RepositoryCache
 
 
 def _seed_chain(backup_dir, uuid, rotation, chain):

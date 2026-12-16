@@ -24,8 +24,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from .config import AppConfig, Cluster, Vm
-from .jobs import Job, JobConflict, JobManager
+from ..config import AppConfig, Cluster, Vm
+from .manager import Job, JobConflict, JobManager
 
 logger = logging.getLogger(__name__)
 

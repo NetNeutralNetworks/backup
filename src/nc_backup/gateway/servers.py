@@ -31,7 +31,7 @@ from starlette.routing import Route
 
 from ..cli import enroll
 from ..config import BackendServer, GatewayConfig, load_gateway_config
-from ..rbac import Permission, role_grants
+from ..auth.rbac import Permission, role_grants
 from .responses import admin_required, cross_origin_refused, error, unauthorized
 
 logger = logging.getLogger(__name__)

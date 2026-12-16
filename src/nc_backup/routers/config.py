@@ -14,9 +14,9 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm
 from ..config import CoreConfig, redacted_dict, secret_field_paths
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm
 from .common import (
     CONFIG_SECTIONS,
     audit,

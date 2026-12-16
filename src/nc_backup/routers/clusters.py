@@ -18,10 +18,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import discovery, hostkeys
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm, resolve_identity
+from ..hypervisor import discovery, hostkeys
 from .common import (
     VmUuid,
     all_vm_uuids,

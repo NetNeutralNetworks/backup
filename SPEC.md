@@ -163,70 +163,93 @@ to stdout/stderr instead of logging.
 
 ### Modules (`src/nc_backup/`)
 
+Top level — configuration, the app and its history store:
+
 - `config.py` — Pydantic models, YAML load + atomic write, secret redaction.
-- `discovery.py` — `virsh` UUID → (hypervisor, domain name, state); `list_disks`
-  (per disk: target dev, libvirt type, and the Ceph image + auth of an RBD disk),
-  `list_domains`; concurrent per-hypervisor probes with a configurable timeout.
-- `engine.py` — pure backup/restore argv construction from the runner template
-  (placeholder substitution + standard args); rotation/chain folder naming;
-  argv secret redaction; parsing of the tools' `--json` log records.
-- `jobs.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
-  output pub/sub (progress classification), failure/recovery/retention
-  orchestration. Mixes in `jobs_metrics.py` (sampling, summaries, chain sizes,
-  `vm_state`), `jobs_space.py` (free-space guard) and `jobs_rbd.py` (the Ceph
-  RBD backup, verify and restore phases); `job_errors.py` holds
-  `JobConflict`/`JobError`, re-exported from `jobs.py`.
 - `store.py` — `JobStore` (SQLite, WAL) with `PRAGMA user_version` migrations;
   keyset-paginated history.
-- `catalog.py` — filesystem-derived chain listing, chain detail
+- `serve.py` — uvicorn wiring, HTTPS/mTLS socket setup, graceful shutdown.
+- `api.py` + `routers/` — FastAPI app factory and feature routers.
+
+`auth/` — who may call the API:
+
+- `auth/security.py` — mTLS peer-cert extraction + authorization dependencies.
+
+`hypervisor/` — what is done on a hypervisor:
+
+- `hypervisor/discovery.py` — `virsh` UUID → (hypervisor, domain name, state); `list_disks`
+  (per disk: target dev, libvirt type, and the Ceph image + auth of an RBD disk),
+  `list_domains`; concurrent per-hypervisor probes with a configurable timeout.
+- `hypervisor/recovery.py` — conservative hypervisor cleanup after failure/cancel.
+- `hypervisor/remote.py` — runs a command on a hypervisor: an execve when local, else ssh
+  with the pinned `known_hosts` and key, the command quoted for the remote shell.
+- `hypervisor/vmstate.py` — pure: the firmware, NVRAM, kernel, initrd and TPM-state files a
+  domain XML names, their names in a chain, and the host script that reads
+  them and writes them back without overwriting.
+- `hypervisor/hostkeys.py` — SSH host-key trust store (scan → confirm) + URI augmentation.
+
+`ceph/` — Ceph RBD commands, file format and mapper:
+
+- `ceph/rbd.py` — pure Ceph RBD argv construction (snapshots, `export-diff`, `diff`,
+  `du`) and JSON parsing; validates every pool/image/snapshot/monitor name. Its
+  host script runs `rbd` on the hypervisor with the key read from the libvirt
+  secret into a 0600 file under `/run`.
+- `ceph/rbddiff.py` — reader and structure check for `rbd export-diff` (v1) files;
+  `ChainImage` reads a chain of them as one disk.
+- `ceph/rbdmap.py` + `ceph/rbdmap_plugin.py` — the mapper for RBD chains: an nbdkit Python
+  plugin over `ChainImage`, bound to `/dev/nbdN` with `qemu-nbd`. Both run
+  outside the service's interpreter and import nothing from the package.
+
+`jobs/` — running and scheduling backups, restores and verifies:
+
+- `jobs/engine.py` — pure backup/restore argv construction from the runner template
+  (placeholder substitution + standard args); rotation/chain folder naming;
+  argv secret redaction; parsing of the tools' `--json` log records.
+- `jobs/manager.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
+  output pub/sub (progress classification), failure/recovery/retention
+  orchestration. Mixes in `jobs/metrics.py` (sampling, summaries, chain sizes,
+  `vm_state`), `jobs/space.py` (free-space guard) and `jobs/rbd.py` (the Ceph
+  RBD backup, verify and restore phases); `jobs/errors.py` holds
+  `JobConflict`/`JobError`, re-exported from `jobs/manager.py`.
+- `jobs/scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
+  recurring backups + per-request date triggers for one-off (future) backups,
+  re-registered from the durable store on start/reload so they survive a restart.
+- `jobs/notifications.py` — pluggable failure alerts (JSM).
+
+`repository/` — the backups on disk:
+
+- `repository/catalog.py` — filesystem-derived chain listing, chain detail
   (`virtnbdrestore -o dump`, or the rbd diff headers of an RBD chain), the
   per-chain marker, delete, retention, orphan handling.
-- `storage.py` — volume `disk_usage`; per-VM used bytes (single-stat scandir walk).
-- `repository_cache.py` — `RepositoryCache`: background-refreshed per-VM
+- `repository/storage.py` — volume `disk_usage`; per-VM used bytes (single-stat scandir walk).
+- `repository/cache.py` — `RepositoryCache`: background-refreshed per-VM
   repository snapshot (timer + `job.finished` debounce), mtime-keyed
   `ChainSizeCache`, projected over the metrics store (recorded generations +
   restart rehydrate); `DiscoveryCache`: per-cluster VM discovery read-model.
-- `metrics.py` — `MetricsStore`: derived trends + read-models (per-VM
+- `repository/mount.py` — `MountManager`: read-only file-restore mounts. Maps a chain to a
+  `/dev/nbdN` (from a device pool) with `virtnbdmap` (`ceph/rbdmap.py` for an RBD
+  chain), mounts its filesystems
+  read-only, serves a path-guarded browse/download surface, and reaps idle
+  sessions. Best-effort idempotent teardown; all mounts torn down on shutdown.
+
+`metrics/` — recorded metrics:
+
+- `metrics/store.py` — `MetricsStore`: derived trends + read-models (per-VM
   `vm_state` with last backup/verify, repository usage, per-job resource
   series, backup summaries with authoritative logical/stored bytes +
   compression, compute-once per-chain `chain_stats`, host scalar + per-device
   series); `MetricsBus`: in-process fan-out of fresh samples to the SSE
   `/metrics/stream`.
-- `resource.py` — per-process `/proc/<pid>/io` + `inet_diag` socket sampler,
+- `metrics/resource.py` — per-process `/proc/<pid>/io` + `inet_diag` socket sampler,
   plus host-wide collectors (`/proc/stat` incl. per-core, loadavg, meminfo
   with swap/cache, diskstats, net/dev, `statvfs`, own-process stats).
-- `mount.py` — `MountManager`: read-only file-restore mounts. Maps a chain to a
-  `/dev/nbdN` (from a device pool) with `virtnbdmap` (`rbdmap.py` for an RBD
-  chain), mounts its filesystems
-  read-only, serves a path-guarded browse/download surface, and reaps idle
-  sessions. Best-effort idempotent teardown; all mounts torn down on shutdown.
-- `recovery.py` — conservative hypervisor cleanup after failure/cancel.
-- `remote.py` — runs a command on a hypervisor: an execve when local, else ssh
-  with the pinned `known_hosts` and key, the command quoted for the remote shell.
-- `rbd.py` — pure Ceph RBD argv construction (snapshots, `export-diff`, `diff`,
-  `du`) and JSON parsing; validates every pool/image/snapshot/monitor name. Its
-  host script runs `rbd` on the hypervisor with the key read from the libvirt
-  secret into a 0600 file under `/run`.
-- `rbddiff.py` — reader and structure check for `rbd export-diff` (v1) files;
-  `ChainImage` reads a chain of them as one disk.
-- `vmstate.py` — pure: the firmware, NVRAM, kernel, initrd and TPM-state files a
-  domain XML names, their names in a chain, and the host script that reads
-  them and writes them back without overwriting.
-- `rbdmap.py` + `rbdmap_plugin.py` — the mapper for RBD chains: an nbdkit Python
-  plugin over `ChainImage`, bound to `/dev/nbdN` with `qemu-nbd`. Both run
-  outside the service's interpreter and import nothing from the package.
-- `scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
-  recurring backups + per-request date triggers for one-off (future) backups,
-  re-registered from the durable store on start/reload so they survive a restart.
-- `notifications.py` — pluggable failure alerts (JSM).
+
+The separate programs:
+
 - `cli/` — standalone client + local PKI (`cli/ca.py`, `cli/pki.py`): CA/leaf
   primitives, `tls init` bootstrap of the server cert + `pki init` bootstrap of
   the client CA + the three client certs (`cryptography`). The server never
   imports these.
-- `security.py` — mTLS peer-cert extraction + authorization dependencies.
-- `hostkeys.py` — SSH host-key trust store (scan → confirm) + URI augmentation.
-- `serve.py` — uvicorn wiring, HTTPS/mTLS socket setup, graceful shutdown.
-- `api.py` + `routers/` — FastAPI app factory and feature routers.
 - `gateway/` — the gateway (Starlette app + static vanilla-JS web UI). Reverse-
   proxies `/s/{server}/*` to each backend; `cache.py`/`ingest.py` mirror the
   backends' read-models into a disposable `fleet-cache.db`, and `fleet.py`
@@ -472,7 +495,7 @@ gateway:
   in Docker, set `NC_BACKUP_INIT_CERTS=1` to run both from the entrypoint
   before serving.
 
-### Permissions & roles (`security.py`, `rbac.py`)
+### Permissions & roles (`auth/security.py`, `auth/rbac.py`)
 
 Authorization is **permission-based**. A *permission* is the atomic unit each
 route requires; a *role* is a named permission set. `resolve_identity` runs on
@@ -598,11 +621,11 @@ Revoking the server cert is `nbctl tls init --force` (a fresh server CA):
 re-trust it in browsers/`--cacert` users and re-enroll gateways (steps 2-3) —
 the enrollment bundle pins the server CA.
 
-### SSH host-key trust (`hostkeys.py`)
+### SSH host-key trust (`hypervisor/hostkeys.py`)
 
 Hypervisors are reached over `qemu+ssh://`; every connection verifies the host
 against `<root>/api/qemu-ssh/known_hosts`. Commands run directly on a hypervisor
-(`remote.py`) use the same store, also for `qemu+tls://` hosts (ssh port 22, the
+(`hypervisor/remote.py`) use the same store, also for `qemu+tls://` hosts (ssh port 22, the
 URI's user), so `scan` covers those hosts too.
 Trust is **review-then-confirm**:
 
@@ -855,7 +878,7 @@ phase entirely: the job succeeds once the backup itself finishes and `vm_state`
 last-verify is not updated (no verify ran). Verify is also available on demand
 for any chain (§9).
 
-### Ceph RBD backups (`jobs_rbd.py`)
+### Ceph RBD backups (`jobs/rbd.py`)
 
 `submit_backup` lists the VM's disks. All Ceph RBD → the RBD engine; none →
 virtnbdbackup; a VM with both, or an RBD disk with an unsafe name or no libvirt
@@ -863,7 +886,7 @@ secret, is refused (400) whatever `disks` selects. The same check runs when a
 VM is added or updated (a VM no hypervisor defines right now is not checked),
 and `GET /vms/{uuid}/location` reports the `engine`. `compress` and `raw` are
 refused for a Ceph RBD VM. Every `rbd` and `virsh` call runs on the VM's
-hypervisor (`rbd` through the wrapper script in `rbd.py`: the cephx key is read
+hypervisor (`rbd` through the wrapper script in `ceph/rbd.py`: the cephx key is read
 from the libvirt secret into a 0600 file under `/run` and never leaves the
 host).
 
@@ -899,7 +922,7 @@ taken since the last one, and the next incremental replaces them. Without a
 chain to add to, a `diff` runs as a full.
 
 Saved with every restore point and differential, under virtnbdbackup's names
-(`vmstate.py`; a differential's carry `<N>-<timestamp>`):
+(`hypervisor/vmstate.py`; a differential's carry `<N>-<timestamp>`):
 
 | File | Content |
 |---|---|
@@ -936,8 +959,8 @@ longer has the chain's newest snapshot.
   starts at the parent snapshot) and compared with the SHA-256 of the stream
   as it was received. On-demand verify checks every file of the chain the same
   way, replaced differentials included.
-- **File restore:** mounts work as for any chain (§9); `rbdmap.py` is the
-  mapper. `ChainImage` (`rbddiff.py`) resolves each read to the newest write
+- **File restore:** mounts work as for any chain (§9); `ceph/rbdmap.py` is the
+  mapper. `ChainImage` (`ceph/rbddiff.py`) resolves each read to the newest write
   or zero record across the chain's files up to the chosen point, so nothing
   is copied.
 - **Restore** (§9): every disk goes into a new image
@@ -1143,7 +1166,7 @@ distinct `command` events on the stream; suppressed by
   the VM — the newest increment may be mid-write. **Compressed chains are refused
   (400):** `virtnbdmap` cannot map compressed backups, so a chain whose marker
   records compression is denied upfront (restore it instead of browsing). A
-  Ceph RBD chain is mapped by `rbdmap.py` instead: nbdkit serves the chain's
+  Ceph RBD chain is mapped by `ceph/rbdmap.py` instead: nbdkit serves the chain's
   diff files through a Python plugin under the same COW filter, and `qemu-nbd`
   binds the export to the device.
   **Path safety:** every `path`

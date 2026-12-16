@@ -6,16 +6,16 @@ on:
     paths:
       - scripts/**
       - tests/lab/**
-      - src/nc_backup/catalog.py
-      - src/nc_backup/discovery.py
-      - src/nc_backup/jobs.py
-      - src/nc_backup/jobs_rbd.py
-      - src/nc_backup/rbd.py
-      - src/nc_backup/rbddiff.py
-      - src/nc_backup/rbdmap.py
-      - src/nc_backup/rbdmap_plugin.py
-      - src/nc_backup/mount.py
-      - src/nc_backup/remote.py
+      - src/nc_backup/repository/catalog.py
+      - src/nc_backup/hypervisor/discovery.py
+      - src/nc_backup/jobs/manager.py
+      - src/nc_backup/jobs/rbd.py
+      - src/nc_backup/ceph/rbd.py
+      - src/nc_backup/ceph/rbddiff.py
+      - src/nc_backup/ceph/rbdmap.py
+      - src/nc_backup/ceph/rbdmap_plugin.py
+      - src/nc_backup/repository/mount.py
+      - src/nc_backup/hypervisor/remote.py
       - .github/workflows/lab.yml
   workflow_dispatch:
 

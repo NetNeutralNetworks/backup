@@ -5,7 +5,8 @@ import subprocess
 
 import pytest
 
-from nc_backup import rbd, remote
+from nc_backup.ceph import rbd
+from nc_backup.hypervisor import remote
 
 SECRET = "5f2a1c3e-0d4b-4a6f-9b7e-1c2d3e4f5a6b"
 AUTH = rbd.CephAuth(("10.0.0.1:6789", "[fd00::2]:3300"), "libvirt", SECRET.upper())
@@ -189,8 +190,8 @@ def test_chain_file_names():
 
 
 def test_wrapper_script_is_shortened_for_display():
-    from nc_backup import remote
-    from nc_backup.engine import redact_argv
+    from nc_backup.hypervisor import remote
+    from nc_backup.jobs.engine import redact_argv
 
     image = rbd.Image("pool", "image")
     local = rbd.host_argv(image, rbd.snap_ls(image))

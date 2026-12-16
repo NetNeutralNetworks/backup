@@ -2,7 +2,7 @@ import datetime
 from pathlib import Path
 
 from nc_backup.config import Vm
-from nc_backup.engine import (
+from nc_backup.jobs.engine import (
     BackupSpec,
     RestoreSpec,
     build_backup_argv,
@@ -175,7 +175,7 @@ def test_argv_no_threshold_by_default():
 
 
 def test_verify_argv():
-    from nc_backup.engine import build_local_chain_argv
+    from nc_backup.jobs.engine import build_local_chain_argv
 
     argv = build_local_chain_argv(
         "virtnbdrestore",
@@ -194,7 +194,7 @@ def test_verify_argv():
 
 
 def test_verify_argv_template_placeholders():
-    from nc_backup.engine import build_local_chain_argv
+    from nc_backup.jobs.engine import build_local_chain_argv
 
     tmpl = "docker run -v {backup_dir}:{backup_dir} img virtnbdrestore"
     argv = build_local_chain_argv(
@@ -364,7 +364,7 @@ def test_redact_argv_masks_secretish_flags_generically():
 
 
 def test_parse_log_record_reads_a_json_record():
-    from nc_backup.engine import parse_log_record
+    from nc_backup.jobs.engine import parse_log_record
 
     rec = parse_log_record(
         '  {"time": "[2026-01-01 00:00:00]", "level": "ERROR", "name": "root", '
@@ -386,7 +386,7 @@ def test_parse_log_record_reads_a_json_record():
 
 
 def test_parse_log_record_rejects_everything_else():
-    from nc_backup.engine import parse_log_record
+    from nc_backup.jobs.engine import parse_log_record
 
     for line in (
         "",
@@ -403,7 +403,7 @@ def test_parse_log_record_rejects_everything_else():
 
 
 def test_parse_log_records_keeps_only_records():
-    from nc_backup.engine import parse_log_records
+    from nc_backup.jobs.engine import parse_log_records
 
     out = 'noise\n{"level": "INFO", "message": "a"}\n\n{"level": "INFO", "message": "b"}\n'
     assert [r.message for r in parse_log_records(out)] == ["a", "b"]

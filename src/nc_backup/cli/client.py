@@ -484,7 +484,7 @@ def _fleet_send(servers: list[Any]):
 
     from joserfc.jwk import OKPKey  # lazy: pulls in cryptography
 
-    from ..security import ASSERTION_HEADER, mint_assertion
+    from ..auth.security import ASSERTION_HEADER, mint_assertion
 
     try:
         user = getpass.getuser()

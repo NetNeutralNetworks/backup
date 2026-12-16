@@ -11,7 +11,7 @@ touching client identities.
 
 **Neither CA key is ever written to disk** — each lives in memory for its single
 issuance pass and is discarded, so it cannot be stolen to mint an admin cert. The
-host authorizes exactly three fixed CNs (see security.py) and never gains new
+host authorizes exactly three fixed CNs (see auth/security.py) and never gains new
 identities, so nothing needs to issue again. The cost is an immutable PKI:
 bootstrap is all-or-nothing, and a *partial* PKI is refused because the missing
 pieces can't be recreated to match the surviving CA. See SPEC.md for the

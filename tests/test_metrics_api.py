@@ -501,7 +501,7 @@ def test_backups_kind_filter(tmp_path):
 
 
 def test_repository_io_endpoint(tmp_path, monkeypatch):
-    from nc_backup import storage
+    from nc_backup.repository import storage
 
     app = _app(tmp_path)
     client = TestClient(app)

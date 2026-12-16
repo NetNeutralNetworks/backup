@@ -1,9 +1,9 @@
 import json
 import subprocess
 
-from nc_backup import recovery
 from nc_backup.config import Hypervisor
-from nc_backup.discovery import resolve_uri
+from nc_backup.hypervisor import recovery
+from nc_backup.hypervisor.discovery import resolve_uri
 
 
 def _cp(returncode, stdout=""):

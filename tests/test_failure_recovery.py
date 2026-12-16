@@ -3,9 +3,10 @@
 import asyncio
 
 from conftest import json_log
-from nc_backup import discovery, jobs, jobs_space, recovery
+from nc_backup.hypervisor import discovery, recovery
+from nc_backup.jobs import manager as jobs, space as jobs_space
 from nc_backup.config import AppConfig
-from nc_backup.jobs import JobManager
+from nc_backup.jobs.manager import JobManager
 
 
 class FakeNotifier:

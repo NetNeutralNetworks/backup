@@ -1,8 +1,8 @@
 import asyncio
 
-from nc_backup import notifications
 from nc_backup.config import AppConfig
-from nc_backup.notifications import Notifier
+from nc_backup.jobs import notifications
+from nc_backup.jobs.notifications import Notifier
 
 
 class _FakeResponse:

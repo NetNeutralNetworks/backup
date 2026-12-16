@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 
 from nc_backup.config import AppConfig
-from nc_backup.jobs import JobManager
+from nc_backup.jobs.manager import JobManager
 
 
 def _cfg(tmp_path):

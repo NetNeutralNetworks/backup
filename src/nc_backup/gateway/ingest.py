@@ -25,7 +25,7 @@ from collections.abc import Callable
 
 import httpx2 as httpx
 
-from ..security import ASSERTION_HEADER
+from ..auth.security import ASSERTION_HEADER
 from .cache import FleetCache
 from .upstream import follow_sse
 from ..util import sse_data

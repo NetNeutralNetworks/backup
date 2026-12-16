@@ -23,9 +23,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
-from ..mount import MountNotFound, tar_gz_stream
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm
+from ..repository.mount import MountNotFound, tar_gz_stream
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm
 from .common import (
     ChainComponent,
     VmUuidField,

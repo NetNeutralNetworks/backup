@@ -4,7 +4,7 @@ import struct
 
 import pytest
 
-from nc_backup import rbddiff
+from nc_backup.ceph import rbddiff
 
 
 def _name(tag, name):

@@ -19,9 +19,10 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-from . import hostkeys, rbd
-from .config import Hypervisor
-from .util import Runner, make_runner, probe_map
+from ..ceph import rbd
+from ..config import Hypervisor
+from ..util import Runner, make_runner, probe_map
+from . import hostkeys
 
 logger = logging.getLogger(__name__)
 

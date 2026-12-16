@@ -28,8 +28,8 @@ from pydantic import ValidationError
 
 from ..config import AuthMode, GatewayConfig
 from ..util import iso_to_epoch
-from ..rbac import Permission, role_grants
-from ..security import ASSERTION_HEADER
+from ..auth.rbac import Permission, role_grants
+from ..auth.security import ASSERTION_HEADER
 from . import fleet_config
 from .responses import cross_origin_refused, error, unauthorized
 

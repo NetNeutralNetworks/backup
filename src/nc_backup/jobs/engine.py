@@ -3,7 +3,7 @@
 Pure, testable: turn a resolved backup request into the `virtnbdbackup` argv.
 The runner prefix comes from the configurable `runner.backup_command` template
 (placeholders substituted); the standard args are appended. Paths are keyed by
-VM UUID. Running the argv lives in `jobs.py`.
+VM UUID. Running the argv lives in `manager.py`.
 """
 
 from __future__ import annotations
@@ -20,8 +20,9 @@ from pathlib import Path
 
 from croniter import croniter
 
-from . import rbd, vmstate
-from .config import Vm
+from ..ceph import rbd
+from ..config import Vm
+from ..hypervisor import vmstate
 
 # lz4 level used when a VM enables compression without picking one. Low on
 # purpose: the high levels cost far more CPU than they save bytes.

@@ -23,9 +23,11 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import catalog, discovery, resource, storage
-from .config import AppConfig, qemu_ssh_dir, qemu_tls_dir
-from .util import utcnow_iso as _now
+from ..config import AppConfig, qemu_ssh_dir, qemu_tls_dir
+from ..hypervisor import discovery
+from ..metrics import resource
+from ..util import utcnow_iso as _now
+from . import catalog, storage
 
 logger = logging.getLogger(__name__)
 

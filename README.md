@@ -353,7 +353,7 @@ To pick out files instead, map a disk's files to a block device (needs
 `nbdkit` with its Python plugin, `qemu-nbd` and the `nbd` module):
 
 ```bash
-python src/nc_backup/rbdmap.py -f vda.full.data,vda.inc.ncbackup.1.data -d /dev/nbd0 -p 10900
+python src/nc_backup/ceph/rbdmap.py -f vda.full.data,vda.inc.ncbackup.1.data -d /dev/nbd0 -p 10900
 ```
 
 ## Development

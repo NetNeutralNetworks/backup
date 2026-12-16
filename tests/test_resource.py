@@ -3,7 +3,8 @@
 import io
 import os
 
-from nc_backup import resource, storage
+from nc_backup.metrics import resource
+from nc_backup.repository import storage
 
 
 def test_read_proc_io_self_and_vanished():

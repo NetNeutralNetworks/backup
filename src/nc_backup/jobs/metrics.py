@@ -1,7 +1,7 @@
 """The metrics half of `JobManager`, as a mixin.
 
 Recording a job's resource samples, coarse summary, chain sizes and the per-VM
-`vm_state` read-model. Split out so `jobs.py` keeps only the scheduling and
+`vm_state` read-model. Split out so `manager.py` keeps only the scheduling and
 process-lifecycle core; `JobManager` mixes this in, so `self` is the same object
 and nothing here is called from anywhere else.
 
@@ -20,13 +20,15 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import catalog, discovery, resource, storage
+from ..hypervisor import discovery
+from ..metrics import resource
+from ..metrics.store import MetricsStore
+from ..repository import catalog, storage
+from ..util import utcnow_iso as _now
 from .engine import build_local_chain_argv
-from .metrics import MetricsStore
-from .util import utcnow_iso as _now
 
 if TYPE_CHECKING:
-    from .jobs import Job
+    from .manager import Job
 
 logger = logging.getLogger(__name__)
 

@@ -22,8 +22,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..config import Hypervisor
 from . import discovery, remote
-from .config import Hypervisor
 from .discovery import (
     DomainAmbiguous,
     DomainNotFound,

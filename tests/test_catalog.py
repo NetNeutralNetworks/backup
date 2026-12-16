@@ -2,7 +2,7 @@ import datetime
 import os
 import subprocess
 
-from nc_backup import catalog
+from nc_backup.repository import catalog
 
 UTC = datetime.UTC
 
