@@ -339,7 +339,9 @@ paths:
 
         `as_of` timestamp; each domain is flagged `configured` when its uuid is a VM
 
-        in any cluster. `?refresh=true` forces a live `virsh` fan-out first and
+        in any cluster, and carries the CloudStack VM of its uuid, if any.
+
+        `?refresh=true` forces a live `virsh` fan-out and a CloudStack read first and
 
         updates the snapshot. A cold snapshot is computed inline on first read.'
       operationId: list_cluster_discovered_vms_api_v1_clusters__cluster__discover_get
@@ -2751,6 +2753,171 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServiceStatus'
+  /api/v1/virtual-infrastructure:
+    get:
+      tags:
+      - virtual infrastructure
+      summary: List Servers
+      description: All virtual infrastructure, secrets redacted.
+      operationId: list_servers_api_v1_virtual_infrastructure_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VirtualInfrastructureList'
+    post:
+      tags:
+      - virtual infrastructure
+      summary: Add Server
+      description: Add a virtual infrastructure; 409 if the name exists.
+      operationId: add_server_api_v1_virtual_infrastructure_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CloudStackServer'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CloudStackServer'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/virtual-infrastructure/{name}:
+    get:
+      tags:
+      - virtual infrastructure
+      summary: Get Server
+      description: One virtual infrastructure, secrets redacted.
+      operationId: get_server_api_v1_virtual_infrastructure__name__get
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CloudStackServer'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    patch:
+      tags:
+      - virtual infrastructure
+      summary: Patch Server
+      description: 'Merge-patch a virtual infrastructure; omitted keys keep their value.
+
+
+        A new `url` needs both keys in the same request, so stored keys are never
+
+        sent to a server they were not issued for.'
+      operationId: patch_server_api_v1_virtual_infrastructure__name__patch
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CloudStackServer'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    delete:
+      tags:
+      - virtual infrastructure
+      summary: Delete Server
+      description: Remove a virtual infrastructure; its VMs stay configured.
+      operationId: delete_server_api_v1_virtual_infrastructure__name__delete
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/virtual-infrastructure/{name}/vms:
+    get:
+      tags:
+      - virtual infrastructure
+      summary: List Server Vms
+      description: 'Its VMs, each matched by UUID to a libvirt domain and a
+
+        configured VM. Served from the last read; `?refresh=true` reads the server
+
+        and the clusters'' hypervisors again.'
+      operationId: list_server_vms_api_v1_virtual_infrastructure__name__vms_get
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: refresh
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Refresh
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VirtualInfrastructureVmList'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/vms/{uuid}/backups:
     delete:
       tags:
@@ -3823,6 +3990,64 @@ components:
       - policy
       - chains
       title: CleanupVictim
+    CloudStackRef:
+      properties:
+        server:
+          type: string
+          title: Server
+        name:
+          type: string
+          title: Name
+        display_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Display Name
+      type: object
+      required:
+      - server
+      - name
+      - display_name
+      title: CloudStackRef
+      description: 'The CloudStack VM a domain is: its id is the domain UUID.'
+    CloudStackServer:
+      properties:
+        type:
+          type: string
+          const: cloudstack
+          title: Type
+          default: cloudstack
+        name:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$
+          title: Name
+        url:
+          type: string
+          title: Url
+        api_key:
+          type: string
+          minLength: 1
+          title: Api Key
+          secret: true
+        secret_key:
+          type: string
+          minLength: 1
+          title: Secret Key
+          secret: true
+        ca_cert:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Ca Cert
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      - url
+      - api_key
+      - secret_key
+      title: CloudStackServer
+      description: A CloudStack management server, read with a read-only API key.
     Cluster-Input:
       properties:
         name:
@@ -4004,6 +4229,10 @@ components:
           - type: string
           - type: 'null'
           title: Last Backup Ok At
+        cloudstack:
+          anyOf:
+          - $ref: '#/components/schemas/CloudStackRef'
+          - type: 'null'
       type: object
       required:
       - uuid
@@ -6339,6 +6568,109 @@ components:
           title: Repository
       type: object
       title: VerifyRequest
+    VirtualInfrastructureList:
+      properties:
+        virtual_infrastructure:
+          items:
+            $ref: '#/components/schemas/CloudStackServer'
+          type: array
+          title: Virtual Infrastructure
+      type: object
+      required:
+      - virtual_infrastructure
+      title: VirtualInfrastructureList
+    VirtualInfrastructureVm:
+      properties:
+        id:
+          type: string
+          title: Id
+        name:
+          type: string
+          title: Name
+        display_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Display Name
+        instance_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Instance Name
+        state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: State
+        zone:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Zone
+        host:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Host
+        account:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Account
+        domain:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Domain
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Project
+        cluster:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster
+        hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Hypervisor
+        configured:
+          type: boolean
+          title: Configured
+      type: object
+      required:
+      - id
+      - name
+      - cluster
+      - hypervisor
+      - configured
+      title: VirtualInfrastructureVm
+    VirtualInfrastructureVmList:
+      properties:
+        vms:
+          items:
+            $ref: '#/components/schemas/VirtualInfrastructureVm'
+          type: array
+          title: Vms
+        as_of:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: As Of
+        errors:
+          items:
+            type: string
+          type: array
+          title: Errors
+      type: object
+      required:
+      - vms
+      - as_of
+      - errors
+      title: VirtualInfrastructureVmList
     Vm-Input:
       properties:
         uuid:

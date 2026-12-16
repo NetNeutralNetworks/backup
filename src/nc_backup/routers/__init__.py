@@ -16,6 +16,7 @@ from . import (
     mounts,
     repositories,
     schedules,
+    virtual_infrastructure,
 )
 
 ALL_ROUTERS = (
@@ -29,4 +30,5 @@ ALL_ROUTERS = (
     mounts.router,
     repositories.router,
     schedules.router,
+    virtual_infrastructure.router,
 )

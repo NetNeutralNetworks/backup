@@ -82,6 +82,13 @@ COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
+# libnbd, virtnbdbackup's NBD client, reads its TLS certificates (as root) only
+# from /etc/pki/libnbd: there, the qemu+tls client certificate (`nbd_tls`).
+RUN mkdir -p /etc/pki/libnbd \
+    && ln -s /etc/ncubed/nc-backup/api/qemu-tls/cacert.pem /etc/pki/libnbd/ca-cert.pem \
+    && ln -s /etc/ncubed/nc-backup/api/qemu-tls/clientcert.pem /etc/pki/libnbd/client-cert.pem \
+    && ln -s /etc/ncubed/nc-backup/api/qemu-tls/clientkey.pem /etc/pki/libnbd/client-key.pem
+
 # Config + TLS PKI + qemu+ssh keys; operational state (SQLite job/audit/metrics
 # DBs, API only); backup storage.
 VOLUME ["/etc/ncubed/nc-backup", "/var/lib/nc-backup", "/mnt/backup"]

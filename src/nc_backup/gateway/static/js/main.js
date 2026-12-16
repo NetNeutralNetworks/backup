@@ -40,6 +40,7 @@ import {
 import { renderDashboard } from "./dashboard.js";
 import { renderMetrics } from "./metrics.js";
 import { renderClusters, renderServerDetail, renderServers } from "./inventory.js";
+import { renderVirtualInfrastructure } from "./virtual-infrastructure.js";
 import { renderVmDetail, renderVms } from "./vms.js";
 import { renderRepositories, renderRepositoryDetail } from "./repositories.js";
 import { renderJobDetail, renderJobs, renderSchedules } from "./jobs.js";
@@ -54,6 +55,7 @@ export function onCleanup(fn) { viewCleanups.push(fn); }
 const routes = {
   dashboard: renderDashboard,
   servers: renderServers,
+  "virtual-infrastructure": renderVirtualInfrastructure,
   clusters: renderClusters,
   vms: renderVms,
   repositories: renderRepositories,
@@ -77,6 +79,7 @@ const NAV = [
     { id: "metrics", icon: "◠", label: "Metrics" },
   ] },
   { group: "Inventory", items: [
+    { id: "virtual-infrastructure", icon: "☁", label: "Virtual infrastructure" },
     { id: "clusters", icon: "⬡", label: "Clusters" },
     { id: "vms", icon: "▣", label: "VMs" },
   ] },

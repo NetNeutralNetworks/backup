@@ -92,6 +92,39 @@ clusters:
 - **Uniqueness (enforced at validation):** cluster name; hypervisor name within
   its cluster; VM `uuid` globally across all clusters.
 
+### Virtual infrastructure
+
+The platforms that manage the clusters' VMs. CloudStack is the only type.
+
+```yaml
+virtual_infrastructure:
+  - type: cloudstack                 # the only type
+    name: <name>                         # unique
+    url: https://<host>/client/api       # http only to a loopback address
+    api_key: <key>                       # secret
+    secret_key: <key>                    # secret
+    ca_cert: <PEM>                       # optional; trusted instead of the system store
+```
+
+- A CloudStack management server is read with a read-only API key (an account
+  with the built-in *Read-Only Admin* role): `listVirtualMachines` with
+  `listall=true`, then again with `projectid=-1` for project VMs. Requests are
+  signed (HMAC-SHA1, signature version 3, 5-minute expiry); the secret key never
+  leaves the server.
+- A CloudStack VM's `id` is the UUID of its libvirt domain, and its
+  `instancename` (`i-<account>-<n>-VM`) the domain name. nc-backup matches on
+  the UUID: a CloudStack VM is the domain of that UUID on a cluster's hypervisor
+  and the configured `Vm` of that UUID.
+- The CloudStack name is `name`, as the CloudStack UI lists it; `displayname`
+  is kept too. Discovered domains carry the CloudStack VM of their UUID, and
+  a VM added from them takes its CloudStack name.
+- The VMs each server reported are held in memory and read only on demand (a
+  first read, a refresh, or after its settings change); a failed read keeps the
+  last VMs, reports the error, and is retried after 60 s. Display-only: backups
+  never route on it.
+- Changing `url` needs both keys in the same request, so stored keys are never
+  sent to a server they were not issued for.
+
 ### Storage layout (keyed by UUID)
 
 ```
@@ -191,6 +224,12 @@ Top level — configuration, the app and its history store:
   domain XML names, their names in a chain, and the host script that reads
   them and writes them back without overwriting.
 - `hypervisor/hostkeys.py` — SSH host-key trust store (scan → confirm) + URI augmentation.
+
+`virtual_infrastructure/` — virtual infrastructure the VMs live in:
+
+- `virtual_infrastructure/cloudstack.py` — read-only, signed CloudStack API client; lists VMs.
+- `virtual_infrastructure/inventory.py` — `VirtualInfrastructureCache`: the VMs each
+  last reported.
 
 `ceph/` — Ceph RBD commands, file format and mapper:
 
@@ -297,6 +336,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
                                      max_concurrent_backups}],
                 vms:[{uuid, name, type, compress, compress_level, raw, disks,
                       schedule, rotation, retention, threshold}] } ]
+  virtual_infrastructure: [ { type: cloudstack, name, url, api_key, secret_key, ca_cert } ]
 
 # ---- gateway file: /etc/ncubed/nc-backup/gateway/config.yaml -------------------
 tls: { server_names }   # shared server TLS (same cert as the API)
@@ -550,7 +590,8 @@ Every config write (`PATCH`/`PUT` on `/config` and `/config/{section}`) needs
 `config.write` exists in the permission vocabulary but grants nothing — it is
 kept only so an `api.rbac.roles` override naming it still validates (and then
 fails closed). Other notable gates:
-`inventory.write` for all clusters/hypervisors/vms/repositories mutations;
+`inventory.write` for all clusters/hypervisors/vms/repositories/virtual-infrastructure
+mutations;
 `catalog.delete` for deleting a chain (and `cleanup?force=true`), `catalog.purge`
 for deleting a VM's **last** chain or pruning an orphan; `hostkey.scan` to scan,
 `hostkey.trust` to confirm/reject; `audit.read` for `GET /audit`.
@@ -674,6 +715,30 @@ certs from there). Populate that dir with `clientcert.pem`/`clientkey.pem`/
 `cacert.pem` (e.g. `cmk issueCertificate provider=root domain=$(hostname -f)`).
 An explicit `pkipath` in the operator's `uri` wins, but a caller-supplied
 `no_verify` is stripped so TLS peer verification is always on.
+
+With `nbd_tls`, the NBD data channel is TLS too: the hypervisor's qemu (and
+virtnbdrestore's `qemu-nbd`) serve it with the certificate in `/etc/pki/qemu`
+(`ca-cert.pem`, `server-cert.pem`, `server-key.pem`; libvirt's default), and
+virtnbdbackup's client, libnbd, presents the same client certificate: as root
+it reads only `/etc/pki/libnbd`, which the image links to `<root>/api/qemu-tls`.
+The server certificate must name the address NBD connects to (`nbd_ip`, else
+`fqdn`).
+
+For `*+ssh` and `*+tls` hypervisors virtnbdbackup also opens its own ssh
+session, to the hostname libvirt reports (`virsh hostname`), not the URI's
+host: that name must resolve on the backup server. Its paramiko session takes
+root's `known_hosts` and accepts a host key it does not know.
+
+On a CloudStack KVM host everything above comes from CloudStack's CA:
+- `/etc/pki/qemu` is a link to `/etc/pki/libvirt-vnc`, where the agent keeps the
+  host's certificate under qemu's names, so it follows CloudStack's renewals.
+- nc-backup's client certificate is issued by `issueCertificate` for a CSR, so
+  its key stays on the backup server; libvirtd accepts any certificate of
+  CloudStack's CA (`auth_tls = "none"`, no `tls_allowed_dn_list`).
+- The agent's setup masks libvirt's sockets and sets `libvirtd_opts='-l'`,
+  which Ubuntu's libvirtd unit does not read: the host needs
+  `LIBVIRTD_ARGS="--listen"` in `/etc/default/libvirtd` for libvirtd to listen
+  on 16514.
 
 ### Web UI authentication
 
@@ -1335,7 +1400,9 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools?kind=file\|rbd` | libvirt storage pools on a host — the valid restore `pool` choices: `file` (default) lists dir/fs/netfs pools, `rbd` the Ceph RBD pools |
 | `GET /clusters/{cluster}/domains/{uuid}/engine` | which engine would back up a domain, configured or not, and why it would be refused |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
-| `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`) |
+| `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`, with the `cloudstack` VM of its UUID) |
+| `GET/POST /virtual-infrastructure`, `GET/PATCH/DELETE /virtual-infrastructure/{name}` | virtual infrastructure CRUD (keys redacted; PATCH merges, a new `url` needs both keys) |
+| `GET /virtual-infrastructure/{name}/vms?refresh=` | its VMs, each with the `cluster`/`hypervisor` running its domain and `configured` |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
 | `GET /schedules` | recurring cron schedules (with next-run times) + pending/recent one-off backups |
 | `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |
@@ -1556,11 +1623,47 @@ behaviour.
   - `ceph`: a single-node Ceph cluster (MicroCeph snap; loop-file OSDs, or the
     disks in `CEPH_OSD_DISKS`) with an RBD-backed guest, and a separate pool +
     cephx user for CloudStack primary storage.
-  - `cloudstack`: a CloudStack management server and its database in two
+  - `cloudstack`: a CloudStack 4.23 management server and its database in two
     containers (official packages, unprivileged), admin API keys from
-    `cloudstack-env`. No zone or host is deployed.
-- `.github/workflows/lab.yml` runs the `ceph` and `cloudstack` targets in
-  separate jobs; the `ceph` job also runs `tests/lab` against the cluster.
+    `cloudstack-env`, on the management network: the containers' Docker
+    network on bridge `cloudbr0`, which agents reach directly, so the server
+    sees the address each agent's certificate is for.
+    `cloudstack-zone` adds a disabled zone with one KVM host and the
+    CloudStack Ceph pool as primary storage. The KVM host is either this
+    machine (`cloudstack-agent`, for a throwaway one: the agent reconfigures
+    libvirt and AppArmor and replaces `netfilter-persistent` with `ufw`) or
+    the guest hypervisor `cs-kvm` (`cloudstack-guest`, `CS_HOST=guest`).
+    `cloudstack-vm` enables the zone and runs a CloudStack VM, `cs-lab`, on
+    the Ceph primary storage: CirrOS registered as a direct-download template
+    (the KVM host downloads it, so no secondary storage or system VMs) on an
+    L2 network (no virtual router). It also trusts nc-backup's key on the KVM
+    host and the host's key for nc-backup and libvirt, and installs `rbd` there.
+    The Ceph pool and its offering carry the storage tag `ceph`.
+    `cloudstack-qcow` runs the same VM on the host's other primary storages:
+    `cs-nfs` on an NFS export of the KVM host to itself (tag `nfs`), and
+    `cs-local` on its local storage (enabled on the zone, a
+    `storagetype=local` offering). Both take the plain qcow2 template: only an
+    RBD pool needs the gzipped one, as the agent extracts every download into
+    RBD.
+    `cloudstack-tls` sets up TLS to the KVM host as described under SSH
+    authentication: libvirt listening, `/etc/pki/qemu`, and nc-backup's
+    certificate in `<root>/api/qemu-tls`.
+    `scripts/lab.sh cloudstack_exec <command>` runs a command in a private mount
+    namespace that resolves the KVM host's name and links `/etc/pki/libnbd` to
+    that certificate, as the image does, leaving this machine as it is.
+- `tests/lab` runs against the lab, as root, for the parts named in
+  `NC_BACKUP_LAB` (`qcow`, `ceph`, `nbd`, `ssh`, `cloudstack`); the rest are
+  skipped. `cloudstack` runs under `cloudstack_exec` and reaches the KVM host
+  as one `qemu+tls` hypervisor with `nbd_tls`. For each primary storage it
+  matches the VM by UUID and name through the API. `cs-lab` is backed up with
+  rbd over ssh and restored next to itself. `cs-nfs` and `cs-local` get a full
+  and an incremental with virtnbdbackup; stopped in CloudStack, the VM has no
+  domain and a backup is refused; after a start the next incremental continues
+  the chain; one more, with the VM paused, is verified and restored as files
+  into the VM's own pool, equal to its disk.
+- `.github/workflows/lab.yml` runs the `qcow`, `ceph` and `cloudstack` parts in
+  separate jobs, each with its `tests/lab`; the `cloudstack` job makes the
+  runner the KVM host.
 
 ---
 

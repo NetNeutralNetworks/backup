@@ -382,6 +382,47 @@ class Cluster(_Model):
         return self
 
 
+class CloudStackServer(_Model):
+    """A CloudStack management server, read with a read-only API key."""
+
+    type: Literal["cloudstack"] = "cloudstack"
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+    url: HttpUrl  # API endpoint, e.g. https://cloud.example/client/api
+    # Kept out of repr, so a traceback or log line never shows them.
+    api_key: str = Field(min_length=1, repr=False, json_schema_extra={"secret": True})
+    secret_key: str = Field(
+        min_length=1, repr=False, json_schema_extra={"secret": True}
+    )
+    # PEM certificates trusted for `url` instead of the system store.
+    ca_cert: str | None = None
+
+    secret_fields: ClassVar[tuple[str, ...]] = ("api_key", "secret_key")
+
+    @model_validator(mode="after")
+    def _validate_url(self) -> CloudStackServer:
+        parts = urlsplit(self.url)
+        if parts.username or parts.password or parts.query or parts.fragment:
+            raise ValueError("url: credentials, query and fragment are not allowed")
+        # The API key crosses this connection: https, bar a loopback address.
+        if parts.scheme != "https" and not _is_loopback(parts.hostname):
+            raise ValueError("url: must be https (http only to a loopback address)")
+        if self.ca_cert is not None and "BEGIN CERTIFICATE" not in self.ca_cert:
+            raise ValueError("ca_cert: expected PEM certificates")
+        return self
+
+
+def _is_loopback(host: str | None) -> bool:
+    try:
+        return host is not None and ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+# One virtual infrastructure, discriminated on `type`. A single
+# kind today; widen to Annotated[A | B, Field(discriminator="type")].
+VirtualInfrastructure = CloudStackServer
+
+
 class TlsConfig(_Model):
     # Server-facing TLS, always at the fixed tls_dir() paths. `nbctl pki init`
     # generates it there; to supply your own, place files at those paths — the
@@ -675,12 +716,17 @@ class AppConfig(_Model):
     config: CoreConfig = Field(default_factory=CoreConfig)
     repositories: RepositoriesConfig = Field(default_factory=RepositoriesConfig)
     clusters: list[Cluster] = Field(default_factory=list)
+    # Virtual infrastructure (CloudStack) the clusters' VMs are matched against.
+    virtual_infrastructure: list[VirtualInfrastructure] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _unique_clusters_and_vms(self) -> AppConfig:
         names = [c.name for c in self.clusters]
         if len(names) != len(set(names)):
             raise ValueError("duplicate cluster name")
+        servers = [s.name for s in self.virtual_infrastructure]
+        if len(servers) != len(set(servers)):
+            raise ValueError("duplicate virtual infrastructure name")
         uuids = [v.uuid for c in self.clusters for v in c.vms]
         if len(uuids) != len(set(uuids)):
             raise ValueError("duplicate VM uuid across clusters")

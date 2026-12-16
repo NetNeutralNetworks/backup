@@ -85,9 +85,17 @@ class PoolList(BaseModel):
     pools: list[discovery.StoragePool]
 
 
+class CloudStackRef(BaseModel):
+    """The CloudStack VM a domain is: its id is the domain UUID."""
+
+    server: str
+    name: str  # as the CloudStack UI lists it
+    display_name: str | None
+
+
 class DiscoveredDomain(BaseModel):
     uuid: str
-    name: str | None
+    name: str | None  # libvirt domain name
     state: str | None
     hypervisor: str | None
     configured: bool
@@ -96,6 +104,7 @@ class DiscoveredDomain(BaseModel):
     last_backup_level: str | None
     last_backup_job_id: str | None
     last_backup_ok_at: str | None  # last succeeded/skipped backup
+    cloudstack: CloudStackRef | None = None
 
 
 class DiscoverList(BaseModel):
@@ -263,7 +272,8 @@ async def list_cluster_discovered_vms(
 
     Served instantly from the last-known snapshot (survives a restart) with its
     `as_of` timestamp; each domain is flagged `configured` when its uuid is a VM
-    in any cluster. `?refresh=true` forces a live `virsh` fan-out first and
+    in any cluster, and carries the CloudStack VM of its uuid, if any.
+    `?refresh=true` forces a live `virsh` fan-out and a CloudStack read first and
     updates the snapshot. A cold snapshot is computed inline on first read.
     """
     state = request.app.state
@@ -272,11 +282,22 @@ async def list_cluster_discovered_vms(
     if refresh:
         errors = await state.discovery_cache.refresh_cluster(cluster)
     snapshot = await state.discovery_cache.get(cluster)
+    infra = await state.virtual_infrastructure.all(refresh=refresh)
+    errors += [f"{s.server}: {s.error}" for s in infra if s.error]
+    known = {
+        vm.id: {"server": s.server, "name": vm.name, "display_name": vm.display_name}
+        for s in infra
+        for vm in s.vms
+    }
     configured = all_vm_uuids(state.config.clusters)
     fields = tuple(DiscoveredDomain.model_fields)
     return {
         "domains": [
-            {**{k: r.get(k) for k in fields}, "configured": r["uuid"] in configured}
+            {
+                **{k: r.get(k) for k in fields},
+                "configured": r["uuid"] in configured,
+                "cloudstack": known.get(r["uuid"]),
+            }
             for r in snapshot["domains"]
         ],
         "as_of": snapshot["as_of"],
