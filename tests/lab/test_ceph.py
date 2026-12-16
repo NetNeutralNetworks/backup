@@ -292,6 +292,115 @@ def test_restore_job(tmp_path):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
+def test_differential_restores_to_its_moment(tmp_path):
+    """Full, then two differentials: each exports from the full's snapshot and
+    leaves it the only one. The second is taken with the guest paused, next to
+    a reference snapshot; a restore of the latest state (full + newest
+    differential, into the other pool) must equal that reference. An
+    incremental then moves the anchor on."""
+    repo = tmp_path / "repo"
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "lab", "dir": str(repo)}]},
+        clusters=[
+            {
+                "name": "lab",
+                "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                "vms": [{"uuid": GUEST_RBD}],
+            }
+        ],
+    )
+    jm = JobManager(lambda: cfg)
+    cluster = cfg.clusters[0]
+    vm = cluster.vms[0]
+    ref = "labtest-ref"
+    images: dict[str, rbd.Image] = {}
+
+    def own_snaps(image: rbd.Image) -> list[str]:
+        names = rbd.parse_snap_names(_rbd(image, rbd.snap_ls(image)).stdout.decode())
+        return [n for n in names if n.startswith(rbd.SNAP_PREFIX)]
+
+    def latest(chain, dev: str) -> list[str]:
+        files = catalog.chain_data_files(
+            repo, GUEST_RBD, chain.parent.name, chain.name, dev
+        )
+        return [f.name for f in files]
+
+    async def run(submit, *args, **kwargs):
+        job = await submit(cluster, vm, *args, **kwargs)
+        await job.done.wait()
+        return job
+
+    async def scenario():
+        full = await run(jm.submit_backup, None)
+        images.update(full.rbd.disks)
+        first = await run(jm.submit_backup, "diff")
+        await asyncio.sleep(1.1)  # differentials are named to the second
+        _virsh("suspend", GUEST_RBD)
+        try:
+            second = await run(jm.submit_backup, "diff")
+            for image in images.values():
+                _rbd(image, ["snap", "create", f"{image.spec}@{ref}"], check=True)
+        finally:
+            _virsh("resume", GUEST_RBD)
+        anchors = {dev: own_snaps(image) for dev, image in images.items()}
+        files = {dev: latest(full.output_dir, dev) for dev in images}
+        restore = await run(jm.submit_restore, pool=OTHER_POOL, mode="files_only")
+        inc = await run(jm.submit_backup, None)
+        verify = await run(jm.submit_verify)
+        return full, first, second, anchors, files, restore, inc, verify
+
+    other = rbd.Image(OTHER_POOL, "x")
+    try:
+        full, first, second, anchors, files, restore, inc, verify = asyncio.run(
+            scenario()
+        )
+        other = rbd.Image(OTHER_POOL, "x", auth=images["vda"].auth)
+        chain = full.output_dir
+        for job in (full, first, second, restore, inc, verify):
+            assert (job.status, job.error) == ("succeeded", None), job.lines[-5:]
+        assert [j.level for j in (full, first, second, inc)] == [
+            "full",
+            "diff",
+            "diff",
+            "inc",
+        ]
+        assert _virsh("domstate", GUEST_RBD).stdout.strip() == "running"
+        restored = _rbd(other, ["ls", OTHER_POOL]).stdout.decode().split()
+        for dev, image in images.items():
+            assert anchors[dev] == [rbd.snap_name(chain.name, 0)]
+            assert files[dev] == [
+                f"{dev}.full.data",
+                rbd.data_file(dev, "diff", second.rbd.ident),
+            ]
+            (name,) = (n for n in restored if n.startswith(image.name))
+            new = rbd.Image(OTHER_POOL, name, auth=image.auth)
+            assert _rbd(new, rbd.snap_ls(new)).stdout.strip() in (b"", b"[]")
+            copy = _rbd(new, ["export", new.spec, "-"], check=True)
+            source = _rbd(image, ["export", f"{image.spec}@{ref}", "-"], check=True)
+            assert source.stdout and (
+                hashlib.sha256(copy.stdout).digest()
+                == hashlib.sha256(source.stdout).digest()
+            )
+            # The incremental replaced the differentials and moved the anchor.
+            assert own_snaps(image) == [rbd.snap_name(chain.name, 1)]
+            assert latest(chain, dev) == [
+                f"{dev}.full.data",
+                f"{dev}.inc.ncbackup.1.data",
+            ]
+        assert sum(".diff." in line for line in verify.lines) == 2 * len(images)
+    finally:
+        _virsh("resume", GUEST_RBD)
+        for name in _rbd(other, ["ls", OTHER_POOL]).stdout.decode().split():
+            if rbd.RESTORE_TAG in name:
+                leftover = rbd.Image(OTHER_POOL, name, auth=other.auth)
+                _rbd(leftover, rbd.remove(leftover))
+        for image in images.values():
+            _rbd(image, ["snap", "rm", f"{image.spec}@{ref}"])
+            for name in own_snaps(image):
+                _rbd(image, rbd.snap_rm(image, name))
+    assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
+
+
 def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
     """A never-started VM on its own image, with hand-made firmware, NVRAM and
     TPM state files: a backup saves them, and after the VM and its files are
@@ -408,12 +517,13 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
             _rbd(target, rbd.remove(target))
         if chain is not None:
             _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, 0)))
-        _rbd(image, ["rm", image.spec])
+        removed = _rbd(image, ["rm", image.spec])
         for path in [*files, *swtpm]:
             if os.path.isdir(path):
                 shutil.rmtree(path)
             elif os.path.exists(path):
                 os.unlink(path)
+    assert removed.returncode == 0, removed.stderr
 
 
 @pytest.mark.skipif(not shutil.which("swtpm"), reason="needs swtpm")

@@ -59,11 +59,27 @@ class RbdRun:
 
     hv: Hypervisor
     disks: dict[str, rbd.Image]  # target dev → image
-    point: int  # restore point this run writes; 0 = the chain's full
+    # Restore point this run writes (0 = the chain's full); for a differential
+    # the point it adds to.
+    point: int
     threshold: int | None = None  # skip an incremental below these changed bytes
     # The chain can be continued: the run completed, or was undone cleanly.
     intact: bool = False
     notes: tuple[str, ...] = ()  # said at the start of the run
+    diff: int | None = None  # a differential: when it was taken (epoch seconds)
+
+    @property
+    def ident(self) -> int | str:
+        """What this run's snapshot and files are named after."""
+        return self.point if self.diff is None else f"{self.point}-{self.diff}"
+
+    def snapshots(self, chain: str) -> tuple[str, str | None]:
+        """This run's snapshot and the one its export starts from (None: a full)."""
+        parent = self.point if self.diff is not None else self.point - 1
+        return (
+            rbd.snap_name(chain, self.ident),
+            rbd.snap_name(chain, parent) if parent >= 0 else None,
+        )
 
 
 @dataclass
@@ -75,9 +91,9 @@ class RbdRestore:
     disks: dict[str, tuple[rbd.Image, list[pathlib.Path]]]
     saved_xml: str  # the definition saved with the restore point
     chain: pathlib.Path
-    point: int
+    point: int | str  # restore point, or the ident of the differential on top
     name: str | None = None  # define the VM under this name; None = images only
-    libvirt_pool: str | None = None  # the pool the images were restored into
+    libvirt_pools: tuple[str, ...] = ()  # the pools that take the images
     domain_xml: str | None = None  # ... from this definition
 
 
@@ -499,35 +515,39 @@ class RbdJobsMixin:
         record: Record,
     ) -> tuple[pathlib.Path, str, RbdRun, int]:
         """Chain folder, level, run state and size estimate for an RBD backup."""
-        if (level or vm.type.value) == "diff":
-            raise ValueError(
-                "differential backups are not supported for Ceph RBD disks; use inc"
-            )
         chain, eff_level = self._resolve_chain(
             vm, level, now, last_broken, backup_dir, "rbd"
         )
-        point: int | None = 0
-        if eff_level == "inc":
-            point = self._rbd_next_point(hv, chain, disks, record)
-            if point is None:
-                chain, eff_level, point = chain.parent / chain_dir_name(now), "full", 0
-        if point == 0 and chain.is_dir() and any(chain.iterdir()):
-            # Chain folders are named to the second; never write into another's.
+        run = RbdRun(hv, disks, 0, vm.threshold)
+        if eff_level in ("inc", "diff"):
+            last = self._rbd_last_point(hv, chain, disks, record)
+            if last is None:
+                chain, eff_level = chain.parent / chain_dir_name(now), "full"
+            elif eff_level == "diff":
+                run.point, run.diff = last, int(now.timestamp())
+            else:
+                run.point = last + 1
+        # Chain folders and differentials are named to the second; never write
+        # into another's.
+        if eff_level in ("full", "copy") and chain.is_dir() and any(chain.iterdir()):
             raise ValueError(f"chain folder {chain.name} is taken; try again")
+        if any(
+            (chain / rbd.data_file(d, eff_level, run.ident)).exists() for d in disks
+        ):
+            raise ValueError(f"backup {run.ident} of {chain.name} exists; try again")
         reserved = 0
         if self._config().config.backup.min_free_percent > 0:
-            parent = rbd.snap_name(chain.name, point - 1) if point else None
+            parent = run.snapshots(chain.name)[1]
             try:
                 reserved = self._rbd_size(hv, disks, parent, record)
             except JobError as exc:  # best-effort, like the virtnbd estimate
                 logger.warning("size estimate for %s failed: %s", vm.uuid, exc)
                 reserved = self._rbd_provisioned(hv, disks, record)
         unused = [n for n in ("compress", "raw") if getattr(vm, n)]
-        notes = tuple(
+        run.notes = tuple(
             f"[nc-backup] the VM's `{n}` setting does not apply to Ceph RBD disks"
             for n in unused
         )
-        run = RbdRun(hv, disks, point, vm.threshold, notes=notes)
         return chain, eff_level, run, reserved
 
     def _rbd_provisioned(
@@ -544,16 +564,15 @@ class RbdJobsMixin:
                 return 0
         return total
 
-    def _rbd_next_point(
+    def _rbd_last_point(
         self,
         hv: Hypervisor,
         chain: pathlib.Path,
         disks: dict[str, rbd.Image],
         record: Record,
     ) -> int | None:
-        """The restore point an incremental on `chain` writes, or None when the
-        chain can't be continued: its disks changed, or an image lost the
-        snapshot of the chain's newest point."""
+        """The newest restore point of `chain`, or None when the chain can't be
+        continued: its disks changed, or an image lost that point's snapshot."""
         meta = catalog.read_chain_meta(chain) or {}
         last = catalog.last_point(chain)
         if last is None or meta.get("disks") != {
@@ -567,7 +586,7 @@ class RbdJobsMixin:
                     return None
         except (JobError, rbd.InvalidName):
             return None
-        return last + 1
+        return last
 
     # ---- the backup phase ---------------------------------------------------
 
@@ -597,14 +616,14 @@ class RbdJobsMixin:
 
     async def _rbd_backup(self, job: Job, log_file: TextIO | None) -> tuple[int, bool]:
         """The backup phase of an RBD job: snapshot every disk under one freeze,
-        export each diff into the chain, then move the anchor snapshot. Returns
-        (rc, timed_out) like `_exec_phase`; a run that does not complete takes
-        its snapshots and partial files back."""
+        export each diff into the chain, then move the anchor snapshot (a
+        differential leaves it where it is). Returns (rc, timed_out) like
+        `_exec_phase`; a run that does not complete takes its snapshots and
+        partial files back."""
         run, chain = job.rbd, job.output_dir
         assert run is not None and chain is not None
         hv, disks = run.hv, run.disks
-        snap = rbd.snap_name(chain.name, run.point)
-        parent = rbd.snap_name(chain.name, run.point - 1) if run.point else None
+        snap, parent = run.snapshots(chain.name)
         created: list[rbd.Image] = []
         partials: dict[pathlib.Path, pathlib.Path] = {}  # partial → final name
         try:
@@ -648,7 +667,7 @@ class RbdJobsMixin:
                 job.uuid,
                 xml,
                 chain,
-                run.point,
+                run.ident,
                 partials,
             ):
                 self._rbd_say(job, log_file, note)
@@ -658,7 +677,7 @@ class RbdJobsMixin:
                 hv,
                 job.uuid,
                 chain,
-                run.point,
+                run.ident,
                 partials,
             ):
                 self._rbd_say(job, log_file, note)
@@ -668,9 +687,9 @@ class RbdJobsMixin:
                     job, self._rbd, hv, image, rbd.info(image)
                 )
                 if info.returncode == 0:
-                    name = vmstate.saved_name(dev, run.point) + ".rbd.json"
+                    name = vmstate.saved_name(dev, run.ident) + ".rbd.json"
                     _partial(chain / name, partials).write_text(info.stdout, "utf-8")
-                final = chain / rbd.data_file(dev, job.level, run.point)
+                final = chain / rbd.data_file(dev, job.level, run.ident)
                 argv = self._rbd_argv(hv, image, rbd.export_diff(image, snap, parent))
                 self._rbd_say(
                     job, log_file, f"[nc-backup] exporting {dev}: {image.spec}"
@@ -688,7 +707,7 @@ class RbdJobsMixin:
                 _partial(sidecar, partials).write_text(
                     f"{digest}  {final.name}\n", encoding="utf-8"
                 )
-            config = chain / rbd.config_file(run.point)
+            config = chain / rbd.config_file(run.ident)
             _partial(config, partials).write_text(xml, encoding="utf-8")
             for partial, final in partials.items():
                 partial.rename(final)
@@ -698,10 +717,12 @@ class RbdJobsMixin:
         finally:
             if not run.intact:
                 run.intact = await self._rbd_undo(job, snap, created, partials)
-        # The new snapshot is the anchor of the next incremental; a copy keeps none.
-        for name in filter(None, [parent, snap if job.level == "copy" else None]):
+        # The new snapshot is the anchor of the next incremental. A copy keeps
+        # none; a differential keeps the one it started from.
+        stale = snap if job.level in ("copy", "diff") else parent
+        if stale is not None:
             for failure in await self._rbd_thread(
-                job, self._rbd_remove_snapshots, hv, created, name, always=True
+                job, self._rbd_remove_snapshots, hv, created, stale, always=True
             ):
                 self._rbd_say(job, log_file, f"[nc-backup] {failure}")
         return 0, False
@@ -922,7 +943,8 @@ class RbdJobsMixin:
         rotation: str,
         chain: str,
         *,
-        pool: tuple[str, str] | None,  # libvirt rbd pool, its Ceph pool
+        pool: str | None,  # a libvirt rbd pool of `hv`; None = each disk's own
+        pools: dict[str, str],  # the active libvirt rbd pools of `hv` → Ceph pool
         until: str | None,
         name: str | None,
         redefine: bool,
@@ -934,13 +956,25 @@ class RbdJobsMixin:
         unless `redefine`). Raises ValueError for a request the chain can't
         serve."""
         chain_dir = catalog.chain_path(backup_dir, uuid, rotation, chain)
-        point = catalog.last_point(chain_dir)
+        point: int | str | None = catalog.last_point(chain_dir)
         if until is not None:
             if until not in catalog.restore_points(backup_dir, uuid, rotation, chain):
                 raise ValueError(f"unknown restore point {until!r} for this chain")
             point = int(until.rsplit(".", 1)[1])
         if point is None:
             raise ValueError("the chain has no full backup")
+        in_chain = catalog.chain_disks(p.name for p in chain_dir.iterdir())
+        files = {
+            dev: catalog.chain_data_files(
+                backup_dir, uuid, rotation, chain, dev, until=until
+            )
+            for dev in in_chain
+        }
+        # Every disk must end at the same backup, or the VM would be torn.
+        tails = {f[-1].name.removeprefix(dev) for dev, f in files.items() if f}
+        if len(tails) != 1:
+            raise ValueError("the chain's disks do not end at the same backup")
+        point = rbd.diff_ident(next(iter(tails))) or point
         # The saved definition names each disk's image and how to reach Ceph.
         try:
             xml = (chain_dir / rbd.config_file(point)).read_text(encoding="utf-8")
@@ -950,27 +984,35 @@ class RbdJobsMixin:
                 f"no usable VM definition saved with restore point {point}: {exc}"
             ) from exc
         sources = {d.dev: d.rbd for d in saved if d.rbd is not None}
-        libvirt_pool, pool = pool or (None, None)
-        if pool is not None and sources:
+        if pool is not None and pool not in pools:
+            raise discovery.PoolNotFound(pool, "rbd")
+        ceph_pool = pools[pool] if pool is not None else None
+        if ceph_pool is not None and sources:
             # The VM's Ceph client must be able to use the pool too.
             via = next(iter(sources.values()))
-            result = self._rbd(hv, via, rbd.pool_stats(pool), lambda argv: None)
+            result = self._rbd(hv, via, rbd.pool_stats(ceph_pool), lambda argv: None)
             if result.returncode != 0:
                 raise ValueError(
-                    str(_failed(f"Ceph pool '{pool}': rbd pool stats", result))
+                    str(_failed(f"Ceph pool '{ceph_pool}': rbd pool stats", result))
                 )
-        in_chain = catalog.chain_disks(p.name for p in chain_dir.iterdir())
         stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+        libvirt_pool = {ceph: name for name, ceph in pools.items()}
         targets: dict[str, tuple[rbd.Image, list[pathlib.Path]]] = {}
         for dev in in_chain if name or not disks else disks:
-            files = catalog.chain_data_files(
-                backup_dir, uuid, rotation, chain, dev, until=until
-            )
-            if dev not in sources or not files:
+            if dev not in sources or not files.get(dev):
                 raise ValueError(f"disk '{dev}' is not in this backup")
-            targets[dev] = (rbd.restore_target(sources[dev], stamp, pool), files)
+            image = rbd.restore_target(sources[dev], stamp, ceph_pool)
+            # Fail closed: a host that does not have the pool is no target.
+            if image.pool not in libvirt_pool:
+                raise ValueError(
+                    f"hypervisor '{hv.name}' has no active libvirt rbd pool for "
+                    f"Ceph pool '{image.pool}'"
+                )
+            targets[dev] = (image, files[dev])
         plan = RbdRestore(hv, targets, xml, chain_dir, point)
-        plan.libvirt_pool = libvirt_pool
+        plan.libvirt_pools = tuple(
+            sorted({libvirt_pool[image.pool] for image, _ in targets.values()})
+        )
         if name:
             images = {dev: image for dev, (image, _) in targets.items()}
             plan.name = name if redefine else f"{name}{rbd.RESTORE_TAG}{stamp}"
@@ -1038,11 +1080,11 @@ class RbdJobsMixin:
                 )
                 self._rbd_say(job, log_file, f"[nc-backup] {name}")
             done = True  # from here on a failure leaves the images and the VM
-            if plan.libvirt_pool is not None:  # so libvirt lists the new volumes
+            for pool in plan.libvirt_pools:  # so libvirt lists the new volumes
                 await self._rbd_thread(
                     job,
-                    lambda record: self._rbd_virsh(
-                        hv, record, "pool-refresh", str(plan.libvirt_pool)
+                    lambda record, pool=pool: self._rbd_virsh(
+                        hv, record, "pool-refresh", pool
                     ),
                     phase="restore",
                 )
@@ -1228,9 +1270,9 @@ class RbdJobsMixin:
         """Verify the files a backup just wrote against their stream checksums."""
         run, chain = job.rbd, job.output_dir
         assert run is not None and chain is not None
-        parent = rbd.snap_name(chain.name, run.point - 1) if run.point else None
+        parent = run.snapshots(chain.name)[1]
         groups = [
-            ([chain / rbd.data_file(dev, job.level, run.point)], parent)
+            ([chain / rbd.data_file(dev, job.level, run.ident)], parent)
             for dev in run.disks
         ]
         return await self._rbd_verify(job, groups, log_file)
@@ -1251,6 +1293,13 @@ class RbdJobsMixin:
             (catalog.chain_data_files(backup_dir, job.uuid, rotation, chain, d), None)
             for d in disks
         ]
+        # Differentials an increment or a newer one replaced: each on its own.
+        used = {path for files, _ in groups for path in files}
+        for path in sorted(chain_dir.iterdir()):
+            ident = rbd.diff_ident(path.name)
+            if ident is not None and path not in used:
+                after = rbd.snap_name(chain, int(ident.split("-")[0]))
+                groups.append(([path], after))
         if not groups or not all(files for files, _ in groups):
             problem: str | None = "the chain has a disk without a full backup"
         else:

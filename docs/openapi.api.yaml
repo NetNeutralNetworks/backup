@@ -2973,7 +2973,11 @@ paths:
 
         from `…/pools?kind=rbd`; an existing image is never written to. `pool` is
 
-        required for any other chain.'
+        required for any other chain. Either way the target hypervisor must have
+
+        an active libvirt storage pool for where the images go, or the request is
+
+        refused.'
       operationId: trigger_restore_api_v1_vms__uuid__restore_post
       parameters:
       - name: uuid

@@ -1297,8 +1297,10 @@ def test_restore_runs(tmp_path, monkeypatch):
         )
 
 
-def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path):
-    from nc_backup import catalog
+def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path, monkeypatch):
+    from nc_backup import catalog, discovery
+
+    monkeypatch.setattr(discovery, "list_pools", lambda *a, **k: [])
 
     uuid = "a1a1a1a1-1111-1111-1111-111111111111"
     cfg = AppConfig(

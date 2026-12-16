@@ -147,9 +147,12 @@ elif sub == "qemu-agent-command":
         off = "-ProtectionAsErrorLevel D:" in args
         print(json.dumps({"return": {"exited": True, "exitcode": int(off), "out-data": out}}))
 elif sub == "pool-list":
-    print("scratchpool")
+    # state/pools: the host's libvirt rbd pools, if not these two.
+    pools = state / "pools"
+    print(pools.read_text() if pools.exists() else "vms\nscratchpool")
 elif sub == "pool-dumpxml":
-    print("<pool type='rbd'><name>scratchpool</name><source><name>scratch</name></source></pool>")
+    ceph = {"vms": "libvirt", "scratchpool": "scratch"}[sys.argv[4]]
+    print(f"<pool type='rbd'><name>{sys.argv[4]}</name><source><name>{ceph}</name></source></pool>")
 elif sub == "dominfo":
     print("Autostart:      " + ("enable" if (state / "autostart").exists() else "disable"))
 elif sub == "domuuid":
@@ -562,12 +565,120 @@ def test_mixed_vm_is_refused_whatever_disks_selects(tmp_path, monkeypatch, lab):
     assert lab.calls() == []
 
 
-def test_diff_level_is_refused(tmp_path, monkeypatch, lab):
-    _disks(monkeypatch, "vda")
+def test_differential_adds_to_the_anchor_and_leaves_it(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
     jm, cfg = _manager(tmp_path)
-    with pytest.raises(ValueError, match="differential"):
-        asyncio.run(_backup(jm, cfg, "diff"))
-    assert jm._active == {}
+    cluster = cfg.clusters[0]
+    repo = tmp_path / "b"
+
+    def latest(chain):
+        files = catalog.chain_data_files(
+            repo, UUID, chain.parent.name, chain.name, "vda"
+        )
+        return [f.name for f in files]
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        first = await _backup(jm, cfg, "diff")
+        await asyncio.sleep(1.1)  # differentials are named to the second
+        second = await _backup(jm, cfg, "diff")
+        chain = full.output_dir
+        state = lab.snaps(), latest(chain)
+        restore = await jm.submit_restore(cluster, cluster.vms[0])
+        await restore.done.wait()
+        inc = await _backup(jm, cfg)
+        verify = await jm.submit_verify(cluster, cluster.vms[0])
+        await verify.done.wait()
+        return chain, first, second, state, restore, inc, verify
+
+    chain, first, second, state, restore, inc, verify = asyncio.run(scenario())
+    assert [(j.status, j.level, j.error) for j in (first, second, inc)] == [
+        ("succeeded", "diff", None),
+        ("succeeded", "diff", None),
+        ("succeeded", "inc", None),
+    ]
+    assert first.output_dir == second.output_dir == inc.output_dir == chain
+    one, two = (j.rbd.ident for j in (first, second))
+    assert one.startswith("0-") and two.startswith("0-") and one < two
+    assert {
+        f"vda.diff.ncbackup.{two}.data",
+        f"vda.diff.ncbackup.{two}.data.sha256",
+        f"vdb.diff.ncbackup.{two}.data",
+        f"vmconfig.ncbackup.{two}.xml",
+        f"vda.ncbackup.{two}.rbd.json",
+    } <= _files(chain)
+    # Both start at the full's snapshot, which stayed the only one.
+    anchor = f"ncbackup-{chain.name}-0"
+    for ident in (one, two):
+        diff = rbddiff.read(chain / f"vdb.diff.ncbackup.{ident}.data")
+        assert diff.from_snap == anchor
+        assert diff.to_snap == f"ncbackup-{chain.name}-{ident}"
+    snaps, files = state
+    assert snaps == {"libvirt/guest-vda": [anchor], "libvirt/guest-vdb": [anchor]}
+    # The latest state is the full plus the newest differential ...
+    assert files == ["vda.full.data", f"vda.diff.ncbackup.{two}.data"]
+    assert restore.status == "succeeded"
+    vda = lab.images()[0]
+    assert [i[1] for i in lab.imports() if i[0] == vda] == [
+        anchor,
+        f"ncbackup-{chain.name}-{two}",
+    ]
+    assert lab.snaps()[vda] == []
+    # ... until an increment replaces them; they are no restore points.
+    assert inc.rbd.point == 1
+    assert latest(chain) == ["vda.full.data", "vda.inc.ncbackup.1.data"]
+    assert catalog.restore_points(repo, UUID, chain.parent.name, chain.name) == [
+        "ncbackup.0",
+        "ncbackup.1",
+    ]
+    assert lab.snaps()["libvirt/guest-vda"] == [f"ncbackup-{chain.name}-1"]
+    # Verify still checks the replaced differentials.
+    assert (verify.status, verify.error) == ("succeeded", None)
+    assert (
+        sum(".diff." in line and "sha256 matches" in line for line in verify.lines) == 4
+    )
+
+
+def test_restore_with_a_differential_uses_the_state_saved_with_it(
+    tmp_path, monkeypatch, lab
+):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path, name="web")
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        diff = await _backup(jm, cfg, "diff")
+        config = full.output_dir / f"vmconfig.ncbackup.{diff.rbd.ident}.xml"
+        config.write_text(config.read_text().replace("<domain", "<domain id='7'", 1))
+        ok = await jm.submit_restore(cluster, cluster.vms[0])
+        await ok.done.wait()
+        # One disk lost its differential: the disks no longer end together.
+        (full.output_dir / f"vdb.diff.ncbackup.{diff.rbd.ident}.data").unlink()
+        with pytest.raises(ValueError, match="do not end at the same backup"):
+            await jm.submit_restore(cluster, cluster.vms[0])
+        return ok
+
+    ok = asyncio.run(scenario())
+    assert (ok.status, ok.error) == ("succeeded", None)
+    assert lab.defined().get("id") == "7"
+
+
+def test_failed_differential_keeps_the_chain(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+
+    async def scenario():
+        full = await _backup(jm, cfg, "diff")  # no chain yet: a full
+        before = _files(full.output_dir)
+        lab.fail("export-diff", "libvirt/guest-vdb")
+        return full, before, await _backup(jm, cfg, "diff")
+
+    full, before, diff = asyncio.run(scenario())
+    assert full.level == "full" and (diff.status, diff.level) == ("failed", "diff")
+    assert _files(full.output_dir) == before
+    anchor = f"ncbackup-{full.output_dir.name}-0"
+    assert lab.snaps() == {"libvirt/guest-vda": [anchor], "libvirt/guest-vdb": [anchor]}
 
 
 def test_verify_on_demand(tmp_path, monkeypatch, lab):
@@ -677,6 +788,7 @@ def test_restore_into_new_images_and_define_a_copy(tmp_path, monkeypatch, lab):
         vdb: [],
     }
     assert not any(c.startswith("rbd rm") for c in lab.calls())
+    assert lab.calls().count("virsh pool-refresh") == 1  # the host's pool for them
     # The copy, as the qcow restore defines one: own name from the configured
     # VM name, no uuid or MAC address, and only the restored disks (no vdc, no
     # cdrom), on the new images.
@@ -803,6 +915,12 @@ def test_restore_requests_the_chain_cannot_serve(tmp_path, monkeypatch, lab):
             discovery.PoolNotFound, match="Ceph RBD storage pool 'scratch'"
         ):
             await jm.submit_restore(cluster, cluster.vms[0], pool="scratch")
+        # A host without a libvirt rbd pool for the images' Ceph pool is no
+        # target, nor is one whose pool is not active.
+        for listed in ("scratchpool", ""):
+            (lab.path / "pools").write_text(listed)
+            with pytest.raises(ValueError, match="no active libvirt rbd pool for"):
+                await jm.submit_restore(cluster, cluster.vms[0])
 
     asyncio.run(scenario())
     assert lab.images() == [] and jm._active == {}

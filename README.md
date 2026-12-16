@@ -222,7 +222,7 @@ nbctl hypervisors add cluster-a --json '{"name": "hv1", "fqdn": "hv1.example.com
 nbctl domains cluster-a           # discover libvirt domains to add
 nbctl vms add cluster-a --json '{"uuid": "...", "schedule": "0 1 * * *"}'
 
-nbctl backup <uuid> [--level full|inc|copy|auto]   # manual run
+nbctl backup <uuid> [--level full|inc|diff|copy|auto]   # manual run
 nbctl jobs                        # history (newest first)
 nbctl stream <job-id>             # live output (SSE)
 nbctl cancel <job-id>
@@ -327,7 +327,9 @@ virtnbdmap -f ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}/vda.full.data
 
 A restore writes every disk to a new image `<image>-restored-<timestamp>` in
 its original pool (`--pool` picks a libvirt rbd pool) and defines the VM on those images
-as `<name>-restored-<timestamp>`. Existing images are never written.
+as `<name>-restored-<timestamp>`. Existing images are never written. The target
+hypervisor needs an active libvirt rbd pool for the Ceph pool the images go
+into; a restore to a host without one is refused.
 
 Without nc-backup: an RBD chain holds one `rbd export-diff` file per disk and
 restore point. Apply them in order to a new image, on a host with `rbd` and
