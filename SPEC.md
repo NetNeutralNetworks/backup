@@ -62,7 +62,7 @@ clusters:
         name: <last-known-name>          # informational; refreshed from libvirt
         type: auto | copy                # default backup level
         compress: false
-        raw: false                       # also back up raw (non-qcow2) disks
+        raw: false                       # also back up raw (non-qcow2) disks: full/copy only
         verify: true                     # post-backup verify phase (default on)
         disks: []                        # target dev names; empty = all
         schedule: "<5-field cron>"       # omit → not auto-scheduled (manual only)
@@ -131,7 +131,11 @@ new chain folder** when:
 - the VM's **compression was toggled** on↔off versus the latest chain (a chain
   mixing compressed and uncompressed data files is no longer mappable), or
 - the latest chain was written by the **other engine** (the VM's disks moved
-  between Ceph RBD and file/block storage).
+  between Ceph RBD and file/block storage), or
+- the backup includes **raw disks** (`raw: true`, raw file/block disks among
+  those backed up). A raw disk has no dirty bitmap, so an incremental would
+  leave it at the full's state: such a VM gets fulls and copies only, and an
+  inc/diff request for it is refused.
 
 Otherwise it **continues the latest chain** (incremental). A broken chain is
 superseded by a fresh full *without* discarding the earlier chain's good restore
@@ -411,7 +415,7 @@ backup_server:
           name: FW02                            # informational; refreshed from libvirt
           type: auto                            # auto (full+incremental) | copy
           compress: true
-          raw: false                            # also back up raw (non-qcow2) disks
+          raw: false                            # also back up raw (non-qcow2) disks: full/copy only
           disks: []                             # target dev names; empty = all
           schedule: "* * 2,15 * *"              # omit → manual only
           rotation: "0 0 1 * *"                 # rotation-period cron; MUST be unset for copy
@@ -1169,8 +1173,12 @@ distinct `command` events on the stream; suppressed by
   (default false → isolated `{name}-restored`), `disks` (files-only: target devs
   to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
   subset runs it once per disk as sequential phases in the one job. Also restores
-  orphans (explicit `target_cluster` or `target_hypervisor` required). A Ceph
-  RBD chain is restored with `rbd import-diff` (§6).
+  orphans (explicit `target_cluster` or `target_hypervisor` required). A
+  `define` restore of a backup with raw disks (`raw: true`, by the VM
+  definition saved in the chain; assumed when none is readable) is refused:
+  virtnbdrestore copies them but leaves the defined copy on the source VM's raw
+  disk files. Restore them `files_only`. A Ceph RBD chain is restored with
+  `rbd import-diff` (§6).
 - **Catalog** (filesystem-derived, works without the DB): list chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a whole chain (always requires
   `?force=true`; 409 if a job runs). Both listings expose a chain's

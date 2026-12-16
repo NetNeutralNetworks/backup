@@ -193,7 +193,7 @@ async function vmEditDialog(vm) {
       <label class="check"><input type="checkbox" class="toggle" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
       <div class="form-warning" id="e-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data.</div>
       ${compressLevelFieldHtml("e", vm.compress_level)}
-      <label class="check"><input type="checkbox" class="toggle" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
+      <label class="check"><input type="checkbox" class="toggle" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks (full/copy backups only)</label>
     </div>
     <label class="check"><input type="checkbox" class="toggle" id="e-verify" ${vm.verify === false ? "" : "checked"}> verify each backup after it completes</label>
     <div class="form-error" id="e-error"></div>
@@ -337,7 +337,7 @@ export async function vmAddDialog(clusterName, opts = {}) {
       ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
       <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
       ${compressLevelFieldHtml("a", null)}
-      <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
+      <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks (full/copy backups only)</label>
       <p class="muted small" id="a-rbd-note" hidden>Compress and raw do not apply to Ceph RBD VMs: they stay off for those.</p>
       <label class="check"><input type="checkbox" class="toggle" id="a-verify" checked> verify each backup after it completes</label>
       <div class="form-error" id="a-error"></div>

@@ -363,6 +363,7 @@ class Disk:
     # Why an rbd disk can't be backed up (unsafe name, no secret uuid). Kept on
     # the disk instead of raised, so listing never fails for the other disks.
     problem: str | None = None
+    format: str = ""  # the driver's type: qcow2 | raw | …
 
 
 def _rbd_image(disk: ET.Element) -> rbd.Image | None:
@@ -432,8 +433,16 @@ def parse_disks(xml: str) -> list[Disk]:
             image = _rbd_image(disk)
         except rbd.InvalidName as exc:
             problem = str(exc)
-        disks.append(Disk(dev, disk.get("type") or "", image, problem))
+        driver = disk.find("driver")
+        fmt = (driver.get("type") if driver is not None else None) or ""
+        disks.append(Disk(dev, disk.get("type") or "", image, problem, fmt))
     return disks
+
+
+def raw_disks(disks: list[Disk]) -> list[str]:
+    """The devs of the raw file/block disks: no dirty bitmap, so no incremental
+    can cover them."""
+    return [d.dev for d in disks if d.format == "raw" and d.type != "network"]
 
 
 def _parse_domblkinfo(text: str) -> int:

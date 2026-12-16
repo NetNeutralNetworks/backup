@@ -1337,6 +1337,54 @@ def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path, monkeypatch)
         )
 
 
+def test_restore_with_raw_disks_defines_no_vm(tmp_path, monkeypatch):
+    """virtnbdrestore leaves a defined copy on the source VM's raw disk files:
+    a backup with raw disks restores as files only."""
+    import nc_backup.hypervisor.discovery as discovery
+
+    monkeypatch.setattr(
+        discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
+    )
+    uuid = "a1a1a1a1-1111-1111-1111-111111111111"
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        config={"runner": {"restore_command": _stub(tmp_path, "exit 0\n")}},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": uuid, "type": "copy", "raw": True}],
+            }
+        ],
+    )
+    chain = _seed_chain(tmp_path / "b", uuid, "r", "c")
+    config = chain / "vmconfig.full.xml"
+    disk = "<domain><devices><disk type='file' device='disk'><driver type='{}'/>"
+    disk += "<target dev='vda'/></disk></devices></domain>"
+    body = {
+        "pool": "default",
+        "rotation": "r",
+        "chain": "c",
+        "target_hypervisor": "hv1",
+    }
+    url = f"/api/v1/vms/{uuid}/restore"
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        for xml in (disk.format("raw"), None):  # unreadable: assumed raw
+            config.unlink(missing_ok=True)
+            if xml:
+                config.write_text(xml)
+            resp = c.post(url, json=body)
+            assert resp.status_code == 400 and "raw disks" in resp.json()["detail"]
+        resp = c.post(url, json={**body, "mode": "files_only"})
+        assert _wait(c, resp.json()["id"]) == "succeeded"
+        config.write_text(disk.format("qcow2"))
+        assert _wait(c, c.post(url, json=body).json()["id"]) == "succeeded"
+
+
 def test_restore_isolated_name_is_unique_but_redefine_is_verbatim(
     tmp_path, monkeypatch
 ):
