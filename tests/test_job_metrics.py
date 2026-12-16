@@ -536,6 +536,49 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
     assert store.resource_window()  # rows landed in the store
 
 
+def test_sampler_adds_up_the_processes_a_job_runs_in_turn(tmp_path, monkeypatch):
+    """An RBD backup runs one process per disk, each counting from 0."""
+    from nc_backup import jobs_metrics
+
+    store = MetricsStore(tmp_path / "m.db")
+    monkeypatch.setattr(jobs_metrics, "_EARLY_INTERVAL", 0.01)
+    # pid → that process's own counters, growing by one step per reading.
+    steps = {1: 100, 2: 7}
+    reads: dict[int, int] = {}
+
+    def sample(pid):
+        reads[pid] = reads.get(pid, 0) + 1
+        n = steps[pid] * reads[pid]
+        return resource.Sample(wchar=n, sock_rx=n, cpu_seconds=0.5, rss_bytes=pid)
+
+    monkeypatch.setattr(resource, "sample", sample)
+
+    class _Proc:
+        returncode = None
+
+        def __init__(self, pid):
+            self.pid = pid
+
+    job = Job(id="two", uuid="u", cluster="c1", kind="backup", level="full")
+
+    async def scenario():
+        sampler = jobs_metrics._ResourceSampler(job, store, 3.0, "backup")
+        sampler.start()
+        for pid in (1, 2):
+            job.proc = _Proc(pid)
+            while reads.get(pid, 0) < 3:
+                await asyncio.sleep(0.005)
+            job.proc.returncode = 0
+        await sampler.stop()
+        return [s for _, s in sampler.samples]
+
+    samples = asyncio.run(scenario())
+    totals = [s.sock_rx for s in samples]
+    assert totals == sorted(totals)  # never falls back to 0 at the second process
+    assert samples[-1].sock_rx == samples[-1].wchar == 100 * reads[1] + 7 * reads[2]
+    assert samples[-1].rss_bytes == 2  # memory is the running process's own
+
+
 def test_last_verify_recorded_for_verify_and_backup_jobs(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
 
