@@ -751,6 +751,7 @@ def test_verify_on_demand(tmp_path, monkeypatch, lab):
     good, bad = asyncio.run(scenario())
     assert (good.status, good.error) == ("succeeded", None)
     assert any("sha256 matches" in line for line in good.lines)
+    assert good.progress == "Verifying vda.inc.ncbackup.1.data: 100% complete..."
     assert bad.status == "failed"
     assert "vda.inc.ncbackup.1.data: sha256 differs" in bad.error
     assert jm._active == {}
@@ -768,11 +769,17 @@ def test_verify_files_checks_the_chain_links(tmp_path, monkeypatch, lab):
     inc = chain / "vda.inc.ncbackup.1.data"
     lines: list[str] = []
     # The increment alone does not start where a full ends.
-    problem = jobs_rbd.verify_files([inc], None, lambda: False, lines.append)
+    problem = jobs_rbd.verify_files(
+        [inc], None, lambda: False, lines.append, lambda *_: None
+    )
     assert "starts at snapshot" in problem
     (chain / "vda.full.data").write_bytes(b"rbd diff v1\n")
     problem = jobs_rbd.verify_files(
-        [chain / "vda.full.data", inc], None, lambda: False, lines.append
+        [chain / "vda.full.data", inc],
+        None,
+        lambda: False,
+        lines.append,
+        lambda *_: None,
     )
     assert problem.startswith("vda.full.data:")
 
