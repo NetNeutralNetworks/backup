@@ -222,8 +222,10 @@ def chain_engine(chain_dir: pathlib.Path | str) -> str:
 
 
 # virtnbdbackup data files: <disk>.<level>[.<checkpointName>].data — full/copy
-# carry no checkpoint segment; inc/diff embed the checkpoint name that
-# `virtnbdrestore --until` matches (e.g. "virtnbdbackup.1").
+# carry no checkpoint segment; inc embeds the checkpoint name that
+# `virtnbdrestore --until` matches (e.g. "virtnbdbackup.1"). A diff is named
+# after a timestamp (RBD: "ncbackup.<point>-<timestamp>"), which never parses
+# as a checkpoint number: a diff is not a restore point.
 _DATA_FILE_RE = re.compile(
     r"^(?P<disk>.+?)\.(?P<level>full|copy|inc|diff)(?:\.(?P<cpt>.+))?\.data$"
 )
@@ -393,7 +395,9 @@ def chain_data_files(
     The base (full/copy) first, then the increments in checkpoint order. `until`
     is a restore-point token from `restore_points` (e.g. `virtnbdbackup.2`, or the
     base `…​.0`); increments past its checkpoint number are dropped. `until=None`
-    maps the whole chain (latest state). Empty if the disk has no base image.
+    maps the whole chain (latest state): for an RBD chain that ends with the
+    newest differential taken since the last increment. Empty if the disk has
+    no base image.
     """
     if not _components_safe(uuid, rotation, chain):
         return []
@@ -402,6 +406,7 @@ def chain_data_files(
         return []
     base: pathlib.Path | None = None
     incs: dict[int, pathlib.Path] = {}
+    diffs: dict[tuple[int, int], pathlib.Path] = {}  # (point, timestamp) → file
     for f in cdir.iterdir():
         m = _DATA_FILE_RE.match(f.name)
         if not m or m.group("disk") != disk:
@@ -410,7 +415,12 @@ def chain_data_files(
             base = f
         elif m.group("cpt"):
             try:
-                incs[int(m.group("cpt").rsplit(".", 1)[1])] = f
+                token = m.group("cpt").rsplit(".", 1)[1]
+                if m.group("level") == "diff":
+                    point, stamp = token.split("-")
+                    diffs[int(point), int(stamp)] = f
+                else:
+                    incs[int(token)] = f
             except (IndexError, ValueError):
                 continue
     if base is None:
@@ -428,6 +438,12 @@ def chain_data_files(
         if limit is not None and n > limit:
             break
         ordered.append(incs[n])
+    # Each differential holds everything since its point: only the newest counts.
+    last = max(incs, default=0)
+    if limit is None and (
+        newest := max((k for k in diffs if k[0] == last), default=None)
+    ):
+        ordered.append(diffs[newest])
     return ordered
 
 

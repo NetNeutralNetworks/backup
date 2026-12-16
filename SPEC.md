@@ -862,7 +862,7 @@ virtnbdbackup; a VM with both, or an RBD disk with an unsafe name or no libvirt
 secret, is refused (400) whatever `disks` selects. The same check runs when a
 VM is added or updated (a VM no hypervisor defines right now is not checked),
 and `GET /vms/{uuid}/location` reports the `engine`. `compress` and `raw` are
-refused for a Ceph RBD VM, and `diff` is refused. Every `rbd` and `virsh` call runs on the VM's
+refused for a Ceph RBD VM. Every `rbd` and `virsh` call runs on the VM's
 hypervisor (`rbd` through the wrapper script in `rbd.py`: the cephx key is read
 from the libvirt secret into a 0600 file under `/run` and never leaves the
 host).
@@ -888,7 +888,18 @@ One run, restore point `N` of chain `<chain>`:
    `ncbackup-*` snapshot — the newest point's. A `copy` keeps none and leaves
    the chain's anchor in place.
 
-Saved with every restore point, under virtnbdbackup's names (`vmstate.py`):
+A **differential** (`diff`) is the same run with a snapshot that does not
+stay: `ncbackup-<chain>-<N>-<timestamp>` is exported from the anchor of the
+newest point `N` and removed again, so the anchor does not move and the next
+differential holds everything since `N` once more. Its files carry
+`<N>-<timestamp>` where a point's carry `<N>`
+(`<dev>.diff.ncbackup.<N>-<timestamp>.data`). It is no restore point of its
+own: the latest state of a chain is its points plus the newest differential
+taken since the last one, and the next incremental replaces them. Without a
+chain to add to, a `diff` runs as a full.
+
+Saved with every restore point and differential, under virtnbdbackup's names
+(`vmstate.py`; a differential's carry `<N>-<timestamp>`):
 
 | File | Content |
 |---|---|
@@ -924,7 +935,7 @@ longer has the chain's newest snapshot.
 - **Verify:** each new file is read back, walked as an rbd diff (complete,
   starts at the parent snapshot) and compared with the SHA-256 of the stream
   as it was received. On-demand verify checks every file of the chain the same
-  way.
+  way, replaced differentials included.
 - **File restore:** mounts work as for any chain (§9); `rbdmap.py` is the
   mapper. `ChainImage` (`rbddiff.py`) resolves each read to the newest write
   or zero record across the chain's files up to the chosen point, so nothing
@@ -932,7 +943,9 @@ longer has the chain's newest snapshot.
 - **Restore** (§9): every disk goes into a new image
   `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original Ceph pool or in that
   of the request's `pool` — a libvirt rbd pool on the target hypervisor
-  (`…/pools?kind=rbd`), refreshed afterwards. On the target hypervisor: `rbd create`
+  (`…/pools?kind=rbd`). Either way the target hypervisor must have an active
+  libvirt rbd pool for the Ceph pool an image goes into, or the request is
+  refused (400); those pools are refreshed afterwards. On the target hypervisor: `rbd create`
   for every disk first — it fails on a taken name, so an existing image is
   never written — then `rbd import-diff -` per chain file in order, fed from
   the repository over SSH, then the imported `ncbackup-*` snapshots are
@@ -942,7 +955,8 @@ longer has the chain's newest snapshot.
   `<name>-restored-<YYYYmmdd_HHMMSS>`, or with `redefine` as `<name>`, which
   libvirt refuses while a VM of that name exists. A failed or cancelled
   restore removes the images it created, and only those (`rbd rm` is refused for a name without `-restored-`). A `pool`
-  the VM's Ceph client can't use is refused at submit. The saved boot files are
+  the VM's Ceph client can't use is refused at submit, and so is a chain whose
+  disks do not end at the same backup. The saved boot files are
   put back before the VM is defined, and the TPM state under the new VM's uuid
   after it, laid out as libvirt does (the emulator's user gets it at start) —
   only below `/var/lib/libvirt/`, and never over an existing file.
@@ -952,8 +966,7 @@ longer has the chain's newest snapshot.
   (best-effort, through one of the cluster's hypervisors). An orphan's chain
   has no hypervisor to ask: remove a leftover with `rbd snap rm`.
 - **Settings that do not apply:** `compress` and `raw` (refused when the VM is
-  added or updated; noted in the job log otherwise) and the `diff` level
-  (refused).
+  added or updated; noted in the job log otherwise).
 
 ### Cancellation (clean hypervisor teardown)
 

@@ -80,8 +80,9 @@ def host_argv(op: str, path: str) -> list[str]:
     return ["sh", "-c", HOST_SCRIPT, "sh", op, _checked(path), *limit]
 
 
-def saved_name(name: str, point: int) -> str:
-    """Chain file holding host file `name` as saved with restore point `point`."""
+def saved_name(name: str, point: int | str) -> str:
+    """Chain file holding host file `name` as saved with backup `point` (a
+    restore point's number or a differential's ident)."""
     return f"{name}.{POINT_NAME}.{point}"
 
 
@@ -158,7 +159,7 @@ def tpm_files(device: Tpm, listing: str) -> dict[str, str]:
     return {f"{TPM_PREFIX}{n}": f"{device.path}/{n}" for n in names}
 
 
-def saved_tpm_files(names: list[str], point: int) -> dict[str, str]:
+def saved_tpm_files(names: list[str], point: int | str) -> dict[str, str]:
     """State file name → chain file, for the TPM files saved with `point`."""
     suffix = saved_name("", point)
     found = {}

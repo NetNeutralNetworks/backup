@@ -335,12 +335,10 @@ export async function vmAddDialog(clusterName, opts = {}) {
       <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
         <input type="text" id="a-threshold"></label>
       ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
-      <div id="a-virtnbd-opts">
-        <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
-        ${compressLevelFieldHtml("a", null)}
-        <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
-      </div>
-      <p class="muted small" id="a-rbd-note" hidden>Compression and raw disks are not available for Ceph RBD VMs; add those separately.</p>
+      <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
+      ${compressLevelFieldHtml("a", null)}
+      <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
+      <p class="muted small" id="a-rbd-note" hidden>Compress and raw do not apply to Ceph RBD VMs: they stay off for those.</p>
       <label class="check"><input type="checkbox" class="toggle" id="a-verify" checked> verify each backup after it completes</label>
       <div class="form-error" id="a-error"></div>
       <div class="modal-actions">
@@ -366,12 +364,11 @@ export async function vmAddDialog(clusterName, opts = {}) {
     };
     const boxes = available.map((_, i) => $(`[data-dom="${i}"]`, backdrop));
     const checkedDomains = () => available.filter((_, i) => boxes[i].checked);
-    /* Unchecks and disables domains that can't be backed up, showing why. A
-     * checked Ceph RBD domain hides the compress/raw options, which then go
-     * out as off for the whole batch; resolves to whether one is checked. */
+    /* Unchecks and disables domains that can't be backed up, showing why, and
+     * says so when compress/raw will be left off for a checked Ceph RBD domain. */
     const vetChecked = async () => {
       await Promise.all(checkedDomains().map(lookup));
-      if (mine !== seq) return false;
+      if (mine !== seq) return;
       available.forEach((d, i) => {
         const problem = engines.get(d.uuid)?.problem;
         if (!problem) return;
@@ -381,37 +378,37 @@ export async function vmAddDialog(clusterName, opts = {}) {
         warn.textContent = `⚠ ${problem}`;
         warn.hidden = false;
       });
-      const rbd = checkedDomains().some((d) => engines.get(d.uuid)?.engine === "rbd");
-      $("#a-virtnbd-opts", backdrop).hidden = rbd;
-      $("#a-rbd-note", backdrop).hidden = !rbd;
-      return rbd;
+      $("#a-rbd-note", backdrop).hidden =
+        !checkedDomains().some((d) => engines.get(d.uuid)?.engine === "rbd");
     };
     boxes.forEach((box) => box.addEventListener("change", vetChecked));
 
     wireForm(backdrop, async () => {
       const threshold = thresholdValue(backdrop, "a");
       const addType = $("#a-type", backdrop).value;
-      const rbd = await vetChecked();
-      const compress = !rbd && $("#a-compress", backdrop).checked;
+      await vetChecked();
+      const compress = $("#a-compress", backdrop).checked;
       const shared = {
         type: addType,
         schedule: $("#a-schedule", backdrop).value.trim() || null,
         rotation: addType === "copy" ? null : ($("#a-rotation", backdrop).value.trim() || null),
         compress,
         compress_level: compress ? Number($("#a-clevel", backdrop).value) : null,
-        raw: !rbd && $("#a-raw", backdrop).checked,
+        raw: $("#a-raw", backdrop).checked,
         verify: $("#a-verify", backdrop).checked,
         disks: [],
         threshold,
         retention: collectRetention(backdrop, "a"),
       };
-      const checked = checkedDomains();
       const manual = $("#a-uuids", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
-      const batch = [
-        ...checked.map((d) => ({ uuid: d.uuid, name: d.name, ...shared })),
-        ...manual.map((uuid) => ({ uuid, name: null, ...shared })),
-      ];
-      if (!batch.length) throw new Error("check at least one domain or enter a UUID");
+      const picked = [...checkedDomains(), ...manual.map((uuid) => ({ uuid, name: null }))];
+      if (!picked.length) throw new Error("check at least one domain or enter a UUID");
+      // compress and raw do not apply to a Ceph RBD VM (the API refuses them).
+      const off = { compress: false, compress_level: null, raw: false };
+      const batch = await Promise.all(picked.map(async (d) => ({
+        uuid: d.uuid, name: d.name, ...shared,
+        ...((await lookup(d)).engine === "rbd" ? off : {}),
+      })));
       await api(`/clusters/${encodeURIComponent(target.name)}/vms`, { method: "POST", body: batch });
       backdrop.remove();
       toast(`${batch.length} VM${batch.length === 1 ? "" : "s"} added to ${target.name}`, "success");
@@ -1452,12 +1449,15 @@ function restoreDialog(uuid, chains, opts = {}) {
   };
   populateDisks();
   $("#r-mode", backdrop).addEventListener("change", populateDisks);
-  $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); loadPools(); });
+  $("#r-chain", backdrop).addEventListener("change", () => {
+    populateUntil(); populateDisks(); vetHosts(); loadPools();
+  });
   // Rebuild the hypervisor list from the chosen cluster whenever it changes.
   const clusterSel = $("#r-cluster", backdrop);
   const targetSel = $("#r-target", backdrop);
   clusterSel.addEventListener("change", () => {
     targetSel.innerHTML = targetOptionsFor(clusterSel.value);
+    vetHosts();
     loadPools();
   });
   // Storage pools live on the target hypervisor and their kind follows the
@@ -1466,6 +1466,37 @@ function restoreDialog(uuid, chains, opts = {}) {
   // disk's original one; any other chain needs one of the host's file pools.
   const isRbd = () => selectedChain()?.engine === "rbd";
   const poolSel = $("#r-pool", backdrop);
+  const hostPools = new Map();  // "cluster|host|kind" -> its pools, asked once
+  const poolsOf = (clusterName, host, kind) => {
+    const key = `${clusterName}|${host}|${kind}`;
+    if (!hostPools.has(key)) {
+      hostPools.set(key, api(
+        `/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(host)}/pools?kind=${kind}`,
+      ).then((r) => r.pools || [], (err) => { hostPools.delete(key); throw err; }));
+    }
+    return hostPools.get(key);
+  };
+  /* A hypervisor is a target only with an active pool of the chain's kind
+   * (the API refuses the others): those are greyed out, with the reason. */
+  let hostVet = 0;  // drops a verdict superseded by a newer selection
+  const vetHosts = () => {
+    const mine = ++hostVet;
+    const clusterName = clusterSel.value;
+    const kind = isRbd() ? "rbd" : "file";
+    [...targetSel.options].filter((o) => o.value).forEach(async (o) => {
+      let why = "";
+      try {
+        const pools = await poolsOf(clusterName, o.value, kind);
+        if (!pools.some((p) => p.active)) why = kind === "rbd" ? "no Ceph RBD pool" : "no storage pool";
+      } catch {
+        why = "pools not readable";
+      }
+      if (mine !== hostVet) return;
+      o.disabled = Boolean(why);
+      o.textContent = why ? `${o.value} — ${why}` : o.value;
+      if (why && o.selected) { targetSel.value = ""; loadPools(); }
+    });
+  };
   let poolLoad = 0;  // drops a list superseded by a newer selection
   const loadPools = async () => {
     const mine = ++poolLoad;
@@ -1504,22 +1535,21 @@ function restoreDialog(uuid, chains, opts = {}) {
       if (!host) {
         html = note("no hypervisor to query");
       } else {
-        const pools = (await api(
-          `/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(host)}/pools?kind=${rbd ? "rbd" : "file"}`,
-        )).pools || [];
-        html = pools.length
+        const pools = await poolsOf(clusterName, host, rbd ? "rbd" : "file");
+        html = pools.some((p) => p.active)
           ? original + pools.map((p) => {
             const label = `${esc(p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
               + (p.active ? "" : " (inactive)");
             return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
           }).join("")
-          : note("no eligible pools on this hypervisor");
+          : `<option value="" disabled>no eligible pools on this hypervisor</option>`;
       }
     } catch (err) {
       html = note(`could not load pools: ${err.message}`);
     }
     if (mine === poolLoad) poolSel.innerHTML = html;
   };
+  vetHosts();
   loadPools();
   targetSel.addEventListener("change", loadPools);
   wireForm(backdrop, async () => {  // no .form-error here: errors surface as toasts
@@ -1527,7 +1557,8 @@ function restoreDialog(uuid, chains, opts = {}) {
     if (!clusterName) throw new Error("pick a target cluster");
     if (!autoAllowed(clusterName) && !targetSel.value) throw new Error("pick a target hypervisor");
     const pool = poolSel.value;
-    if (!pool && !isRbd()) throw new Error("pick a storage pool");
+    // Nothing selectable: the host has no pool. Else only RBD has a default.
+    if (!poolSel.selectedOptions.length || (!pool && !isRbd())) throw new Error("pick a storage pool");
     const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
     const body = {
       mode: $("#r-mode", backdrop).value,

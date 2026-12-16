@@ -901,20 +901,21 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             )
             plan: RbdRestore | None = None
             chain_dir = catalog.chain_path(src_repo.dir, vm.uuid, rot, ch)
-            pool_of: Any = functools.partial(
+            # A restore only writes into an active libvirt storage pool of the
+            # target hypervisor (asked over ssh, so off the loop).
+            pools_of: Any = functools.partial(
                 asyncio.to_thread,
-                discovery.resolve_pool_path,
-                hv,
-                pool,
-                cfg.config.runner.virsh_command,
+                hv=hv,
+                virsh_command=cfg.config.runner.virsh_command,
                 timeout=cfg.config.runner.discovery_timeout,
                 record=probes.append,
                 ssh_dir=qemu_ssh_dir(),
                 tls_dir=qemu_tls_dir(),
             )
             if catalog.chain_engine(chain_dir) == "rbd":
-                # `pool` names a libvirt rbd pool on the target; its Ceph pool
-                # takes the images. Without it each disk's own pool does.
+                # `pool` names a libvirt rbd pool; its Ceph pool takes the
+                # images. Without it each disk's own Ceph pool does.
+                rbd_pools = await pools_of(discovery.list_pools, kind="rbd")
                 plan = await asyncio.to_thread(
                     self._rbd_restore_plan,
                     hv,
@@ -922,7 +923,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     vm.uuid,
                     rot,
                     ch,
-                    pool=pool and (pool, str(await pool_of(kind="rbd"))),
+                    pool=pool,
+                    pools={p.name: p.path for p in rbd_pools if p.active},
                     until=until,
                     name=(vm.name or vm.uuid) if mode == "define" else None,
                     redefine=redefine,
@@ -931,13 +933,11 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             elif pool is None:
                 raise ValueError("'pool' is required to restore this chain")
             else:
-                # Restore only ever writes inside a real, active libvirt storage pool
-                # on the target hypervisor — never an arbitrary caller-supplied path.
-                # Resolve the pool's target dir (over ssh, so off the loop) and land
-                # this VM's images in a per-VM subdir under it.
+                # Never an arbitrary caller-supplied path: the pool's target
+                # dir, with this VM's images in a per-VM subdir under it.
                 if not catalog._components_safe(vm.uuid):
                     raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
-                pool_path = await pool_of()
+                pool_path = await pools_of(discovery.resolve_pool_path, pool=pool)
                 output_dir = pool_path / vm.uuid
                 define = mode == "define"
                 name = None
@@ -1986,7 +1986,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                         # A SIGKILL-escalated cancel already ran full hypervisor
                         # recovery (chain abandoned) — next backup is a full.
                         pass
-                    elif job.rbd is not None and job.level == "inc":
+                    elif job.rbd is not None and job.level in ("inc", "diff"):
                         # The RBD phase took its snapshot and files back itself.
                         job.chain_intact = job.rbd.intact
                     elif job.level in ("inc", "diff") and job.output_dir is not None:

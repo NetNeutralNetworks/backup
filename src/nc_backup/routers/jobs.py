@@ -82,7 +82,8 @@ class CancelAck(BaseModel):
 
 class RestoreRequest(BaseModel):
     # A listed libvirt storage pool; images land in <pool>/<uuid>. For a Ceph
-    # RBD chain: a libvirt rbd pool for the new images (default: each disk's own).
+    # RBD chain: a libvirt rbd pool for the new images (default: the one for
+    # each disk's own Ceph pool).
     pool: str | None = None
     rotation: ChainComponent | None = None  # chain to restore from; default = latest
     chain: ChainComponent | None = None
@@ -326,7 +327,9 @@ async def trigger_restore(
     A Ceph RBD chain is restored into new images, `<image>-restored-<timestamp>`,
     in each disk's original Ceph pool or in that of `pool`, a libvirt rbd pool
     from `…/pools?kind=rbd`; an existing image is never written to. `pool` is
-    required for any other chain.
+    required for any other chain. Either way the target hypervisor must have
+    an active libvirt storage pool for where the images go, or the request is
+    refused.
     """
     state = request.app.state
     cluster, vm = _restore_target_vm(

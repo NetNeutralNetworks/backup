@@ -16,6 +16,9 @@ from dataclasses import dataclass
 SNAP_PREFIX = "ncbackup-"
 # Restore-point token in chain file names: `<dev>.inc.ncbackup.<N>.data`.
 POINT_NAME = "ncbackup"
+# A differential is named after the point it adds to and when it was taken:
+# `<dev>.diff.ncbackup.<N>-<timestamp>.data`. Not a number, so not a point.
+_DIFF_FILE_RE = re.compile(rf"\.diff\.{POINT_NAME}\.(\d+-\d+)\.data$")
 # Images a restore creates carry this in their name. No other image is removed.
 RESTORE_TAG = "-restored-"
 
@@ -111,23 +114,30 @@ class Image:
         return f"{self.pool}/{middle}{self.name}"
 
 
-def snap_name(chain: str, point: int) -> str:
-    """The snapshot behind restore point `point` of chain folder `chain`."""
-    return _checked("snapshot", f"{SNAP_PREFIX}{chain}-{point}")
+def snap_name(chain: str, ident: int | str) -> str:
+    """The snapshot behind backup `ident` of chain folder `chain`: a restore
+    point's number, or a differential's `<point>-<timestamp>`."""
+    return _checked("snapshot", f"{SNAP_PREFIX}{chain}-{ident}")
 
 
-def data_file(dev: str, level: str, point: int) -> str:
-    """Chain file holding disk `dev` at restore point `point` (the catalog's
-    `.data` naming; point 0 is the full or copy)."""
+def data_file(dev: str, level: str, ident: int | str) -> str:
+    """Chain file holding disk `dev` as of backup `ident` (the catalog's `.data`
+    naming; a full or copy carries no ident)."""
     _checked("disk", dev)
-    if point == 0:
+    if level in ("full", "copy"):
         return f"{dev}.{level}.data"
-    return f"{dev}.inc.{POINT_NAME}.{point}.data"
+    return f"{dev}.{level}.{POINT_NAME}.{ident}.data"
 
 
-def config_file(point: int) -> str:
-    """Chain file holding the domain XML saved with restore point `point`."""
-    return f"vmconfig.{POINT_NAME}.{point}.xml"
+def diff_ident(file_name: str) -> str | None:
+    """The ident of a differential's chain file; None for any other file."""
+    m = _DIFF_FILE_RE.search(file_name)
+    return m.group(1) if m else None
+
+
+def config_file(ident: int | str) -> str:
+    """Chain file holding the domain XML saved with backup `ident`."""
+    return f"vmconfig.{POINT_NAME}.{ident}.xml"
 
 
 def _own_snap(snap: str) -> str:
