@@ -168,6 +168,51 @@ def test_resolve_chain_continues_healthy_chain(tmp_path):
     assert output == chain
 
 
+def test_resolve_chain_new_full_for_raw_disks(tmp_path):
+    jm = _mgr(tmp_path)
+    vm = Vm(uuid="11111111-1111-1111-1111-111111111111", raw=True)
+    chain = tmp_path / "b" / vm.uuid / "20240701_000000" / "20240701_000000"
+    chain.mkdir(parents=True)
+    now = datetime.datetime(2024, 7, 16, 0, 0, tzinfo=_UTC)
+    output, level = jm._resolve_chain(vm, None, now, False, tmp_path / "b", raw=True)
+    assert level == "full" and output != chain
+
+
+def test_backup_with_raw_disks_refuses_incrementals(tmp_path, monkeypatch):
+    """A raw disk has no dirty bitmap: a backup that includes one is a full or
+    a copy. Left out (`raw: false`, or not in `disks`), it doesn't count."""
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    disks = [
+        discovery.Disk("vda", "file", format="raw"),
+        discovery.Disk("vdb", "file", format="qcow2"),
+    ]
+    monkeypatch.setattr(discovery, "list_disks", lambda *a, **k: disks)
+
+    async def submit(level: str, **vm) -> Job:
+        cfg = AppConfig(
+            repositories={"repositories": [{"name": "d", "dir": str(tmp_path / "b")}]},
+            config={"runner": {"backup_command": "true"}},
+            clusters=[
+                {
+                    "name": "c1",
+                    "hypervisors": [{"name": "h", "fqdn": "h"}],
+                    "vms": [{"uuid": "a1a1a1a1-1111-1111-1111-111111111111", **vm}],
+                }
+            ],
+        )
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], level)
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
+
+    for level in ("inc", "diff"):
+        with pytest.raises(ValueError, match="full or copy only"):
+            asyncio.run(submit(level, raw=True))
+    asyncio.run(submit("inc", raw=False))
+    asyncio.run(submit("inc", raw=True, disks=["vdb"]))
+
+
 def test_resolve_chain_new_full_when_last_broken(tmp_path, monkeypatch):
     jm = _mgr(tmp_path)
     vm = Vm(

@@ -274,7 +274,7 @@ class Vm(_Model):
     # lz4 level (virtnbdbackup --compress=<level>); None = the default 2. Rejected
     # when compress is false so a stale setting can't linger silently.
     compress_level: int | None = Field(default=None, ge=1, le=16)
-    raw: bool = False  # also back up raw (non-qcow2) disks (virtnbdbackup --raw)
+    raw: bool = False  # also back up raw disks (virtnbdbackup --raw): full/copy only
     # Run the post-backup verify phase. False still leaves on-demand verify.
     verify: bool = True
     disks: list[str] = Field(

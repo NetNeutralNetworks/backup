@@ -24,6 +24,7 @@ import signal
 import threading
 import time
 import uuid as uuidlib
+import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, BinaryIO, TextIO
@@ -709,9 +710,17 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     probes.append,
                 )
             else:
+                # An incremental would leave the raw disks it includes behind.
+                raw = vm.raw and any(
+                    dev not in exclude_disks for dev in discovery.raw_disks(all_disks)
+                )
+                if raw and level in ("inc", "diff"):
+                    raise ValueError(
+                        f"a backup of '{vm.uuid}' includes raw disks: full or copy only"
+                    )
                 # Pick the chain folder + effective level (new full vs continue).
                 output_dir, eff_level = await asyncio.to_thread(
-                    self._resolve_chain, vm, level, now, preflight, repo.dir
+                    self._resolve_chain, vm, level, now, preflight, repo.dir, raw=raw
                 )
                 # For a continuing inc/diff, snapshot the chain's existing
                 # checkpoints so a cancel can tell which checkpoint *this* run
@@ -949,6 +958,12 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                 pool_path = await pools_of(discovery.resolve_pool_path, pool=pool)
                 output_dir = pool_path / vm.uuid
                 define = mode == "define"
+                if define and vm.raw and self._chain_has_raw_disks(chain_dir):
+                    # virtnbdrestore copies them but leaves the copy's
+                    # definition on the source VM's own disk files.
+                    raise ValueError(
+                        "this backup has raw disks: restore it with mode files_only"
+                    )
                 name = None
                 if define:
                     base = vm.name or vm.uuid
@@ -1235,6 +1250,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         last_broken: bool,
         backup_dir: pathlib.Path,
         engine: str = "virtnbd",
+        *,
+        raw: bool = False,
     ) -> tuple[pathlib.Path, str]:
         """Choose the chain folder (under `backup_dir`, the VM's repository) +
         effective level.
@@ -1242,7 +1259,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         A new full (its own chain folder) is started when full/copy is requested,
         for `copy` VMs, when the rotation period has no chain yet, or when the
         VM's last job was broken (`last_broken`, from `_last_job_broken`), or
-        when the latest chain was written by the other engine. Otherwise the
+        when the latest chain was written by the other engine, or when the
+        backup includes raw disks (`raw`). Otherwise the
         latest chain is continued (inc).
         """
         period = backup_dir / vm.uuid / rotation_dir_name(vm, now)
@@ -1258,6 +1276,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             or vm.type == BackupType.COPY
             or latest is None
             or last_broken
+            or raw
         )
         # Toggling compression on↔off makes the chain unmappable (an inc of a
         # different compression state than its base), so start a fresh one. A missing
@@ -1280,6 +1299,19 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             output = latest
             level = requested if requested in ("inc", "diff") else "inc"
         return output, level
+
+    @staticmethod
+    def _chain_has_raw_disks(chain_dir: pathlib.Path) -> bool:
+        """Whether the chain holds data of a raw disk, by the VM definition it
+        saved. Without a readable one: assumed so."""
+        configs = sorted(chain_dir.glob("vmconfig.*.xml"))
+        try:
+            disks = discovery.parse_disks(configs[0].read_text())
+        except IndexError, OSError, ET.ParseError:
+            return True
+        return any(
+            any(chain_dir.glob(f"{dev}.*.data")) for dev in discovery.raw_disks(disks)
+        )
 
     @staticmethod
     def _chain_checkpoints(output_dir: pathlib.Path, domain: str) -> list[str]:

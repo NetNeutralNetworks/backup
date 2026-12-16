@@ -129,6 +129,18 @@ def test_list_disks_parses_dumpxml():
     assert all(d.type == "file" and d.rbd is None for d in disks)
 
 
+def test_list_disks_reads_the_format():
+    disks = _list_disks_xml("""
+        <disk type='file' device='disk'><driver name='qemu' type='raw'/><target dev='vda'/></disk>
+        <disk type='block' device='disk'><driver name='qemu' type='raw'/><target dev='vdb'/></disk>
+        <disk type='file' device='disk'><driver name='qemu' type='qcow2'/><target dev='vdc'/></disk>
+        <disk type='file' device='disk'><target dev='vdd'/></disk>
+        <disk type='network' device='disk'><driver name='qemu' type='raw'/>
+          <source protocol='rbd' name='vms/disk-1'/><target dev='vde'/></disk>""")
+    assert [d.format for d in disks] == ["raw", "raw", "qcow2", "", "raw"]
+    assert discovery.raw_disks(disks) == ["vda", "vdb"]  # not the Ceph one
+
+
 _SECRET = "5f2a1c3e-0d4b-4a6f-9b7e-1c2d3e4f5a6b"
 
 
