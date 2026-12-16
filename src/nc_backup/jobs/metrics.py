@@ -38,13 +38,14 @@ _EARLY_INTERVAL = 1.0
 _EARLY_WINDOW = 10.0
 
 
-def _carried(done: resource.Sample, now: resource.Sample) -> resource.Sample:
-    """`now` plus the totals of the processes before it (memory is no total)."""
+def _summed(done: resource.Sample, live: list[resource.Sample]) -> resource.Sample:
+    """The ended processes' totals plus the live ones' readings; memory is the
+    live processes' together."""
     summed = {
-        f.name: getattr(done, f.name) + getattr(now, f.name)
-        for f in dataclasses.fields(now)
+        f.name: getattr(done, f.name) + sum(getattr(s, f.name) for s in live)
+        for f in dataclasses.fields(done)
     }
-    return resource.Sample(**{**summed, "rss_bytes": now.rss_bytes})
+    return resource.Sample(**{**summed, "rss_bytes": sum(s.rss_bytes for s in live)})
 
 
 def _at_least(s: resource.Sample, kind: str, streamed: int) -> resource.Sample:
@@ -58,12 +59,13 @@ def _at_least(s: resource.Sample, kind: str, streamed: int) -> resource.Sample:
 class _ResourceSampler:
     """Samples a running job's process resource counters into the metrics store.
 
-    While the data-moving subprocess (`job.proc`) runs, reads `/proc/<pid>/io`
-    and the process's socket byte totals every `interval` seconds, appending each
-    reading to `resource_samples` and keeping them in memory for the per-job
-    summary. `/proc` counters are cumulative from process start, and a job that
-    runs several processes in turn (an RBD backup: one per disk) carries the
-    earlier ones' totals along, so the last reading holds the run's totals.
+    While the job's data-moving subprocesses (`job.procs`) run, reads each one's
+    `/proc/<pid>/io` and socket byte totals every `interval` seconds, appending
+    their sum to `resource_samples` and keeping it in memory for the per-job
+    summary. `/proc` counters are cumulative from process start, and a job runs
+    several processes, in turn or side by side (an RBD backup: one per disk);
+    the ended ones' totals are carried along, so the last reading holds the
+    run's totals.
     A process is last read some time before it ends, so `stop` adds a reading
     that is no lower than what the job is known to have streamed.
     Best-effort: a failed read is skipped.
@@ -86,9 +88,8 @@ class _ResourceSampler:
         self._t0 = time.monotonic()
         self.duration = 0.0
         self.samples: list[tuple[float, resource.Sample]] = []
-        self._proc: Any = None  # the process the last reading is of
-        self._last: resource.Sample | None = None  # ... and that reading
-        self._done = resource.Sample()  # totals of the processes before it
+        self._last: dict[Any, resource.Sample] = {}  # live process → its last reading
+        self._done = resource.Sample()  # totals of the ended processes
 
     def start(self) -> None:
         self._t0 = time.monotonic()
@@ -101,21 +102,16 @@ class _ResourceSampler:
             # configured interval (which would otherwise record nothing).
             early = (time.monotonic() - self._t0) < _EARLY_WINDOW
             interval = min(_EARLY_INTERVAL, self._interval) if early else self._interval
-            proc = self._job.proc
-            pid = proc.pid if proc is not None and proc.returncode is None else None
-            if pid is None:
-                await asyncio.sleep(interval)
-                continue
-            s = await asyncio.to_thread(resource.sample, pid)
-            if s is None:
-                await asyncio.sleep(interval)
-                continue
-            if proc is not self._proc:
-                if self._last is not None:
-                    self._done = _carried(self._done, self._last)
-                self._proc = proc
-            self._last = s
-            await self._record(_carried(self._done, s))
+            for proc in [p for p in self._last if p.returncode is not None]:
+                self._done = _summed(self._done, [self._last.pop(proc)])
+            read = False
+            for proc in [p for p in self._job.procs if p.returncode is None]:
+                s = await asyncio.to_thread(resource.sample, proc.pid)
+                if s is not None:
+                    self._last[proc] = s
+                    read = True
+            if read:
+                await self._record(_summed(self._done, list(self._last.values())))
             await asyncio.sleep(interval)
 
     async def _record(self, s: resource.Sample) -> None:

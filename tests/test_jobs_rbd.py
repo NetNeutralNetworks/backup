@@ -11,6 +11,7 @@ import json
 import os
 import stat
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -42,6 +43,22 @@ images = [k for k in keys if "/" in k]
 if cmd in keys and (not images or any(target.startswith(k) for k in images)):
     print(f"rbd: {cmd} failed", file=sys.stderr)
     sys.exit(1)
+# state/together "<subcommand> <n>": it fails unless n of it run at once.
+together = state / "together"
+if together.exists() and together.read_text().split()[0] == cmd:
+    started = state / f"started-{cmd}-{target.split('@')[0].replace('/', '_')}"
+    started.touch()
+    deadline = time.monotonic() + 10
+    while len(list(state.glob(f"started-{cmd}-*"))) < int(together.read_text().split()[1]):
+        if time.monotonic() > deadline:
+            print(f"rbd: {cmd} ran alone", file=sys.stderr)
+            sys.exit(1)
+        time.sleep(0.01)
+# Commands that change the snapshots take turns: they may run at once.
+if cmd in ("snap-create", "snap-rm", "import-diff"):
+    import fcntl
+    lock = open(state / "lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
 snaps_file = state / "snaps.json"
 snaps = json.loads(snaps_file.read_text()) if snaps_file.exists() else {}
 if cmd == "snap-ls":
@@ -56,9 +73,11 @@ elif cmd == "snap-rm":
         sys.exit(2)
     snaps[image].remove(snap)
 elif cmd == "export-diff":
-    if (state / "hang").exists():
-        time.sleep(60)
     image, snap = args[-2].split("@")
+    # state/hang: every export hangs, or the one of the image it names.
+    hang = state / "hang"
+    if hang.exists() and hang.read_text() in ("", image):
+        time.sleep(60)
     parent = args[args.index("--from-snap") + 1] if "--from-snap" in args else None
     out = sys.stdout.buffer
     out.write(b"rbd diff v1\n")
@@ -101,7 +120,10 @@ elif cmd == "info":
         "features": ["layering", "striping", "exclusive-lock", "operations"],
         "stripe_unit": 65536, "stripe_count": 4, "data_pool": "ec",
     }))
-snaps_file.write_text(json.dumps(snaps))
+# Whole or not at all: exports run side by side and read it too.
+tmp = state / f"snaps.{os.getpid()}"
+tmp.write_text(json.dumps(snaps))
+tmp.replace(snaps_file)
 """
 
 _VIRSH = r"""
@@ -331,7 +353,7 @@ def test_full_then_incremental_then_skipped(tmp_path, monkeypatch, lab):
     # The wrapper script is not spelled out in the recorded commands.
     recorded = [" ".join(c["argv"]) for c in full.commands]
     assert any("<rbd-wrapper>" in c and "snap create" in c for c in recorded)
-    assert not any("mktemp" in c for c in recorded)
+    assert not any("secret-get-value" in c for c in recorded)
 
 
 def test_copy_keeps_no_snapshot(tmp_path, monkeypatch, lab):
@@ -419,13 +441,34 @@ def test_freeze_timeout_without_thaw_fails_and_keeps_the_marker(
     assert not any(c.startswith("rbd snap create") for c in lab.calls())
 
 
+def test_snapshots_are_taken_at_once(tmp_path, monkeypatch, lab):
+    """In one hypervisor session, so the guest is frozen for one round trip."""
+    _disks(monkeypatch, "vda", "vdb")
+    (lab.path / "together").write_text("snap-create 2")
+    jm, cfg = _manager(tmp_path)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "succeeded", job.error
+    snap = f"ncbackup-{job.output_dir.name}-0"
+    assert lab.snaps() == {"libvirt/guest-vda": [snap], "libvirt/guest-vdb": [snap]}
+    calls = lab.calls()
+    freeze, thaw = calls.index("virsh domfsfreeze"), calls.index("virsh domfsthaw")
+    assert sorted(c for c in calls[freeze:thaw] if c.startswith("rbd ")) == [
+        f"rbd snap create --no-progress libvirt/guest-{dev}@{snap}"
+        for dev in ("vda", "vdb")
+    ]
+    # One command for both, its wrapper scripts shortened in the job detail.
+    (batch,) = [c for c in job.commands if "snap create" in " ".join(c["argv"])]
+    assert " ".join(batch["argv"]).count("<rbd-wrapper>") == 2
+
+
 def test_failed_snapshot_is_undone_and_guest_thawed(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda", "vdb")
     lab.fail("snap-create", "libvirt/guest-vdb")
     jm, cfg = _manager(tmp_path)
     job = asyncio.run(_backup(jm, cfg))
     assert job.status == "failed"
-    assert "rbd snap create libvirt/guest-vdb" in job.error
+    assert job.error.startswith("rbd snap create libvirt/guest-vdb")
+    assert job.error.endswith("failed (exit code 1): rbd: snap-create failed")
     assert lab.snaps() == {"libvirt/guest-vda": []}  # vda's snapshot taken back
     assert "virsh domfsthaw" in lab.calls()
     assert not job.output_dir.exists()  # the new chain folder is gone
@@ -482,8 +525,48 @@ def test_failed_incremental_that_leaves_a_snapshot_is_followed_by_a_full(
     assert lab.snaps() == {"libvirt/guest-vda": [f"ncbackup-{retry.output_dir.name}-0"]}
 
 
+def test_disks_are_exported_side_by_side(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    (lab.path / "together").write_text("export-diff 2")
+    published = []
+    publish = jm._publish
+    monkeypatch.setattr(
+        jm,
+        "_publish",
+        lambda job, *event: published.append(event) or publish(job, *event),
+    )
+
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "succeeded", job.error
+    assert {"vda.full.data", "vdb.full.data"} <= _files(job.output_dir)
+    # Each export's output carries its disk: the UI shows one line per disk.
+    for dev in ("vda", "vdb"):
+        assert (
+            "line",
+            f"{dev}: Exporting image: 100% complete...done.",
+        ) in published
+
+
+def test_failed_export_stops_the_others(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    (lab.path / "hang").write_text("libvirt/guest-vda")
+    lab.fail("export-diff", "libvirt/guest-vdb")
+
+    t0 = time.monotonic()
+    job = asyncio.run(_backup(jm, cfg))
+    assert time.monotonic() - t0 < 30  # vda's export did not run its course
+    assert job.status == "failed"
+    assert "export-diff of libvirt/guest-vdb failed" in job.error
+    assert lab.snaps() == {"libvirt/guest-vda": [], "libvirt/guest-vdb": []}
+    assert not job.output_dir.exists() or not any(
+        n.endswith(".partial") for n in _files(job.output_dir)
+    )
+
+
 def test_cancel_during_export(tmp_path, monkeypatch, lab):
-    _disks(monkeypatch, "vda")
+    _disks(monkeypatch, "vda", "vdb")
     jm, cfg = _manager(tmp_path)
 
     async def scenario():
@@ -492,17 +575,21 @@ def test_cancel_during_export(tmp_path, monkeypatch, lab):
         cluster = cfg.clusters[0]
         job = await jm.submit_backup(cluster, cluster.vms[0], None)
         for _ in range(400):
-            if any(c.startswith("rbd export-diff --from-snap") for c in lab.calls()):
+            started = [c for c in lab.calls() if c.startswith("rbd export-diff --from")]
+            if len(started) == 2:
                 break
             await asyncio.sleep(0.01)
         assert await jm.cancel(job.id) is True
         await job.done.wait()
         return full, job
 
+    t0 = time.monotonic()
     full, job = asyncio.run(scenario())
+    assert time.monotonic() - t0 < 30  # both exports were stopped
     assert job.status == "cancelled"
     assert job.chain_intact is True  # the next backup continues the chain
-    assert lab.snaps() == {"libvirt/guest-vda": [f"ncbackup-{full.output_dir.name}-0"]}
+    anchor = [f"ncbackup-{full.output_dir.name}-0"]
+    assert lab.snaps() == {"libvirt/guest-vda": anchor, "libvirt/guest-vdb": anchor}
     assert not any(n.endswith(".partial") for n in _files(full.output_dir))
     assert lab.calls().count("virsh domfsfreeze") == lab.calls().count(
         "virsh domfsthaw"

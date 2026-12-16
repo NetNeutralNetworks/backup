@@ -243,3 +243,51 @@ def test_wrapper_script_is_shortened_for_display():
         shown = " ".join(redact_argv(argv))
         assert "<rbd-wrapper>" in shown and "snap ls" in shown
         assert "mktemp" not in shown
+
+
+def _together(tmp_path, name: str) -> list[str]:
+    """A command that leaves its mark, then waits up to 5 s for the other's."""
+    other = "b" if name == "a" else "a"
+    return [
+        "sh",
+        "-c",
+        f'touch "$1/{name}"; i=0; while [ ! -e "$1/{other}" ] && [ $i -lt 500 ]; '
+        f'do sleep 0.01; i=$((i+1)); done; [ -e "$1/{other}" ] && echo "{name} saw {other}"',
+        "sh",
+        str(tmp_path),
+    ]
+
+
+@pytest.mark.parametrize("over_ssh", [False, True])
+def test_parallel_argv_runs_the_commands_side_by_side(tmp_path, over_ssh):
+    commands = [
+        _together(tmp_path, "a"),
+        _together(tmp_path, "b"),
+        ["sh", "-c", 'printf "%s\\n" "$1" >&2; exit 3', "sh", "it's $HOME `x`"],
+    ]
+    argv = rbd.parallel_argv(commands)
+    if over_ssh:  # the one word ssh hands the remote shell
+        argv = ["sh", "-c", remote.command(["ssh", "host"], argv)[-1]]
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    assert rbd.parse_parallel(result.stdout, 3) == [0, 0, 3]
+    assert result.stderr.splitlines() == [
+        "0: a saw b",
+        "1: b saw a",
+        "2: it's $HOME `x`",
+    ]
+
+
+def test_parse_parallel_leaves_unreported_commands_unknown():
+    assert rbd.parse_parallel("0 0\nnoise\n7 1\n1 x\n", 3) == [0, None, None]
+
+
+def test_the_wrapper_stays_redacted_inside_a_parallel_command():
+    from nc_backup.jobs import engine
+
+    commands = [rbd.host_argv(IMAGE, rbd.snap_create(IMAGE, "ncbackup-c-0"))] * 2
+    for prefix in ([], ["ssh", "host"]):
+        shown = " ".join(
+            engine.redact_argv(remote.command(prefix, rbd.parallel_argv(commands)))
+        )
+        assert shown.count("<rbd-wrapper>") == 2
+        assert "secret-get-value" not in shown

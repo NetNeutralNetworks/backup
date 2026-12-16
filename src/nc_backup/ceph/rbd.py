@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import uuid as uuidlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -265,6 +266,31 @@ def host_argv(image: Image, args: list[str]) -> list[str]:
         [",".join(auth.mons), auth.user, auth.secret] if auth else ["", "", ""]
     )
     return ["sh", "-c", HOST_SCRIPT, "sh", *credentials, *args]
+
+
+def parallel_argv(commands: list[list[str]]) -> list[str]:
+    """One argv that runs `commands` side by side: one hypervisor session for
+    all. Prints `<index> <exit code>` per command, in order, on stdout, and
+    each command's output on stderr, its lines prefixed `<index>: `."""
+    lines = ["set -u", "d=$(mktemp -d)", "trap 'rm -rf \"$d\"' EXIT"]
+    lines += [
+        f'{shlex.join(c)} >"$d/{i}" 2>&1 & p{i}=$!' for i, c in enumerate(commands)
+    ]
+    lines += [
+        f'wait "$p{i}"; echo "{i} $?"; sed "s/^/{i}: /" "$d/{i}" >&2'
+        for i in range(len(commands))
+    ]
+    return ["sh", "-c", "\n".join(lines)]
+
+
+def parse_parallel(stdout: str, count: int) -> list[int | None]:
+    """Exit codes from `parallel_argv`'s output; None where none was reported."""
+    codes: list[int | None] = [None] * count
+    for line in stdout.splitlines():
+        index, _, code = line.partition(" ")
+        if index.isdigit() and int(index) < count and code.isdigit():
+            codes[int(index)] = int(code)
+    return codes
 
 
 # ---- output parsing (raise ValueError on anything unexpected) -----------------
