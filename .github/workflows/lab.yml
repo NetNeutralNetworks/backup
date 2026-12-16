@@ -39,9 +39,10 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
-      - run: sudo make -C scripts ceph nbd ceph-check DATA_FILL=16M
+      - run: sudo make -C scripts ceph nbd ssh ceph-check DATA_FILL=16M
       # Root: the tests read the Ceph key from the libvirt secret, as nc-backup does.
-      - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=ceph,nbd python -m pytest -q tests/lab
+      # ssh: the job tests run again with the host reached as root@localhost.
+      - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=ceph,nbd,ssh python -m pytest -q tests/lab
 
   cloudstack:
     name: cloudstack

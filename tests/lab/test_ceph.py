@@ -1,6 +1,8 @@
 """Runs against the lab's Ceph cluster (`sudo make -C scripts ceph`), as root:
 set NC_BACKUP_LAB=ceph. Skipped otherwise. The browse test also needs the nbd
-module (`make -C scripts nbd`): NC_BACKUP_LAB=ceph,nbd."""
+module (`make -C scripts nbd`): NC_BACKUP_LAB=ceph,nbd. With `ssh` in the list
+the job tests run a second time with the host reached as root@localhost, as a
+remote hypervisor is (`make -C scripts ssh`; NC_BACKUP_ROOT as given to make)."""
 
 import asyncio
 import hashlib
@@ -16,16 +18,41 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from nc_backup.ceph import rbd, rbddiff, rbdmap
-from nc_backup.config import AppConfig, Hypervisor
+from nc_backup.config import AppConfig, Hypervisor, qemu_ssh_dir, root
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs.manager import JobManager
 from nc_backup.repository import catalog
 from nc_backup.repository.mount import MountManager
 
+LAB = os.environ.get("NC_BACKUP_LAB", "").split(",")
+# The lab's key and known_hosts, read before each test gets its own root.
+LAB_SSH_DIR = root() / "api" / "qemu-ssh"
+
 pytestmark = pytest.mark.skipif(
-    "ceph" not in os.environ.get("NC_BACKUP_LAB", "").split(","),
-    reason="needs the lab's Ceph cluster (NC_BACKUP_LAB=ceph)",
+    "ceph" not in LAB, reason="needs the lab's Ceph cluster (NC_BACKUP_LAB=ceph)"
 )
+
+
+@pytest.fixture(
+    params=[
+        "local",
+        pytest.param(
+            "ssh",
+            marks=pytest.mark.skipif(
+                "ssh" not in LAB, reason="needs root@localhost (NC_BACKUP_LAB=…,ssh)"
+            ),
+        ),
+    ]
+)
+def hypervisor(request) -> dict:
+    """The lab host as a cluster's hypervisor: reached directly, or over ssh
+    with the lab's key and known_hosts."""
+    if request.param == "local":
+        return {"name": "local", "uri": "qemu:///system"}
+    qemu_ssh_dir().parent.mkdir(parents=True, exist_ok=True)
+    qemu_ssh_dir().symlink_to(LAB_SSH_DIR)
+    return {"name": "ssh", "fqdn": "localhost", "uri": "qemu+ssh://root@{fqdn}/system"}
+
 
 GUEST_RBD = "cafe0000-0000-4000-8000-000000000005"
 OTHER_POOL = "libvirt-restore"  # the lab's second pool, also a libvirt rbd pool
@@ -80,7 +107,7 @@ def _rbd(image: rbd.Image, args: list[str], **kwargs) -> subprocess.CompletedPro
     )
 
 
-def test_backup_job_and_restore_by_hand(tmp_path):
+def test_backup_job_and_restore_by_hand(tmp_path, hypervisor):
     """Full then incremental of the running two-disk guest (no guest agent, so
     it is suspended for the snapshots), then the documented manual restore:
     `rbd import-diff` every file into a new image, which must equal the source
@@ -90,7 +117,7 @@ def test_backup_job_and_restore_by_hand(tmp_path):
         clusters=[
             {
                 "name": "lab",
-                "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                "hypervisors": [hypervisor],
                 "vms": [{"uuid": GUEST_RBD}],
             }
         ],
@@ -179,7 +206,7 @@ def _virsh(*args: str) -> subprocess.CompletedProcess:
     )
 
 
-def test_restore_job(tmp_path):
+def test_restore_job(tmp_path, hypervisor):
     """Full then incremental, then a restore job: both disks land in new images
     equal to the source at the newest snapshot, and a copy of the VM is defined
     on them, not started. A `redefine` restore is refused by libvirt while the
@@ -189,7 +216,7 @@ def test_restore_job(tmp_path):
         clusters=[
             {
                 "name": "lab",
-                "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                "hypervisors": [hypervisor],
                 "vms": [{"uuid": GUEST_RBD, "name": "guest-rbd"}],
             }
         ],
@@ -294,7 +321,7 @@ def test_restore_job(tmp_path):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
-def test_differential_restores_to_its_moment(tmp_path):
+def test_differential_restores_to_its_moment(tmp_path, hypervisor):
     """Full, then two differentials: each exports from the full's snapshot and
     leaves it the only one. The second is taken with the guest paused, next to
     a reference snapshot; a restore of the latest state (full + newest
@@ -306,7 +333,7 @@ def test_differential_restores_to_its_moment(tmp_path):
         clusters=[
             {
                 "name": "lab",
-                "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                "hypervisors": [hypervisor],
                 "vms": [{"uuid": GUEST_RBD}],
             }
         ],
@@ -403,7 +430,7 @@ def test_differential_restores_to_its_moment(tmp_path):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
-def test_image_in_a_ceph_namespace(tmp_path):
+def test_image_in_a_ceph_namespace(tmp_path, hypervisor):
     """A running VM whose disk is `pool/namespace/image`: full and incremental,
     then a restore next to it (same pool and namespace; the copy starts) and
     one into the other pool, which has no such namespace."""
@@ -438,7 +465,7 @@ def test_image_in_a_ceph_namespace(tmp_path):
             clusters=[
                 {
                     "name": "lab",
-                    "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                    "hypervisors": [hypervisor],
                     "vms": [{"uuid": uuid, "name": name}],
                 }
             ],
@@ -509,7 +536,7 @@ def test_image_in_a_ceph_namespace(tmp_path):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
-def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
+def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
     """A never-started VM on its own image, with hand-made firmware, NVRAM and
     TPM state files: a backup saves them, and after the VM and its files are
     gone a restore puts them back — the TPM state under the new VM's uuid.
@@ -565,7 +592,7 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
             clusters=[
                 {
                     "name": "lab",
-                    "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                    "hypervisors": [hypervisor],
                     "vms": [{"uuid": uuid, "name": name}],
                 }
             ],
@@ -625,7 +652,12 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
             _rbd(target, rbd.remove(target))
         if chain is not None:
             _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, 0)))
-        removed = _rbd(image, ["rm", image.spec])
+        # A client that just closed the image can stay its watcher for 30 s.
+        for _ in range(8):
+            removed = _rbd(image, ["rm", image.spec])
+            if removed.returncode != 16:
+                break
+            time.sleep(5)
         for path in [*files, *swtpm]:
             if os.path.isdir(path):
                 shutil.rmtree(path)
@@ -635,7 +667,7 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("swtpm"), reason="needs swtpm")
-def test_vm_with_a_tpm_starts_again_after_a_restore(tmp_path):
+def test_vm_with_a_tpm_starts_again_after_a_restore(tmp_path, hypervisor):
     """A running VM with an emulated TPM: its state is saved, and after the VM
     and that state are gone the restored copy starts on the restored state."""
     name = "labtest-tpm"
@@ -673,7 +705,7 @@ def test_vm_with_a_tpm_starts_again_after_a_restore(tmp_path):
             clusters=[
                 {
                     "name": "lab",
-                    "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                    "hypervisors": [hypervisor],
                     "vms": [{"uuid": uuid, "name": name}],
                 }
             ],
