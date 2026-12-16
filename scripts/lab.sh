@@ -55,7 +55,7 @@ NBD_MAX_PART="${NBD_MAX_PART:-16}"
 # virtnbdbackup comes from the project's pinned .deb, not apt: the archive lags
 # and misses --json log output (2.53), which nc-backup needs.
 VIRTNBDBACKUP_VERSION="${VIRTNBDBACKUP_VERSION:-2.55}"
-PKGS=(libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit nbdkit-plugin-python openssh-server curl)
+PKGS=(libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit nbdkit-plugin-python swtpm swtpm-tools openssh-server curl)
 
 # Extra public key authorized for root (a separate nc-backup server).
 AUTHORIZED_KEY="${KEY:-}"
@@ -77,6 +77,8 @@ CEPH_MON_IP="${CEPH_MON_IP:-}"
 CEPH_POOL="${CEPH_POOL:-libvirt}"
 CEPH_USER="${CEPH_USER:-libvirt}"
 CEPH_SECRET_UUID="${CEPH_SECRET_UUID:-cafe0000-0000-4000-8000-0000000000ce}"
+# A second pool the lab user may use: where a restore into another pool lands.
+CEPH_RESTORE_POOL="${CEPH_RESTORE_POOL:-libvirt-restore}"
 # For CloudStack primary storage (protocol RBD): its own pool + user, so
 # CloudStack's key can't touch the lab pool.
 CS_POOL="${CS_POOL:-cloudstack}"
@@ -539,15 +541,46 @@ step_teardown() {
 }
 
 # ---- Ceph (MicroCeph) ----------------------------------------------------------
-# A pool with the rbd application, and a cephx user confined to it.
-ceph_pool_and_user() {  # <pool> <user>
-  if ! "$CEPH" osd pool ls | grep -qxF "$1"; then
-    log "Creating RBD pool ${1}…"
-    "$CEPH" osd pool create "$1" >/dev/null
+# Pools with the rbd application, and a cephx user confined to them.
+ceph_pools_and_user() {  # <user> <pool>…
+  local user="$1" pool osd=""
+  shift
+  for pool in "$@"; do
+    if ! "$CEPH" osd pool ls | grep -qxF "$pool"; then
+      log "Creating RBD pool ${pool}…"
+      "$CEPH" osd pool create "$pool" >/dev/null
+    fi
+    # Blocks until the pool's PGs are active; bounded so a sick cluster can't hang.
+    timeout 180 "$RBD" pool init "$pool"
+    osd="${osd:+${osd}, }profile rbd pool=${pool}"
+  done
+  "$CEPH" auth get "client.${user}" >/dev/null 2>&1 \
+    || "$CEPH" auth get-or-create "client.${user}" >/dev/null
+  "$CEPH" auth caps "client.${user}" mon 'profile rbd' osd "$osd" >/dev/null
+}
+
+# A libvirt storage pool over a Ceph pool, named after it: what nc-backup
+# lists as the targets of a Ceph RBD restore.
+ceph_libvirt_pool() {  # <ceph pool>
+  local xml
+  if ! virsh -c "$URI" pool-info "$1" >/dev/null 2>&1; then
+    xml="$(mktemp)"
+    cat >"$xml" <<EOF
+<pool type='rbd'>
+  <name>${1}</name>
+  <source>
+    <name>${1}</name>
+    <host name='$(ceph_mon)'/>
+    <auth type='ceph' username='${CEPH_USER}'><secret uuid='${CEPH_SECRET_UUID}'/></auth>
+  </source>
+</pool>
+EOF
+    virsh -c "$URI" pool-define "$xml" >/dev/null
+    rm -f "$xml"
   fi
-  # Blocks until the pool's PGs are active; bounded so a sick cluster can't hang.
-  timeout 180 "$RBD" pool init "$1"
-  "$CEPH" auth get-or-create "client.${2}" mon 'profile rbd' osd "profile rbd pool=${1}" >/dev/null
+  virsh -c "$URI" pool-autostart "$1" >/dev/null
+  virsh -c "$URI" pool-info "$1" | grep -q '^State: *running' \
+    || virsh -c "$URI" pool-start "$1" >/dev/null
 }
 
 # The lab user's key in a libvirt secret: qemu reads it to open the disks, and
@@ -644,14 +677,17 @@ step_ceph_cluster() {
   done
   [ "${up:-0}" -ge "$want" ] || die "the Ceph OSDs did not come up."
 
-  ceph_pool_and_user "$CEPH_POOL" "$CEPH_USER"
-  ceph_pool_and_user "$CS_POOL" "$CS_USER"
+  ceph_pools_and_user "$CEPH_USER" "$CEPH_POOL" "$CEPH_RESTORE_POOL"
+  ceph_pools_and_user "$CS_USER" "$CS_POOL"
   ceph_libvirt_secret
+  ceph_libvirt_pool "$CEPH_POOL"
+  ceph_libvirt_pool "$CEPH_RESTORE_POOL"
   cat <<EOF
 
 ==> Ceph ready: $("$CEPH" health)
     monitor:     $(ceph_mon)
-    lab:         pool ${CEPH_POOL}, user client.${CEPH_USER} (libvirt secret ${CEPH_SECRET_UUID})
+    lab:         pools ${CEPH_POOL} and ${CEPH_RESTORE_POOL} (also libvirt pools), user client.${CEPH_USER}
+                 (libvirt secret ${CEPH_SECRET_UUID})
     cloudstack:  primary storage with protocol RBD: pool ${CS_POOL}, user ${CS_USER};
                  its secret: sudo ${CEPH} auth get-key client.${CS_USER}
 EOF
@@ -704,17 +740,24 @@ step_ceph_check() {
   images="$(rbd_as_lab_user ls "$CEPH_POOL" || true)"
   grep -qxF "${RBD_NAME}-vda" <<<"$images" \
     || die "client.${CEPH_USER} cannot list ${RBD_NAME}-vda in pool ${CEPH_POOL}."
+  rbd_as_lab_user ls "$CEPH_RESTORE_POOL" >/dev/null \
+    || die "client.${CEPH_USER} cannot use pool ${CEPH_RESTORE_POOL}."
   ! rbd_as_lab_user ls "$CS_POOL" >/dev/null \
     || die "client.${CEPH_USER} can read pool ${CS_POOL}: its caps are too wide."
   [ "$(virsh -c "$URI" domstate "$RBD_NAME")" = running ] || die "${RBD_NAME} is not running."
-  log "Ceph OK: ${health}; client.${CEPH_USER} confined to ${CEPH_POOL}; ${RBD_NAME} running."
+  log "Ceph OK: ${health}; client.${CEPH_USER} confined to ${CEPH_POOL} and ${CEPH_RESTORE_POOL}; ${RBD_NAME} running."
 }
 
-# guest-rbd, its images and the libvirt secret. The cluster stays.
+# guest-rbd, its images, the libvirt pools and the libvirt secret. The cluster
+# stays.
 step_ceph_teardown() {
-  local dev
+  local dev pool
   virsh -c "$URI" destroy "$RBD_NAME" 2>/dev/null || true
   virsh -c "$URI" undefine "$RBD_NAME" 2>/dev/null || true
+  for pool in "$CEPH_POOL" "$CEPH_RESTORE_POOL"; do
+    virsh -c "$URI" pool-destroy "$pool" >/dev/null 2>&1 || true
+    virsh -c "$URI" pool-undefine "$pool" >/dev/null 2>&1 || true
+  done
   if [ -x "$RBD" ]; then
     for dev in vda vdb; do
       # Snapshots first (nc-backup leaves one per image), or the image stays.

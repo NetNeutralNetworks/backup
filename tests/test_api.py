@@ -2432,3 +2432,89 @@ def test_add_hypervisor_scan_failure_never_fails_crud(tmp_path):
     assert resp.status_code == 201
     hk = resp.json()["hostkeys"]
     assert hk["pending"] == [] and hk["error"]
+
+
+# ---- engine by disks: Ceph RBD or file, never both -----------------------------
+
+
+def test_vm_engine_is_reported_and_unusable_vms_are_refused(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+    from nc_backup import rbd
+    from nc_backup.discovery import Disk
+
+    ceph, mixed, plain = (f"{c * 8}-1111-1111-1111-111111111111" for c in "abc")
+    image = Disk("vda", "network", rbd.Image("libvirt", "g-vda"))
+    disks = {
+        ceph: [image],
+        mixed: [image, Disk("vdb", "file")],
+        plain: [Disk("vda", "file")],
+    }
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    monkeypatch.setattr(discovery, "list_disks", lambda hv, uuid, *a, **k: disks[uuid])
+    cfg = AppConfig(
+        repositories={
+            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
+        },
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
+                "vms": [{"uuid": ceph}],
+            }
+        ],
+    )
+    vms = "/api/v1/clusters/c1/vms"
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        location = c.get(f"/api/v1/vms/{ceph}/location").json()
+        assert (location["engine"], location["problem"]) == ("rbd", None)
+        engine = c.get(f"/api/v1/clusters/c1/domains/{mixed}/engine").json()
+        assert engine["engine"] is None and "both kinds" in engine["problem"]
+        engine = c.get(f"/api/v1/clusters/c1/domains/{plain}/engine").json()
+        assert engine == {"engine": "virtnbd", "problem": None}
+
+        # A VM with Ceph RBD and file disks is refused; in a batch, with the rest.
+        resp = c.post(vms, json=[{"uuid": plain}, {"uuid": mixed}])
+        assert resp.status_code == 400 and "both kinds" in resp.json()["detail"]
+        assert c.get(vms + f"/{plain}").status_code == 404
+        assert c.post(vms, json={"uuid": plain, "compress": True}).status_code == 201
+        # compress and raw mean nothing for Ceph RBD disks.
+        for setting in ("compress", "raw"):
+            resp = c.put(f"{vms}/{ceph}", json={"uuid": ceph, setting: True})
+            assert resp.status_code == 400
+            assert f"`{setting}` does not apply" in resp.json()["detail"]
+        assert c.put(f"{vms}/{ceph}", json={"uuid": ceph}).status_code == 200
+        # A domain no hypervisor knows can't be checked: it is not refused.
+        monkeypatch.setattr(
+            discovery,
+            "locate",
+            lambda *a, **k: (_ for _ in ()).throw(discovery.DomainNotFound("x")),
+        )
+        unknown = "dddddddd-1111-1111-1111-111111111111"
+        assert c.post(vms, json={"uuid": unknown, "raw": True}).status_code == 201
+        engine = c.get(f"/api/v1/clusters/c1/domains/{unknown}/engine").json()
+        assert engine == {"engine": None, "problem": None}
+
+
+def test_pools_endpoint_lists_one_kind(tmp_path, monkeypatch):
+    import nc_backup.discovery as discovery
+
+    seen = []
+
+    def list_pools(hv, *a, kind="file", **k):
+        seen.append(kind)
+        return [discovery.StoragePool(kind, "rbd", "vms", True, 0, 0)]
+
+    monkeypatch.setattr(discovery, "list_pools", list_pools)
+    cfg = AppConfig(
+        clusters=[{"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}]}]
+    )
+    url = "/api/v1/clusters/c1/hypervisors/hv1/pools"
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        assert c.get(url).json()["pools"][0]["name"] == "file"
+        assert c.get(url, params={"kind": "rbd"}).json()["pools"][0]["path"] == "vms"
+        assert c.get(url, params={"kind": "iscsi"}).status_code == 422
+    assert seen == ["file", "rbd"]

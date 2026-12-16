@@ -982,7 +982,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             f"/hypervisors/{quote(host, safe='')}/pools"
         )
         args.unwrap = "pools"
-        return _emit(args, _api_request(args, "GET", path))
+        params = {"kind": "rbd"} if getattr(args, "rbd", False) else None
+        return _emit(args, _api_request(args, "GET", path, params=params))
     body: dict[str, Any] = {"mode": args.mode, "redefine": args.redefine}
     for key, value in (
         ("pool", args.pool),
@@ -1594,6 +1595,7 @@ def _add_catalog_commands(subparsers: Any) -> None:
             "repository",
             "rotation",
             "chain",
+            "engine",
             "points",
             "size_bytes",
             "modified",
@@ -1710,13 +1712,19 @@ def _add_restore_commands(subparsers: Any) -> None:
     restore.add_argument(
         "--pool",
         help="target libvirt storage pool (see --list-pools); "
-        "images land in <pool>/<uuid>. For a Ceph RBD backup: the Ceph pool "
-        "for the new images (default: each disk's original pool)",
+        "images land in <pool>/<uuid>. For a Ceph RBD backup: a libvirt rbd "
+        "pool (see --list-pools --rbd; default: each disk's original Ceph pool)",
     )
     restore.add_argument(
         "--list-pools",
         action="store_true",
-        help="list the eligible storage pools on the target hypervisor and exit",
+        help="list the eligible libvirt storage pools on the target hypervisor "
+        "and exit",
+    )
+    restore.add_argument(
+        "--rbd",
+        action="store_true",
+        help="with --list-pools: list the Ceph RBD pools, for a Ceph RBD backup",
     )
     restore.add_argument("--rotation")
     restore.add_argument("--chain")
@@ -1742,7 +1750,7 @@ def _add_restore_commands(subparsers: Any) -> None:
     restore.set_defaults(func=_cmd_restore)
 
     verify = subparsers.add_parser(
-        "verify", help="verify a VM's backup chain (virtnbdrestore -o verify)"
+        "verify", help="verify a VM's backup chain against its checksums"
     )
     verify.add_argument("uuid")
     verify.add_argument("--rotation")

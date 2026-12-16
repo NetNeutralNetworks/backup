@@ -669,7 +669,12 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             wanted = set(vm.disks)
             exclude_disks = [d.dev for d in all_disks if wanted and d.dev not in wanted]
             # The disks pick the engine: all Ceph RBD → rbd, none → virtnbd.
-            images = rbd_disks([d for d in all_disks if d.dev not in exclude_disks])
+            # A VM with both is refused, whatever `disks` selects.
+            images = {
+                dev: image
+                for dev, image in rbd_disks(all_disks).items()
+                if dev not in exclude_disks
+            }
             now = datetime.datetime.now(datetime.UTC)
             # Was the VM's last run broken? Read before this job is recorded,
             # so it reflects the *previous* job. Drives both pre-flight
@@ -896,7 +901,20 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             )
             plan: RbdRestore | None = None
             chain_dir = catalog.chain_path(src_repo.dir, vm.uuid, rot, ch)
+            pool_of: Any = functools.partial(
+                asyncio.to_thread,
+                discovery.resolve_pool_path,
+                hv,
+                pool,
+                cfg.config.runner.virsh_command,
+                timeout=cfg.config.runner.discovery_timeout,
+                record=probes.append,
+                ssh_dir=qemu_ssh_dir(),
+                tls_dir=qemu_tls_dir(),
+            )
             if catalog.chain_engine(chain_dir) == "rbd":
+                # `pool` names a libvirt rbd pool on the target; its Ceph pool
+                # takes the images. Without it each disk's own pool does.
                 plan = await asyncio.to_thread(
                     self._rbd_restore_plan,
                     hv,
@@ -904,7 +922,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     vm.uuid,
                     rot,
                     ch,
-                    pool=pool,
+                    pool=pool and (pool, str(await pool_of(kind="rbd"))),
                     until=until,
                     name=(vm.name or vm.uuid) if mode == "define" else None,
                     redefine=redefine,
@@ -919,16 +937,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                 # this VM's images in a per-VM subdir under it.
                 if not catalog._components_safe(vm.uuid):
                     raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
-                pool_path = await asyncio.to_thread(
-                    discovery.resolve_pool_path,
-                    hv,
-                    pool,
-                    cfg.config.runner.virsh_command,
-                    timeout=cfg.config.runner.discovery_timeout,
-                    record=probes.append,
-                    ssh_dir=qemu_ssh_dir(),
-                    tls_dir=qemu_tls_dir(),
-                )
+                pool_path = await pool_of()
                 output_dir = pool_path / vm.uuid
                 define = mode == "define"
                 name = None
@@ -1085,9 +1094,11 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         )
         return job
 
-    async def list_pools(self, hv: Hypervisor) -> "list[discovery.StoragePool]":
-        """Writable storage pools (dir/fs/netfs) on a hypervisor — the valid
-        `pool` choices for a restore that targets this host."""
+    async def list_pools(
+        self, hv: Hypervisor, kind: str = "file"
+    ) -> "list[discovery.StoragePool]":
+        """Storage pools of `kind` on a hypervisor — the valid `pool` choices
+        for a restore of a chain of that kind that targets this host."""
         cfg = self._config()
         return await asyncio.to_thread(
             discovery.list_pools,
@@ -1096,6 +1107,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             timeout=cfg.config.runner.discovery_timeout,
             ssh_dir=qemu_ssh_dir(),
             tls_dir=qemu_tls_dir(),
+            kind=kind,
         )
 
     async def _restore_target(
@@ -1223,8 +1235,9 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         """
         period = backup_dir / vm.uuid / rotation_dir_name(vm, now)
         requested = level_req or vm.type.value
-        chains = (
-            sorted(p for p in period.glob("*") if p.is_dir()) if period.exists() else []
+        # A copy stands alone: the chain before it is the one to continue.
+        chains = sorted(
+            p for p in period.glob("*") if p.is_dir() and not any(p.glob("*.copy.data"))
         )
         latest = chains[-1] if chains else None
 

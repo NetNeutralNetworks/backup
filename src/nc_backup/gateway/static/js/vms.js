@@ -140,7 +140,7 @@ function wireCompressToggle(backdrop, prefix, originalCompress) {
   const row = $(`#${prefix}-clevel-row`, backdrop);
   const warn = $(`#${prefix}-compress-warning`, backdrop);
   const toggle = () => {
-    row.hidden = !cb.checked;
+    row.style.display = cb.checked ? "" : "none";  // label.field's display beats [hidden]
     if (warn) warn.hidden = cb.checked === !!originalCompress;
   };
   cb.addEventListener("change", toggle);
@@ -171,6 +171,7 @@ async function vmEditDialog(vm) {
       `<option value="${esc(r.name)}" ${vm.repository === r.name ? "selected" : ""}>` +
       `${esc(r.name)}${r.default ? " · default" : ""}</option>`).join("");
   const backdrop = openModal(`Edit VM ${vm.name || vm.uuid.slice(0, 8)}`, `
+    <div class="form-warning" id="e-problem" hidden></div>
     <label class="field"><span>UUID (fixed)</span><span class="mono">${esc(vm.uuid)}</span></label>
     <label class="field"><span>Name</span>
       <input type="text" id="e-name" value="${esc(vm.name || "")}"></label>
@@ -188,10 +189,12 @@ async function vmEditDialog(vm) {
     <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
       <input type="text" id="e-threshold" value="${vm.threshold != null ? vm.threshold : ""}"></label>
     ${retentionFieldHtml("e", vm.retention, backupCfg?.retention, units)}
-    <label class="check"><input type="checkbox" class="toggle" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
-    <div class="form-warning" id="e-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data.</div>
-    ${compressLevelFieldHtml("e", vm.compress_level)}
-    <label class="check"><input type="checkbox" class="toggle" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
+    <div id="e-virtnbd-opts">
+      <label class="check"><input type="checkbox" class="toggle" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
+      <div class="form-warning" id="e-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data.</div>
+      ${compressLevelFieldHtml("e", vm.compress_level)}
+      <label class="check"><input type="checkbox" class="toggle" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks</label>
+    </div>
     <label class="check"><input type="checkbox" class="toggle" id="e-verify" ${vm.verify === false ? "" : "checked"}> verify each backup after it completes</label>
     <div class="form-error" id="e-error"></div>
     <div class="modal-actions">
@@ -203,6 +206,16 @@ async function vmEditDialog(vm) {
   wireRetentionField(backdrop, "e");
   wireRotationToggle(backdrop, "e");
   wireCompressToggle(backdrop, "e", vm.compress);
+  // Ceph RBD backups take no compress/raw options. Looked up after the dialog
+  // opens (discovery can be slow); an unknown engine leaves the options on.
+  let rbd = false;
+  api(`/vms/${encodeURIComponent(vm.uuid)}/location`).then((loc) => {
+    rbd = loc.engine === "rbd";
+    $("#e-virtnbd-opts", backdrop).hidden = rbd;
+    const problem = $("#e-problem", backdrop);
+    problem.textContent = loc.problem ? `⚠ ${loc.problem}` : "";
+    problem.hidden = !loc.problem;
+  }).catch(() => {});
   wireForm(backdrop, async () => {
     /* Built from scratch, not spread from `vm`: the table's rows carry view-only
      * fields (cluster, server, hypervisor, state, last, next) and the Vm model
@@ -217,9 +230,9 @@ async function vmEditDialog(vm) {
     // copy VMs have no rotation; auto VMs send their cron (blank → server default)
     body.rotation = body.type === "copy" ? null : ($("#e-rotation", backdrop).value.trim() || null);
     body.disks = $("#e-disks", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
-    body.compress = $("#e-compress", backdrop).checked;
+    body.compress = !rbd && $("#e-compress", backdrop).checked;
     body.compress_level = body.compress ? Number($("#e-clevel", backdrop).value) : null;
-    body.raw = $("#e-raw", backdrop).checked;
+    body.raw = !rbd && $("#e-raw", backdrop).checked;
     body.verify = $("#e-verify", backdrop).checked;
     body.threshold = thresholdValue(backdrop, "e");
     await api(`/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
@@ -304,6 +317,7 @@ export async function vmAddDialog(clusterName, opts = {}) {
               <span class="pill ${d.state === "running" ? "pill-running" : "pill-neutral"}">${esc(d.state)}</span>
               <span class="muted small">${esc(d.hypervisor)}</span>
               <span class="mono small muted">${esc(d.uuid)}</span>
+              <span class="form-warning" style="flex-basis:100%; margin:0" hidden></span>
             </label>`).join("")}
         </div>`
       : `<p class="muted small">No unconfigured domains were discovered.</p>`}
@@ -321,9 +335,12 @@ export async function vmAddDialog(clusterName, opts = {}) {
       <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
         <input type="text" id="a-threshold"></label>
       ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
-      <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
-      ${compressLevelFieldHtml("a", null)}
-      <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
+      <div id="a-virtnbd-opts">
+        <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
+        ${compressLevelFieldHtml("a", null)}
+        <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks</label>
+      </div>
+      <p class="muted small" id="a-rbd-note" hidden>Compression and raw disks are not available for Ceph RBD VMs; add those separately.</p>
       <label class="check"><input type="checkbox" class="toggle" id="a-verify" checked> verify each backup after it completes</label>
       <div class="form-error" id="a-error"></div>
       <div class="modal-actions">
@@ -336,22 +353,59 @@ export async function vmAddDialog(clusterName, opts = {}) {
     wireRetentionField(backdrop, "a");
     wireRotationToggle(backdrop, "a");
     wireCompressToggle(backdrop, "a");
+
+    // Engine of a domain, looked up once per uuid; {} = unknown.
+    const engines = new Map();  // uuid -> {engine, problem}, or its pending lookup
+    const lookup = (d) => {
+      if (!engines.has(d.uuid)) {
+        engines.set(d.uuid, api(
+          `/clusters/${encodeURIComponent(target.name)}/domains/${encodeURIComponent(d.uuid)}/engine`,
+        ).catch(() => ({})).then((e) => { engines.set(d.uuid, e); return e; }));
+      }
+      return engines.get(d.uuid);
+    };
+    const boxes = available.map((_, i) => $(`[data-dom="${i}"]`, backdrop));
+    const checkedDomains = () => available.filter((_, i) => boxes[i].checked);
+    /* Unchecks and disables domains that can't be backed up, showing why. A
+     * checked Ceph RBD domain hides the compress/raw options, which then go
+     * out as off for the whole batch; resolves to whether one is checked. */
+    const vetChecked = async () => {
+      await Promise.all(checkedDomains().map(lookup));
+      if (mine !== seq) return false;
+      available.forEach((d, i) => {
+        const problem = engines.get(d.uuid)?.problem;
+        if (!problem) return;
+        boxes[i].checked = false;
+        boxes[i].disabled = true;
+        const warn = $(".form-warning", boxes[i].parentElement);
+        warn.textContent = `⚠ ${problem}`;
+        warn.hidden = false;
+      });
+      const rbd = checkedDomains().some((d) => engines.get(d.uuid)?.engine === "rbd");
+      $("#a-virtnbd-opts", backdrop).hidden = rbd;
+      $("#a-rbd-note", backdrop).hidden = !rbd;
+      return rbd;
+    };
+    boxes.forEach((box) => box.addEventListener("change", vetChecked));
+
     wireForm(backdrop, async () => {
       const threshold = thresholdValue(backdrop, "a");
       const addType = $("#a-type", backdrop).value;
+      const rbd = await vetChecked();
+      const compress = !rbd && $("#a-compress", backdrop).checked;
       const shared = {
         type: addType,
         schedule: $("#a-schedule", backdrop).value.trim() || null,
         rotation: addType === "copy" ? null : ($("#a-rotation", backdrop).value.trim() || null),
-        compress: $("#a-compress", backdrop).checked,
-        compress_level: $("#a-compress", backdrop).checked ? Number($("#a-clevel", backdrop).value) : null,
-        raw: $("#a-raw", backdrop).checked,
+        compress,
+        compress_level: compress ? Number($("#a-clevel", backdrop).value) : null,
+        raw: !rbd && $("#a-raw", backdrop).checked,
         verify: $("#a-verify", backdrop).checked,
         disks: [],
         threshold,
         retention: collectRetention(backdrop, "a"),
       };
-      const checked = available.filter((_, i) => $(`[data-dom="${i}"]`, backdrop)?.checked);
+      const checked = checkedDomains();
       const manual = $("#a-uuids", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
       const batch = [
         ...checked.map((d) => ({ uuid: d.uuid, name: d.name, ...shared })),
@@ -1350,21 +1404,18 @@ function restoreDialog(uuid, chains, opts = {}) {
     <label class="field"><span>Target hypervisor</span>
       <select id="r-target">${targetOptionsFor(opts.orphan ? "" : opts.defaultCluster)}</select>
     </label>
-    <label class="field" id="r-pool-field"><span>Storage pool (images restore into &lt;pool&gt;/${esc(uuid.slice(0, 8))}…)</span>
-      <select id="r-pool"><option value="">loading pools…</option></select>
-    </label>
-    <label class="field" id="r-ceph-pool-field"><span>Ceph pool (empty = each disk's original pool; restores into new images &lt;image&gt;-restored-&lt;time&gt;)</span>
-      <input id="r-ceph-pool" type="text" autocomplete="off" spellcheck="false">
+    <label class="field"><span id="r-pool-label"></span>
+      <select id="r-pool"></select>
     </label>
     <label class="field"><span>Mode</span>
       <select id="r-mode">
         <option value="define">define (restore + define as new domain)</option>
-        <option value="files_only">files only</option>
+        <option value="files_only">disks only (VM not defined)</option>
       </select>
     </label>
     <label class="check"><input type="checkbox" class="toggle" id="r-redefine"> redefine over the original domain name</label>
     <div class="field" id="r-disks-field">
-      <span>Disks to restore (files-only; none checked = all)</span>
+      <span>Disks to restore (disks-only mode; none checked = all)</span>
       <div id="r-disks" class="domain-list"></div>
     </div>
     <div class="modal-actions">
@@ -1400,15 +1451,8 @@ function restoreDialog(uuid, chains, opts = {}) {
     $("#r-disks-field", backdrop).style.display = filesOnly && disks.length ? "" : "none";
   };
   populateDisks();
-  // A Ceph RBD chain restores into a Ceph pool, any other into a libvirt pool.
-  const isRbd = () => selectedChain()?.engine === "rbd";
-  const showPoolField = () => {
-    $("#r-pool-field", backdrop).style.display = isRbd() ? "none" : "";
-    $("#r-ceph-pool-field", backdrop).style.display = isRbd() ? "" : "none";
-  };
-  showPoolField();
   $("#r-mode", backdrop).addEventListener("change", populateDisks);
-  $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); showPoolField(); });
+  $("#r-chain", backdrop).addEventListener("change", () => { populateUntil(); populateDisks(); loadPools(); });
   // Rebuild the hypervisor list from the chosen cluster whenever it changes.
   const clusterSel = $("#r-cluster", backdrop);
   const targetSel = $("#r-target", backdrop);
@@ -1416,22 +1460,34 @@ function restoreDialog(uuid, chains, opts = {}) {
     targetSel.innerHTML = targetOptionsFor(clusterSel.value);
     loadPools();
   });
-  // Storage pools live on the target hypervisor, so (re)load them whenever the
-  // cluster or hypervisor changes. Only the pools the API returns (filesystem-
-  // backed) are valid restore targets — arbitrary paths are no longer accepted.
+  // Storage pools live on the target hypervisor and their kind follows the
+  // chain's engine, so (re)load them whenever the chain, cluster or hypervisor
+  // changes. A Ceph RBD chain restores into a libvirt rbd pool — by default each
+  // disk's original one; any other chain needs one of the host's file pools.
+  const isRbd = () => selectedChain()?.engine === "rbd";
   const poolSel = $("#r-pool", backdrop);
+  let poolLoad = 0;  // drops a list superseded by a newer selection
   const loadPools = async () => {
+    const mine = ++poolLoad;
+    const rbd = isRbd();
     const clusterName = clusterSel.value;
     const target = targetSel.value;
+    $("#r-pool-label", backdrop).textContent = rbd
+      ? "Storage pool (images restore as <image>-restored-<time> in that pool)"
+      : `Storage pool (images restore into <pool>/${uuid.slice(0, 8)}…)`;
+    const original = rbd ? `<option value="">original pool (default)</option>` : "";
+    const note = (text) =>
+      `${original}<option value=""${rbd ? " disabled" : ""}>${esc(text)}</option>`;
     if (!clusterName) {
-      poolSel.innerHTML = `<option value="">— choose a cluster first —</option>`;
+      poolSel.innerHTML = note("— choose a cluster first —");
       return;
     }
     if (!autoAllowed(clusterName) && !target) {
-      poolSel.innerHTML = `<option value="">— choose a hypervisor first —</option>`;
+      poolSel.innerHTML = note("— choose a hypervisor first —");
       return;
     }
-    poolSel.innerHTML = `<option value="">loading pools…</option>`;
+    poolSel.innerHTML = note("loading pools…");
+    let html;
     try {
       // Pools live on a specific host. For the "auto (current owner)" case,
       // resolve the owning hypervisor via discovery (falling back to the
@@ -1446,24 +1502,23 @@ function restoreDialog(uuid, chains, opts = {}) {
         }
       }
       if (!host) {
-        poolSel.innerHTML = `<option value="">no hypervisor to query</option>`;
-        return;
+        html = note("no hypervisor to query");
+      } else {
+        const pools = (await api(
+          `/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(host)}/pools?kind=${rbd ? "rbd" : "file"}`,
+        )).pools || [];
+        html = pools.length
+          ? original + pools.map((p) => {
+            const label = `${esc(p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
+              + (p.active ? "" : " (inactive)");
+            return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
+          }).join("")
+          : note("no eligible pools on this hypervisor");
       }
-      const pools = (await api(
-        `/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(host)}/pools`,
-      )).pools || [];
-      if (!pools.length) {
-        poolSel.innerHTML = `<option value="">no eligible pools on this hypervisor</option>`;
-        return;
-      }
-      poolSel.innerHTML = pools.map((p) => {
-        const label = `${esc(p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
-          + (p.active ? "" : " (inactive)");
-        return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
-      }).join("");
     } catch (err) {
-      poolSel.innerHTML = `<option value="">could not load pools: ${esc(err.message)}</option>`;
+      html = note(`could not load pools: ${err.message}`);
     }
+    if (mine === poolLoad) poolSel.innerHTML = html;
   };
   loadPools();
   targetSel.addEventListener("change", loadPools);
@@ -1471,9 +1526,7 @@ function restoreDialog(uuid, chains, opts = {}) {
     const clusterName = clusterSel.value;
     if (!clusterName) throw new Error("pick a target cluster");
     if (!autoAllowed(clusterName) && !targetSel.value) throw new Error("pick a target hypervisor");
-    const pool = isRbd()
-      ? $("#r-ceph-pool", backdrop).value.trim()
-      : $("#r-pool", backdrop).value;
+    const pool = poolSel.value;
     if (!pool && !isRbd()) throw new Error("pick a storage pool");
     const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
     const body = {

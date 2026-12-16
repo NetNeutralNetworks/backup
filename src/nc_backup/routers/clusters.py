@@ -13,7 +13,7 @@ import logging
 from collections import Counter
 from dataclasses import asdict
 from http import HTTPStatus
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -28,10 +28,13 @@ from .common import (
     audit,
     child_or_404,
     cluster_or_404,
+    disk_engine,
+    domain_engine,
     dump,
     index_by,
     orphan_vm_backups,
     replace_cluster,
+    require_backupable,
     require_body_matches,
     require_idle,
     save_clusters,
@@ -106,6 +109,13 @@ class VmLocation(BaseModel):
     hypervisor: str
     name: str  # current libvirt domain name on that host
     state: str  # e.g. "running", "shut off"
+    engine: str | None = None  # rbd | virtnbd, from the VM's disks
+    problem: str | None = None  # why the VM is not backed up as it is
+
+
+class DomainEngine(BaseModel):
+    engine: str | None  # rbd | virtnbd; None when the domain can't be asked
+    problem: str | None
 
 
 class HypervisorReachability(BaseModel):
@@ -212,7 +222,7 @@ def delete_cluster(
     # Disk phase outside the lock — trimming chains can be slow and must not
     # block other config writes. Attempt every VM even if one fails; report
     # the failures together.
-    errors = [e for vm in c.vms if (e := orphan_vm_backups(state, c.name, vm))]
+    errors = [e for vm in c.vms if (e := orphan_vm_backups(state, c, vm))]
     if errors:
         raise HTTPException(
             500,
@@ -383,16 +393,21 @@ def put_hypervisor(
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
 )
 async def list_hypervisor_pools(
-    request: Request, cluster: str, hypervisor: str
+    request: Request,
+    cluster: str,
+    hypervisor: str,
+    kind: Literal["file", "rbd"] = "file",
 ) -> dict[str, Any]:
-    """Writable storage pools on a hypervisor (dir/fs/netfs).
+    """Storage pools on a hypervisor a restore can target.
 
-    These are the valid `pool` choices for a restore that targets this host.
+    `kind=file`: the dir/fs/netfs pools, for a chain of qcow2/file disks.
+    `kind=rbd`: the Ceph RBD pools, for a Ceph RBD chain; `path` is the Ceph
+    pool. These are the valid `pool` choices for a restore onto this host.
     """
     state = request.app.state
     _, c = cluster_or_404(state, cluster)
     _, hv = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
-    pools = await state.jobs.list_pools(hv)
+    pools = await state.jobs.list_pools(hv, kind)
     return {"pools": [asdict(p) for p in pools]}
 
 
@@ -436,6 +451,7 @@ def add_vm(
     if not batch:
         raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, "empty VM list")
     state = request.app.state
+    require_backupable(state, cluster_or_404(state, cluster)[1], batch)
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
         existing = all_vm_uuids(state.config.clusters)
@@ -481,7 +497,7 @@ def delete_vm(
     audit(state, ident, "inventory.vm.delete", target=f"{cluster}/{uuid}")
     logger.info("VM %s deleted from cluster %s; orphaning its backups", uuid, cluster)
     # Disk phase outside the lock (can be slow; see delete_cluster).
-    error = orphan_vm_backups(state, c.name, vm)
+    error = orphan_vm_backups(state, c, vm)
     if error:
         raise HTTPException(
             500, f"VM removed from config, but trimming backups failed: {error}"
@@ -508,6 +524,7 @@ def put_vm(
     """Replace a VM (body uuid must match the URL)."""
     require_body_matches(body.uuid, uuid, "VM uuid")
     state = request.app.state
+    require_backupable(state, cluster_or_404(state, cluster)[1], [body])
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
         j, _ = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
@@ -533,9 +550,26 @@ async def vm_location(request: Request, uuid: VmUuid) -> Any:
         ssh_dir=qemu_ssh_dir(),
         tls_dir=qemu_tls_dir(),
     )
+    engine, problem = await asyncio.to_thread(disk_engine, state, loc.hypervisor, uuid)
     return {
         "cluster": cluster.name,
         "hypervisor": loc.hypervisor.name,
         "name": loc.name,
         "state": loc.state,
+        "engine": engine,
+        "problem": problem,
     }
+
+
+@router.get(
+    "/clusters/{cluster}/domains/{uuid}/engine",
+    response_model=DomainEngine,
+    dependencies=_INVENTORY,
+)
+def get_domain_engine(request: Request, cluster: str, uuid: VmUuid) -> Any:
+    """Which engine would back up a domain on this cluster, configured or
+    not, and why it would not be backed up (e.g. Ceph RBD and file disks)."""
+    state = request.app.state
+    _, c = cluster_or_404(state, cluster)
+    engine, problem = domain_engine(state, c, uuid)
+    return {"engine": engine, "problem": problem}

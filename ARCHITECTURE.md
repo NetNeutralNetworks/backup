@@ -198,6 +198,9 @@ The package lives under `src/nc_backup/`. Responsibilities (see the code and
   pinned host keys); the one place that builds an ssh command line.
 - `rbd.py` / `rbddiff.py` — Ceph RBD command construction with name validation,
   and the reader for `rbd export-diff` files. Pure, like `engine.py`.
+- `vmstate.py` — what a VM needs besides its disks (firmware, NVRAM, kernel,
+  initrd, TPM state): where it lives on the hypervisor, the script that reads
+  and writes it there, and its names in a chain. Pure.
 - `rbdmap.py` / `rbdmap_plugin.py` — maps an RBD chain to `/dev/nbdN` for file
   restores: nbdkit serves the diff files through a Python plugin, nothing is
   copied.

@@ -6,6 +6,7 @@ The stand-ins are on PATH, so the real wrapper script and argv run; their state
 
 import asyncio
 import datetime
+import hashlib
 import json
 import os
 import stat
@@ -15,7 +16,7 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from conftest import fake_locate
-from nc_backup import catalog, discovery, jobs_rbd, rbd, rbddiff
+from nc_backup import catalog, discovery, jobs_rbd, rbd, rbddiff, vmstate
 from nc_backup.config import AppConfig, state_dir
 from nc_backup.discovery import Disk
 from nc_backup.jobs import JobManager
@@ -90,6 +91,8 @@ elif cmd == "diff":
     print(json.dumps([{"offset": 0, "length": length, "exists": "true"}]))
 elif cmd == "du":
     print(json.dumps({"images": [{"name": "image", "used_size": 1000}]}))
+elif cmd == "info":
+    print(json.dumps({"name": "image", "size": 8192}))
 snaps_file.write_text(json.dumps(snaps))
 """
 
@@ -108,10 +111,13 @@ domstate = state / "domstate"
 if sub == "domstate":
     print(domstate.read_text() + "\n")
 elif sub == "dumpxml":
+    extra = {n: (state / n).read_text() if (state / n).exists() else "" for n in ("os", "devices")}
     print('''<domain type='kvm'>
   <name>guest</name>
   <uuid>11111111-1111-1111-1111-111111111111</uuid>
+  <os>%(os)s</os>
   <devices>
+    %(devices)s
     <disk type='file' device='cdrom'><source file='/iso'/><target dev='sda'/></disk>
     <disk type='network' device='disk'>
       <source protocol='rbd' name='libvirt/guest-vda'/><target dev='vda'/>
@@ -122,7 +128,32 @@ elif sub == "dumpxml":
     <disk type='file' device='disk'><source file='/x.qcow2'/><target dev='vdc'/></disk>
     <interface type='network'><mac address='52:54:00:00:00:01'/><source network='n'/></interface>
   </devices>
-</domain>''')
+</domain>''' % extra)
+elif sub == "guestinfo":
+    if not (state / "guestinfo").exists():
+        print("error: Guest agent is not responding", file=sys.stderr)
+        sys.exit(1)
+    print((state / "guestinfo").read_text())
+elif sub == "qemu-agent-command":
+    import base64, json
+    command = json.loads(sys.argv[5])
+    last = state / "guest-exec"
+    if command["execute"] == "guest-exec":
+        last.write_text(" ".join(command["arguments"]["arg"]))
+        print(json.dumps({"return": {"pid": 7}}))
+    else:
+        args = last.read_text()
+        out = base64.b64encode(f"manage-bde {args}".encode()).decode()
+        off = "-ProtectionAsErrorLevel D:" in args
+        print(json.dumps({"return": {"exited": True, "exitcode": int(off), "out-data": out}}))
+elif sub == "pool-list":
+    print("scratchpool")
+elif sub == "pool-dumpxml":
+    print("<pool type='rbd'><name>scratchpool</name><source><name>scratch</name></source></pool>")
+elif sub == "dominfo":
+    print("Autostart:      " + ("enable" if (state / "autostart").exists() else "disable"))
+elif sub == "domuuid":
+    print("22222222-2222-2222-2222-222222222222\n")
 elif sub == "define":
     (state / "defined.xml").write_text(open(sys.argv[4]).read())
     print("Domain defined from /dev/stdin")
@@ -240,11 +271,15 @@ def test_full_then_incremental_then_skipped(tmp_path, monkeypatch, lab):
         "vdb.full.data",
         "vdb.full.data.sha256",
         "vmconfig.ncbackup.0.xml",
+        "vda.ncbackup.0.rbd.json",
+        "vdb.ncbackup.0.rbd.json",
         "vda.inc.ncbackup.1.data",
         "vda.inc.ncbackup.1.data.sha256",
         "vdb.inc.ncbackup.1.data",
         "vdb.inc.ncbackup.1.data.sha256",
         "vmconfig.ncbackup.1.xml",
+        "vda.ncbackup.1.rbd.json",
+        "vdb.ncbackup.1.rbd.json",
     }
     assert catalog.read_chain_meta(chain) == {
         "engine": "rbd",
@@ -285,6 +320,34 @@ def test_copy_keeps_no_snapshot(tmp_path, monkeypatch, lab):
     assert (job.status, job.level) == ("succeeded", "copy")
     assert "vda.copy.data" in _files(job.output_dir)
     assert lab.snaps() == {"libvirt/guest-vda": []}
+
+
+def test_one_off_copy_leaves_the_chain_continuable(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path, compress=True)
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        await asyncio.sleep(1.1)  # chain folders are named to the second
+        copy = await _backup(jm, cfg, "copy")
+        return full, copy, await _backup(jm, cfg)  # auto: continues the full
+
+    full, copy, inc = asyncio.run(scenario())
+    assert (copy.status, copy.level) == ("succeeded", "copy")
+    assert copy.output_dir != full.output_dir
+    assert (inc.level, inc.output_dir) == ("inc", full.output_dir)
+    assert lab.snaps() == {"libvirt/guest-vda": [f"ncbackup-{full.output_dir.name}-1"]}
+    assert any("`compress` setting does not apply" in line for line in full.lines)
+    assert any("exporting vda: libvirt/guest-vda" in line for line in full.lines)
+
+
+def test_size_estimate_falls_back_to_the_provisioned_size(tmp_path, lab):
+    jm, cfg = _manager(tmp_path)
+    hv = cfg.clusters[0].hypervisors[0]
+    disks = {d: rbd.Image("libvirt", f"guest-{d}") for d in ("vda", "vdb")}
+    assert jm._rbd_provisioned(hv, disks, lambda argv: None) == 2 * 8192
+    lab.fail("info")
+    assert jm._rbd_provisioned(hv, disks, lambda argv: None) == 0
 
 
 def test_shut_off_vm_is_not_frozen(tmp_path, monkeypatch, lab):
@@ -490,12 +553,13 @@ def test_mixed_and_unusable_disks_are_refused(tmp_path, monkeypatch, lab):
     assert jm._active == {}
 
 
-def test_disks_setting_picks_one_kind_of_a_mixed_vm(tmp_path, monkeypatch, lab):
+def test_mixed_vm_is_refused_whatever_disks_selects(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda", extra=[Disk("vdb", "file")])
-    jm, cfg = _manager(tmp_path, disks=["vda"])
-    job = asyncio.run(_backup(jm, cfg))
-    assert job.status == "succeeded" and job.rbd is not None
-    assert "vda.full.data" in _files(job.output_dir)
+    for selected in (["vda"], ["vdb"]):
+        jm, cfg = _manager(tmp_path, disks=selected)
+        with pytest.raises(ValueError, match="a VM with both kinds is not backed up"):
+            asyncio.run(_backup(jm, cfg))
+    assert lab.calls() == []
 
 
 def test_diff_level_is_refused(tmp_path, monkeypatch, lab):
@@ -547,11 +611,11 @@ def test_verify_files_checks_the_chain_links(tmp_path, monkeypatch, lab):
     inc = chain / "vda.inc.ncbackup.1.data"
     lines: list[str] = []
     # The increment alone does not start where a full ends.
-    problem = jobs_rbd.verify_files([inc], None, False, lambda: False, lines)
+    problem = jobs_rbd.verify_files([inc], None, lambda: False, lines.append)
     assert "starts at snapshot" in problem
     (chain / "vda.full.data").write_bytes(b"rbd diff v1\n")
     problem = jobs_rbd.verify_files(
-        [chain / "vda.full.data", inc], None, False, lambda: False, lines
+        [chain / "vda.full.data", inc], None, lambda: False, lines.append
     )
     assert problem.startswith("vda.full.data:")
 
@@ -635,7 +699,12 @@ def test_restore_to_another_pool_one_disk_files_only(tmp_path, monkeypatch, lab)
     _disks(monkeypatch, "vda", "vdb")
     jm, cfg = _manager(tmp_path)
     chain, job = _restore_scenario(
-        jm, cfg, pool="scratch", mode="files_only", disks=["vdb"], until="ncbackup.0"
+        jm,
+        cfg,
+        pool="scratchpool",
+        mode="files_only",
+        disks=["vdb"],
+        until="ncbackup.0",
     )
     assert (job.status, job.error) == ("succeeded", None)
     (image,) = lab.images()
@@ -643,6 +712,7 @@ def test_restore_to_another_pool_one_disk_files_only(tmp_path, monkeypatch, lab)
     assert [i[1] for i in lab.imports()] == [f"ncbackup-{chain.name}-0"]  # until
     assert "virsh define" not in lab.calls()
     assert any(f"restored vdb to {image}" in line for line in job.lines)
+    assert "virsh pool-refresh" in lab.calls()  # libvirt lists the new volume
 
 
 def test_restore_redefine_keeps_the_name_only(tmp_path, monkeypatch, lab):
@@ -722,10 +792,17 @@ def test_restore_requests_the_chain_cannot_serve(tmp_path, monkeypatch, lab):
         for request, message in (
             ({"until": "ncbackup.7"}, "unknown restore point"),
             ({"mode": "files_only", "disks": ["vdz"]}, "disk 'vdz' is not in this"),
-            ({"pool": "bad/pool"}, "invalid pool name"),
+            # The VM's Ceph client can't use the pool's Ceph pool.
+            ({"pool": "scratchpool"}, "Ceph pool 'scratch': rbd pool stats failed"),
         ):
+            (lab.path / "fail").write_text("pool" if "stats" in message else "")
             with pytest.raises(ValueError, match=message):
                 await jm.submit_restore(cluster, cluster.vms[0], **request)
+        # `pool` is a libvirt rbd pool on the target, not a Ceph pool name.
+        with pytest.raises(
+            discovery.PoolNotFound, match="Ceph RBD storage pool 'scratch'"
+        ):
+            await jm.submit_restore(cluster, cluster.vms[0], pool="scratch")
 
     asyncio.run(scenario())
     assert lab.images() == [] and jm._active == {}
@@ -741,3 +818,171 @@ def test_rbd_remove_only_takes_restored_images():
     assert rbd.remove(image)[-1] == image.spec
     other = rbd.restore_target(rbd.Image("libvirt", "guest-vda", "ns"), "s", "scratch")
     assert other.spec == "scratch/guest-vda-restored-s"
+
+
+# ---- what a VM needs besides its disks ----------------------------------------
+
+NEW_UUID = "22222222-2222-2222-2222-222222222222"
+
+
+def _uefi_tpm_host(tmp_path, monkeypatch, lab):
+    """A host dir with the guest's firmware, NVRAM and TPM state, and the
+    guest's definition naming them; the kernel it names does not exist."""
+    host = tmp_path / "host"
+    tpm = host / "swtpm" / UUID / "tpm2"
+    tpm.mkdir(parents=True)
+    (tpm / "tpm2-00.permall").write_bytes(b"tpm state")
+    (tpm / ".lock").write_bytes(b"")
+    (host / "OVMF_CODE.fd").write_bytes(b"firmware")
+    (host / "guest_VARS.fd").write_bytes(b"nvram")
+    (lab.path / "os").write_text(
+        f"<loader>{host}/OVMF_CODE.fd</loader><nvram>{host}/guest_VARS.fd</nvram>"
+        f"<kernel>{host}/vmlinuz</kernel>"
+    )
+    (lab.path / "devices").write_text(
+        "<tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>"
+    )
+    (lab.path / "autostart").touch()
+    monkeypatch.setattr(vmstate, "_TPM_DIR", str(host / "swtpm"))
+    monkeypatch.setattr(vmstate, "RESTORE_ROOT", f"{host}/")
+    return host
+
+
+def test_firmware_nvram_tpm_and_autostart_are_saved_and_restored(
+    tmp_path, monkeypatch, lab
+):
+    host = _uefi_tpm_host(tmp_path, monkeypatch, lab)
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        chain = full.output_dir
+        saved = {
+            n: (chain / n).read_bytes() for n in _files(chain) if "ncbackup.0" in n
+        }
+        (host / "guest_VARS.fd").unlink()  # the VM is gone; its firmware is not
+        restore = await jm.submit_restore(cluster, cluster.vms[0])
+        await restore.done.wait()
+        return full, saved, restore
+
+    full, saved, restore = asyncio.run(scenario())
+    assert (full.status, full.error) == ("succeeded", None)
+    assert saved.pop("vmconfig.ncbackup.0.xml")
+    for dev in ("vda", "vdb"):
+        assert json.loads(saved.pop(f"{dev}.ncbackup.0.rbd.json"))["size"] == 8192
+    assert saved == {
+        "OVMF_CODE.fd.ncbackup.0": b"firmware",
+        "guest_VARS.fd.ncbackup.0": b"nvram",
+        "swtpm-tpm2-00.permall.ncbackup.0": b"tpm state",
+        "autostart.ncbackup.0": b"True",
+    }
+    assert any(f"{host}/vmlinuz is not there" in line for line in full.lines)
+    assert not any(n.endswith(".partial") for n in _files(full.output_dir))
+
+    assert (restore.status, restore.error) == ("succeeded", None)
+    assert (host / "guest_VARS.fd").read_bytes() == b"nvram"
+    assert any(f"{host}/OVMF_CODE.fd exists: kept" in line for line in restore.lines)
+    state = host / "swtpm" / NEW_UUID / "tpm2" / "tpm2-00.permall"  # the copy's own
+    assert state.read_bytes() == b"tpm state"
+    assert (state.stat().st_mode & 0o777, state.parent.stat().st_mode & 0o777) == (
+        0o600,
+        0o700,
+    )
+    assert "virsh autostart" in lab.calls()
+
+
+def test_state_that_cannot_be_read_fails_the_backup(tmp_path, monkeypatch, lab):
+    host = _uefi_tpm_host(tmp_path, monkeypatch, lab)
+    (host / "guest_VARS.fd").chmod(0)
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "failed" and "guest_VARS.fd failed" in job.error
+    assert lab.snaps() == {"libvirt/guest-vda": []}
+    assert not job.output_dir.exists()
+
+
+def test_restore_writes_no_file_outside_the_state_root(tmp_path, monkeypatch, lab):
+    host = _uefi_tpm_host(tmp_path, monkeypatch, lab)
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        await _backup(jm, cfg)
+        (host / "guest_VARS.fd").unlink()
+        monkeypatch.setattr(vmstate, "RESTORE_ROOT", "/var/lib/libvirt/")
+        job = await jm.submit_restore(cluster, cluster.vms[0], mode="files_only")
+        await job.done.wait()
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == "succeeded"
+    assert not (host / "guest_VARS.fd").exists()
+    assert any("is outside /var/lib/libvirt/: not restored" in x for x in job.lines)
+
+
+def test_sidecar_is_the_digest_of_the_stream(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        data = full.output_dir / "vda.full.data"
+        recorded = (full.output_dir / "vda.full.data.sha256").read_text().split()
+        assert recorded == [hashlib.sha256(data.read_bytes()).hexdigest(), data.name]
+        # A byte that changes on disk afterwards is caught: the structure is intact.
+        raw = bytearray(data.read_bytes())
+        raw[-2] ^= 1
+        data.write_bytes(raw)
+        verify = await jm.submit_verify(cluster, cluster.vms[0])
+        await verify.done.wait()
+        return verify
+
+    verify = asyncio.run(scenario())
+    assert verify.status == "failed" and "sha256 differs" in verify.error
+
+
+def test_deleting_a_chain_drops_its_snapshots_only(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    chain = asyncio.run(_backup(jm, cfg)).output_dir
+    anchor = f"ncbackup-{chain.name}-0"
+    other = ["someones-snapshot", "ncbackup-20200101_000000-3"]
+    (lab.path / "snaps.json").write_text(
+        json.dumps({"libvirt/guest-vda": [*other, anchor]})
+    )
+    jm.drop_rbd_anchors(cfg.clusters[0], chain.with_name("20200101_000001"))  # no chain
+    assert lab.snaps() == {"libvirt/guest-vda": [*other, anchor]}
+    jm.drop_rbd_anchors(cfg.clusters[0], chain)
+    assert lab.snaps() == {"libvirt/guest-vda": other}
+    lab.fail("snap-ls")  # the image is gone: nothing to do, nothing raised
+    jm.drop_rbd_anchors(cfg.clusters[0], chain)
+
+
+def test_guest_os_info_and_bitlocker_keys_are_saved(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    first = asyncio.run(_backup(jm, cfg))  # no guest agent: nothing, no failure
+    assert first.status == "succeeded"
+    assert not any(
+        n.startswith(("osinfo", "bitlocker")) for n in _files(first.output_dir)
+    )
+    (lab.path / "guestinfo").write_text(
+        "os.id               : mswindows\n"
+        "hostname            : win\n"
+        "fs.0.mountpoint     : C:\\\n"
+        "fs.1.mountpoint     : D:\\\n"
+        "fs.2.mountpoint     : System Reserved\n"
+    )
+    chain = asyncio.run(_backup(jm, cfg)).output_dir
+    info = json.loads((chain / "osinfo.ncbackup.1").read_text())
+    assert (info["os.id"], info["hostname"]) == ("mswindows", "win")
+    # C: is protected, D: is not; the key text is what manage-bde printed.
+    keys = {n: (chain / n).read_text() for n in _files(chain) if "bitlocker" in n}
+    assert keys == {
+        "bitlocker.recovery.key.C.ncbackup.1": "manage-bde -protectors -get C:"
+    }

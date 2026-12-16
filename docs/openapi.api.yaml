@@ -370,6 +370,44 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/domains/{uuid}/engine:
+    get:
+      tags:
+      - clusters
+      summary: Get Domain Engine
+      description: 'Which engine would back up a domain on this cluster, configured or
+
+        not, and why it would not be backed up (e.g. Ceph RBD and file disks).'
+      operationId: get_domain_engine_api_v1_clusters__cluster__domains__uuid__engine_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      - name: uuid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          description: Canonical UUID of the target VM (8-4-4-4-12 form).
+          title: Uuid
+        description: Canonical UUID of the target VM (8-4-4-4-12 form).
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainEngine'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/clusters/{cluster}/hypervisors:
     get:
       tags:
@@ -545,10 +583,14 @@ paths:
       tags:
       - clusters
       summary: List Hypervisor Pools
-      description: 'Writable storage pools on a hypervisor (dir/fs/netfs).
+      description: 'Storage pools on a hypervisor a restore can target.
 
 
-        These are the valid `pool` choices for a restore that targets this host.'
+        `kind=file`: the dir/fs/netfs pools, for a chain of qcow2/file disks.
+
+        `kind=rbd`: the Ceph RBD pools, for a Ceph RBD chain; `path` is the Ceph
+
+        pool. These are the valid `pool` choices for a restore onto this host.'
       operationId: list_hypervisor_pools_api_v1_clusters__cluster__hypervisors__hypervisor__pools_get
       parameters:
       - name: cluster
@@ -563,6 +605,16 @@ paths:
         schema:
           type: string
           title: Hypervisor
+      - name: kind
+        in: query
+        required: false
+        schema:
+          enum:
+          - file
+          - rbd
+          type: string
+          default: file
+          title: Kind
       responses:
         '200':
           description: Successful Response
@@ -2808,7 +2860,7 @@ paths:
       tags:
       - catalog
       summary: Backup Detail
-      description: 'Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent.
+      description: 'Detail for one chain: file listing + its dump records; 404 if absent.
 
 
         `?repository=` disambiguates when the same rotation/chain exists in more than
@@ -2893,7 +2945,7 @@ paths:
       tags:
       - jobs
       summary: Trigger Restore
-      description: 'Restore a VM''s backup chain into a libvirt storage pool; 409 if busy.
+      description: 'Restore a VM''s backup chain onto a hypervisor; 409 if busy.
 
 
         Images are reconstructed under `<pool target path>/<uuid>` on the target
@@ -2917,9 +2969,11 @@ paths:
 
         A Ceph RBD chain is restored into new images, `<image>-restored-<timestamp>`,
 
-        in each disk''s original Ceph pool or in `pool`; an existing image is never
+        in each disk''s original Ceph pool or in that of `pool`, a libvirt rbd pool
 
-        written to. `pool` is required for any other chain.'
+        from `…/pools?kind=rbd`; an existing image is never written to. `pool` is
+
+        required for any other chain.'
       operationId: trigger_restore_api_v1_vms__uuid__restore_post
       parameters:
       - name: uuid
@@ -2985,8 +3039,7 @@ paths:
       tags:
       - jobs
       summary: Trigger Verify
-      description: 'Verify a VM''s backup chain (`virtnbdrestore -o verify`); default = latest. 409 if
-        busy.
+      description: 'Verify a VM''s backup chain against its checksums; default = latest. 409 if busy.
 
 
         Works for orphaned backups too (VM removed from config but data on disk).'
@@ -3948,6 +4001,23 @@ components:
       - last_backup_job_id
       - last_backup_ok_at
       title: DiscoveredDomain
+    DomainEngine:
+      properties:
+        engine:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Engine
+        problem:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Problem
+      type: object
+      required:
+      - engine
+      - problem
+      title: DomainEngine
     HTTPValidationError:
       properties:
         detail:
@@ -6407,6 +6477,16 @@ components:
         state:
           type: string
           title: State
+        engine:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Engine
+        problem:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Problem
       type: object
       required:
       - cluster

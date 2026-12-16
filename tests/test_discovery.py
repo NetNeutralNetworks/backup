@@ -465,6 +465,32 @@ def test_list_pools_filters_to_filesystem_and_marks_active():
     assert by["stopped"].active is False and by["stopped"].path == "/pools/stopped"
 
 
+def test_rbd_pools_are_listed_by_their_ceph_pool():
+    rbd_xml = (
+        '<pool type="rbd"><name>{n}</name><capacity>100</capacity>'
+        "<available>40</available><source><name>{c}</name></source></pool>"
+    )
+    run = _pool_runner(
+        all_names=["default", "ceph", "stopped"],
+        active_names=["default", "ceph"],
+        xml_by_name={
+            "default": _POOL_XML.format(t="dir", n="default"),
+            "ceph": rbd_xml.format(n="ceph", c="vms"),
+            "stopped": rbd_xml.format(n="stopped", c="old"),
+        },
+    )
+    hv = Hypervisor(name="h", fqdn="h")
+    pools = discovery.list_pools(hv, runner=run, kind="rbd")
+    assert [(p.name, p.type, p.path, p.active) for p in pools] == [
+        ("ceph", "rbd", "vms", True),
+        ("stopped", "rbd", "old", False),
+    ]
+    assert str(discovery.resolve_pool_path(hv, "ceph", runner=run, kind="rbd")) == "vms"
+    for bad in ("default", "stopped", "vms"):  # a file pool, inactive, a Ceph name
+        with pytest.raises(discovery.PoolNotFound, match="Ceph RBD storage pool"):
+            discovery.resolve_pool_path(hv, bad, runner=run, kind="rbd")
+
+
 def test_resolve_pool_path_requires_active_fs_pool():
     run = _pool_runner(
         all_names=["default", "ceph", "stopped"],

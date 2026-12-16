@@ -166,6 +166,15 @@ def du(image: Image) -> list[str]:
     return ["du", "--format", "json", image.spec]
 
 
+def info(image: Image) -> list[str]:
+    return ["info", "--format", "json", image.spec]
+
+
+def pool_stats(pool: str) -> list[str]:
+    """Fails unless `pool` exists and the client may use it for images."""
+    return ["pool", "stats", _checked("pool", pool)]
+
+
 def restore_target(source: Image, stamp: str, pool: str | None = None) -> Image:
     """The new image a restore of `source` writes: in the same pool, or `pool`."""
     same_pool = pool is None or pool == source.pool
