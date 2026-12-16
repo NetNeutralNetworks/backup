@@ -456,7 +456,7 @@ export function hypervisorEditDialog(clusterName, hv, isNew = false) {
       <input type="text" id="h-fqdn" class="mono" value="${esc(hv.fqdn || "")}"></label>
     <label class="field"><span>Libvirt URI ({fqdn} substituted; no query params; qemu, qemu+ssh, qemu+tls)</span>
       <input type="text" id="h-uri" class="mono" value="${esc(hv.uri)}"></label>
-    <label class="field"><span>NBD IP (empty = use fqdn)</span>
+    <label class="field"><span>NBD IP: backup data network, NBD and ssh commands (empty = use fqdn / URI host)</span>
       <input type="text" id="h-nbd-ip" class="mono" value="${esc(hv.nbd_ip || "")}"></label>
     <label class="check"><input type="checkbox" class="toggle" id="h-nbd-tls" ${hv.nbd_tls ? "checked" : ""}> NBD over TLS</label>
     <label class="field"><span>Max concurrent backups (empty = use system default)</span>

@@ -111,12 +111,21 @@ def ssh_target(hv: Hypervisor) -> tuple[str, int] | None:
 def ssh_login(hv: Hypervisor) -> tuple[str | None, str, int] | None:
     """(user, host, port) for running a command on the hypervisor over ssh, else
     None (local). Unlike `ssh_target` this covers `+tls` hosts: their URI port
-    is libvirt's, so ssh uses 22."""
+    is libvirt's, so ssh uses 22. The host is the hypervisor's `nbd_ip` when it
+    has one: backup data then takes the same network for every engine."""
     parts = urlsplit(hv.uri.format(fqdn=hv.fqdn or ""))
     if not parts.hostname or not parts.scheme.endswith(("+ssh", "+tls")):
         return None
     port = (parts.port or 22) if parts.scheme.endswith("+ssh") else 22
-    return parts.username, parts.hostname, port
+    return parts.username, str(hv.nbd_ip or parts.hostname), port
+
+
+def ssh_hosts(hv: Hypervisor) -> list[tuple[str, int]]:
+    """Every (host, port) the hypervisor is reached on over ssh: libvirt's
+    (`ssh_target`) and the one commands run on (`ssh_login`)."""
+    login = ssh_login(hv)
+    hosts = [t for t in (ssh_target(hv), login and login[1:]) if t]
+    return list(dict.fromkeys(hosts))
 
 
 def known_hosts_host(host: str, port: int) -> str:
@@ -273,13 +282,10 @@ def scan(
     # stable during the sweep (writes happen after, under _LOCK).
     parsed_known = _parse_known_hosts(ssh_dir / KNOWN_HOSTS_NAME)
 
-    def probe(hv: Hypervisor) -> ScanResult:
-        # ssh_login, not ssh_target: a `+tls` host is reached over ssh too (for
-        # commands run on it), so its key must be confirmable.
-        login = ssh_login(hv)
-        if login is None:
-            return ScanResult(hv.name, "", [], [], error="not an ssh URI")
-        _user, host, port = login
+    def probe(item: tuple[Hypervisor, str, int] | Hypervisor) -> ScanResult:
+        if isinstance(item, Hypervisor):
+            return ScanResult(item.name, "", [], [], error="not an ssh URI")
+        hv, host, port = item
         kh_host = known_hosts_host(host, port)
         try:
             scanned = _keyscan(host, port, keyscan_command, run)
@@ -325,7 +331,12 @@ def scan(
             )
         return result
 
-    results = probe_map(hypervisors, probe)
+    # Every ssh host of each hypervisor (see `ssh_hosts`): a `+tls` host and an
+    # `nbd_ip` are reached over ssh too, so their keys must be confirmable.
+    items: list[tuple[Hypervisor, str, int] | Hypervisor] = []
+    for hv in hypervisors:
+        items += [(hv, host, port) for host, port in ssh_hosts(hv)] or [hv]
+    results = probe_map(items, probe)
 
     with _LOCK:
         _merge_pending(ssh_dir, [p for r in results for p in r.pending])
