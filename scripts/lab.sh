@@ -4,6 +4,8 @@
 # it orders the steps and lists the settings (`make -C scripts help`).
 # Every step is idempotent. Settings come from the environment.
 set -euo pipefail
+# A failure inside $(…) fails the command around it too.
+shopt -s inherit_errexit
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Python that can import nc_backup: the repo venv when present (sudo strips a
@@ -99,13 +101,50 @@ RBD="/snap/bin/microceph.rbd"
 # CloudStack committer, pinned by digest) and its database, in two containers.
 # A fresh install's login is admin/password, so the port is published on
 # loopback unless CLOUDSTACK_BIND says otherwise.
-CLOUDSTACK_IMAGE="${CLOUDSTACK_IMAGE:-weizhouapache/cloudstack-management:4.22.1.0@sha256:05fe9466a5c247fdf296fb99313b55cf3c820c63a8807cfc099fb5edab550e1c}"
+CLOUDSTACK_IMAGE="${CLOUDSTACK_IMAGE:-weizhouapache/cloudstack-management:4.23.0.0-ubuntu26@sha256:8c1a8e468781d9ba202e1423000e97a5faeafe1f09c7a94e5c56f769c89b0fd3}"
 CLOUDSTACK_DB_IMAGE="${CLOUDSTACK_DB_IMAGE:-mysql:8.4}"
 CLOUDSTACK_NAME="${CLOUDSTACK_NAME:-nc-backup-cloudstack}"
 CLOUDSTACK_BIND="${CLOUDSTACK_BIND:-127.0.0.1}"
 CLOUDSTACK_PORT="${CLOUDSTACK_PORT:-8080}"
 CLOUDSTACK_TIMEOUT="${CLOUDSTACK_TIMEOUT:-900}"   # seconds to wait for the API
 DOCKER="${DOCKER:-docker}"
+# The agent, from the project's signed apt repository (key pinned by fingerprint).
+CLOUDSTACK_VERSION="${CLOUDSTACK_VERSION:-4.23}"
+CLOUDSTACK_REPO="https://download.cloudstack.org"
+CLOUDSTACK_KEY_FPR="549A7B269985045A6CA8F3343D62B837F100E758"
+# The management network: the containers' Docker network, on bridge cloudbr0.
+# This machine is CS_NET_IP (.1) on it, the management server .2. Agents reach
+# it directly, so it sees their own addresses: it checks each against the
+# agent's certificate. Docker hands out .16-.31 to the other containers.
+CS_NET_IP="${CS_NET_IP:-10.252.0.1}"
+CS_NET_PREFIX="${CS_NET_IP%.*}"
+CS_MGMT_IP="${CS_NET_PREFIX}.2"
+# The KVM host CloudStack manages: this machine (local, CI) or a guest
+# hypervisor on cloudbr0 (guest), which keeps the agent's host changes off this one.
+CS_HOST="${CS_HOST:-local}"
+CS_GUEST="${CS_GUEST:-cs-kvm}"
+CS_GUEST_UUID="cafe0000-0000-4000-8000-000000000031"
+CS_GUEST_IP="${CS_NET_PREFIX}.10"
+CS_GUEST_MEM_MIB="${CS_GUEST_MEM_MIB:-3072}"
+CS_GUEST_DISK="${CS_GUEST_DISK:-20G}"
+CS_GUEST_KEY="/root/.ssh/${CS_GUEST}"
+CS_GUEST_KNOWN="/root/.ssh/${CS_GUEST}.known_hosts"
+UBUNTU_IMAGES="${UBUNTU_IMAGES:-https://cloud-images.ubuntu.com/resolute/current}"
+UBUNTU_IMAGE="resolute-server-cloudimg-amd64.img"
+# The CloudStack VM: CirrOS, which the KVM host downloads itself (direct
+# download), so no secondary storage or system VMs are needed.
+CS_VM="${CS_VM:-cs-lab}"
+CIRROS_IMAGE="cirros-0.6.3-x86_64-disk.img"
+CIRROS_URL="https://github.com/cirros-dev/cirros/releases/download/0.6.3/${CIRROS_IMAGE}"
+CIRROS_SHA256="7d6355852aeb6dbcd191bcda7cd74f1536cfe5cbf8a10495a7283a8396e4b75b"
+CS_TEMPLATE_PORT="${CS_TEMPLATE_PORT:-8090}"
+# The same VM on the host's other primary storages: NFS, exported by the KVM
+# host to itself, and the host's local disk.
+CS_NFS_VM="${CS_NFS_VM:-cs-nfs}"
+CS_LOCAL_VM="${CS_LOCAL_VM:-cs-local}"
+CS_NFS_EXPORT="/export/cloudstack-primary"
+# nc-backup's client certificate from CloudStack's CA, for qemu+tls and NBD TLS.
+CS_TLS_DAYS="${CS_TLS_DAYS:-365}"
 
 log()  { echo "==> $*"; }
 warn() { echo "WARN: $*" >&2; }
@@ -808,7 +847,7 @@ step_ceph_purge() {
   snap remove microceph --purge
 }
 
-# ---- CloudStack (management server + database containers) ---------------------
+# ---- CloudStack (management server, KVM host, zone) ----------------------------
 CS_DB="${CLOUDSTACK_NAME}-db"
 
 # Runs in the management server container in place of the image's entrypoint,
@@ -840,25 +879,71 @@ json() {  # <python expression over the document `d`>   (JSON on stdin)
   python3 -c 'import json, sys; d = json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"
 }
 
+# The id of the object a response carries: a create's, an async job's result,
+# or a list's first item ("" for an empty list).
+CS_ID='next(((x[0] if isinstance(x, list) else x)["id"] for x in (lambda r: r.get("jobresult", r))(next(iter(d.values()))).values() if isinstance(x, (list, dict)) and x), "")'
+
+cs_wait() {
+  local waited=0 url
+  url="$(cs_url)"
+  log "Waiting for the management server (up to ${CLOUDSTACK_TIMEOUT}s)…"
+  # Up when it refuses an unsigned call.
+  until [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${url}?command=listCapabilities")" = 401 ]; do
+    [ "$waited" -lt "$CLOUDSTACK_TIMEOUT" ] \
+      || die "the management server did not come up: ${DOCKER} logs ${CLOUDSTACK_NAME}"
+    sleep 10; waited=$(( waited + 10 ))
+  done
+}
+
 # A session as admin, by the fresh install's password.
 cs_login() {
   local reply
-  CS_JAR="$(mktemp)"
+  CS_JAR="${CS_JAR:-$(mktemp)}"
   trap 'rm -f "$CS_JAR"' EXIT
   reply="$(curl -fsS -c "$CS_JAR" -d 'command=login&username=admin&password=password&response=json' "$(cs_url)")"
   CS_SESSION="$(json 'd["loginresponse"]["sessionkey"]' <<<"$reply")"
   CS_ADMIN_ID="$(json 'd["loginresponse"]["userid"]' <<<"$reply")"
 }
 
-cs_session_call() {  # <query>
-  curl -fsS -b "$CS_JAR" --get "$(cs_url)" --data-urlencode "sessionkey=${CS_SESSION}" --data "response=json&$1"
+# Each argument is name=value, or name@file to read the value from a file.
+cs_session_call() {  # <name=value>…
+  local arg args=() reply
+  for arg in "$@"; do args+=(--data-urlencode "$arg"); done
+  reply="$(curl -sS -b "$CS_JAR" --get "$(cs_url)" --data-urlencode "sessionkey=${CS_SESSION}" \
+    --data response=json "${args[@]}")"
+  [ "$(json '"errortext" not in next(iter(d.values()))' <<<"$reply")" = True ] || die "CloudStack: ${reply}"
+  echo "$reply"
 }
 
+# cs_session_call, waiting out an async job.
+cs_call() {  # <name=value>…
+  local reply job status
+  reply="$(cs_session_call "$@")"
+  job="$(json 'next(iter(d.values())).get("jobid", "")' <<<"$reply")"
+  while [ -n "$job" ]; do
+    reply="$(cs_session_call command=queryAsyncJobResult "jobid=${job}")"
+    status="$(json 'd["queryasyncjobresultresponse"]["jobstatus"]' <<<"$reply")"
+    case "$status" in
+      0) sleep 2 ;;
+      1) break ;;
+      *) die "CloudStack job ${job}: ${reply}" ;;
+    esac
+  done
+  echo "$reply"
+}
+
+cs_id() { local reply; reply="$(cs_call "$@")"; json "$CS_ID" <<<"$reply"; }
+
 step_cloudstack() {
-  local waited=0 url
-  url="$(cs_url)"
-  "$DOCKER" network inspect "$CLOUDSTACK_NAME" >/dev/null 2>&1 \
-    || "$DOCKER" network create "$CLOUDSTACK_NAME" >/dev/null
+  local subnet
+  if ! "$DOCKER" network inspect "$CLOUDSTACK_NAME" >/dev/null 2>&1; then
+    "$DOCKER" network create -o com.docker.network.bridge.name=cloudbr0 \
+      --subnet "${CS_NET_PREFIX}.0/24" --ip-range "${CS_NET_PREFIX}.16/28" \
+      --gateway "$CS_NET_IP" "$CLOUDSTACK_NAME" >/dev/null
+  fi
+  subnet="$("$DOCKER" network inspect "$CLOUDSTACK_NAME" -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}')"
+  [ "$subnet" = "${CS_NET_PREFIX}.0/24" ] \
+    || die "Docker network ${CLOUDSTACK_NAME} is ${subnet}, not ${CS_NET_PREFIX}.0/24 (make cloudstack-down)."
   # The passwords and keys are made here and reach the containers through the
   # environment, not a command line. The database is not published.
   if cs_exists "$CS_DB"; then
@@ -877,30 +962,457 @@ step_cloudstack() {
     DB_HOST="$CS_DB" DB_ROOT_PASSWORD="$("$DOCKER" exec "$CS_DB" printenv MYSQL_ROOT_PASSWORD)" \
       DB_PASSWORD="$(openssl rand -hex 16)" MANAGEMENT_KEY="$(openssl rand -hex 16)" \
       DATABASE_KEY="$(openssl rand -hex 16)" "$DOCKER" run -d --name "$CLOUDSTACK_NAME" \
-      --hostname cloudstack --network "$CLOUDSTACK_NAME" --restart unless-stopped \
+      --hostname cloudstack --network "$CLOUDSTACK_NAME" --ip "$CS_MGMT_IP" --restart unless-stopped \
       -p "${CLOUDSTACK_BIND}:${CLOUDSTACK_PORT}:8080" \
       -e DB_HOST -e DB_ROOT_PASSWORD -e DB_PASSWORD -e MANAGEMENT_KEY -e DATABASE_KEY \
       --entrypoint /bin/bash "$CLOUDSTACK_IMAGE" -c "$CS_START" >/dev/null
   fi
-  log "Waiting for the management server (up to ${CLOUDSTACK_TIMEOUT}s)…"
-  # Up when it refuses an unsigned call.
-  until [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${url}?command=listCapabilities")" = 401 ]; do
-    [ "$waited" -lt "$CLOUDSTACK_TIMEOUT" ] \
-      || die "the management server did not come up: ${DOCKER} logs ${CLOUDSTACK_NAME}"
-    sleep 10; waited=$(( waited + 10 ))
-  done
+  cs_wait
   cs_login
-  if [ "$(cs_session_call "command=getUserKeys&id=${CS_ADMIN_ID}" | json '"apikey" in d["getuserkeysresponse"]["userkeys"]')" = False ]; then
-    cs_session_call "command=registerUserKeys&id=${CS_ADMIN_ID}" >/dev/null
+  if [ "$(cs_session_call command=getUserKeys "id=${CS_ADMIN_ID}" | json '"apikey" in d["getuserkeysresponse"]["userkeys"]')" = False ]; then
+    cs_session_call command=registerUserKeys "id=${CS_ADMIN_ID}" >/dev/null
   fi
-  log "CloudStack ready: API ${url}, UI ${url%/api}/ (admin / password). Keys: make cloudstack-env"
+  # Agents connect to the address in `host`, which the server reads at start.
+  if [ "$(cs_session_call command=listConfigurations name=host \
+      | json 'next(c["value"] for c in d["listconfigurationsresponse"]["configuration"] if c["name"] == "host")')" != "$CS_MGMT_IP" ]; then
+    cs_session_call command=updateConfiguration name=host "value=${CS_MGMT_IP}" >/dev/null
+    log "Restarting the management server for host=${CS_MGMT_IP}…"
+    "$DOCKER" restart "$CLOUDSTACK_NAME" >/dev/null
+    cs_wait
+  fi
+  log "CloudStack ready: API $(cs_url), UI $(cs_url | sed 's|/api$||')/ (admin / password). Keys: make cloudstack-env"
+}
+
+# The KVM agent on this machine. CloudStack's addHost then sets it up over SSH:
+# libvirt's AppArmor profiles off, guests as root, a libvirt TLS listener. Its
+# ufw dependency removes netfilter-persistent, so a host whose firewall rules
+# must survive a reboot gets the guest hypervisor instead.
+step_cloudstack_agent() {
+  local keyring=/usr/share/keyrings/cloudstack.gpg tmp fpr suite
+  ! dpkg -s netfilter-persistent >/dev/null 2>&1 \
+    || die "installing the agent would remove netfilter-persistent here: use CS_HOST=guest (make cloudstack-guest)."
+  if [ ! -s "$keyring" ]; then
+    tmp="$(mktemp -d)"
+    curl -fsSL -o "${tmp}/release.asc" "${CLOUDSTACK_REPO}/release.asc"
+    fpr="$(gpg --show-keys --with-colons "${tmp}/release.asc" | awk -F: '$1 == "fpr" {print $10; exit}')"
+    if [ "$fpr" != "$CLOUDSTACK_KEY_FPR" ]; then
+      rm -rf "$tmp"
+      die "CloudStack's signing key is ${fpr:-unreadable}, expected ${CLOUDSTACK_KEY_FPR}."
+    fi
+    gpg --dearmor <"${tmp}/release.asc" >"$keyring"
+    rm -rf "$tmp"
+  fi
+  suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+  echo "deb [signed-by=${keyring}] ${CLOUDSTACK_REPO}/ubuntu ${suite} ${CLOUDSTACK_VERSION}" \
+    >/etc/apt/sources.list.d/cloudstack.list
+  apt_install cloudstack-agent qemu-block-extra qemu-utils openssh-server
+  if have_systemd; then systemctl enable --now ssh >/dev/null 2>&1 || true; fi
+  log "CloudStack agent $(dpkg-query -W -f '${Version}' cloudstack-agent) installed."
+}
+
+cs_ssh() {
+  ssh -i "$CS_GUEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 \
+    -o UserKnownHostsFile="$CS_GUEST_KNOWN" -o StrictHostKeyChecking=yes "root@${CS_GUEST_IP}" "$@"
+}
+
+# A shell command, as root, on the KVM host.
+cs_on_host() {  # <command>   (stdin passed on)
+  if [ "$CS_HOST" = guest ]; then cs_ssh "$1"; else bash -c "$1"; fi
+}
+
+# The Ubuntu cloud image on RBD, checked against its signed checksums.
+cs_guest_disk() {  # <work dir>
+  local dir="$1"
+  "$RBD" info "${CEPH_POOL}/${CS_GUEST}-vda" >/dev/null 2>&1 && return 0
+  log "Downloading ${UBUNTU_IMAGE}…"
+  curl -fsSL -o "${dir}/SHA256SUMS" "${UBUNTU_IMAGES}/SHA256SUMS"
+  curl -fsSL -o "${dir}/SHA256SUMS.gpg" "${UBUNTU_IMAGES}/SHA256SUMS.gpg"
+  gpgv --keyring /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg "${dir}/SHA256SUMS.gpg" "${dir}/SHA256SUMS" 2>/dev/null \
+    || die "the signature on ${UBUNTU_IMAGES}/SHA256SUMS does not verify."
+  curl -fL --retry 3 -o "${dir}/${UBUNTU_IMAGE}" "${UBUNTU_IMAGES}/${UBUNTU_IMAGE}"
+  (cd "$dir" && grep -E " \*?${UBUNTU_IMAGE}\$" SHA256SUMS | sha256sum -c --quiet -) \
+    || die "${UBUNTU_IMAGE} does not match its checksum."
+  qemu-img convert -f qcow2 -O raw "${dir}/${UBUNTU_IMAGE}" "${dir}/vda.raw"
+  cat "${dir}/vda.raw" | rbd_import "${CS_GUEST}-vda"
+  "$RBD" resize --no-progress --size "$CS_GUEST_DISK" "${CEPH_POOL}/${CS_GUEST}-vda"
+}
+
+# cloud-init's NoCloud seed: root's key, a host key made here (so it is pinned
+# from the first connection), the NAT NIC for packages and its own cloudbr0
+# on this machine's.
+cs_guest_seed() {  # <work dir> <seed path>
+  local dir="$1" seed="$2"
+  [ -f "$CS_GUEST_KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "lab@$(hostname -s)" -f "$CS_GUEST_KEY"
+  ssh-keygen -q -t ed25519 -N "" -C "$CS_GUEST" -f "${dir}/host"
+  echo "${CS_GUEST_IP} $(cut -d' ' -f1,2 "${dir}/host.pub")" >"$CS_GUEST_KNOWN"
+  printf 'instance-id: %s\nlocal-hostname: %s\n' "$CS_GUEST" "$CS_GUEST" >"${dir}/meta-data"
+  cat >"${dir}/user-data" <<EOF
+#cloud-config
+disable_root: false
+ssh_pwauth: false
+ssh_authorized_keys: ["$(cat "${CS_GUEST_KEY}.pub")"]
+ssh_deletekeys: true
+ssh_genkeytypes: []
+ssh_keys:
+  ed25519_private: |
+$(sed 's/^/    /' "${dir}/host")
+  ed25519_public: $(cat "${dir}/host.pub")
+EOF
+  cat >"${dir}/network-config" <<EOF
+version: 2
+ethernets:
+  nat:
+    match: {macaddress: "52:54:00:c5:00:01"}
+    dhcp4: true
+  cs:
+    match: {macaddress: "52:54:00:c5:00:02"}
+bridges:
+  cloudbr0:
+    interfaces: [cs]
+    addresses: ["${CS_GUEST_IP}/24"]
+    parameters: {stp: false}
+EOF
+  truncate -s 4M "$seed"
+  chmod 600 "$seed"
+  mkfs.vfat -n CIDATA "$seed" >/dev/null
+  mkdir "${dir}/mnt"
+  mount -o loop "$seed" "${dir}/mnt"
+  cp "${dir}/meta-data" "${dir}/user-data" "${dir}/network-config" "${dir}/mnt/"
+  umount "${dir}/mnt"
+}
+
+# The guest hypervisor: Ubuntu on RBD, nested KVM, with the agent.
+step_cloudstack_guest() {
+  local mon dir seed="${IMAGES_DIR}/${CS_GUEST}-seed.img" xml
+  [ -e /dev/kvm ] || die "no /dev/kvm: the guest hypervisor needs (nested) KVM."
+  [ -d /sys/class/net/cloudbr0/bridge ] || die "no bridge cloudbr0 (make cloudstack)."
+  mon="$(ceph_mon)"
+  [ -n "$mon" ] || die "no Ceph cluster on this host (make ceph-cluster)."
+  if ! virsh -c "$URI" dominfo "$CS_GUEST" >/dev/null 2>&1; then
+    dir="$(mktemp -d -p "$IMAGES_DIR")"
+    cs_guest_disk "$dir"
+    cs_guest_seed "$dir" "$seed"
+    xml="${dir}/domain.xml"
+    cat >"$xml" <<XML
+<domain type='kvm'>
+  <name>${CS_GUEST}</name>
+  <uuid>${CS_GUEST_UUID}</uuid>
+  <memory unit='MiB'>${CS_GUEST_MEM_MIB}</memory>
+  <vcpu>2</vcpu>
+  <os><type arch='x86_64' machine='q35'>hvm</type><boot dev='hd'/></os>
+  <features><acpi/></features>
+  <cpu mode='host-passthrough' check='none'/>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+$(rbd_disk_xml vda "${CS_GUEST}-vda" "$mon")
+$(disk_xml vdb raw "$seed")
+    <interface type='network'><source network='default'/><mac address='52:54:00:c5:00:01'/><model type='virtio'/></interface>
+    <interface type='bridge'><source bridge='cloudbr0'/><mac address='52:54:00:c5:00:02'/><model type='virtio'/></interface>
+    <serial type='pty'><target port='0'/></serial>
+    <console type='pty'><target type='serial' port='0'/></console>
+  </devices>
+</domain>
+XML
+    virsh -c "$URI" define "$xml" >/dev/null
+    rm -rf "$dir"
+  fi
+  [ "$(virsh -c "$URI" domstate "$CS_GUEST")" = running ] || virsh -c "$URI" start "$CS_GUEST" >/dev/null
+  log "Waiting for ${CS_GUEST} at ${CS_GUEST_IP}…"
+  for _ in $(seq 1 60); do cs_ssh true 2>/dev/null && break; sleep 5; done
+  cs_ssh true || die "no SSH to ${CS_GUEST} (virsh console ${CS_GUEST})."
+  # The seed holds the guest's private host key; cloud-init has read it.
+  if [ -f "$seed" ]; then
+    virsh -c "$URI" detach-disk "$CS_GUEST" vdb --config >/dev/null
+    rm -f "$seed"
+  fi
+  cs_ssh 'cat >/root/lab.sh' <"${SCRIPT_DIR}/lab.sh"
+  cs_ssh "CLOUDSTACK_VERSION=${CLOUDSTACK_VERSION} bash /root/lab.sh cloudstack_agent"
+}
+
+cs_wait_state() {  # <list command> <id> <state>
+  local state=""
+  for _ in $(seq 1 60); do
+    state="$(cs_call "command=$1" "id=$2" | json 'next(v[0]["state"] for v in next(iter(d.values())).values() if isinstance(v, list))')"
+    [ "$state" = "$3" ] && return 0
+    sleep 5
+  done
+  die "$1 ${2}: ${state}, not $3."
+}
+
+cs_host_ip() {
+  case "$CS_HOST" in
+    local) echo "$CS_NET_IP" ;;
+    guest) echo "$CS_GUEST_IP" ;;
+    *) die "CS_HOST is local or guest, not '${CS_HOST}'." ;;
+  esac
+}
+
+# A zone with one pod, cluster and KVM host, and the Ceph pool CS_POOL as
+# primary storage. Disabled until cloudstack_vm: there is no secondary storage
+# and there are no system VMs.
+step_cloudstack_zone() {
+  local ip mon pub zone pn type pod cluster host pool urlfile rc=0
+  ip="$(cs_host_ip)"
+  mon="$(ceph_mon)"
+  [ -n "$mon" ] || die "no Ceph cluster on this host (make ceph-cluster)."
+  # addHost logs in as root with the management server's key (an empty password
+  # says so): from its address only.
+  pub="$("$DOCKER" exec "$CLOUDSTACK_NAME" sh -c 'cat ~cloud/.ssh/id_rsa.pub')"
+  [ -n "$pub" ] || die "no management server (make cloudstack)."
+  # shellcheck disable=SC2016
+  printf 'from="%s" %s\n' "$CS_MGMT_IP" "$pub" | cs_on_host 'line="$(cat)"; f=/root/.ssh/authorized_keys
+    install -d -m 700 /root/.ssh; touch "$f"; chmod 600 "$f"
+    grep -qxF "$line" "$f" || echo "$line" >>"$f"'
+
+  cs_login
+  zone="$(cs_id command=listZones name=lab)"
+  [ -n "$zone" ] || zone="$(cs_id command=createZone name=lab networktype=Advanced \
+    dns1=1.1.1.1 "internaldns1=${CS_NET_IP}" guestcidraddress=10.1.1.0/24)"
+  pn="$(cs_id command=listPhysicalNetworks "zoneid=${zone}")"
+  [ -n "$pn" ] || pn="$(cs_id command=createPhysicalNetwork "zoneid=${zone}" name=physnet \
+    isolationmethods=VLAN vlan=100-199)"
+  for type in Management Guest Public; do
+    [ "$(cs_call command=listTrafficTypes "physicalnetworkid=${pn}" \
+      | json "any(t['traffictype'] == '${type}' for t in d['listtraffictypesresponse'].get('traffictype', []))")" = True ] \
+      || cs_call command=addTrafficType "physicalnetworkid=${pn}" "traffictype=${type}" kvmnetworklabel=cloudbr0 >/dev/null
+  done
+  cs_call command=updatePhysicalNetwork "id=${pn}" state=Enabled >/dev/null
+  pod="$(cs_id command=listPods "zoneid=${zone}" name=pod1)"
+  [ -n "$pod" ] || pod="$(cs_id command=createPod "zoneid=${zone}" name=pod1 "gateway=${CS_NET_IP}" \
+    netmask=255.255.255.0 "startip=${CS_NET_PREFIX}.100" "endip=${CS_NET_PREFIX}.150")"
+  cluster="$(cs_id command=listClusters "zoneid=${zone}" name=cluster1)"
+  [ -n "$cluster" ] || cluster="$(cs_id command=addCluster "zoneid=${zone}" "podid=${pod}" \
+    clustername=cluster1 hypervisor=KVM clustertype=CloudManaged)"
+  host="$(cs_id command=listHosts "zoneid=${zone}" type=Routing)"
+  if [ -z "$host" ]; then
+    log "Adding the KVM host ${ip}…"
+    host="$(cs_id command=addHost "zoneid=${zone}" "podid=${pod}" "clusterid=${cluster}" \
+      hypervisor=KVM "url=http://${ip}" username=root password=)"
+  fi
+  cs_wait_state listHosts "$host" Up
+  pool="$(cs_id command=listStoragePools "zoneid=${zone}" name=ceph)"
+  if [ -z "$pool" ]; then
+    # The key goes through a 0600 file, never a command line.
+    urlfile="$(mktemp)"
+    printf 'rbd://%s:%s@%s/%s' "$CS_USER" "$("$CEPH" auth get-key "client.${CS_USER}")" "$mon" "$CS_POOL" >"$urlfile"
+    pool="$(cs_id command=createStoragePool "zoneid=${zone}" "podid=${pod}" "clusterid=${cluster}" \
+      scope=cluster name=ceph tags=ceph "url@${urlfile}")" || rc=$?
+    rm -f "$urlfile"
+    [ "$rc" = 0 ] || exit "$rc"
+  fi
+  cs_wait_state listStoragePools "$pool" Up
+  log "CloudStack zone lab: KVM host ${ip} Up, primary storage ${CS_POOL} Up."
+}
+
+CS_HTTP='import functools, http.server, socketserver, sys
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[3])
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer((sys.argv[1], int(sys.argv[2])), handler).serve_forever()'
+
+# The image, checked here, served from the KVM host's cloudbr0 address while
+# CloudStack registers it and the host downloads it: as is, and gzipped. For an
+# RBD pool the agent extracts every download, and takes only an archive. Prints
+# the archive's SHA-256, which the host checks the download against.
+cs_serve_template() {  # <host ip>
+  local dir
+  dir="$(mktemp -d)"
+  curl -fsSL --retry 3 -o "${dir}/cirros.qcow2" "$CIRROS_URL"
+  echo "${CIRROS_SHA256}  ${dir}/cirros.qcow2" | sha256sum -c --quiet - >&2 \
+    || { rm -rf "$dir"; die "${CIRROS_IMAGE} does not match its checksum."; }
+  gzip -kn "${dir}/cirros.qcow2"
+  tar -C "$dir" -c cirros.qcow2 cirros.qcow2.gz \
+    | cs_on_host "install -d -m 755 /var/lib/nc-backup-lab && tar -C /var/lib/nc-backup-lab -x"
+  sha256sum "${dir}/cirros.qcow2.gz" | cut -d' ' -f1
+  rm -rf "$dir"
+  # TCPServer, not http.server's, which looks its own name up in DNS first.
+  cs_on_host "systemctl stop nc-backup-lab-templates 2>/dev/null; systemctl reset-failed nc-backup-lab-templates 2>/dev/null
+    systemd-run -q --collect --unit=nc-backup-lab-templates \
+    python3 -c '$CS_HTTP' $1 ${CS_TEMPLATE_PORT} /var/lib/nc-backup-lab
+    for _ in \$(seq 1 20); do curl -fsI -o /dev/null http://$1:${CS_TEMPLATE_PORT}/cirros.qcow2.gz && exit 0; sleep 0.5; done
+    exit 1" || die "the template server on ${1} did not answer."
+}
+
+# A running CloudStack VM on the Ceph primary storage, on an L2 network (no
+# virtual router), and nc-backup's key and known_hosts for its KVM host.
+step_cloudstack_vm() {
+  local ip zone vm tmpl sum os offering l2 net line
+  ip="$(cs_host_ip)"
+  cs_login
+  zone="$(cs_id command=listZones name=lab)"
+  [ -n "$zone" ] || die "no zone lab (make cloudstack-zone)."
+  vm="$(cs_id command=listVirtualMachines listall=true "name=${CS_VM}")"
+  if [ -z "$vm" ]; then
+    cs_call command=updateZone "id=${zone}" allocationstate=Enabled >/dev/null
+    tmpl="$(cs_id command=listTemplates templatefilter=all name=cirros)"
+    if [ -z "$tmpl" ]; then
+      sum="$(cs_serve_template "$ip")"
+      os="$(cs_call command=listOsTypes | json 'next(o["id"] for o in d["listostypesresponse"]["ostype"] if o["description"] == "Other Linux (64-bit)")')"
+      tmpl="$(cs_id command=registerTemplate name=cirros displaytext=CirrOS format=QCOW2 hypervisor=KVM \
+        "ostypeid=${os}" "zoneids=${zone}" "url=http://${ip}:${CS_TEMPLATE_PORT}/cirros.qcow2.gz" \
+        directdownload=true "checksum={SHA-256}${sum}" ispublic=true)"
+    fi
+    offering="$(cs_id command=listServiceOfferings name=lab-tiny)"
+    [ -n "$offering" ] || offering="$(cs_id command=createServiceOffering name=lab-tiny \
+      displaytext=lab-tiny cpunumber=1 cpuspeed=500 memory=256 tags=ceph)"
+    l2="$(cs_call command=listNetworkOfferings guestiptype=L2 state=Enabled \
+      | json 'next(o["id"] for o in d["listnetworkofferingsresponse"]["networkoffering"] if o["name"] == "DefaultL2NetworkOffering")')"
+    net="$(cs_id command=listNetworks "zoneid=${zone}" name=lab-l2)"
+    [ -n "$net" ] || net="$(cs_id command=createNetwork "zoneid=${zone}" "networkofferingid=${l2}" \
+      name=lab-l2 displaytext=lab-l2)"
+    log "Deploying ${CS_VM}…"
+    vm="$(cs_id command=deployVirtualMachine "zoneid=${zone}" "templateid=${tmpl}" \
+      "serviceofferingid=${offering}" "networkids=${net}" "name=${CS_VM}" "displayname=CloudStack lab VM")"
+    cs_on_host "systemctl stop nc-backup-lab-templates 2>/dev/null || true"
+  fi
+  cs_wait_state listVirtualMachines "$vm" Running
+
+  # nc-backup reaches the KVM host as root with its own key; rbd runs there.
+  cs_on_host 'command -v rbd >/dev/null || { apt-get update -q >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -yq ceph-common >/dev/null; }'
+  if [ "$CS_HOST" = guest ]; then
+    # shellcheck disable=SC2016
+    cs_on_host 'line="$(cat)"; f=/root/.ssh/authorized_keys
+      grep -qxF "$line" "$f" || echo "$line" >>"$f"' <"$(client_key).pub"
+    line="$(cat "$CS_GUEST_KNOWN")"
+  else
+    line="$(ssh-keyscan -T 5 "$ip" 2>/dev/null)"
+    [ -n "$line" ] || die "ssh-keyscan ${ip} returned nothing."
+  fi
+  # libvirt's ssh transport reads root's known_hosts, not nc-backup's.
+  local file keys="$line"
+  for file in "${SSH_DIR}/known_hosts" "$ROOT_KNOWN_HOSTS"; do
+    touch "$file" && chmod 600 "$file"
+    while IFS= read -r line; do
+      grep -qxF "$line" "$file" || echo "$line" >>"$file"
+    done <<<"$keys"
+  done
+  log "CloudStack VM ${CS_VM} (${vm}) Running on ${ip}; nc-backup trusted there."
+}
+
+# The same VM on NFS and on local primary storage, from the plain qcow2: only an
+# RBD pool needs the archive.
+step_cloudstack_qcow() {
+  local ip zone pod cluster host pool tmpl offering net vm name opt
+  ip="$(cs_host_ip)"
+  cs_login
+  zone="$(cs_id command=listZones name=lab)"
+  net="$(cs_id command=listNetworks "zoneid=${zone}" name=lab-l2)"
+  [ -n "$net" ] || die "no network lab-l2 (make cloudstack-vm)."
+  pod="$(cs_id command=listPods "zoneid=${zone}" name=pod1)"
+  cluster="$(cs_id command=listClusters "zoneid=${zone}" name=cluster1)"
+  host="$(cs_id command=listHosts "zoneid=${zone}" type=Routing)"
+
+  cs_on_host "command -v exportfs >/dev/null || { apt-get update -q >/dev/null \
+      && DEBIAN_FRONTEND=noninteractive apt-get install -yq nfs-kernel-server >/dev/null; }
+    install -d -m 755 ${CS_NFS_EXPORT}
+    line='${CS_NFS_EXPORT} ${ip}(rw,sync,no_subtree_check,no_root_squash)'
+    grep -qxF \"\$line\" /etc/exports || echo \"\$line\" >>/etc/exports
+    exportfs -ra"
+  pool="$(cs_id command=listStoragePools "zoneid=${zone}" name=nfs)"
+  [ -n "$pool" ] || pool="$(cs_id command=createStoragePool "zoneid=${zone}" "podid=${pod}" \
+    "clusterid=${cluster}" scope=cluster name=nfs tags=nfs "url=nfs://${ip}${CS_NFS_EXPORT}")"
+  cs_wait_state listStoragePools "$pool" Up
+
+  # The host reports its local storage when it connects to a zone that has it.
+  if [ "$(cs_call command=listZones "id=${zone}" | json 'd["listzonesresponse"]["zone"][0]["localstorageenabled"]')" != True ]; then
+    cs_call command=updateZone "id=${zone}" localstorageenabled=true >/dev/null
+  fi
+  pool="$(cs_id command=listStoragePools "zoneid=${zone}" scope=HOST)"
+  if [ -z "$pool" ]; then
+    cs_call command=reconnectHost "id=${host}" >/dev/null
+    cs_wait_state listHosts "$host" Up
+    pool="$(cs_id command=listStoragePools "zoneid=${zone}" scope=HOST)"
+    [ -n "$pool" ] || die "the KVM host reported no local storage."
+  fi
+  cs_wait_state listStoragePools "$pool" Up
+
+  tmpl="$(cs_id command=listTemplates templatefilter=all name=cirros-qcow2)"
+  if [ -z "$tmpl" ]; then
+    cs_serve_template "$ip" >/dev/null
+    tmpl="$(cs_id command=registerTemplate name=cirros-qcow2 displaytext=CirrOS format=QCOW2 hypervisor=KVM \
+      "ostypeid=$(cs_call command=listOsTypes | json 'next(o["id"] for o in d["listostypesresponse"]["ostype"] if o["description"] == "Other Linux (64-bit)")')" \
+      "zoneids=${zone}" "url=http://${ip}:${CS_TEMPLATE_PORT}/cirros.qcow2" \
+      directdownload=true "checksum={SHA-256}${CIRROS_SHA256}" ispublic=true)"
+  fi
+  for name in nfs local; do
+    if [ "$name" = local ]; then vm="$CS_LOCAL_VM" opt=storagetype=local; else vm="$CS_NFS_VM" opt=tags=nfs; fi
+    offering="$(cs_id command=listServiceOfferings "name=lab-${name}")"
+    [ -n "$offering" ] || offering="$(cs_id command=createServiceOffering "name=lab-${name}" \
+      "displaytext=lab-${name}" cpunumber=1 cpuspeed=500 memory=256 "$opt")"
+    if [ -z "$(cs_id command=listVirtualMachines listall=true "name=${vm}")" ]; then
+      log "Deploying ${vm}…"
+      cs_id command=deployVirtualMachine "zoneid=${zone}" "templateid=${tmpl}" \
+        "serviceofferingid=${offering}" "networkids=${net}" "name=${vm}" \
+        "displayname=CloudStack ${name} VM" >/dev/null
+    fi
+    cs_wait_state listVirtualMachines "$(cs_id command=listVirtualMachines listall=true "name=${vm}")" Running
+  done
+  cs_on_host "systemctl stop nc-backup-lab-templates 2>/dev/null || true"
+  log "CloudStack VMs ${CS_NFS_VM} (NFS) and ${CS_LOCAL_VM} (local storage) Running on ${ip}."
+}
+
+# qemu+tls and NBD over TLS to the KVM host, by CloudStack's CA. The host's
+# qemu serves NBD with the certificate CloudStack issued the host: libvirt's
+# default /etc/pki/qemu, linked to the agent's copy for VNC. nc-backup's client
+# certificate is issued for a CSR, so its key never leaves this machine. The
+# agent's setup masks libvirt's sockets and
+# sets libvirtd_opts='-l', which Ubuntu's libvirtd unit does not read: without
+# LIBVIRTD_ARGS=--listen nothing listens on the TLS port.
+step_cloudstack_tls() {
+  local tmp reply
+  # shellcheck disable=SC2016
+  cs_on_host 'test -r /etc/pki/libvirt-vnc/server-cert.pem || exit 1
+    [ -e /etc/pki/qemu ] || ln -s libvirt-vnc /etc/pki/qemu
+    if ! grep -qx "LIBVIRTD_ARGS=\"--listen\"" /etc/default/libvirtd; then
+      echo "LIBVIRTD_ARGS=\"--listen\"" >>/etc/default/libvirtd
+      systemctl restart libvirtd
+    fi' || die "the KVM host has no CloudStack certificate (make cloudstack-zone), or libvirtd failed."
+  install -d -m 700 "$QEMU_TLS_DIR"
+  if ! openssl x509 -checkend 86400 -noout -in "${QEMU_TLS_DIR}/clientcert.pem" >/dev/null 2>&1; then
+    log "Issuing nc-backup's client certificate from CloudStack's CA…"
+    tmp="$(mktemp -d)"
+    openssl req -new -newkey rsa:3072 -nodes -subj /CN=nc-backup \
+      -keyout "${tmp}/clientkey.pem" -out "${tmp}/csr.pem" 2>/dev/null
+    cs_login
+    reply="$(cs_call command=issueCertificate "csr@${tmp}/csr.pem" "duration=${CS_TLS_DAYS}")"
+    json '(lambda r: r.get("jobresult", r))(next(iter(d.values())))["certificates"]["certificate"]' \
+      <<<"$reply" >"${tmp}/clientcert.pem"
+    json '(lambda r: r.get("jobresult", r))(next(iter(d.values())))["certificates"]["cacertificates"]' \
+      <<<"$reply" >"${tmp}/cacert.pem"
+    install -m 600 "${tmp}/clientkey.pem" "${tmp}/clientcert.pem" "${tmp}/cacert.pem" "$QEMU_TLS_DIR"
+    rm -rf "$tmp"
+  fi
+  log "nc-backup's certificate from CloudStack's CA in ${QEMU_TLS_DIR}, until $(openssl x509 -enddate -noout -in "${QEMU_TLS_DIR}/clientcert.pem" | cut -d= -f2)."
+}
+
+# Runs a command (the lab tests) as nc-backup's container sees the KVM host, in
+# a private mount namespace that leaves this machine as it is: the host's name
+# resolves (virtnbdbackup copies the VM's files over ssh to the name libvirt
+# reports), and libnbd, which reads its certificates only from /etc/pki/libnbd
+# when run as root, finds nc-backup's in ${QEMU_TLS_DIR}.
+step_cloudstack_exec() {  # <command>…
+  local ip names tmp rc=0
+  ip="$(cs_host_ip)"
+  names="$(cs_on_host 'hostname -f; hostname -s' | sort -u | tr '\n' ' ')"
+  tmp="$(mktemp -d)"
+  { cat /etc/hosts; echo "${ip} ${names}"; } >"${tmp}/hosts"
+  [ ! -d /etc/pki ] || cp -a /etc/pki/. "${tmp}/pki"
+  install -d -m 755 "${tmp}/pki/libnbd"
+  ln -s "${QEMU_TLS_DIR}/cacert.pem" "${tmp}/pki/libnbd/ca-cert.pem"
+  ln -s "${QEMU_TLS_DIR}/clientcert.pem" "${tmp}/pki/libnbd/client-cert.pem"
+  ln -s "${QEMU_TLS_DIR}/clientkey.pem" "${tmp}/pki/libnbd/client-key.pem"
+  install -d -m 755 /etc/pki
+  # shellcheck disable=SC2016
+  unshare -m --propagation private sh -c 'mount --bind "$1/hosts" /etc/hosts \
+    && mount --bind "$1/pki" /etc/pki && shift && exec "$@"' sh "$tmp" "$@" || rc=$?
+  rm -rf "$tmp"
+  return "$rc"
 }
 
 # The admin's API keys, as nc-backup's cluster link takes them.
 step_cloudstack_env() {
   cs_login
   echo "CLOUDSTACK_URL=$(cs_url)"
-  cs_session_call "command=getUserKeys&id=${CS_ADMIN_ID}" \
+  cs_session_call command=getUserKeys "id=${CS_ADMIN_ID}" \
     | json '"CLOUDSTACK_API_KEY={apikey}\nCLOUDSTACK_SECRET_KEY={secretkey}".format(**d["getuserkeysresponse"]["userkeys"])'
 }
 
@@ -928,12 +1440,16 @@ print(base64.b64encode(mac.digest()).decode())' "$query")"
   log "CloudStack OK: ${version} answers a signed API call and refuses an unsigned one."
 }
 
-# Both containers with their data.
+# Both containers with their data and network, and the guest hypervisor with its disk.
 step_cloudstack_down() {
   "$DOCKER" rm -f -v "$CLOUDSTACK_NAME" "$CS_DB" >/dev/null 2>&1 || true
   "$DOCKER" network rm "$CLOUDSTACK_NAME" >/dev/null 2>&1 || true
+  virsh -c "$URI" destroy "$CS_GUEST" >/dev/null 2>&1 || true
+  virsh -c "$URI" undefine "$CS_GUEST" >/dev/null 2>&1 || true
+  if [ -x "$RBD" ]; then "$RBD" rm --no-progress "${CEPH_POOL}/${CS_GUEST}-vda" >/dev/null 2>&1 || true; fi
+  rm -f "${IMAGES_DIR}/${CS_GUEST}-seed.img" "$CS_GUEST_KEY" "${CS_GUEST_KEY}.pub" "$CS_GUEST_KNOWN"
 }
 
 step="step_${1:-}"
 declare -F "$step" >/dev/null || die "unknown step '${1:-}' (see scripts/Makefile)"
-"$step"
+"$step" "${@:2}"

@@ -1,0 +1,290 @@
+"""CloudStack: config, signed API client, cache and the virtual infrastructure API."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+from urllib.parse import parse_qs, urlsplit
+
+import httpx2 as httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from nc_backup.api import create_api_app
+from nc_backup.config import AppConfig, CloudStackServer, redacted_dict
+from nc_backup.virtual_infrastructure import cloudstack
+from nc_backup.virtual_infrastructure.cloudstack import CloudStackError, CloudStackVm
+
+URL = "https://cloud.example/client/api"
+VM1 = "a1a1a1a1-1111-4111-8111-111111111111"
+VM2 = "a2a2a2a2-2222-4222-8222-222222222222"
+VM3 = "a3a3a3a3-3333-4333-8333-333333333333"
+
+
+def _server(**kw) -> CloudStackServer:
+    return CloudStackServer(
+        **{"name": "cs", "url": URL, "api_key": "AK", "secret_key": "SK", **kw}
+    )
+
+
+# ---- config -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://cloud.example/client/api",
+        "https://user:pw@cloud.example/client/api",
+        "https://cloud.example/client/api?command=x",
+        "ftp://cloud.example/",
+    ],
+)
+def test_url_is_refused(url):
+    with pytest.raises(ValidationError):
+        _server(url=url)
+
+
+def test_http_only_to_loopback():
+    assert _server(url="http://127.0.0.1:8080/client/api").url.startswith("http:")
+    assert _server(url="http://[::1]:8080/client/api")
+    with pytest.raises(ValidationError):
+        _server(url="http://localhost.example:8080/client/api")
+
+
+def test_keys_are_redacted_and_names_unique():
+    cfg = AppConfig(virtual_infrastructure=[_server()])
+    assert redacted_dict(cfg)["virtual_infrastructure"][0] == {
+        "type": "cloudstack",
+        "name": "cs",
+        "url": URL,
+        "api_key": "***",
+        "secret_key": "***",
+        "ca_cert": None,
+    }
+    with pytest.raises(ValidationError, match="duplicate virtual infrastructure"):
+        AppConfig(virtual_infrastructure=[_server(), _server()])
+    with pytest.raises(ValidationError):
+        _server(ca_cert="not a certificate")
+
+
+# ---- client -----------------------------------------------------------------
+
+
+def test_query_is_signed_over_its_canonical_form():
+    query = cloudstack.signed_query(
+        {"command": "listX", "name": "a b*~/", "apiKey": "K+"}, "secret"
+    )
+    canonical = "apiKey=K%2B&command=listX&name=a%20b*%7E%2F"
+    assert query.startswith(canonical + "&signature=")
+    digest = hmac.new(b"secret", canonical.lower().encode(), hashlib.sha1).digest()
+    sig = parse_qs(query)["signature"][0]
+    assert sig == base64.b64encode(digest).decode()
+
+
+def _vm(vm_id, name, **kw):
+    return {"id": vm_id, "name": name, **kw}
+
+
+def _transport(pages, seen):
+    """Serves `listVirtualMachines` pages: `pages[(project, page)]`."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q = {k: v[0] for k, v in parse_qs(urlsplit(str(request.url)).query).items()}
+        seen.append(q)
+        items = pages.get((q.get("projectid"), q["page"]), [])
+        body = {"listvirtualmachinesresponse": {"virtualmachine": items}}
+        return httpx.Response(200, json=body)
+
+    return httpx.MockTransport(handler)
+
+
+def _use(monkeypatch, transport):
+    monkeypatch.setattr(
+        cloudstack,
+        "_client",
+        lambda server, timeout: httpx.AsyncClient(transport=transport),
+    )
+
+
+def test_list_vms_pages_projects_and_matches_by_uuid(monkeypatch):
+    monkeypatch.setattr(cloudstack, "_PAGE_SIZE", 2)
+    seen: list[dict] = []
+    pages = {
+        (None, "1"): [
+            _vm(VM2.upper(), "web", displayname="Web server", instancename="i-2-5-VM"),
+            _vm("not-a-uuid", "junk"),
+        ],
+        (None, "2"): [_vm(VM1, "app", state="Stopped", zonename="z1")],
+        ("-1", "1"): [_vm(VM3, "proj", project="p1"), _vm(VM1, "app")],
+    }
+    _use(monkeypatch, _transport(pages, seen))
+    vms = asyncio.run(cloudstack.list_vms(_server(), timeout=5))
+    assert [(v.id, v.name) for v in vms] == [(VM1, "app"), (VM3, "proj"), (VM2, "web")]
+    web = vms[2]
+    assert (web.display_name, web.instance_name) == ("Web server", "i-2-5-VM")
+    assert [(q.get("projectid"), q["page"]) for q in seen] == [
+        (None, "1"),
+        (None, "2"),
+        ("-1", "1"),
+        ("-1", "2"),
+    ]
+    q = seen[0]
+    assert q["command"] == "listVirtualMachines" and q["listall"] == "true"
+    assert q["apikey"] == "AK" and q["signatureversion"] == "3" and q["expires"]
+    assert "SK" not in str(seen)
+
+
+def test_api_errors_are_raised_without_the_key(monkeypatch):
+    def refused(request):
+        return httpx.Response(
+            401,
+            json={"listvirtualmachinesresponse": {"errorcode": 401, "errortext": "no"}},
+        )
+
+    _use(monkeypatch, httpx.MockTransport(refused))
+    with pytest.raises(CloudStackError, match="listVirtualMachines: no"):
+        asyncio.run(cloudstack.list_vms(_server(), timeout=5))
+
+    def down(request):
+        raise httpx.ConnectError(f"cannot reach {request.url}")
+
+    _use(monkeypatch, httpx.MockTransport(down))
+    with pytest.raises(CloudStackError) as exc:
+        asyncio.run(cloudstack.list_vms(_server(api_key="KEY123"), timeout=5))
+    assert "KEY123" not in str(exc.value) and "signature" not in str(exc.value)
+
+    _use(monkeypatch, httpx.MockTransport(lambda r: httpx.Response(200, text="<html>")))
+    with pytest.raises(CloudStackError, match="not a JSON reply"):
+        asyncio.run(cloudstack.list_vms(_server(), timeout=5))
+
+
+# ---- API --------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_cloud(monkeypatch):
+    """`list_vms` answering from a dict, counting reads."""
+    state = {"vms": [], "reads": 0, "error": None}
+
+    async def list_vms(server, *, timeout):
+        state["reads"] += 1
+        if state["error"]:
+            raise CloudStackError(state["error"])
+        return state["vms"]
+
+    monkeypatch.setattr(cloudstack, "list_vms", list_vms)
+    return state
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    import nc_backup.hypervisor.discovery as discovery
+
+    def fake_list_domains(hypervisors, virsh_command="virsh", **_):
+        return (
+            [
+                discovery.DomainInfo("hv1", VM1, "i-2-3-VM", "running"),
+                discovery.DomainInfo("hv1", VM2, "plain", "running"),
+            ],
+            [],
+        )
+
+    monkeypatch.setattr(discovery, "list_domains", fake_list_domains)
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "config.yaml")
+    c = TestClient(app)
+    c.post(
+        "/api/v1/clusters",
+        json={"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "x"}]},
+    )
+    return c
+
+
+BODY = {"name": "cs", "url": URL, "api_key": "AK", "secret_key": "SK"}
+
+
+def test_server_crud_keeps_keys_secret(client, tmp_path):
+    assert client.post("/api/v1/virtual-infrastructure", json=BODY).status_code == 201
+    assert client.post("/api/v1/virtual-infrastructure", json=BODY).status_code == 409
+    listed = client.get("/api/v1/virtual-infrastructure").json()[
+        "virtual_infrastructure"
+    ]
+    assert listed[0]["api_key"] == "***" and listed[0]["secret_key"] == "***"
+    assert "SK" in (tmp_path / "config.yaml").read_text()
+
+    # Echoing the redacted value back is refused; omitting a key keeps it.
+    r = client.patch("/api/v1/virtual-infrastructure/cs", json={"api_key": "***"})
+    assert r.status_code == 422
+    r = client.patch("/api/v1/virtual-infrastructure/cs", json={"ca_cert": None})
+    assert r.status_code == 200
+    # Stored keys never follow the server to a new address.
+    moved = {"url": "https://other.example/client/api"}
+    r = client.patch("/api/v1/virtual-infrastructure/cs", json=moved)
+    assert r.status_code == 422
+    r = client.patch(
+        "/api/v1/virtual-infrastructure/cs",
+        json={**moved, "api_key": "A2", "secret_key": "S2"},
+    )
+    assert r.status_code == 200 and r.json()["url"] == moved["url"]
+    r = client.patch("/api/v1/virtual-infrastructure/cs", json={"name": "renamed"})
+    assert r.status_code == 400
+
+    assert client.delete("/api/v1/virtual-infrastructure/cs").status_code == 204
+    assert client.get("/api/v1/virtual-infrastructure/cs").status_code == 404
+
+
+def test_vms_are_matched_to_domains_and_configured_vms(client, fake_cloud):
+    fake_cloud["vms"] = [
+        CloudStackVm(id=VM1, name="app", display_name="App", instance_name="i-2-3-VM"),
+        CloudStackVm(id=VM3, name="stopped", state="Stopped"),
+    ]
+    client.post("/api/v1/virtual-infrastructure", json=BODY)
+    client.post("/api/v1/clusters/c1/vms", json={"uuid": VM3, "name": "stopped"})
+
+    data = client.get("/api/v1/virtual-infrastructure/cs/vms").json()
+    by_id = {v["id"]: v for v in data["vms"]}
+    keys = ("name", "display_name", "cluster", "hypervisor", "configured")
+    assert [by_id[VM1][k] for k in keys] == ["app", "App", "c1", "hv1", False]
+    assert (by_id[VM3]["cluster"], by_id[VM3]["hypervisor"]) == ("c1", None)
+    assert by_id[VM3]["configured"] is True
+    assert data["errors"] == [] and data["as_of"]
+
+    # The discover list names the domain as CloudStack does.
+    domains = client.get("/api/v1/clusters/c1/discover").json()["domains"]
+    refs = {d["uuid"]: d["cloudstack"] for d in domains}
+    assert refs[VM1] == {"server": "cs", "name": "app", "display_name": "App"}
+    assert refs[VM2] is None
+    assert fake_cloud["reads"] == 1  # served from the last read
+
+    client.get("/api/v1/clusters/c1/discover?refresh=true")
+    assert fake_cloud["reads"] == 2
+
+
+def test_a_failed_read_keeps_the_last_vms(client, fake_cloud):
+    fake_cloud["vms"] = [CloudStackVm(id=VM1, name="app")]
+    client.post("/api/v1/virtual-infrastructure", json=BODY)
+    assert len(client.get("/api/v1/virtual-infrastructure/cs/vms").json()["vms"]) == 1
+    fake_cloud["error"] = "listVirtualMachines: down"
+    data = client.get("/api/v1/virtual-infrastructure/cs/vms?refresh=true").json()
+    assert data["errors"][0] == "listVirtualMachines: down"
+    assert [v["id"] for v in data["vms"]] == [VM1]
+    discover = client.get("/api/v1/clusters/c1/discover").json()
+    assert discover["errors"] == ["cs: listVirtualMachines: down"]
+
+
+def test_changed_settings_are_read_afresh(client, fake_cloud):
+    client.post("/api/v1/virtual-infrastructure", json=BODY)
+    client.get("/api/v1/virtual-infrastructure/cs/vms")
+    client.patch(
+        "/api/v1/virtual-infrastructure/cs",
+        json={"url": "https://b.example/client/api", "api_key": "a", "secret_key": "b"},
+    )
+    client.get("/api/v1/virtual-infrastructure/cs/vms")
+    assert fake_cloud["reads"] == 2
+
+
+def test_no_server_means_no_reads(client, fake_cloud):
+    assert client.get("/api/v1/clusters/c1/discover").json()["errors"] == []
+    assert fake_cloud["reads"] == 0

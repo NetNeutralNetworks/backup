@@ -313,7 +313,8 @@ export async function vmAddDialog(clusterName, opts = {}) {
           ${available.map((d, i) => `
             <label class="check">
               <input type="checkbox" data-dom="${i}">
-              <b>${esc(d.name)}</b>
+              <b>${esc(d.cloudstack?.name || d.name)}</b>
+              ${d.cloudstack ? `<span class="mono small muted" title="libvirt domain">${esc(d.name)}</span>` : ""}
               <span class="pill ${d.state === "running" ? "pill-running" : "pill-neutral"}">${esc(d.state)}</span>
               <span class="muted small">${esc(d.hypervisor)}</span>
               <span class="mono small muted">${esc(d.uuid)}</span>
@@ -406,7 +407,7 @@ export async function vmAddDialog(clusterName, opts = {}) {
       // compress and raw do not apply to a Ceph RBD VM (the API refuses them).
       const off = { compress: false, compress_level: null, raw: false };
       const batch = await Promise.all(picked.map(async (d) => ({
-        uuid: d.uuid, name: d.name, ...shared,
+        uuid: d.uuid, name: d.cloudstack?.name || d.name, ...shared,
         ...((await lookup(d)).engine === "rbd" ? off : {}),
       })));
       await api(`/clusters/${encodeURIComponent(target.name)}/vms`, { method: "POST", body: batch });
@@ -617,7 +618,8 @@ async function loadVms() {
   };
 }
 
-/* uuid -> {state, hypervisor, last, last_backup_ok_at} per cluster discovery. */
+/* uuid -> {state, hypervisor, last, last_backup_ok_at} per cluster discovery,
+ * plus `name` for a CloudStack VM: its name in CloudStack. */
 async function discoverByVm(clusterNames) {
   const lists = await Promise.all(
     clusterNames.map((n) =>
@@ -628,6 +630,7 @@ async function discoverByVm(clusterNames) {
   for (const dl of lists)
     for (const d of dl.domains || [])
       map[d.uuid] = {
+        ...(d.cloudstack ? { name: d.cloudstack.name } : {}),
         state: d.state,
         hypervisor: d.hypervisor,
         last: d.last_backup_status

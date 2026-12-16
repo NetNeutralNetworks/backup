@@ -45,6 +45,7 @@ from .metrics.store import MetricsBus, MetricsStore
 from .repository.cache import DiscoveryCache, HostSampler, RepositoryCache
 from .repository.mount import MountConflict, MountError, MountManager, MountNotFound
 from .routers import ALL_ROUTERS
+from .virtual_infrastructure.inventory import VirtualInfrastructureCache
 
 logger = logging.getLogger(__name__)
 
@@ -300,6 +301,9 @@ def create_api_app(
     )
     app.state.discovery_cache = DiscoveryCache(
         lambda: app.state.config, metrics=get_metrics
+    )
+    app.state.virtual_infrastructure = VirtualInfrastructureCache(
+        lambda: app.state.config
     )
     app.state.host_sampler = HostSampler(
         lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus

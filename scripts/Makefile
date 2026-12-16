@@ -105,14 +105,41 @@ ceph-purge: _root ## Remove the cluster with all its data: CONFIRM=yes
 	@[ "$(CONFIRM)" = yes ] || { echo "This removes the Ceph cluster and every image in it. Add CONFIRM=yes."; exit 1; }
 	@$(LAB) ceph_purge
 
-## CloudStack (management server + database containers; needs docker, not root)
+## CloudStack (management server and database containers, a KVM host, a zone; root and docker)
 #   CLOUDSTACK_PORT=8080          API on http://127.0.0.1:<port>/client/api, UI on …/client/
 #   CLOUDSTACK_BIND=127.0.0.1     publish address (the login is a fresh install's admin / password)
-#   CLOUDSTACK_IMAGE=<ref>        management server image (default: 4.22.1.0, pinned by digest)
+#   CLOUDSTACK_IMAGE=<ref>        management server image (default: 4.23.0.0, pinned by digest)
+#   CS_NET_IP=10.252.0.1          this machine on the management network (a /24, bridge cloudbr0;
+#                                 the management server is .2, the guest hypervisor .10)
+#   CS_HOST=local|guest           the KVM host: this machine (a throwaway one, as in CI) or the guest hypervisor
 
 .PHONY: cloudstack
-cloudstack: ## Management server and database up, admin API keys made
+cloudstack: _root ## Management server and database on bridge cloudbr0, admin API keys made
 	@$(LAB) cloudstack
+
+.PHONY: cloudstack-agent
+cloudstack-agent: _root ## The 4.23 KVM agent on this machine (refused where netfilter-persistent is installed)
+	@$(LAB) cloudstack_agent
+
+.PHONY: cloudstack-guest
+cloudstack-guest: ceph-cluster cloudstack ## Guest hypervisor cs-kvm (Ubuntu on RBD, nested KVM) with the agent
+	@$(LAB) cloudstack_guest
+
+.PHONY: cloudstack-zone
+cloudstack-zone: _root ## Zone (disabled), pod, cluster, the KVM host (CS_HOST) Up, primary storage on Ceph Up
+	@$(LAB) cloudstack_zone
+
+.PHONY: cloudstack-vm
+cloudstack-vm: _root ## A running CloudStack VM (CirrOS, Ceph, L2 network); nc-backup trusted on its KVM host
+	@$(LAB) cloudstack_vm
+
+.PHONY: cloudstack-qcow
+cloudstack-qcow: _root ## The same VM on NFS (exported by the KVM host) and on local primary storage
+	@$(LAB) cloudstack_qcow
+
+.PHONY: cloudstack-tls
+cloudstack-tls: _root ## libvirt TLS listener on the KVM host; nc-backup's certificate from CloudStack's CA
+	@$(LAB) cloudstack_tls
 
 .PHONY: cloudstack-env
 cloudstack-env: ## Print CLOUDSTACK_URL / _API_KEY / _SECRET_KEY (for eval, or GITHUB_ENV in CI)
@@ -123,5 +150,5 @@ cloudstack-check: ## A signed API call with those keys is answered, an unsigned 
 	@$(LAB) cloudstack_check
 
 .PHONY: cloudstack-down
-cloudstack-down: ## Remove both containers and their data
+cloudstack-down: _root ## Remove the containers, their network and the guest hypervisor, with their data
 	@$(LAB) cloudstack_down
