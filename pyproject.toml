@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "nc-backup"
 version = "0.1.7"
 description = "Scheduling service and control-plane API for virtnbdbackup."
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 # One install pulls everything: the CLI, the backup API service, and the
 # gateway (which serves the web UI).
 dependencies = [
@@ -57,7 +57,7 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 88
 
 [tool.ruff.lint]

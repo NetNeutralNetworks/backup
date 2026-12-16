@@ -111,7 +111,7 @@ class MetricsRelay:
         for task in list(self._tasks.values()):
             try:
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown
+            except asyncio.CancelledError, Exception:  # noqa: BLE001 — teardown
                 pass
         self._tasks.clear()
         self._subs.clear()

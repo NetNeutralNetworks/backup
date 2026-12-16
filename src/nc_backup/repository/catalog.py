@@ -286,7 +286,7 @@ def rbd_dump(chain_dir: pathlib.Path) -> list[dict[str, Any]]:
             continue
         try:
             diff = rbddiff.read(f)
-        except (OSError, rbddiff.DiffError):
+        except OSError, rbddiff.DiffError:
             continue
         records.append(
             {
@@ -319,7 +319,7 @@ def _points_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
             cpt = m.group("cpt")
             try:
                 n = int(cpt.rsplit(".", 1)[1])
-            except (IndexError, ValueError):
+            except IndexError, ValueError:
                 continue
             incs[n] = cpt
             base_name = base_name or cpt.rsplit(".", 1)[0]
@@ -430,7 +430,7 @@ def chain_data_files(
                     diffs[int(point), int(stamp)] = f
                 else:
                     incs[int(token)] = f
-            except (IndexError, ValueError):
+            except IndexError, ValueError:
                 continue
     if base is None:
         return []
@@ -440,7 +440,7 @@ def chain_data_files(
             limit = int(
                 until.rsplit(".", 1)[1]
             )  # "virtnbdbackup.2" → 2; base "….0" → 0
-        except (IndexError, ValueError):
+        except IndexError, ValueError:
             limit = None
     ordered = [base]
     for n in sorted(incs):
@@ -570,7 +570,7 @@ def chain_detail(
                 shlex.split(restore_command) + ["--json", "-i", str(cdir), "-o", "dump"]
             )
             dump = parse_dump(result.stdout) if result.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError):
+        except OSError, subprocess.SubprocessError:
             dump = None
     matches = _parse_data_files(str(f["name"]) for f in files)  # parse names once
     return {

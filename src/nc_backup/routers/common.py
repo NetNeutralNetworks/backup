@@ -406,7 +406,7 @@ def disk_engine(
             ssh_dir=qemu_ssh_dir(),
             tls_dir=qemu_tls_dir(),
         )
-    except (discovery.DomainNotFound, OSError, subprocess.SubprocessError):
+    except discovery.DomainNotFound, OSError, subprocess.SubprocessError:
         return None, None
     try:
         return ("rbd" if rbd_disks(disks) else "virtnbd"), None

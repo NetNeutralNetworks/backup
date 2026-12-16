@@ -494,7 +494,7 @@ def _decode_chain_json(d: dict[str, Any]) -> dict[str, Any]:
     for c in _CHAIN_JSON_COLS:
         try:
             d[c] = json.loads(d[c]) if d[c] else []
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             d[c] = []
     return d
 
@@ -505,7 +505,7 @@ def _decode_core_percents(d: dict[str, Any]) -> dict[str, Any]:
         d["core_percents"] = (
             json.loads(d["core_percents"]) if d.get("core_percents") else None
         )
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         d["core_percents"] = None
     return d
 
@@ -1164,7 +1164,7 @@ class MetricsStore:
         for r in rows:
             try:
                 t = datetime.datetime.fromisoformat(r["ts"]).timestamp()
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             if r.get("used_bytes") is not None:
                 points.append((t, r["used_bytes"]))

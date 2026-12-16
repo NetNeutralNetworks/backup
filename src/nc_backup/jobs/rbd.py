@@ -503,7 +503,7 @@ class RbdJobsMixin:
                     out = base64.b64decode(status.get("out-data", ""))
                     return out.decode(errors="replace")
                 time.sleep(0.5)
-        except (ValueError, KeyError, TypeError):
+        except ValueError, KeyError, TypeError:
             pass
         return None
 
@@ -566,7 +566,7 @@ class RbdJobsMixin:
             result = self._rbd(hv, image, rbd.info(image), record)
             try:
                 total += int(json.loads(result.stdout)["size"])
-            except (ValueError, KeyError, TypeError):
+            except ValueError, KeyError, TypeError:
                 return 0
         return total
 
@@ -590,7 +590,7 @@ class RbdJobsMixin:
             for image in disks.values():
                 if anchor not in self._rbd_snap_names(hv, image, record):
                     return None
-        except (JobError, rbd.InvalidName):
+        except JobError, rbd.InvalidName:
             return None
         return last
 

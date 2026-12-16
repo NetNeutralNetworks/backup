@@ -478,7 +478,7 @@ def _clear_bitmaps_live(
         return
     try:
         data = json.loads(proc.stdout)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return
     for node, name in _backup_bitmaps(data):
         cmd = json.dumps(
@@ -551,7 +551,7 @@ def _clear_bitmaps_offline(
             continue
         try:
             meta = json.loads(info.stdout)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
         for name in _image_bitmaps(meta):
             rm = _run_recorded(

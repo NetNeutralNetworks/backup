@@ -113,7 +113,7 @@ class FleetIngest:
         for t in self._tasks:
             try:
                 await t
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown
+            except asyncio.CancelledError, Exception:  # noqa: BLE001 — teardown
                 pass
         self._tasks.clear()
 
