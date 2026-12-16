@@ -150,3 +150,99 @@ def test_chain_image_rejects_a_broken_file(tmp_path):
     torn.write_bytes(rbddiff.MAGIC + _size(16))
     with pytest.raises(rbddiff.DiffError):
         rbddiff.ChainImage([full, torn])
+
+
+def _sample(tmp_path):
+    return _file(
+        tmp_path,
+        _name(b"f", b"ncbackup-c-0"),
+        _name(b"t", b"ncbackup-c-1"),
+        _size(1 << 20),
+        _write(4096, b"A" * 5000),
+        _zero(8192, 4096),
+        _write(65536, b"B" * 100),
+        b"e",
+    )
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 17, 4096, 1 << 20])
+def test_indexer_parses_a_stream_like_read(tmp_path, chunk):
+    path = _sample(tmp_path)
+    raw = path.read_bytes()
+    indexer = rbddiff.Indexer()
+    for i in range(0, len(raw), chunk):
+        indexer.feed(raw[i : i + chunk])
+    assert indexer.finish() == rbddiff.read(path)
+
+
+@pytest.mark.parametrize(
+    ("raw", "error"),
+    [
+        (b"rbd diff v2\n", "not an rbd diff"),
+        (rbddiff.MAGIC + _size(10) + _write(0, b"A")[:20], "truncated"),
+        (rbddiff.MAGIC + _size(10) + b"e" + b"x", "after the end"),
+        (rbddiff.MAGIC + b"e", "no image size"),
+        (rbddiff.MAGIC + _size(10) + b"q", "unknown record"),
+    ],
+)
+def test_indexer_rejects_what_read_rejects(raw, error):
+    indexer = rbddiff.Indexer()
+    with pytest.raises(rbddiff.DiffError, match=error):
+        indexer.feed(raw)
+        indexer.finish()
+
+
+def test_index_round_trip_and_load(tmp_path):
+    path = _sample(tmp_path)
+    diff = rbddiff.read(path)
+    rbddiff.write_index(rbddiff.index_path(path), diff, path.stat().st_size)
+    assert rbddiff.read_index(path) == diff
+    assert rbddiff.load(path) == diff
+
+
+def test_load_walks_when_the_index_is_missing_or_unsound(tmp_path, monkeypatch):
+    path = _sample(tmp_path)
+    diff = rbddiff.read(path)
+    index = rbddiff.index_path(path)
+    size = path.stat().st_size
+    assert rbddiff.load(path) == diff  # no index
+    bad = [
+        rbddiff.Diff(None, "x", 10, (rbddiff.Extent(0, 20, None),)),  # past size
+        rbddiff.Diff(None, "x", 1 << 20, (rbddiff.Extent(0, 10, size),)),  # past file
+        rbddiff.Diff(None, "x", 1 << 20, (rbddiff.Extent(0, 10, 0),)),  # in header
+    ]
+    for wrong in bad:
+        rbddiff.write_index(index, wrong, size)
+        with pytest.raises(rbddiff.DiffError):
+            rbddiff.read_index(path)
+        assert rbddiff.load(path) == diff
+    rbddiff.write_index(index, diff, size + 1)  # another file's
+    with pytest.raises(rbddiff.DiffError, match="another file"):
+        rbddiff.read_index(path)
+    index.write_bytes(rbddiff.INDEX_MAGIC + b"{not json\n")
+    assert rbddiff.load(path) == diff
+    index.write_bytes(index.read_bytes()[:5])
+    assert rbddiff.load(path) == diff
+
+    walked = []
+    monkeypatch.setattr(rbddiff, "read", lambda p: walked.append(p) or diff)
+    rbddiff.write_index(index, diff, size)
+    rbddiff.ChainImage([path]).close()
+    assert walked == []  # a sound index: no walk
+
+
+def test_a_damaged_index_falls_back_to_a_walk(tmp_path):
+    path = _sample(tmp_path)
+    diff = rbddiff.read(path)
+    index = rbddiff.index_path(path)
+    rbddiff.write_index(index, diff, path.stat().st_size)
+    raw = bytearray(index.read_bytes())
+    raw[-3] ^= 0x01  # a flipped bit in an extent: still inside the file
+    index.write_bytes(raw)
+    with pytest.raises(rbddiff.DiffError, match="checksum"):
+        rbddiff.read_index(path)
+    assert rbddiff.load(path) == diff
+    index.write_bytes(rbddiff.INDEX_MAGIC + b"[" * 60000 + b"\n")  # deep JSON
+    assert rbddiff.load(path) == diff
+    index.write_bytes(b"\xff" * 100)
+    assert rbddiff.load(path) == diff

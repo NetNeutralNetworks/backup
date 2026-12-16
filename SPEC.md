@@ -920,8 +920,9 @@ One run, restore point `N` of chain `<chain>`:
    before any data is copied.
 4. **Export** each disk: `rbd export-diff [--from-snap <parent>] <image>@<snap>
    -`, stdout streamed to `<dev>.<level>[.ncbackup.<N>].data.partial`; all are
-   renamed once every disk is complete. The stream is hashed on its way to
-   the file; the SHA-256 goes to `<file>.sha256`.
+   renamed once every disk is complete. The stream is hashed and parsed on its
+   way to the file: the SHA-256 goes to `<file>.sha256`, the extent index to
+   `<file>.idx` (see File restore).
 5. **Anchor:** the parent snapshot is removed, so each image keeps exactly one
    `ncbackup-*` snapshot — the newest point's. A `copy` keeps none and leaves
    the chain's anchor in place.
@@ -972,14 +973,18 @@ longer has the chain's newest snapshot.
   The release is retried, a guest that stays frozen fails the job, and markers
   left by a crashed process are acted on at startup and before the VM's next
   RBD backup.
-- **Verify:** each new file is read back, walked as an rbd diff (complete,
-  starts at the parent snapshot) and compared with the SHA-256 of the stream
-  as it was received. On-demand verify checks every file of the chain the same
-  way, replaced differentials included.
+- **Verify:** each new file is read back once, parsed as an rbd diff
+  (complete, starts at the parent snapshot) and compared with the SHA-256 of
+  the stream as it was received. On-demand verify checks every file of the
+  chain the same way, replaced differentials included. A sound file whose index
+  is missing or does not match what was parsed gets a new one.
 - **File restore:** mounts work as for any chain (§9); `ceph/rbdmap.py` is the
   mapper. `ChainImage` (`ceph/rbddiff.py`) resolves each read to the newest write
   or zero record across the chain's files up to the chosen point, so nothing
-  is copied.
+  is copied. It takes each file's extents from its `<file>.idx` (header with
+  the data file's size and a SHA-256 of the extent table, then 24 bytes per
+  extent); a file whose index is missing, damaged or of another size is walked
+  record by record instead, which reads about the whole file.
 - **Restore** (§9): every disk goes into a new image
   `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original Ceph pool or in that
   of the request's `pool` — a libvirt rbd pool on the target hypervisor
