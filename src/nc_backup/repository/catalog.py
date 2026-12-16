@@ -275,29 +275,32 @@ def last_point(chain_dir: pathlib.Path) -> int | None:
     return max(points)
 
 
-def rbd_dump(chain_dir: pathlib.Path) -> list[dict[str, Any]]:
+def rbd_dump(
+    chain_dir: pathlib.Path, *, data_size: bool = True
+) -> list[dict[str, Any]]:
     """An RBD chain's data files as `virtnbdrestore -o dump`-shaped records, so
-    size accounting reads both engines the same way. Unreadable files are left
-    out."""
+    size accounting reads both engines the same way. `dataSize` takes a walk of
+    every file; without it only their headers are read. Unreadable files are
+    left out."""
     records: list[dict[str, Any]] = []
     for f in sorted(chain_dir.iterdir()):
         m = _DATA_FILE_RE.match(f.name)
         if not m:
             continue
         try:
-            diff = rbddiff.read(f)
+            diff = rbddiff.read(f, header_only=not data_size)
         except OSError, rbddiff.DiffError:
             continue
-        records.append(
-            {
-                "diskName": m.group("disk"),
-                "dataSize": diff.data_bytes,
-                "virtualSize": diff.size,
-                "fromSnapshot": diff.from_snap,
-                "toSnapshot": diff.to_snap,
-                "file": f.name,
-            }
-        )
+        record = {
+            "diskName": m.group("disk"),
+            "virtualSize": diff.size,
+            "fromSnapshot": diff.from_snap,
+            "toSnapshot": diff.to_snap,
+            "file": f.name,
+        }
+        if data_size:
+            record["dataSize"] = diff.data_bytes
+        records.append(record)
     return records
 
 
@@ -543,7 +546,8 @@ def chain_detail(
     runner: Runner = _default_runner,
 ) -> dict[str, Any] | None:
     """Per-chain detail: file listing + per-file records (`virtnbdrestore -o
-    dump`, or `rbd_dump` for an RBD chain)."""
+    dump`, or the headers of an RBD chain's files: a walk of a large chain
+    takes as long as reading it)."""
     if not _components_safe(uuid, rotation, chain):
         return None
     cdir = chain_path(backup_dir, uuid, rotation, chain)
@@ -563,7 +567,7 @@ def chain_detail(
     dump: list[dict[str, Any]] | None = None
     engine = chain_engine(cdir)
     if engine == "rbd":
-        dump = rbd_dump(cdir)
+        dump = rbd_dump(cdir, data_size=False)
     else:
         try:
             result = runner(

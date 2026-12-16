@@ -54,6 +54,28 @@ def test_read_incremental(tmp_path):
     assert raw[last.data : last.data + last.length] == b"B" * 100
 
 
+def test_read_header_only_stops_at_the_first_extent(tmp_path):
+    # Truncated data: a walk fails, the header is still read.
+    path = _file(
+        tmp_path,
+        _name(b"f", b"ncbackup-c-0"),
+        _name(b"t", b"ncbackup-c-1"),
+        _size(1 << 20),
+        b"w" + struct.pack("<QQ", 0, 1 << 30),
+    )
+    with pytest.raises(rbddiff.DiffError):
+        rbddiff.read(path)
+    diff = rbddiff.read(path, header_only=True)
+    assert (diff.from_snap, diff.to_snap, diff.size, diff.extents) == (
+        "ncbackup-c-0",
+        "ncbackup-c-1",
+        1 << 20,
+        (),
+    )
+    with pytest.raises(rbddiff.DiffError, match="no image size"):
+        rbddiff.read(_file(tmp_path, _write(0, b"A")), header_only=True)
+
+
 def test_read_full_has_no_from_snap(tmp_path):
     diff = rbddiff.read(_file(tmp_path, _name(b"t", b"s"), _size(10), b"e"))
     assert diff.from_snap is None and diff.extents == () and diff.data_bytes == 0
