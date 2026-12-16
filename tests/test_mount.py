@@ -11,6 +11,7 @@ to reach past them.
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -471,6 +472,33 @@ def test_drain_reads_json_records_and_marks_ready(tmp_path):
     assert session.progress == "writing blockmap:  50%|OO  | 1/2"
 
     assert not drain("Done mapping backup image to [/dev/nbd4]").ready_event.is_set()
+
+
+def test_partitions_are_awaited_behind_a_bare_disk(tmp_path, monkeypatch):
+    """Right after mapping, lsblk can show the whole disk without its partitions
+    or a filesystem type: that is waited out, not mounted."""
+    mgr = make_manager(tmp_path)
+    monkeypatch.setattr(mount, "_PARTITION_POLL", 0)
+    disk = {"name": "nbd8", "fstype": None, "type": "disk"}
+    parts = [{"name": "nbd8p1", "fstype": "ext4", "type": "part"}]
+
+    def scan(*views: dict) -> list[tuple[str, str]]:
+        session = make_session(tmp_path)
+        outputs = iter(views)
+
+        async def run(argv):
+            if argv[0] != "lsblk":
+                return 0, ""
+            view = next(outputs, views[-1])
+            return 0, json.dumps({"blockdevices": [view]})
+
+        monkeypatch.setattr(mount, "_run", run)
+        return asyncio.run(mgr._scan_partitions_settled(session))
+
+    assert scan(disk, disk, {**disk, "children": parts}) == [("/dev/nbd8p1", "ext4")]
+    # A disk that never shows partitions is tried as a whole in the end.
+    assert scan(disk) == [("/dev/nbd8", "")]
+    assert scan({**disk, "fstype": "ext4"}) == [("/dev/nbd8", "ext4")]
 
 
 # ---- readiness timeout -------------------------------------------------------

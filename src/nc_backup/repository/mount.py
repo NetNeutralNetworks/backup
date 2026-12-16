@@ -750,17 +750,20 @@ class MountManager:
         """Scan for mountable filesystems, retrying while the partition table
         settles. Right after "Done mapping" the kernel/udev may not have published
         the partitions yet, so the first lsblk can be empty; we retry (nudging a
-        partition re-read once) instead of wrongly reporting nothing to mount."""
+        partition re-read once) instead of wrongly reporting nothing to mount.
+        The whole disk with no known filesystem is such an early view too, so it
+        is tried only once the wait is over."""
         device = session.device
         self._publish(session, "command", f"lsblk -J -o NAME,FSTYPE,TYPE {device}")
         last_seen = "none"
+        candidates: list[tuple[str, str]] = []
         for attempt in range(_PARTITION_RETRIES):
             if attempt == 1 and shutil.which("blockdev"):
                 # Nudge the kernel to (re)read the partition table on the mapped dev.
                 await _run(["blockdev", "--rereadpt", device])
             candidates, seen = await self._scan_partitions(device)
             last_seen = ", ".join(seen) or "none"
-            if candidates:
+            if candidates and candidates != [(device, "")]:
                 self._publish(session, "line", f"partitions: {last_seen}")
                 return candidates
             if attempt == 0:
@@ -768,6 +771,9 @@ class MountManager:
                     session, "line", f"waiting for partitions on {device} to appear…"
                 )
             await asyncio.sleep(_PARTITION_POLL)
+        if candidates:  # the bare disk: mount(8) probes it for a filesystem
+            self._publish(session, "line", f"partitions: {last_seen}")
+            return candidates
         # Nothing mountable — surface exactly what lsblk saw so the cause is clear
         # (e.g. only the whole disk with no partitions → the nbd module was loaded
         # without `max_part`; or partitions present but only swap/LVM).
