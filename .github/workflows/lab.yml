@@ -40,10 +40,12 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
       - run: sudo make -C scripts ceph nbd ssh ceph-check DATA_FILL=16M
+      # The runner's PATH, over ssh too, has /snap/bin first, and MicroCeph's
+      # `rbd` alias there fails with nc-backup's key file: use ceph-common's.
+      - run: sudo snap unalias rbd
       # Root: the tests read the Ceph key from the libvirt secret, as nc-backup does.
       # ssh: the job tests run again with the host reached as root@localhost.
-      # sudo's own PATH: the runner's has /snap/bin first, where `rbd` is MicroCeph's.
-      - run: sudo env NC_BACKUP_LAB=ceph,nbd,ssh "$(command -v python)" -m pytest -q tests/lab
+      - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=ceph,nbd,ssh python -m pytest -q tests/lab
 
   cloudstack:
     name: cloudstack
