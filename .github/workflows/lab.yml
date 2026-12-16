@@ -56,6 +56,8 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
+      # Ceph's loop-file OSDs need 13G: drop toolchains the lab does not use.
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       - run: sudo make -C scripts ceph nbd ssh ceph-check
       # The runner's PATH, over ssh too, has /snap/bin first, and MicroCeph's
       # aliases (`rbd` among them) win there; `rbd` fails with nc-backup's key file.
@@ -77,9 +79,19 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
+      # Ceph's loop-file OSDs need 13G: drop toolchains the lab does not use.
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       # The runner is the KVM host: the agent's changes to it don't outlive the job.
       - run: sudo make -C scripts ceph-cluster cloudstack-agent cloudstack cloudstack-zone cloudstack-check
       # As in the ceph job: nc-backup's rbd runs are ceph-common's, not MicroCeph's alias.
       - run: sudo snap unalias microceph
       - run: sudo make -C scripts ssh cloudstack-vm cloudstack-qcow cloudstack-tls
       - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=cloudstack bash scripts/lab.sh cloudstack_exec python -m pytest -q tests/lab
+      # Why a step failed: CloudStack's own logs, with Ceph keys in rbd:// URLs masked.
+      - if: failure()
+        run: |
+          {
+            sudo docker exec nc-backup-cloudstack tail -n 400 /var/log/cloudstack/management/management-server.log
+            sudo tail -n 200 /var/log/cloudstack/agent/setup.log /var/log/cloudstack/agent/agent.log
+          } 2>&1 | sed -E 's#(rbd://[^:/@]+:)[^@]+@#\1***@#g' || true
+          df -h /
