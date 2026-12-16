@@ -204,7 +204,7 @@ Top level — configuration, the app and its history store:
   failure/cancel (`domjobabort`, `checkpoint-delete --metadata`, stale
   socket/scratch removal). Deliberately never touches qcow2 bitmaps.
 - `hypervisor/remote.py` — runs a command on a hypervisor (local execve, or ssh with the
-  pinned host keys); the one place that builds an ssh command line.
+  managed host keys); the one place that builds an ssh command line.
 - `hypervisor/vmstate.py` — what a VM needs besides its disks (firmware, NVRAM, kernel,
   initrd, TPM state): where it lives on the hypervisor, the script that reads
   and writes it there, and its names in a chain. Pure.

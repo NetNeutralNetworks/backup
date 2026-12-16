@@ -21,11 +21,10 @@ gateway_config="${NC_BACKUP_GATEWAY_CONFIG:-${ncb_root}/gateway/config.yaml}"
 
 # Point ~/.ssh/known_hosts at nc-backup's managed host-key store.
 #
-# The libvirt qemu+ssh transport is pinned to that store by nc-backup (URI
-# `known_hosts=`), but virtnbdbackup's own SSH session (paramiko) reads
-# ~/.ssh/known_hosts via load_system_host_keys() and has no option to point it
-# elsewhere. Linking it makes virtnbdbackup verify against the same keys you
-# confirmed through the hostkeys API instead of an empty in-container default.
+# libvirt's qemu+ssh transport runs the ssh client, which ignores the URI's
+# `known_hosts=`, and virtnbdbackup's own SSH session (paramiko) reads
+# ~/.ssh/known_hosts via load_system_host_keys(). Linking it makes both verify
+# against the keys you confirmed through the hostkeys API.
 # (An operator-provided real file at ~/.ssh/known_hosts is left untouched.)
 link_known_hosts() {
     local home target

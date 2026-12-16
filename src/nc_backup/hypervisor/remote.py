@@ -1,5 +1,5 @@
 """Run a command on a hypervisor: a plain execve when it is local, else over ssh
-with the key and pinned known_hosts the libvirt transport uses."""
+with the managed key and known_hosts."""
 
 from __future__ import annotations
 

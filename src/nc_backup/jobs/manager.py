@@ -1354,7 +1354,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         virtnbdbackup opens its own paramiko session to move NBD data, independent
         of the libvirt control transport, and that session reads neither the URI's
         userinfo (a `+tls` username is an x509 identity, not an ssh login) nor its
-        pinned `keyfile=` — so both must be passed as flags. Remote transports only.
+        `keyfile=` — so both must be passed as flags. Remote transports only.
         """
         parts = urlsplit(uri)
         if not parts.scheme.endswith(("+ssh", "+tls")):

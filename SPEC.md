@@ -182,7 +182,7 @@ Top level — configuration, the app and its history store:
   `list_domains`; concurrent per-hypervisor probes with a configurable timeout.
 - `hypervisor/recovery.py` — conservative hypervisor cleanup after failure/cancel.
 - `hypervisor/remote.py` — runs a command on a hypervisor: an execve when local, else ssh
-  with the pinned `known_hosts` and key, the command quoted for the remote shell.
+  with the managed `known_hosts` and key, the command quoted for the remote shell.
 - `hypervisor/vmstate.py` — pure: the firmware, NVRAM, kernel, initrd and TPM-state files a
   domain XML names, their names in a chain, and the host script that reads
   them and writes them back without overwriting.
@@ -635,9 +635,18 @@ Trust is **review-then-confirm**:
   automatically.
 - `confirm` writes to `known_hosts` (a *changed* key also removes the stale one);
   `reject` drops without trusting.
-- `augment_uri` pins `known_hosts=` (and `keyfile=` when a key exists) onto every
-  `*+ssh` URI; explicit operator params win, but a caller-supplied `no_verify` is
-  stripped so host-key verification is always pinned.
+- `augment_uri` adds `known_hosts=` (and `keyfile=` when a key exists) to every
+  `*+ssh` URI; explicit operator params win, and a caller-supplied `no_verify` is
+  stripped. libvirt's `ssh` transport passes `keyfile=` to the `ssh` client but
+  not `known_hosts=` (only its `libssh`/`libssh2` transports read that), so
+  virsh checks the service user's `~/.ssh/known_hosts` and
+  `/etc/ssh/ssh_known_hosts`. virtnbdbackup's paramiko session reads
+  `~/.ssh/known_hosts` too. The Docker entrypoint links `~/.ssh/known_hosts` to
+  the managed `known_hosts` unless a real file is already there; with the link,
+  every connection checks the managed store.
+- `hypervisor/remote.py`'s ssh calls (`rbd`, `qemu-img`, VM state files) pass
+  the managed file as `UserKnownHostsFile` with `StrictHostKeyChecking=yes` and
+  `BatchMode=yes`; `/etc/ssh/ssh_known_hosts` is read as well.
 
 ### SSH authentication for the data path
 
@@ -1422,7 +1431,7 @@ behaviour.
 ### QEMU / libvirt authentication
 
 - **qemu+ssh:** two separate auth surfaces. The libvirt/virsh connection reads
-  `keyfile=`/`known_hosts=` from the URI (pinned by `augment_uri`), but
+  `keyfile=` from the URI (added by `augment_uri`; host keys: see above), but
   **virtnbdbackup's own paramiko session ignores the URI** — so the ssh login
   user (`--ssh-user`, from the URI's userinfo) and key (`--ssh-private-key`, from
   the qemu-ssh dir) are passed explicitly (needs virtnbdbackup ≥ 2.47). Both
