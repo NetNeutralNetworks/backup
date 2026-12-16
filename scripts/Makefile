@@ -32,7 +32,6 @@ _root:
 #   KEY="ssh-ed25519 …" | KEY_FILE=<path>  also authorize a remote nc-backup server's key for root
 #   SUDOERS=0                              no passwordless-sudo drop-in
 #   NCB_PY=<python>                        a python that imports nc_backup (default ../.venv)
-#   DATA_FILL=16M                          random data per data disk (default: the whole disk)
 
 .PHONY: hypervisor
 hypervisor: guests ssh $(if $(filter 0,$(SUDOERS)),,sudoers) apparmor nbd config ## Everything below: a host nc-backup can back up
@@ -47,7 +46,7 @@ libvirt: packages ## libvirtd running, default NAT network active
 	@$(LAB) libvirt
 
 .PHONY: guests
-guests: libvirt ## Four CirrOS guests: shut off, two qcow2 disks, qcow2 + raw, manual
+guests: libvirt ## qcow-off, qcow-on, qcow-twodisk and the lab-restore dir pool
 	@$(LAB) guests
 
 .PHONY: ssh
@@ -83,22 +82,22 @@ recreate: teardown hypervisor ## teardown, then hypervisor
 #   CEPH_MON_IP=<ip>                              monitor address (default: the host's primary IP)
 
 .PHONY: ceph
-ceph: ceph-guest ## Both of the below
+ceph: ceph-guests ## Both of the below
 
 .PHONY: ceph-cluster
 ceph-cluster: libvirt ## Cluster, an RBD pool + cephx user for the lab and for CloudStack, libvirt secret
 	@$(LAB) ceph_cluster
 
-.PHONY: ceph-guest
-ceph-guest: ceph-cluster ## guest-rbd: a running guest with both disks on RBD
-	@$(LAB) ceph_guest
+.PHONY: ceph-guests
+ceph-guests: ceph-cluster ## rbd-off, rbd-on, rbd-twodisk: the same guests on RBD
+	@$(LAB) ceph_guests
 
 .PHONY: ceph-check
-ceph-check: _root ## Cluster healthy, the lab user confined to its pool, guest-rbd running
+ceph-check: _root ## Cluster healthy, the lab user confined to its pools, the RBD guests running
 	@$(LAB) ceph_check
 
 .PHONY: ceph-teardown
-ceph-teardown: _root ## Remove guest-rbd, its images and the libvirt secret (the cluster stays)
+ceph-teardown: _root ## Remove the RBD guests, their images and the libvirt secret (the cluster stays)
 	@$(LAB) ceph_teardown
 
 .PHONY: ceph-purge

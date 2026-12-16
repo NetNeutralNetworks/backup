@@ -57,24 +57,22 @@ backup_server:
           # this host's keys from there:
           #   nbctl hostkeys scan && nbctl hostkeys confirm --all
       vms:
-        - uuid: cafe0000-0000-4000-8000-000000000001   # shut off -> offline copy
-          name: guest-off
+        - uuid: cafe0000-0000-4000-8000-000000000011   # shut off -> offline copy
+          name: qcow-off
           type: copy
-        - uuid: cafe0000-0000-4000-8000-000000000002   # running, two disks -> full/incremental
-          name: guest-twodisk
+        - uuid: cafe0000-0000-4000-8000-000000000013   # running, two disks -> full/incremental
+          name: qcow-twodisk
           type: auto
           schedule: "*/15 * * * *"
           # disks: [vda]             # uncomment to back up only vda
-        - uuid: cafe0000-0000-4000-8000-000000000003   # running, has a raw disk
-          name: guest-raw
+        # Exist after `make -C scripts ceph`, so no schedule: back them up with
+        #   nbctl backup <uuid>
+        - uuid: cafe0000-0000-4000-8000-000000000021   # shut off, Ceph RBD
+          name: rbd-off
           type: auto
-          raw: true                  # include the raw disk (always full-copied)
-          schedule: "*/15 * * * *"
-        - uuid: cafe0000-0000-4000-8000-000000000005   # running, two Ceph RBD disks
-          name: guest-rbd
+        - uuid: cafe0000-0000-4000-8000-000000000023   # running, two Ceph RBD disks
+          name: rbd-twodisk
           type: auto
-          # Exists after `make -C scripts ceph`. No schedule: back it up with
-          #   nbctl backup cafe0000-0000-4000-8000-000000000005
     - name: lab-local
       hypervisors:
         - name: localhost
@@ -82,8 +80,11 @@ backup_server:
           nbd_ip:
           uri: "qemu:///system"
       vms:
-        - uuid: cafe0000-0000-4000-8000-000000000004   # running, 2G data disk -> manual backups
-          name: guest-manual
+        # No schedule: never auto-fire; back them up on demand with
+        #   nbctl backup <uuid> --level full
+        - uuid: cafe0000-0000-4000-8000-000000000012   # running, one qcow2 disk
+          name: qcow-on
           type: auto
-          # no schedule: → never auto-fires; back it up on demand with
-          #   nbctl backup cafe0000-0000-4000-8000-000000000004 --level full
+        - uuid: cafe0000-0000-4000-8000-000000000022   # running, one Ceph RBD disk
+          name: rbd-on
+          type: auto
