@@ -82,7 +82,7 @@ class CancelAck(BaseModel):
 
 class RestoreRequest(BaseModel):
     # A listed libvirt storage pool; images land in <pool>/<uuid>. For a Ceph
-    # RBD chain: the Ceph pool for the new images (default: each disk's own).
+    # RBD chain: a libvirt rbd pool for the new images (default: each disk's own).
     pool: str | None = None
     rotation: ChainComponent | None = None  # chain to restore from; default = latest
     chain: ChainComponent | None = None
@@ -311,7 +311,7 @@ async def trigger_restore(
     body: RestoreRequest,
     ident: CallerIdentity = Depends(require_perm(Permission.RESTORE_RUN)),
 ) -> Any:
-    """Restore a VM's backup chain into a libvirt storage pool; 409 if busy.
+    """Restore a VM's backup chain onto a hypervisor; 409 if busy.
 
     Images are reconstructed under `<pool target path>/<uuid>` on the target
     hypervisor — never an arbitrary caller-supplied path. `pool` must be one of
@@ -324,8 +324,9 @@ async def trigger_restore(
     repeated restores don't clash. `redefine` overwrites the original name.
 
     A Ceph RBD chain is restored into new images, `<image>-restored-<timestamp>`,
-    in each disk's original Ceph pool or in `pool`; an existing image is never
-    written to. `pool` is required for any other chain.
+    in each disk's original Ceph pool or in that of `pool`, a libvirt rbd pool
+    from `…/pools?kind=rbd`; an existing image is never written to. `pool` is
+    required for any other chain.
     """
     state = request.app.state
     cluster, vm = _restore_target_vm(
@@ -373,7 +374,7 @@ async def trigger_verify(
     body: VerifyRequest | None = None,
     ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
 ) -> Any:
-    """Verify a VM's backup chain (`virtnbdrestore -o verify`); default = latest. 409 if busy.
+    """Verify a VM's backup chain against its checksums; default = latest. 409 if busy.
 
     Works for orphaned backups too (VM removed from config but data on disk).
     """

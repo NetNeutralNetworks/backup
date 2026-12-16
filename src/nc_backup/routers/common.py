@@ -15,7 +15,9 @@ from __future__ import annotations
 import contextlib
 import logging
 import pathlib
+import subprocess
 import uuid as uuidlib
+from concurrent.futures import ThreadPoolExecutor
 
 from http import HTTPStatus
 from typing import Annotated, Any
@@ -24,16 +26,20 @@ from fastapi import HTTPException, Path, Query
 from pydantic import AfterValidator, PlainSerializer, ValidationError
 from starlette.datastructures import State
 
-from .. import catalog
+from .. import catalog, discovery
 from ..config import (
     AppConfig,
     BackupRepository,
     Cluster,
     CoreConfig,
+    Hypervisor,
     Vm,
     masked_secret_fields,
+    qemu_ssh_dir,
+    qemu_tls_dir,
     save_service_section,
 )
+from ..jobs_rbd import rbd_disks
 from ..security import CallerIdentity
 
 logger = logging.getLogger(__name__)
@@ -383,11 +389,84 @@ def replace_cluster(state: State, idx: int, cluster: Cluster) -> None:
     save_clusters(state, clusters)
 
 
-def orphan_vm_backups(state: State, cluster_name: str, vm: Vm) -> str | None:
-    """Disk phase of a VM delete (see `catalog.orphan_vm`)."""
+def disk_engine(
+    state: State, hv: Hypervisor, uuid: str
+) -> tuple[str | None, str | None]:
+    """(engine, problem) of the domain `uuid` on `hv`, from its disks: "rbd"
+    when all are Ceph RBD, "virtnbd" when none is, and a problem when the VM
+    can't be backed up as it is. (None, None) when the disks can't be read."""
+    runner = state.config.config.runner
+    try:
+        disks = discovery.list_disks(
+            hv,
+            uuid,
+            runner.virsh_command,
+            timeout=runner.discovery_timeout,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
+        )
+    except (discovery.DomainNotFound, OSError, subprocess.SubprocessError):
+        return None, None
+    try:
+        return ("rbd" if rbd_disks(disks) else "virtnbd"), None
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def domain_engine(
+    state: State, cluster: Cluster, uuid: str
+) -> tuple[str | None, str | None]:
+    """`disk_engine` on whichever of the cluster's hypervisors defines `uuid`;
+    (None, None) when none can be asked."""
+    runner = state.config.config.runner
+    try:
+        loc = discovery.locate(
+            cluster.hypervisors,
+            uuid,
+            runner.virsh_command,
+            timeout=runner.discovery_timeout,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
+        )
+    except (
+        discovery.DomainNotFound,
+        discovery.DomainAmbiguous,
+        discovery.HostKeyUnverified,
+        OSError,
+        subprocess.SubprocessError,
+    ):
+        return None, None
+    return disk_engine(state, loc.hypervisor, uuid)
+
+
+def require_backupable(state: State, cluster: Cluster, vms: list[Vm]) -> None:
+    """400 for a VM that would not be backed up as configured: Ceph RBD and
+    other disks together, or `compress`/`raw` set for Ceph RBD disks. A VM
+    that can't be found right now is not checked."""
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        found = list(
+            workers.map(lambda vm: domain_engine(state, cluster, vm.uuid), vms)
+        )
+    for vm, (engine, problem) in zip(vms, found, strict=True):
+        unused = [n for n in ("compress", "raw") if getattr(vm, n)]
+        if problem is None and engine == "rbd" and unused:
+            problem = f"`{'`, `'.join(unused)}` does not apply to Ceph RBD disks"
+        if problem is not None:
+            raise HTTPException(HTTPStatus.BAD_REQUEST, f"VM {vm.uuid}: {problem}")
+
+
+def orphan_vm_backups(state: State, cluster: Cluster, vm: Vm) -> str | None:
+    """Disk phase of a VM delete (see `catalog.orphan_vm`). Nothing continues
+    the VM's chain from here, so the snapshot a Ceph RBD chain kept goes too."""
     repo = state.config.repository_for(vm)
     if repo is None:
         return None  # no backup storage configured — config-only delete
+    newest = next(iter(catalog.list_chains(repo.dir, vm.uuid)), None)
+    if newest is not None:
+        state.jobs.drop_rbd_anchors(
+            cluster,
+            catalog.chain_path(repo.dir, vm.uuid, newest["rotation"], newest["chain"]),
+        )
     return catalog.orphan_vm(
-        repo.dir, vm.uuid, name=vm.name, cluster=cluster_name, raw=vm.raw
+        repo.dir, vm.uuid, name=vm.name, cluster=cluster.name, raw=vm.raw
     )

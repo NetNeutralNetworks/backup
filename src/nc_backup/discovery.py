@@ -496,25 +496,26 @@ def disk_sizes(
     return sizes
 
 
-# Pool types whose target is a filesystem directory virtnbdrestore can write
-# to. Block/network pools (rbd, iscsi, logical, scsi, ...) have no usable path.
-_FS_POOL_TYPES = {"dir", "fs", "netfs"}
+# Pool types a restore can target, by kind: "file" pools have a directory
+# virtnbdrestore writes qcow2 images to, "rbd" pools a Ceph pool for images.
+_POOL_TYPES = {"file": {"dir", "fs", "netfs"}, "rbd": {"rbd"}}
 
 
 @dataclass
 class StoragePool:
     name: str
-    type: str  # dir | fs | netfs
-    path: str  # target directory (restore output lands under here)
+    type: str  # dir | fs | netfs | rbd
+    path: str  # where a restore lands: the target directory, or the Ceph pool
     active: bool
     capacity_bytes: int
     available_bytes: int
 
 
 class PoolNotFound(Exception):
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, kind: str = "file") -> None:
+        what = "Ceph RBD" if kind == "rbd" else "filesystem"
         super().__init__(
-            f"no filesystem storage pool '{name}' on the target hypervisor"
+            f"no active {what} storage pool '{name}' on the target hypervisor"
         )
         self.name = name
 
@@ -532,12 +533,13 @@ def list_pools(
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
     tls_dir: pathlib.Path | None = None,
+    kind: str = "file",
 ) -> list[StoragePool]:
-    """Filesystem-backed storage pools on `hv`, as restore targets.
+    """Storage pools on `hv` a restore can target.
 
-    Only dir/fs/netfs pools (those with a writable target path) are returned;
-    block/network pools are omitted. `active` reflects whether the pool is
-    started (its path is usable now). Raises the underlying virsh error if the
+    Of `kind` "file": the dir/fs/netfs pools (a writable directory, for qcow2
+    images). Of `kind` "rbd": the Ceph RBD pools. `active` reflects whether
+    the pool is started. Raises the underlying virsh error if the
     hypervisor can't be reached; a single unreadable pool is skipped, not fatal.
     """
     run = _resolve_runner(runner, timeout)
@@ -573,9 +575,9 @@ def list_pools(
         except ET.ParseError:
             continue
         ptype = root.get("type") or ""
-        path = root.findtext("./target/path")
-        if ptype not in _FS_POOL_TYPES or not path:
-            continue  # not a writable filesystem pool
+        path = root.findtext("./source/name" if kind == "rbd" else "./target/path")
+        if ptype not in _POOL_TYPES[kind] or not path:
+            continue  # not a pool of this kind
         pools.append(
             StoragePool(
                 name=name,
@@ -609,11 +611,12 @@ def resolve_pool_path(
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
     tls_dir: pathlib.Path | None = None,
+    kind: str = "file",
 ) -> pathlib.Path:
-    """The target path of a named, active filesystem pool on `hv`.
+    """Where the named, active pool of `kind` on `hv` puts a restore: its
+    target directory, or (rbd) its Ceph pool.
 
-    Raises PoolNotFound if the pool is absent, not filesystem-backed, or not
-    active — restore output must land in a real, usable pool directory.
+    Raises PoolNotFound if the pool is absent, of another kind, or not active.
     """
     for candidate in list_pools(
         hv,
@@ -623,9 +626,8 @@ def resolve_pool_path(
         timeout=timeout,
         ssh_dir=ssh_dir,
         tls_dir=tls_dir,
+        kind=kind,
     ):
-        if candidate.name == pool:
-            if not candidate.active:
-                raise PoolNotFound(pool)  # defined but not started → path unusable
+        if candidate.name == pool and candidate.active:
             return pathlib.Path(candidate.path)
-    raise PoolNotFound(pool)
+    raise PoolNotFound(pool, kind)

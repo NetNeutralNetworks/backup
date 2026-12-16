@@ -9,12 +9,14 @@ is the same object.
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import hashlib
 import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import time
@@ -22,10 +24,10 @@ import uuid as uuidlib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
-from . import catalog, discovery, rbd, rbddiff, remote
-from .config import Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir, state_dir
+from . import catalog, discovery, rbd, rbddiff, remote, vmstate
+from .config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir, state_dir
 from .engine import chain_dir_name
 from .job_errors import JobError
 
@@ -41,6 +43,7 @@ _MARKER_DIR = "rbd-frozen"
 _RETRY_ATTEMPTS = 3
 _RETRY_SECONDS = 2.0
 _TIMED_OUT = 124
+_SSH_FAILED = 255
 _HASH_CHUNK = 1 << 20
 
 Record = Callable[[list[str]], None]
@@ -60,6 +63,7 @@ class RbdRun:
     threshold: int | None = None  # skip an incremental below these changed bytes
     # The chain can be continued: the run completed, or was undone cleanly.
     intact: bool = False
+    notes: tuple[str, ...] = ()  # said at the start of the run
 
 
 @dataclass
@@ -69,7 +73,12 @@ class RbdRestore:
     hv: Hypervisor
     # target dev → the new image and the chain files it is built from, full first
     disks: dict[str, tuple[rbd.Image, list[pathlib.Path]]]
-    domain_xml: str | None  # define the VM from this; None = images only
+    saved_xml: str  # the definition saved with the restore point
+    chain: pathlib.Path
+    point: int
+    name: str | None = None  # define the VM under this name; None = images only
+    libvirt_pool: str | None = None  # the pool the images were restored into
+    domain_xml: str | None = None  # ... from this definition
 
 
 def restored_domain_xml(xml: str, images: dict[str, rbd.Image], name: str) -> str:
@@ -113,7 +122,7 @@ def rbd_disks(disks: list[discovery.Disk]) -> dict[str, rbd.Image]:
             "the VM has Ceph RBD disks "
             f"({', '.join(d.dev for d in ceph)}) and other disks "
             f"({', '.join(d.dev for d in disks if d not in ceph)}); "
-            "one backup covers one kind — set the VM's `disks`"
+            "a VM with both kinds is not backed up"
         )
     return {disk.dev: disk.rbd for disk in ceph if disk.rbd is not None}
 
@@ -154,17 +163,37 @@ def _sha256(path: pathlib.Path, stop: Callable[[], bool]) -> str | None:
     return digest.hexdigest()
 
 
+def _tee_sha256(pipe: int, out: BinaryIO) -> str:
+    """Copy a pipe into a file; returns the SHA-256 of what came through. The
+    pipe is closed on the way out, so its writer never blocks on a dead reader."""
+    digest = hashlib.sha256()
+    with open(pipe, "rb", buffering=0) as source:
+        while chunk := source.read(_HASH_CHUNK):
+            digest.update(chunk)
+            out.write(chunk)
+    out.flush()
+    return digest.hexdigest()
+
+
+def _partial(
+    final: pathlib.Path, partials: dict[pathlib.Path, pathlib.Path]
+) -> pathlib.Path:
+    """The name `final` is written under until the run completes."""
+    partial = final.with_name(final.name + ".partial")
+    partials[partial] = final
+    return partial
+
+
 def verify_files(
     files: list[pathlib.Path],
     after: str | None,
-    write_missing: bool,
     stop: Callable[[], bool],
-    lines: list[str],
+    say: Callable[[str], None],
 ) -> str | None:
     """Check one disk's files in chain order. Each must be a complete rbd diff
     that starts at the snapshot the previous one ends at (`after` for the
-    first) and match its `.sha256` sidecar; a missing sidecar is written when
-    `write_missing`. Returns the first problem, None when all is well."""
+    first) and hash to its `.sha256` sidecar — the digest of the stream as the
+    backup received it. Returns the first problem, None when all is well."""
     for path in files:
         try:
             diff = rbddiff.read(path)
@@ -182,14 +211,11 @@ def verify_files(
                 if sidecar.read_text(encoding="utf-8").split()[:1] != [digest]:
                     return f"{path.name}: sha256 differs from {sidecar.name}"
                 note = "sha256 matches"
-            elif write_missing:
-                sidecar.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-                note = "sha256 recorded"
             else:
                 note = "no sha256 recorded"
         except (OSError, rbddiff.DiffError) as exc:
             return f"{path.name}: {exc}"
-        lines.append(
+        say(
             f"[nc-backup] {path.name}: {diff.data_bytes} bytes of data in "
             f"{len(diff.extents)} extents, {note}"
         )
@@ -202,19 +228,31 @@ class RbdJobsMixin:
     # ---- short commands on the hypervisor (sync; run off the loop) ----------
 
     def _rbd_exec(
-        self, argv: list[str], record: Record, stdin: str | None = None
+        self,
+        argv: list[str],
+        record: Record,
+        stdin: str | BinaryIO | None = None,
+        stdout: BinaryIO | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Run one short command, bounded by `discovery_timeout`. Never raises."""
+        """Run one short command, bounded by `discovery_timeout`; `stdin` is
+        text to feed it or a file it reads, `stdout` a file it writes. Never
+        raises."""
         record(argv)
         timeout = self._config().config.runner.discovery_timeout
+        feed: dict[str, Any] = (
+            {"input": stdin}
+            if isinstance(stdin, str)
+            else {"stdin": stdin or subprocess.DEVNULL}
+        )
         try:
             return subprocess.run(
                 argv,
-                input=stdin,
-                capture_output=True,
+                stdout=stdout or subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 timeout=timeout,
                 check=False,
+                **feed,
             )
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(
@@ -223,11 +261,21 @@ class RbdJobsMixin:
         except OSError as exc:
             return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
-    def _rbd_argv(self, hv: Hypervisor, image: rbd.Image, args: list[str]) -> list[str]:
+    def _on_host(self, hv: Hypervisor, argv: list[str]) -> list[str]:
         prefix = remote.ssh_prefix(hv, qemu_ssh_dir())
         if prefix is None:
-            raise JobError(f"no ssh key to run rbd on hypervisor '{hv.name}'")
-        return remote.command(prefix, rbd.host_argv(image, args))
+            raise JobError(f"no ssh key to run commands on hypervisor '{hv.name}'")
+        return remote.command(prefix, argv)
+
+    def _rbd_argv(self, hv: Hypervisor, image: rbd.Image, args: list[str]) -> list[str]:
+        return self._on_host(hv, rbd.host_argv(image, args))
+
+    def _host_file(
+        self, hv: Hypervisor, op: str, path: str, record: Record, **io: Any
+    ) -> subprocess.CompletedProcess[str]:
+        return self._rbd_exec(
+            self._on_host(hv, vmstate.host_argv(op, path)), record, **io
+        )
 
     def _rbd(
         self, hv: Hypervisor, image: rbd.Image, args: list[str], record: Record
@@ -315,6 +363,128 @@ class RbdJobsMixin:
             raise _failed("virsh dumpxml", result)
         return result.stdout
 
+    def _rbd_save_state(
+        self,
+        hv: Hypervisor,
+        uuid: str,
+        xml: str,
+        chain: pathlib.Path,
+        point: int,
+        partials: dict[pathlib.Path, pathlib.Path],
+        record: Record,
+    ) -> list[str]:
+        """Save what the VM needs besides its disks (see `vmstate`) into the
+        chain, as partial files. A file the definition names but the host
+        lacks is noted; one that can't be read fails the run. Returns notes."""
+        notes: list[str] = []
+        try:
+            wanted = vmstate.boot_files(xml)
+            device = vmstate.tpm(xml, uuid)
+        except (vmstate.InvalidPath, ET.ParseError) as exc:
+            raise JobError(str(exc)) from exc
+        if device is not None:
+            listing = ""
+            if not device.is_file:
+                result = self._host_file(hv, "list", device.path, record)
+                if result.returncode not in (0, 3):
+                    raise _failed(f"listing TPM state {device.path}", result)
+                listing = result.stdout
+            state = vmstate.tpm_files(device, listing)
+            if not state:
+                notes.append(f"[nc-backup] no TPM state in {device.path}")
+            if device.secret:
+                notes.append(
+                    "[nc-backup] the TPM state is encrypted with libvirt secret "
+                    f"{device.secret}: a restore elsewhere needs that secret"
+                )
+            wanted.update(state)
+        for name, path in wanted.items():
+            final = chain / vmstate.saved_name(name, point)
+            partial = _partial(final, partials)
+            with partial.open("wb") as out:
+                result = self._host_file(hv, "read", path, record, stdout=out)
+            if result.returncode == 3:
+                del partials[partial]
+                partial.unlink()
+                notes.append(f"[nc-backup] {path} is not there: not saved")
+            elif result.returncode != 0:
+                raise _failed(f"reading {path}", result)
+            else:
+                notes.append(f"[nc-backup] saved {path} as {final.name}")
+        result = self._rbd_virsh(hv, record, "dominfo", uuid)
+        if result.returncode != 0:
+            raise _failed("virsh dominfo", result)
+        if re.search(r"^Autostart:\s+enable", result.stdout, re.MULTILINE):
+            final = chain / vmstate.saved_name(vmstate.AUTOSTART, point)
+            _partial(final, partials).write_bytes(b"True")
+        return notes
+
+    def _rbd_save_guest_info(
+        self,
+        hv: Hypervisor,
+        uuid: str,
+        chain: pathlib.Path,
+        point: int,
+        partials: dict[pathlib.Path, pathlib.Path],
+        record: Record,
+    ) -> list[str]:
+        """Best-effort, as virtnbdbackup: what the guest agent reports about
+        the OS and, for Windows, each volume's BitLocker recovery key. Nothing
+        is saved without an agent. Returns notes."""
+        result = self._rbd_virsh(hv, record, "guestinfo", uuid)
+        if result.returncode != 0:
+            return []
+        info = vmstate.guest_info(result.stdout)
+        final = chain / vmstate.saved_name(vmstate.OSINFO, point)
+        _partial(final, partials).write_text(json.dumps(info, indent=4), "utf-8")
+        notes = [f"[nc-backup] saved the guest's OS info as {final.name}"]
+        volumes = vmstate.windows_volumes(info)
+        if not volumes or self._guest_bde(hv, uuid, ["-status"], record) is None:
+            return notes
+        for volume in volumes:
+            protected = ["-status", "-ProtectionAsErrorLevel", volume]
+            if self._guest_bde(hv, uuid, protected, record) is None:
+                continue  # BitLocker is off for this volume
+            keys = self._guest_bde(hv, uuid, ["-protectors", "-get", volume], record)
+            if keys is None:
+                notes.append(f"[nc-backup] no BitLocker recovery key read for {volume}")
+                continue
+            name = f"{vmstate.BITLOCKER}.{volume[0]}"
+            final = chain / vmstate.saved_name(name, point)
+            _partial(final, partials).write_text(keys, "utf-8")
+            notes.append(f"[nc-backup] saved the BitLocker recovery key of {volume}")
+        return notes
+
+    def _guest_bde(
+        self, hv: Hypervisor, uuid: str, args: list[str], record: Record
+    ) -> str | None:
+        """Output of `manage-bde.exe <args>` run in the guest through its
+        agent; None when it can't be run or exits non-zero."""
+
+        def agent(execute: str, **arguments: Any) -> Any:
+            command = json.dumps({"execute": execute, "arguments": arguments})
+            result = self._rbd_virsh(hv, record, "qemu-agent-command", uuid, command)
+            return json.loads(result.stdout)["return"]
+
+        try:
+            run = agent(
+                "guest-exec",
+                path="manage-bde.exe",
+                arg=args,
+                **{"capture-output": True},
+            )
+            for _ in range(60):
+                status = agent("guest-exec-status", pid=run["pid"])
+                if status.get("exited"):
+                    if status.get("exitcode", 1) != 0:
+                        return None
+                    out = base64.b64decode(status.get("out-data", ""))
+                    return out.decode(errors="replace")
+                time.sleep(0.5)
+        except (ValueError, KeyError, TypeError):
+            pass
+        return None
+
     # ---- planning (at submit) ----------------------------------------------
 
     def _rbd_plan(
@@ -341,6 +511,9 @@ class RbdJobsMixin:
             point = self._rbd_next_point(hv, chain, disks, record)
             if point is None:
                 chain, eff_level, point = chain.parent / chain_dir_name(now), "full", 0
+        if point == 0 and chain.is_dir() and any(chain.iterdir()):
+            # Chain folders are named to the second; never write into another's.
+            raise ValueError(f"chain folder {chain.name} is taken; try again")
         reserved = 0
         if self._config().config.backup.min_free_percent > 0:
             parent = rbd.snap_name(chain.name, point - 1) if point else None
@@ -348,7 +521,28 @@ class RbdJobsMixin:
                 reserved = self._rbd_size(hv, disks, parent, record)
             except JobError as exc:  # best-effort, like the virtnbd estimate
                 logger.warning("size estimate for %s failed: %s", vm.uuid, exc)
-        return chain, eff_level, RbdRun(hv, disks, point, vm.threshold), reserved
+                reserved = self._rbd_provisioned(hv, disks, record)
+        unused = [n for n in ("compress", "raw") if getattr(vm, n)]
+        notes = tuple(
+            f"[nc-backup] the VM's `{n}` setting does not apply to Ceph RBD disks"
+            for n in unused
+        )
+        run = RbdRun(hv, disks, point, vm.threshold, notes=notes)
+        return chain, eff_level, run, reserved
+
+    def _rbd_provisioned(
+        self, hv: Hypervisor, disks: dict[str, rbd.Image], record: Record
+    ) -> int:
+        """The images' provisioned bytes: the estimate when usage can't be had.
+        0 when that fails too."""
+        total = 0
+        for image in disks.values():
+            result = self._rbd(hv, image, rbd.info(image), record)
+            try:
+                total += int(json.loads(result.stdout)["size"])
+            except (ValueError, KeyError, TypeError):
+                return 0
+        return total
 
     def _rbd_next_point(
         self,
@@ -414,11 +608,17 @@ class RbdJobsMixin:
         created: list[rbd.Image] = []
         partials: dict[pathlib.Path, pathlib.Path] = {}  # partial → final name
         try:
+            for note in run.notes:
+                self._rbd_say(job, log_file, note)
             await self._rbd_thread(job, self.release_frozen_guests, job.uuid)
             if parent and await self._rbd_below_threshold(job, parent, log_file):
                 job.threshold_skipped = run.intact = True
                 return 0, False
-            await self._rbd_thread(job, self._rbd_clear_snapshots, hv, disks, parent)
+            # A copy stands alone: it leaves the anchor of the VM's chain be.
+            if job.level != "copy":
+                await self._rbd_thread(
+                    job, self._rbd_clear_snapshots, hv, disks, parent
+                )
             if parent is None:
                 await asyncio.to_thread(
                     catalog.write_chain_meta,
@@ -428,6 +628,9 @@ class RbdJobsMixin:
                     engine="rbd",
                     disks={dev: image.spec for dev, image in disks.items()},
                 )
+                # Without the marker the chain would be read as virtnbd's.
+                if catalog.chain_engine(chain) != "rbd":
+                    raise JobError(f"could not write the chain marker in {chain}")
             xml = await self._rbd_thread(job, self._rbd_domain_xml, hv, job.uuid)
             notes: list[str] = []
             try:
@@ -437,25 +640,58 @@ class RbdJobsMixin:
             finally:
                 for note in notes:
                     self._rbd_say(job, log_file, note)
+            # NVRAM and TPM state as they are right after the snapshot.
+            for note in await self._rbd_thread(
+                job,
+                self._rbd_save_state,
+                hv,
+                job.uuid,
+                xml,
+                chain,
+                run.point,
+                partials,
+            ):
+                self._rbd_say(job, log_file, note)
+            for note in await self._rbd_thread(
+                job,
+                self._rbd_save_guest_info,
+                hv,
+                job.uuid,
+                chain,
+                run.point,
+                partials,
+            ):
+                self._rbd_say(job, log_file, note)
             for dev, image in disks.items():
+                # How the image is built (size, features, object size, data pool).
+                info = await self._rbd_thread(
+                    job, self._rbd, hv, image, rbd.info(image)
+                )
+                if info.returncode == 0:
+                    name = vmstate.saved_name(dev, run.point) + ".rbd.json"
+                    _partial(chain / name, partials).write_text(info.stdout, "utf-8")
                 final = chain / rbd.data_file(dev, job.level, run.point)
-                partial = final.with_name(final.name + ".partial")
-                partials[partial] = final
                 argv = self._rbd_argv(hv, image, rbd.export_diff(image, snap, parent))
-                with partial.open("wb") as out:
-                    rc, timed_out = await self._exec_phase(
-                        job, argv, "backup", log_file, stdout=out
-                    )
-                    await asyncio.to_thread(os.fsync, out.fileno())
+                self._rbd_say(
+                    job, log_file, f"[nc-backup] exporting {dev}: {image.spec}"
+                )
+                rc, timed_out, digest = await self._rbd_export(
+                    job, argv, _partial(final, partials), log_file
+                )
                 if timed_out or job.status == "cancelling":
                     return rc, timed_out
                 if rc != 0:
                     raise JobError(
                         f"rbd export-diff of {image.spec} failed (exit code {rc})"
                     )
+                sidecar = final.with_name(final.name + ".sha256")
+                _partial(sidecar, partials).write_text(
+                    f"{digest}  {final.name}\n", encoding="utf-8"
+                )
+            config = chain / rbd.config_file(run.point)
+            _partial(config, partials).write_text(xml, encoding="utf-8")
             for partial, final in partials.items():
                 partial.rename(final)
-            (chain / rbd.config_file(run.point)).write_text(xml, encoding="utf-8")
             run.intact = True
         except _Cancelled:
             return -1, False
@@ -469,6 +705,31 @@ class RbdJobsMixin:
             ):
                 self._rbd_say(job, log_file, f"[nc-backup] {failure}")
         return 0, False
+
+    async def _rbd_export(
+        self,
+        job: Job,
+        argv: list[str],
+        partial: pathlib.Path,
+        log_file: TextIO | None,
+    ) -> tuple[int, bool, str]:
+        """Run one export into `partial`, hashing the stream on its way to the
+        file. Returns (rc, timed_out, sha256)."""
+        with partial.open("wb") as out:
+            read_end, write_end = os.pipe()
+            tee = asyncio.ensure_future(asyncio.to_thread(_tee_sha256, read_end, out))
+            try:
+                with open(write_end, "wb") as sink:
+                    rc, timed_out = await self._exec_phase(
+                        job, argv, "backup", log_file, stdout=sink
+                    )
+            finally:
+                try:
+                    digest = await tee
+                except OSError as exc:
+                    raise JobError(f"writing {partial.name}: {exc}") from exc
+            await asyncio.to_thread(os.fsync, out.fileno())
+        return rc, timed_out, digest
 
     async def _rbd_below_threshold(
         self, job: Job, parent: str, log_file: TextIO | None
@@ -661,7 +922,7 @@ class RbdJobsMixin:
         rotation: str,
         chain: str,
         *,
-        pool: str | None,
+        pool: tuple[str, str] | None,  # libvirt rbd pool, its Ceph pool
         until: str | None,
         name: str | None,
         redefine: bool,
@@ -689,6 +950,15 @@ class RbdJobsMixin:
                 f"no usable VM definition saved with restore point {point}: {exc}"
             ) from exc
         sources = {d.dev: d.rbd for d in saved if d.rbd is not None}
+        libvirt_pool, pool = pool or (None, None)
+        if pool is not None and sources:
+            # The VM's Ceph client must be able to use the pool too.
+            via = next(iter(sources.values()))
+            result = self._rbd(hv, via, rbd.pool_stats(pool), lambda argv: None)
+            if result.returncode != 0:
+                raise ValueError(
+                    str(_failed(f"Ceph pool '{pool}': rbd pool stats", result))
+                )
         in_chain = catalog.chain_disks(p.name for p in chain_dir.iterdir())
         stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
         targets: dict[str, tuple[rbd.Image, list[pathlib.Path]]] = {}
@@ -699,21 +969,22 @@ class RbdJobsMixin:
             if dev not in sources or not files:
                 raise ValueError(f"disk '{dev}' is not in this backup")
             targets[dev] = (rbd.restore_target(sources[dev], stamp, pool), files)
-        domain_xml = None
+        plan = RbdRestore(hv, targets, xml, chain_dir, point)
+        plan.libvirt_pool = libvirt_pool
         if name:
             images = {dev: image for dev, (image, _) in targets.items()}
-            if not redefine:
-                name += f"{rbd.RESTORE_TAG}{stamp}"
-            domain_xml = restored_domain_xml(xml, images, name)
-        return RbdRestore(hv, targets, domain_xml)
+            plan.name = name if redefine else f"{name}{rbd.RESTORE_TAG}{stamp}"
+            plan.domain_xml = restored_domain_xml(xml, images, plan.name)
+        return plan
 
     async def _rbd_restore(
         self, job: Job, plan: RbdRestore, log_file: TextIO | None
     ) -> tuple[int, bool]:
         """The phase of an RBD restore: create the new images, apply the chain's
-        diffs to each in order, then define the VM. Returns (rc, timed_out) like
-        `_exec_phase`. A restore that does not complete removes the images it
-        created — and only those."""
+        diffs to each in order, put back the boot files, then define the VM and
+        give it its TPM state. Returns (rc, timed_out) like `_exec_phase`. A
+        restore that does not get to a defined VM removes the images it created
+        — and only those."""
         hv = plan.hv
         created: list[rbd.Image] = []
         done = False
@@ -728,6 +999,11 @@ class RbdJobsMixin:
             for dev, (image, files) in plan.disks.items():
                 for path in files:
                     argv = self._rbd_argv(hv, image, rbd.import_diff(image))
+                    self._rbd_say(
+                        job,
+                        log_file,
+                        f"[nc-backup] importing {path.name} into {image.spec}",
+                    )
                     with path.open("rb") as data:
                         rc, timed_out = await self._exec_phase(
                             job, argv, "restore", log_file, stdin=data
@@ -751,12 +1027,32 @@ class RbdJobsMixin:
                 self._rbd_say(
                     job, log_file, f"[nc-backup] restored {dev} to {image.spec}"
                 )
+            try:
+                boot = vmstate.boot_files(plan.saved_xml)
+            except vmstate.InvalidPath as exc:
+                raise JobError(str(exc)) from exc
+            await self._rbd_put_back(job, plan, boot, log_file)
             if plan.domain_xml is not None:
                 name = await self._rbd_thread(
                     job, self._rbd_define, hv, plan.domain_xml, phase="restore"
                 )
                 self._rbd_say(job, log_file, f"[nc-backup] {name}")
-            done = True
+            done = True  # from here on a failure leaves the images and the VM
+            if plan.libvirt_pool is not None:  # so libvirt lists the new volumes
+                await self._rbd_thread(
+                    job,
+                    lambda record: self._rbd_virsh(
+                        hv, record, "pool-refresh", str(plan.libvirt_pool)
+                    ),
+                    phase="restore",
+                )
+            if plan.name is not None:
+                state, autostart = await self._rbd_thread(
+                    job, self._rbd_defined_state, plan, phase="restore"
+                )
+                await self._rbd_put_back(job, plan, state, log_file)
+                if autostart:
+                    self._rbd_say(job, log_file, "[nc-backup] marked for autostart")
             return 0, False
         except _Cancelled:
             return -1, False
@@ -781,6 +1077,67 @@ class RbdJobsMixin:
             raise _failed("virsh define", result)
         return result.stdout.strip()
 
+    async def _rbd_put_back(
+        self,
+        job: Job,
+        plan: RbdRestore,
+        files: dict[str, str],
+        log_file: TextIO | None,
+    ) -> None:
+        """Write saved files (saved name → host path) back to the hypervisor,
+        where they are missing: an existing file is never written."""
+        for line in await self._rbd_thread(
+            job, self._rbd_write_files, plan, files, phase="restore"
+        ):
+            self._rbd_say(job, log_file, f"[nc-backup] {line}")
+
+    def _rbd_write_files(
+        self, plan: RbdRestore, files: dict[str, str], record: Record
+    ) -> list[str]:
+        lines = []
+        for name, path in files.items():
+            saved = plan.chain / vmstate.saved_name(name, plan.point)
+            if not saved.is_file():
+                lines.append(f"{path} is not in this backup")
+            elif not path.startswith(vmstate.RESTORE_ROOT):
+                lines.append(f"{path} is outside {vmstate.RESTORE_ROOT}: not restored")
+            else:
+                with saved.open("rb") as data:
+                    result = self._host_file(plan.hv, "write", path, record, stdin=data)
+                if result.returncode not in (0, 17):
+                    raise _failed(f"restoring {path}", result)
+                kept = result.returncode == 17
+                lines.append(f"{path} exists: kept" if kept else f"restored {path}")
+        return lines
+
+    def _rbd_defined_state(
+        self, plan: RbdRestore, record: Record
+    ) -> tuple[dict[str, str], bool]:
+        """For the VM just defined: its TPM state files (saved name → host
+        path, under its new uuid) and whether it was marked for autostart."""
+        assert plan.name is not None
+        result = self._rbd_virsh(plan.hv, record, "domuuid", plan.name)
+        try:
+            uuid = str(uuidlib.UUID(result.stdout.strip()))
+            device = vmstate.tpm(plan.saved_xml, uuid)
+            saved = vmstate.saved_tpm_files(
+                [p.name for p in plan.chain.iterdir()], plan.point
+            )
+            state = (
+                {f"{vmstate.TPM_PREFIX}{n}": device.host_path(n) for n in saved}
+                if device
+                else {}
+            )
+        except (ValueError, OSError) as exc:
+            raise JobError(f"TPM state not restored: {exc}") from exc
+        marker = plan.chain / vmstate.saved_name(vmstate.AUTOSTART, plan.point)
+        if not marker.exists():
+            return state, False
+        result = self._rbd_virsh(plan.hv, record, "autostart", plan.name)
+        if result.returncode != 0:
+            raise _failed("virsh autostart", result)
+        return state, True
+
     def _rbd_discard(
         self, hv: Hypervisor, images: list[rbd.Image], record: Record
     ) -> list[str]:
@@ -802,40 +1159,73 @@ class RbdJobsMixin:
                 failures.append(str(_failed(f"rbd rm {image.spec}", result)))
         return failures
 
+    def drop_rbd_anchors(self, cluster: Cluster, chain_dir: pathlib.Path) -> None:
+        """Best-effort, for a chain that is going away: remove the snapshots it
+        left on its images, which nothing will continue from. Asks the
+        cluster's hypervisors in turn until one can be reached."""
+        if catalog.chain_engine(chain_dir) != "rbd":
+            return
+        try:
+            point = catalog.last_point(chain_dir)
+            xml = (chain_dir / rbd.config_file(point or 0)).read_text("utf-8")
+            images = [d.rbd for d in discovery.parse_disks(xml) if d.rbd is not None]
+        except (OSError, ET.ParseError) as exc:
+            logger.warning("no images known for chain %s: %s", chain_dir, exc)
+            return
+        own = f"{rbd.SNAP_PREFIX}{chain_dir.name}-"
+        for hv in cluster.hypervisors:
+            try:
+                results = [
+                    self._rbd(hv, image, rbd.snap_ls(image), lambda argv: None)
+                    for image in images
+                ]
+                if any(r.returncode == _SSH_FAILED for r in results):
+                    continue  # this host can't be reached; the next may
+                for image, result in zip(images, results, strict=True):
+                    names = rbd.parse_snap_names(result.stdout or "[]")
+                    for name in (n for n in names if n.startswith(own)):
+                        gone = self._rbd(
+                            hv, image, rbd.snap_rm(image, name), lambda argv: None
+                        )
+                        if gone.returncode != 0:
+                            logger.warning("%s", _failed(f"rbd snap rm {name}", gone))
+            except (JobError, ValueError) as exc:
+                logger.warning("snapshots of chain %s not removed: %s", chain_dir, exc)
+            return
+
     # ---- verify --------------------------------------------------------------
 
     async def _rbd_verify(
         self,
         job: Job,
         groups: list[tuple[list[pathlib.Path], str | None]],
-        write_missing: bool,
         log_file: TextIO | None,
     ) -> str | None:
         """Check chain files off the loop: per disk, its files in chain order
         and the snapshot the first one starts at (see `verify_files`). Returns
         the first problem, None when all is well."""
-        lines: list[str] = []
+        loop = asyncio.get_running_loop()
+
+        def say(line: str) -> None:  # from the thread, as each file is done
+            loop.call_soon_threadsafe(self._rbd_say, job, log_file, line)
 
         def check() -> str | None:
             for files, after in groups:
                 problem = verify_files(
-                    files, after, write_missing, lambda: job.status != "running", lines
+                    files, after, lambda: job.status != "running", say
                 )
                 if problem is not None:
                     return problem
             return None
 
-        try:
-            problem = await asyncio.to_thread(check)
-        finally:
-            for line in lines:
-                self._rbd_say(job, log_file, line)
+        problem = await asyncio.to_thread(check)
+        await asyncio.sleep(0)  # let the last lines through first
         if problem is not None:
             self._rbd_say(job, log_file, f"[nc-backup] verify failed: {problem}")
         return problem
 
     async def _rbd_verify_new(self, job: Job, log_file: TextIO | None) -> str | None:
-        """Verify the files a backup just wrote, and record their checksums."""
+        """Verify the files a backup just wrote against their stream checksums."""
         run, chain = job.rbd, job.output_dir
         assert run is not None and chain is not None
         parent = rbd.snap_name(chain.name, run.point - 1) if run.point else None
@@ -843,7 +1233,7 @@ class RbdJobsMixin:
             ([chain / rbd.data_file(dev, job.level, run.point)], parent)
             for dev in run.disks
         ]
-        return await self._rbd_verify(job, groups, True, log_file)
+        return await self._rbd_verify(job, groups, log_file)
 
     async def _rbd_verify_chain(
         self,
@@ -864,7 +1254,7 @@ class RbdJobsMixin:
         if not groups or not all(files for files, _ in groups):
             problem: str | None = "the chain has a disk without a full backup"
         else:
-            problem = await self._rbd_verify(job, groups, False, log_file)
+            problem = await self._rbd_verify(job, groups, log_file)
         if problem is not None:
             job.error = f"backup verification failed: {problem}"
         return (0 if problem is None else 1), False

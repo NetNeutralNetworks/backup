@@ -209,6 +209,9 @@ to stdout/stderr instead of logging.
   secret into a 0600 file under `/run`.
 - `rbddiff.py` — reader and structure check for `rbd export-diff` (v1) files;
   `ChainImage` reads a chain of them as one disk.
+- `vmstate.py` — pure: the firmware, NVRAM, kernel, initrd and TPM-state files a
+  domain XML names, their names in a chain, and the host script that reads
+  them and writes them back without overwriting.
 - `rbdmap.py` + `rbdmap_plugin.py` — the mapper for RBD chains: an nbdkit Python
   plugin over `ChainImage`, bound to `/dev/nbdN` with `qemu-nbd`. Both run
   outside the service's interpreter and import nothing from the package.
@@ -854,10 +857,12 @@ for any chain (§9).
 
 ### Ceph RBD backups (`jobs_rbd.py`)
 
-`submit_backup` lists the VM's disks (limited to `disks` when set). All Ceph
-RBD → the RBD engine; none → virtnbdbackup; a mix, or an RBD disk with an
-unsafe name or no libvirt secret, is refused (400). `compress` and `raw` do not
-apply, and `diff` is refused. Every `rbd` and `virsh` call runs on the VM's
+`submit_backup` lists the VM's disks. All Ceph RBD → the RBD engine; none →
+virtnbdbackup; a VM with both, or an RBD disk with an unsafe name or no libvirt
+secret, is refused (400) whatever `disks` selects. The same check runs when a
+VM is added or updated (a VM no hypervisor defines right now is not checked),
+and `GET /vms/{uuid}/location` reports the `engine`. `compress` and `raw` are
+refused for a Ceph RBD VM, and `diff` is refused. Every `rbd` and `virsh` call runs on the VM's
 hypervisor (`rbd` through the wrapper script in `rbd.py`: the cephx key is read
 from the libvirt secret into a 0600 file under `/run` and never leaves the
 host).
@@ -877,10 +882,30 @@ One run, restore point `N` of chain `<chain>`:
    before any data is copied.
 4. **Export** each disk: `rbd export-diff [--from-snap <parent>] <image>@<snap>
    -`, stdout streamed to `<dev>.<level>[.ncbackup.<N>].data.partial`; all are
-   renamed once every disk is complete. The domain XML is saved as
-   `vmconfig.ncbackup.<N>.xml`.
+   renamed once every disk is complete. The stream is hashed on its way to
+   the file; the SHA-256 goes to `<file>.sha256`.
 5. **Anchor:** the parent snapshot is removed, so each image keeps exactly one
-   `ncbackup-*` snapshot — the newest point's. A `copy` keeps none.
+   `ncbackup-*` snapshot — the newest point's. A `copy` keeps none and leaves
+   the chain's anchor in place.
+
+Saved with every restore point, under virtnbdbackup's names (`vmstate.py`):
+
+| File | Content |
+|---|---|
+| `vmconfig.ncbackup.<N>.xml` | the persistent domain XML |
+| `<basename>.ncbackup.<N>` | the `<os>` `loader`, `nvram`, `kernel` and `initrd` files |
+| `swtpm-<state file>.ncbackup.<N>` | the state of an emulated TPM |
+| `autostart.ncbackup.<N>` | present when the VM is marked for autostart |
+| `<dev>.ncbackup.<N>.rbd.json` | `rbd info` of the image: size, features, object size, data pool |
+| `osinfo.ncbackup.<N>` | what the guest agent reports about the OS (only with an agent) |
+| `bitlocker.recovery.key.<drive>.ncbackup.<N>` | a Windows volume's BitLocker protectors, read through the agent |
+
+They are read on the hypervisor right after the snapshot (a fixed script,
+regular files up to 256 MiB). A file the definition names but the host lacks
+is noted in the job log; one that can't be read fails the backup. The guest
+agent's part is best-effort. Libvirt secrets (cephx, TPM or disk encryption)
+are not saved. A BitLocker recovery key is stored as plain text: the
+repository must be protected accordingly.
 
 A full writes the chain marker with `engine: rbd` and the disk → `pool/image`
 map. An incremental becomes a new full when that map changed or an image no
@@ -896,16 +921,18 @@ longer has the chain's newest snapshot.
   The release is retried, a guest that stays frozen fails the job, and markers
   left by a crashed process are acted on at startup and before the VM's next
   RBD backup.
-- **Verify:** each new file is walked as an rbd diff (complete, starts at the
-  parent snapshot) and its SHA-256 written to `<file>.sha256`. On-demand verify
-  checks every file of the chain the same way and compares the checksums.
+- **Verify:** each new file is read back, walked as an rbd diff (complete,
+  starts at the parent snapshot) and compared with the SHA-256 of the stream
+  as it was received. On-demand verify checks every file of the chain the same
+  way.
 - **File restore:** mounts work as for any chain (§9); `rbdmap.py` is the
   mapper. `ChainImage` (`rbddiff.py`) resolves each read to the newest write
   or zero record across the chain's files up to the chosen point, so nothing
   is copied.
 - **Restore** (§9): every disk goes into a new image
-  `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original pool or in the
-  request's `pool` (same Ceph cluster). On the target hypervisor: `rbd create`
+  `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original Ceph pool or in that
+  of the request's `pool` — a libvirt rbd pool on the target hypervisor
+  (`…/pools?kind=rbd`), refreshed afterwards. On the target hypervisor: `rbd create`
   for every disk first — it fails on a taken name, so an existing image is
   never written — then `rbd import-diff -` per chain file in order, fed from
   the repository over SSH, then the imported `ncbackup-*` snapshots are
@@ -913,10 +940,20 @@ longer has the chain's newest snapshot.
   does — no uuid, no MAC addresses, only the restored disks, on the new
   images — and defines it (not started) as
   `<name>-restored-<YYYYmmdd_HHMMSS>`, or with `redefine` as `<name>`, which
-  libvirt refuses while a VM of that name exists. A failed or cancelled restore removes the images it created, and
-  only those (`rbd rm` is refused for a name without `-restored-`).
-- **Anchor snapshots outlive the chain:** deleting a chain or removing the VM
-  leaves the image's `ncbackup-*` snapshot; remove it with `rbd snap rm`.
+  libvirt refuses while a VM of that name exists. A failed or cancelled
+  restore removes the images it created, and only those (`rbd rm` is refused for a name without `-restored-`). A `pool`
+  the VM's Ceph client can't use is refused at submit. The saved boot files are
+  put back before the VM is defined, and the TPM state under the new VM's uuid
+  after it, laid out as libvirt does (the emulator's user gets it at start) —
+  only below `/var/lib/libvirt/`, and never over an existing file.
+  A VM that was marked for autostart is marked again.
+- **Anchor snapshots:** deleting a chain through the API, or removing its VM
+  from the config, removes the snapshots that chain left on its images
+  (best-effort, through one of the cluster's hypervisors). An orphan's chain
+  has no hypervisor to ask: remove a leftover with `rbd snap rm`.
+- **Settings that do not apply:** `compress` and `raw` (refused when the VM is
+  added or updated; noted in the job log otherwise) and the `diff` level
+  (refused).
 
 ### Cancellation (clean hypervisor teardown)
 
@@ -1062,7 +1099,8 @@ distinct `command` events on the stream; suppressed by
 - **Restore:** `POST /vms/{uuid}/restore` — body: `pool` (a libvirt
   storage pool from `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools`, images land in
   `<pool>/<uuid>`, never an arbitrary path; required unless the chain is Ceph
-  RBD, where it names the Ceph pool and defaults to each disk's own), `rotation`+`chain` (default latest),
+  RBD, where it is a libvirt rbd pool from `…/pools?kind=rbd` and defaults to
+  each disk's own Ceph pool), `rotation`+`chain` (default latest),
   `repository` (disambiguates a chain in several), `until` (point-in-time
   checkpoint token, e.g. `virtnbdbackup.2`), `target_cluster` (default: the VM's
   own cluster; restores onto another cluster), `target_hypervisor` (default:
@@ -1213,7 +1251,8 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `POST /config/validate` | dry-run a merge-patch body (`config.admin`): validates, writes and audits nothing, returns `{ok, errors[]}` — the fleet write preflights here |
 | `GET/POST /clusters`, `GET/PUT/DELETE /clusters/{cluster}` | cluster CRUD |
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
-| `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools` | writable storage pools (dir/fs/netfs) on a host — the valid restore `pool` choices |
+| `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools?kind=file\|rbd` | libvirt storage pools on a host — the valid restore `pool` choices: `file` (default) lists dir/fs/netfs pools, `rbd` the Ceph RBD pools |
+| `GET /clusters/{cluster}/domains/{uuid}/engine` | which engine would back up a domain, configured or not, and why it would be refused |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
 | `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
@@ -1222,7 +1261,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
-| `GET /vms/{uuid}/location` | which hypervisor currently defines the VM |
+| `GET /vms/{uuid}/location` | which hypervisor currently defines the VM, its `engine` (by its disks) and any `problem` that keeps it from being backed up |
 | `GET /backups?uuid=&repository=` | list chains (unfiltered = whole catalog) |
 | `GET /vms/{uuid}/backups/{rotation}/{chain}` | chain detail |
 | `DELETE /vms/{uuid}/backups/{rotation}/{chain}` | delete a chain (`?force=true`) |

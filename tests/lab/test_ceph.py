@@ -7,9 +7,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -24,6 +26,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 GUEST_RBD = "cafe0000-0000-4000-8000-000000000005"
+OTHER_POOL = "libvirt-restore"  # the lab's second pool, also a libvirt rbd pool
 
 
 def test_snapshot_and_export_of_a_guest_disk(tmp_path):
@@ -199,19 +202,49 @@ def test_restore_job(tmp_path):
         await jobs[-1].done.wait()
         jobs.append(await jm.submit_backup(cluster, vm, None))
         await jobs[-1].done.wait()
-        for redefine in (False, True):
-            jobs.append(await jm.submit_restore(cluster, vm, redefine=redefine))
+        for request in (
+            {},
+            {"redefine": True},
+            {"pool": OTHER_POOL, "mode": "files_only", "disks": ["vdb"]},
+        ):
+            jobs.append(await jm.submit_restore(cluster, vm, **request))
             await jobs[-1].done.wait()
-        return jobs
+        pools = await jm.list_pools(cluster.hypervisors[0], "rbd")
+        return *jobs, pools
 
-    full, inc, restore, refused = asyncio.run(scenario())
+    full, inc, restore, refused, elsewhere, pools = asyncio.run(scenario())
     chain, images = full.output_dir, full.rbd.disks
     anchor = rbd.snap_name(chain.name, 1)
     new_domains = set(_virsh("list", "--all", "--name").stdout.split()) - domains_before
     restored: dict[str, rbd.Image] = {}
+    other = rbd.Image(OTHER_POOL, "x", auth=images["vdb"].auth)
     try:
-        for job in (full, inc, restore):
+        for job in (full, inc, restore, elsewhere):
             assert (job.status, job.error) == ("succeeded", None), job.lines[-5:]
+        # The libvirt rbd pools are the choices; the other one took vdb alone.
+        assert {(p.name, p.path) for p in pools if p.active} >= {
+            (images["vdb"].pool, images["vdb"].pool),
+            (OTHER_POOL, OTHER_POOL),
+        }
+        (moved,) = _rbd(other, ["ls", OTHER_POOL]).stdout.decode().split()
+        assert moved.startswith(f"{images['vdb'].name}{rbd.RESTORE_TAG}")
+        other = rbd.Image(OTHER_POOL, moved, auth=other.auth)
+        assert (
+            hashlib.sha256(
+                _rbd(other, ["export", other.spec, "-"], check=True).stdout
+            ).digest()
+            == hashlib.sha256(
+                _rbd(
+                    images["vdb"],
+                    [
+                        "export",
+                        f"{images['vdb'].spec}@{rbd.snap_name(chain.name, 1)}",
+                        "-",
+                    ],
+                    check=True,
+                ).stdout
+            ).digest()
+        )
         assert refused.status == "failed" and "virsh define" in refused.error
         (name,) = new_domains
         guest = "guest-rbd"
@@ -247,12 +280,229 @@ def test_restore_job(tmp_path):
     finally:
         for name in new_domains:
             _virsh("undefine", name)
+        for name in _rbd(other, ["ls", OTHER_POOL]).stdout.decode().split():
+            if name.startswith(f"{images['vdb'].name}{rbd.RESTORE_TAG}"):
+                leftover = rbd.Image(OTHER_POOL, name, auth=other.auth)
+                _rbd(leftover, rbd.remove(leftover))
         for dev, image in images.items():
             if dev in restored:
                 _rbd(restored[dev], rbd.remove(restored[dev]))
             for point in (0, 1):
                 _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, point)))
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
+
+
+def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path):
+    """A never-started VM on its own image, with hand-made firmware, NVRAM and
+    TPM state files: a backup saves them, and after the VM and its files are
+    gone a restore puts them back — the TPM state under the new VM's uuid.
+    libvirt only accepts an emulated TPM where swtpm is installed; without it
+    the TPM part is left out."""
+    name = "labtest-state"
+    nvram = "/var/lib/libvirt/qemu/nvram"
+    files = {f"{nvram}/{name}_CODE.fd": b"firmware", f"{nvram}/{name}_VARS.fd": b"vars"}
+    guest = ET.fromstring(_virsh("dumpxml", "--inactive", GUEST_RBD).stdout)
+    disk = next(d for d in guest.iter("disk") if d.find("target").get("dev") == "vda")
+    template = next(d.rbd for d in discovery.parse_disks(ET.tostring(guest, "unicode")))
+    image = rbd.Image(template.pool, f"{name}-vda", auth=template.auth)
+    disk.find("source").set("name", image.spec)
+    for extra in disk.findall("address") + disk.findall("alias"):
+        disk.remove(extra)
+    loader, vars_file = files
+    tpm = (
+        "<tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>"
+        if shutil.which("swtpm")
+        else ""
+    )
+    definition = tmp_path / "domain.xml"
+    definition.write_text(
+        f"<domain type='kvm'><name>{name}</name><memory unit='MiB'>64</memory>"
+        "<features><acpi/></features><os><type arch='x86_64' machine='q35'>hvm</type>"
+        f"<loader readonly='yes' type='pflash'>{loader}</loader>"
+        f"<nvram>{vars_file}</nvram></os><devices>{ET.tostring(disk, 'unicode')}"
+        f"{tpm}</devices></domain>"
+    )
+    domains_before = set(_virsh("list", "--all", "--name").stdout.split())
+    swtpm: list[str] = []
+    restored: list[rbd.Image] = []
+    chain = None
+    try:
+        _rbd(image, ["create", "--size", "4M", image.spec], check=True)
+        for path, content in files.items():
+            with open(path, "wb") as f:
+                f.write(content)
+        defined = _virsh("define", str(definition))
+        assert defined.returncode == 0, defined.stderr
+        uuid = _virsh("domuuid", name).stdout.strip()
+        swtpm.append(f"/var/lib/libvirt/swtpm/{uuid}")
+        os.makedirs(f"{swtpm[0]}/tpm2", mode=0o700)
+        for state, content in (("tpm2-00.permall", b"tpm state"), (".lock", b"")):
+            with open(f"{swtpm[0]}/tpm2/{state}", "wb") as f:
+                f.write(content)
+        assert _virsh("autostart", name).returncode == 0
+
+        cfg = AppConfig(
+            repositories={
+                "repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]
+            },
+            clusters=[
+                {
+                    "name": "lab",
+                    "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                    "vms": [{"uuid": uuid, "name": name}],
+                }
+            ],
+        )
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+
+        async def run(submit, *args):
+            job = await submit(cluster, cluster.vms[0], *args)
+            await job.done.wait()
+            return job
+
+        backup = asyncio.run(run(jm.submit_backup, None))
+        assert (backup.status, backup.error) == ("succeeded", None), backup.lines[-5:]
+        chain = backup.output_dir
+        saved = {p.name: p.read_bytes() for p in chain.iterdir() if "_" in p.name}
+        saved.update((p.name, p.read_bytes()) for p in chain.glob("swtpm-*"))
+        assert saved == {
+            f"{name}_CODE.fd.ncbackup.0": b"firmware",
+            f"{name}_VARS.fd.ncbackup.0": b"vars",
+        } | ({"swtpm-tpm2-00.permall.ncbackup.0": b"tpm state"} if tpm else {})
+        assert (chain / "autostart.ncbackup.0").exists()
+        assert (chain / "vda.full.data.sha256").read_text().split()[0] == (
+            hashlib.sha256((chain / "vda.full.data").read_bytes()).hexdigest()
+        )
+
+        # The VM and everything of it on the host go away.
+        assert _virsh("undefine", name, "--nvram").returncode == 0
+        shutil.rmtree(swtpm[0], ignore_errors=True)
+        for path in files:
+            if os.path.exists(path):
+                os.unlink(path)
+
+        restore = asyncio.run(run(jm.submit_restore))
+        assert (restore.status, restore.error) == ("succeeded", None), restore.lines
+        (copy,) = set(_virsh("list", "--all", "--name").stdout.split()) - domains_before
+        xml = _virsh("dumpxml", "--inactive", copy).stdout
+        restored = [d.rbd for d in discovery.parse_disks(xml) if d.rbd is not None]
+        for path, content in files.items():
+            with open(path, "rb") as f:
+                assert f.read() == content
+        swtpm.append(f"/var/lib/libvirt/swtpm/{_virsh('domuuid', copy).stdout.strip()}")
+        assert swtpm[1] != swtpm[0]
+        if tpm:
+            with open(f"{swtpm[1]}/tpm2/tpm2-00.permall", "rb") as f:
+                assert f.read() == b"tpm state"
+            assert os.listdir(f"{swtpm[1]}/tpm2") == ["tpm2-00.permall"]
+        else:
+            assert not os.path.exists(swtpm[1])
+        assert "Autostart:      enable" in _virsh("dominfo", copy).stdout
+    finally:
+        for domain in set(_virsh("list", "--all", "--name").stdout.split()) - (
+            domains_before
+        ):
+            _virsh("undefine", domain, "--nvram")
+        for target in restored:
+            _rbd(target, rbd.remove(target))
+        if chain is not None:
+            _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, 0)))
+        _rbd(image, ["rm", image.spec])
+        for path in [*files, *swtpm]:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.exists(path):
+                os.unlink(path)
+
+
+@pytest.mark.skipif(not shutil.which("swtpm"), reason="needs swtpm")
+def test_vm_with_a_tpm_starts_again_after_a_restore(tmp_path):
+    """A running VM with an emulated TPM: its state is saved, and after the VM
+    and that state are gone the restored copy starts on the restored state."""
+    name = "labtest-tpm"
+    guest = ET.fromstring(_virsh("dumpxml", "--inactive", GUEST_RBD).stdout)
+    disk = next(d for d in guest.iter("disk") if d.find("target").get("dev") == "vda")
+    template = next(d.rbd for d in discovery.parse_disks(ET.tostring(guest, "unicode")))
+    image = rbd.Image(template.pool, f"{name}-vda", auth=template.auth)
+    disk.find("source").set("name", image.spec)
+    for extra in disk.findall("address") + disk.findall("alias"):
+        disk.remove(extra)
+    definition = tmp_path / "domain.xml"
+    definition.write_text(
+        f"<domain type='kvm'><name>{name}</name><memory unit='MiB'>64</memory>"
+        "<features><acpi/></features>"
+        "<os><type arch='x86_64' machine='q35'>hvm</type></os>"
+        f"<devices>{ET.tostring(disk, 'unicode')}"
+        "<tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>"
+        "</devices></domain>"
+    )
+    domains_before = set(_virsh("list", "--all", "--name").stdout.split())
+    swtpm: list[str] = []
+    restored: list[rbd.Image] = []
+    chain = None
+    try:
+        _rbd(image, ["create", "--size", "4M", image.spec], check=True)
+        assert _virsh("define", str(definition)).returncode == 0
+        started = _virsh("start", name)
+        assert started.returncode == 0, started.stderr
+        uuid = _virsh("domuuid", name).stdout.strip()
+        swtpm.append(f"/var/lib/libvirt/swtpm/{uuid}")
+        cfg = AppConfig(
+            repositories={
+                "repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]
+            },
+            clusters=[
+                {
+                    "name": "lab",
+                    "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
+                    "vms": [{"uuid": uuid, "name": name}],
+                }
+            ],
+        )
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+
+        async def run(submit, *args):
+            job = await submit(cluster, cluster.vms[0], *args)
+            await job.done.wait()
+            return job
+
+        backup = asyncio.run(run(jm.submit_backup, None))
+        assert (backup.status, backup.error) == ("succeeded", None), backup.lines[-5:]
+        chain = backup.output_dir
+        saved = {p.name: p.read_bytes() for p in chain.glob("swtpm-*")}
+        assert list(saved) == ["swtpm-tpm2-00.permall.ncbackup.0"]
+        assert saved["swtpm-tpm2-00.permall.ncbackup.0"]
+
+        _virsh("destroy", name)
+        assert _virsh("undefine", name).returncode == 0
+        shutil.rmtree(swtpm[0], ignore_errors=True)
+
+        restore = asyncio.run(run(jm.submit_restore))
+        assert (restore.status, restore.error) == ("succeeded", None), restore.lines
+        (copy,) = set(_virsh("list", "--all", "--name").stdout.split()) - domains_before
+        xml = _virsh("dumpxml", "--inactive", copy).stdout
+        restored = [d.rbd for d in discovery.parse_disks(xml) if d.rbd is not None]
+        swtpm.append(f"/var/lib/libvirt/swtpm/{_virsh('domuuid', copy).stdout.strip()}")
+        with open(f"{swtpm[1]}/tpm2/tpm2-00.permall", "rb") as f:
+            assert f.read() == saved["swtpm-tpm2-00.permall.ncbackup.0"]
+        started = _virsh("start", copy)
+        assert started.returncode == 0, started.stderr
+        assert _virsh("domstate", copy).stdout.strip() == "running"
+    finally:
+        for domain in set(_virsh("list", "--all", "--name").stdout.split()) - (
+            domains_before
+        ):
+            _virsh("destroy", domain)
+            _virsh("undefine", domain)
+        for target in restored:
+            _rbd(target, rbd.remove(target))
+        if chain is not None:
+            _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, 0)))
+        _rbd(image, ["rm", image.spec])
+        for path in swtpm:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.mark.skipif(

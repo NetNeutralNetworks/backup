@@ -20,7 +20,7 @@ from pathlib import Path
 
 from croniter import croniter
 
-from . import rbd
+from . import rbd, vmstate
 from .config import Vm
 
 # lz4 level used when a VM enables compression without picking one. Low on
@@ -46,19 +46,26 @@ def _is_secret_flag(flag: str) -> bool:
     return flag.startswith("-") and any(m in name for m in _SECRET_FLAG_MARKERS)
 
 
-# The rbd wrapper script as it appears in an argv: verbatim (local) and quoted
-# into the ssh command word.
-_HOST_SCRIPT_FORMS = (shlex.quote(rbd.HOST_SCRIPT), rbd.HOST_SCRIPT)
+# The constant scripts run on a hypervisor, as they appear in an argv: quoted
+# into the ssh command word, and verbatim (local).
+_HOST_SCRIPTS = {
+    form: tag
+    for script, tag in (
+        (rbd.HOST_SCRIPT, "<rbd-wrapper>"),
+        (vmstate.HOST_SCRIPT, "<file-wrapper>"),
+    )
+    for form in (shlex.quote(script), script)
+}
 
 
 def redact_argv(argv: list[str]) -> list[str]:
     """Copy of argv for display: secret flag values masked (e.g. --password X /
-    --password=X) and the constant rbd wrapper script shortened to a tag."""
+    --password=X) and the constant hypervisor scripts shortened to a tag."""
     out: list[str] = []
     mask_next = False
     for token in argv:
-        for form in _HOST_SCRIPT_FORMS:
-            token = token.replace(form, "<rbd-wrapper>")
+        for form, tag in _HOST_SCRIPTS.items():
+            token = token.replace(form, tag)
         if mask_next:
             out.append("***")
             mask_next = False

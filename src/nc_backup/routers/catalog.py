@@ -308,6 +308,11 @@ def delete_backup(
             raise HTTPException(
                 403, "catalog.purge required to delete a VM's last backup"
             )
+    found = find_vm(state.config, uuid)
+    if found is not None:  # an orphan has no hypervisor to ask
+        state.jobs.drop_rbd_anchors(
+            found[0], catalog.chain_path(backup_dir, uuid, rotation, chain)
+        )
     if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
         raise HTTPException(
             HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
@@ -337,7 +342,7 @@ def backup_detail(
     chain: ChainComponent,
     repository: str | None = None,
 ) -> Any:
-    """Detail for one chain: file listing + `virtnbdrestore -o dump`; 404 if absent.
+    """Detail for one chain: file listing + its dump records; 404 if absent.
 
     `?repository=` disambiguates when the same rotation/chain exists in more than
     one repository (409 without it)."""
