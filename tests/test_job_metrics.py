@@ -524,14 +524,14 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
         kind="backup",
         level="full",
     )
-    job.proc = _Proc()
+    job.procs.append(_Proc())
 
     async def scenario():
         # interval=3s, but the early cadence (0.02s here) samples right away.
         sampler = jobs_metrics._ResourceSampler(job, store, 3.0, "backup")
         sampler.start()
         await asyncio.sleep(0.1)  # < the 3s configured interval
-        job.proc.returncode = 0  # process exits
+        job.procs[0].returncode = 0  # process exits
         await sampler.stop()
         return sampler
 
@@ -569,10 +569,10 @@ def test_sampler_adds_up_the_processes_a_job_runs_in_turn(tmp_path, monkeypatch)
         sampler = jobs_metrics._ResourceSampler(job, store, 3.0, "backup")
         sampler.start()
         for pid in (1, 2):
-            job.proc = _Proc(pid)
+            job.procs.append(_Proc(pid))
             while reads.get(pid, 0) < 3:
                 await asyncio.sleep(0.005)
-            job.proc.returncode = 0
+            job.procs[-1].returncode = 0
         await sampler.stop()
         return [s for _, s in sampler.samples]
 
@@ -581,6 +581,45 @@ def test_sampler_adds_up_the_processes_a_job_runs_in_turn(tmp_path, monkeypatch)
     assert totals == sorted(totals)  # never falls back to 0 at the second process
     assert samples[-1].sock_rx == samples[-1].wchar == 100 * reads[1] + 7 * reads[2]
     assert samples[-1].rss_bytes == 2  # memory is the running process's own
+
+
+def test_sampler_adds_up_processes_that_run_side_by_side(tmp_path, monkeypatch):
+    """An RBD backup exports its disks at once: one process each."""
+    from nc_backup.jobs import metrics as jobs_metrics
+
+    store = MetricsStore(tmp_path / "m.db")
+    monkeypatch.setattr(jobs_metrics, "_EARLY_INTERVAL", 0.01)
+    counters = {1: 100, 2: 7}
+    monkeypatch.setattr(
+        resource,
+        "sample",
+        lambda pid: resource.Sample(sock_rx=counters[pid], rss_bytes=pid),
+    )
+
+    class _Proc:
+        returncode = None
+
+        def __init__(self, pid):
+            self.pid = pid
+
+    job = Job(id="par", uuid="u", cluster="c1", kind="backup", level="full")
+    job.procs = [_Proc(1), _Proc(2)]
+
+    async def scenario():
+        sampler = jobs_metrics._ResourceSampler(job, store, 3.0, "backup")
+        sampler.start()
+        while not sampler.samples:
+            await asyncio.sleep(0.005)
+        job.procs[0].returncode = 0
+        counters[2] = 50
+        while sampler.samples[-1][1].sock_rx != 150:
+            await asyncio.sleep(0.005)
+        await sampler.stop()
+        return [s for _, s in sampler.samples]
+
+    samples = asyncio.run(scenario())
+    assert (samples[0].sock_rx, samples[0].rss_bytes) == (107, 3)
+    assert (samples[-1].sock_rx, samples[-1].rss_bytes) == (150, 2)
 
 
 @pytest.mark.parametrize(
@@ -614,7 +653,7 @@ def test_sampler_ends_no_lower_than_what_the_job_streamed(
     async def scenario(proc):
         sampler = jobs_metrics._ResourceSampler(job, store, 3.0, kind)
         sampler.start()
-        job.proc = proc
+        job.procs[:] = [proc] if proc else []
         while proc and not sampler.samples:
             await asyncio.sleep(0.005)
         await sampler.stop()

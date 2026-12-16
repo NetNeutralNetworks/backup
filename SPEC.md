@@ -920,14 +920,16 @@ One run, restore point `N` of chain `<chain>`:
    incremental's parent — which must exist, or the job fails. Snapshots without
    that prefix are never touched.
 3. **Freeze → snapshot → release**, as one uninterruptible step: `virsh
-   domfsfreeze`, `rbd snap create <image>@ncbackup-<chain>-<N>` per disk, `virsh
-   domfsthaw`. Without a guest agent a VM with several disks is `suspend`ed and
+   domfsfreeze`, `rbd snap create <image>@ncbackup-<chain>-<N>` for every disk
+   at once in one hypervisor call, `virsh domfsthaw`. Without a guest agent a VM with several disks is `suspend`ed and
    `resume`d instead (one moment across disks); a single disk is snapshotted as
    it is (crash-consistent). A shut-off VM is not touched. The guest is released
    before any data is copied.
 4. **Export** each disk: `rbd export-diff [--from-snap <parent>] <image>@<snap>
    -`, stdout streamed to `<dev>.<level>[.ncbackup.<N>].data.partial`; all are
-   renamed once every disk is complete. The stream is hashed and parsed on its
+   renamed once every disk is complete. The disks export side by side, each
+   over its own hypervisor session (at most 4 at once), their output lines
+   prefixed with the disk; one that fails stops the others. The stream is hashed and parsed on its
    way to the file: the SHA-256 goes to `<file>.sha256`, the extent index to
    `<file>.idx` (see File restore).
 5. **Anchor:** the parent snapshot is removed, so each image keeps exactly one

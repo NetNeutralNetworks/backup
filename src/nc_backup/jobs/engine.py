@@ -47,15 +47,20 @@ def _is_secret_flag(flag: str) -> bool:
     return flag.startswith("-") and any(m in name for m in _SECRET_FLAG_MARKERS)
 
 
-# The constant scripts run on a hypervisor, as they appear in an argv: quoted
-# into the ssh command word, and verbatim (local).
+# The constant scripts run on a hypervisor, as they appear in an argv:
+# verbatim (local), quoted (into the ssh command word, or into a script run
+# locally), and quoted twice (into a script run over ssh).
 _HOST_SCRIPTS = {
     form: tag
     for script, tag in (
         (rbd.HOST_SCRIPT, "<rbd-wrapper>"),
         (vmstate.HOST_SCRIPT, "<file-wrapper>"),
     )
-    for form in (shlex.quote(script), script)
+    for form in (
+        shlex.quote(script).replace("'", "'\"'\"'"),
+        shlex.quote(script),
+        script,
+    )
 }
 
 

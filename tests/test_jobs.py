@@ -667,7 +667,7 @@ def test_exec_phase_does_not_launch_when_already_cancelling(tmp_path):
 
     rc, timed_out = asyncio.run(scenario())
     assert (rc, timed_out) == (-1, False)
-    assert job.proc is None  # never launched
+    assert not job.procs  # never launched
     assert job.commands == []  # and not even recorded as a run command
 
 
@@ -696,7 +696,7 @@ def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
         job.run_task = asyncio.create_task(jm._run(job, ["/bin/true"], [], "backup"))
         for _ in range(50):  # let it reach and park on the semaphore
             await asyncio.sleep(0)
-        assert job.status == "queued" and job.proc is None  # genuinely parked
+        assert job.status == "queued" and not job.procs  # genuinely parked
         result = await jm.cancel(job.id)
         # The task must finish on its own — the single slot is never released,
         # so anything relying on a freed slot would still be parked here. No
@@ -710,7 +710,7 @@ def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
         assert result is True
         assert job.run_task.done(), "cancel left the job parked on the worker slot"
         assert job.status == "cancelled"
-        assert job.proc is None  # never launched
+        assert not job.procs  # never launched
 
     asyncio.run(scenario())
 

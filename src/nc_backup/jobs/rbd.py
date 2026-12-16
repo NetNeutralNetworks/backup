@@ -18,6 +18,7 @@ import os
 import pathlib
 import re
 import shlex
+import signal
 import subprocess
 import time
 import uuid as uuidlib
@@ -48,6 +49,9 @@ _TIMED_OUT = 124
 _SSH_FAILED = 255
 _HASH_CHUNK = 1 << 20
 _PROGRESS_SECONDS = 1.0  # between two progress frames of an import or verify
+# Disks exported at once, each over its own hypervisor session (below sshd's
+# default MaxStartups of 10).
+_PARALLEL_EXPORTS = 4
 
 Record = Callable[[list[str]], None]
 
@@ -676,8 +680,8 @@ class RbdJobsMixin:
 
     async def _rbd_backup(self, job: Job, log_file: TextIO | None) -> tuple[int, bool]:
         """The backup phase of an RBD job: snapshot every disk under one freeze,
-        export each diff into the chain, then move the anchor snapshot (a
-        differential leaves it where it is). Returns (rc, timed_out) like
+        export the diffs into the chain side by side, then move the anchor
+        snapshot (a differential leaves it where it is). Returns (rc, timed_out) like
         `_exec_phase`; a run that does not complete takes its snapshots and
         partial files back."""
         run, chain = job.rbd, job.output_dir
@@ -749,30 +753,11 @@ class RbdJobsMixin:
                 if info.returncode == 0:
                     name = rbd.info_file(dev, run.ident)
                     _partial(chain / name, partials).write_text(info.stdout, "utf-8")
-                final = chain / rbd.data_file(dev, job.level, run.ident)
-                argv = self._rbd_argv(hv, image, rbd.export_diff(image, snap, parent))
-                self._rbd_say(
-                    job, log_file, f"[nc-backup] exporting {dev}: {image.spec}"
-                )
-                partial = _partial(final, partials)
-                rc, timed_out, digest, diff = await self._rbd_export(
-                    job, argv, partial, log_file
-                )
-                if timed_out or job.status == "cancelling":
-                    return rc, timed_out
-                if rc != 0:
-                    raise JobError(
-                        f"rbd export-diff of {image.spec} failed (exit code {rc})"
-                    )
-                sidecar = final.with_name(final.name + ".sha256")
-                _partial(sidecar, partials).write_text(
-                    f"{digest}  {final.name}\n", encoding="utf-8"
-                )
-                if diff is not None:  # else mounts walk the file instead
-                    index = _partial(rbddiff.index_path(final), partials)
-                    await asyncio.to_thread(
-                        rbddiff.write_index, index, diff, partial.stat().st_size
-                    )
+            rc, timed_out = await self._rbd_export_all(
+                job, snap, parent, partials, log_file
+            )
+            if timed_out or job.status == "cancelling":
+                return rc, timed_out
             config = chain / rbd.config_file(run.ident)
             _partial(config, partials).write_text(xml, encoding="utf-8")
             for partial, final in partials.items():
@@ -793,22 +778,80 @@ class RbdJobsMixin:
                 self._rbd_say(job, log_file, f"[nc-backup] {failure}")
         return 0, False
 
+    async def _rbd_export_all(
+        self,
+        job: Job,
+        snap: str,
+        parent: str | None,
+        partials: dict[pathlib.Path, pathlib.Path],
+        log_file: TextIO | None,
+    ) -> tuple[int, bool]:
+        """Export every disk's diff with its checksum and index, side by side.
+        Returns the first export that timed out or failed as (rc, timed_out);
+        an export that cannot finish stops the others."""
+        run, chain = job.rbd, job.output_dir
+        assert run is not None and chain is not None
+        gate, stop = asyncio.Semaphore(_PARALLEL_EXPORTS), asyncio.Event()
+
+        async def export(dev: str, image: rbd.Image) -> tuple[int, bool]:
+            final = chain / rbd.data_file(dev, job.level, run.ident)
+            argv = self._rbd_argv(run.hv, image, rbd.export_diff(image, snap, parent))
+            partial = _partial(final, partials)
+            async with gate:
+                if stop.is_set():  # another export failed while this one waited
+                    return -1, False
+                self._rbd_say(
+                    job, log_file, f"[nc-backup] exporting {dev}: {image.spec}"
+                )
+                rc, timed_out, digest, diff = await self._rbd_export(
+                    job, argv, partial, log_file, dev
+                )
+            if timed_out or job.status == "cancelling":
+                return rc, timed_out
+            if rc != 0:
+                raise JobError(
+                    f"rbd export-diff of {image.spec} failed (exit code {rc})"
+                )
+            sidecar = final.with_name(final.name + ".sha256")
+            _partial(sidecar, partials).write_text(
+                f"{digest}  {final.name}\n", encoding="utf-8"
+            )
+            if diff is not None:  # else mounts walk the file instead
+                index = _partial(rbddiff.index_path(final), partials)
+                await asyncio.to_thread(
+                    rbddiff.write_index, index, diff, partial.stat().st_size
+                )
+            return 0, False
+
+        tasks = [asyncio.ensure_future(export(*disk)) for disk in run.disks.items()]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            stop.set()
+            for proc in self._live_procs(job):
+                self._signal(proc, signal.SIGTERM)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return next(((rc, t) for rc, t in results if t or rc != 0), (0, False))
+
     async def _rbd_export(
         self,
         job: Job,
         argv: list[str],
         partial: pathlib.Path,
         log_file: TextIO | None,
+        label: str,
     ) -> tuple[int, bool, str, rbddiff.Diff | None]:
         """Run one export into `partial`, hashing and parsing the stream on its
-        way to the file. Returns (rc, timed_out, sha256, its Diff or None)."""
+        way to the file; its output lines carry `label`. Returns (rc, timed_out,
+        sha256, its Diff or None)."""
         with partial.open("wb") as out:
             read_end, write_end = os.pipe()
             tee = asyncio.ensure_future(asyncio.to_thread(_tee, read_end, out))
             try:
                 with open(write_end, "wb") as sink:
                     rc, timed_out = await self._exec_phase(
-                        job, argv, "backup", log_file, stdout=sink
+                        job, argv, "backup", log_file, stdout=sink, label=label
                     )
             finally:
                 try:
@@ -892,11 +935,9 @@ class RbdJobsMixin:
         if state.stdout.strip() == "running":
             release = self._rbd_freeze(job, notes, record)
         try:
-            for image in run.disks.values():
-                result = self._rbd(run.hv, image, rbd.snap_create(image, snap), record)
-                if result.returncode != 0:
-                    raise _failed(f"rbd snap create {image.spec}@{snap}", result)
-                created.append(image)
+            self._rbd_snap_create_all(
+                run.hv, list(run.disks.values()), snap, created, record
+            )
         finally:
             if release is not None:
                 for attempt in range(_RETRY_ATTEMPTS):
@@ -910,6 +951,37 @@ class RbdJobsMixin:
                         f"the guest is still {state}: `virsh {release}` keeps "
                         f"failing on {run.hv.name}; run it by hand"
                     )
+
+    def _rbd_snap_create_all(
+        self,
+        hv: Hypervisor,
+        images: list[rbd.Image],
+        snap: str,
+        created: list[rbd.Image],
+        record: Record,
+    ) -> None:
+        """Snapshot every image at once, in one hypervisor session: the freeze
+        lasts one round trip, not one per disk. `created` gets each image the
+        snapshot may exist on, for the undo."""
+        commands = [rbd.host_argv(i, rbd.snap_create(i, snap)) for i in images]
+        result = self._rbd_exec(self._on_host(hv, rbd.parallel_argv(commands)), record)
+        codes = rbd.parse_parallel(result.stdout, len(images))
+        created.extend(
+            i for i, code in zip(images, codes, strict=True) if code in (0, None)
+        )
+        for index, (image, code) in enumerate(zip(images, codes, strict=True)):
+            if code is None:
+                raise _failed(f"rbd snap create {image.spec}@{snap}", result)
+            if code != 0:
+                output = [
+                    line.partition(": ")[2]
+                    for line in result.stderr.splitlines()
+                    if line.startswith(f"{index}: ")
+                ]
+                reason = f": {output[-1]}" if output else ""
+                raise JobError(
+                    f"rbd snap create {image.spec}@{snap} failed (exit code {code}){reason}"
+                )
 
     def _rbd_freeze(self, job: Job, notes: list[str], record: Record) -> str | None:
         """Quiesce a running guest. Returns the virsh subcommand that releases

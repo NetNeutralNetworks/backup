@@ -316,7 +316,8 @@ class Job:
     # accumulated — so a late subscriber sees the current bar once, not a flood.
     progress: str | None = None
     subscribers: set[asyncio.Queue[Event]] = field(default_factory=set)
-    proc: asyncio.subprocess.Process | None = None
+    # Every process the job launched, in launch order; some run side by side.
+    procs: list[asyncio.subprocess.Process] = field(default_factory=list)
     # The SIGKILL-escalation task a cancel starts; `_run` awaits it before
     # releasing the per-VM lock so its recovery can't race a new submit.
     kill_task: asyncio.Task[None] | None = None
@@ -1642,11 +1643,14 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         log_file: "TextIO | None",
         stdout: "BinaryIO | None" = None,
         stdin: "BinaryIO | None" = None,
+        label: str | None = None,
     ) -> tuple[int, bool]:
         """Launch one subprocess for `phase`, stream its output, return (rc, timed_out).
 
         With `stdout` (a file the process writes its data to) only stderr is the
         log stream; otherwise both are. `stdin` is a file the process reads.
+        `label` prefixes its output lines and progress frames, for a phase that
+        runs beside others.
 
         Records the command, publishes lines/progress, and enforces
         runner.job_timeout via the SIGTERM→SIGKILL cancellation path. Lets a job
@@ -1672,13 +1676,15 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             )
         except OSError as exc:
             raise JobError(f"failed to launch {argv[0]}: {exc}") from exc
-        job.proc = proc
-        if job.status == "cancelling" and job.kill_task is None:
+        job.procs.append(proc)
+        if job.status == "cancelling":
             # A cancel that raced the launch — it ran after the gate above but
-            # before job.proc was set, so cancel() saw no process to signal.
+            # before this process was listed, so cancel() did not signal it.
             # Tear the just-launched process down now.
             self._signal(proc, signal.SIGTERM)
-            job.kill_task = asyncio.create_task(self._kill_after_grace(job))
+            if job.kill_task is None:
+                job.kill_task = asyncio.create_task(self._kill_after_grace(job))
+        prefix = f"{label}: " if label else ""
 
         async def consume() -> int:
             output = proc.stderr if stdout else proc.stdout
@@ -1699,10 +1705,11 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                 # progress frame or plain text from outside their logging.
                 record = parse_log_record(text)
                 if record is None and (term == "\r" or PROGRESS_RE.search(text)):
-                    self._publish(job, "progress", text)
+                    self._publish(job, "progress", prefix + text)
                     continue
                 self._note_output(job, record.message if record else text, record)
                 for line in (record.text if record else text).splitlines():
+                    line = prefix + line
                     if log_file is not None:
                         # Block-buffered: a memcpy; disk writes per ~8 KiB.
                         log_file.write(line + "\n")
@@ -2161,12 +2168,13 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         job.status = "cancelling"
         self._publish(job, "status", "cancelling")
         await self._persist_job(job)
-        proc = job.proc
-        if proc is not None and proc.returncode is None:
-            self._signal(proc, signal.SIGTERM)
+        live = self._live_procs(job)
+        if live:
+            for proc in live:
+                self._signal(proc, signal.SIGTERM)
             job.kill_task = asyncio.create_task(self._kill_after_grace(job))
         elif (
-            proc is None
+            not job.procs
             and job.status == "cancelling"
             and job.run_task is not None
             and not job.run_task.done()
@@ -2192,19 +2200,23 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         killed by SIGKILL won't stop its container, so `docker kill` the named
         container too.
         """
-        proc = job.proc
-        if proc is None:
+        live = self._live_procs(job)
+        if not live:
             return
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), _CANCEL_GRACE_SECONDS)
-            return  # exited within the grace period — SIGTERM teardown worked
+            await asyncio.wait_for(
+                asyncio.gather(*(p.wait() for p in live)), _CANCEL_GRACE_SECONDS
+            )
+            if not self._live_procs(job):
+                return  # all exited within the grace period — SIGTERM teardown worked
         logger.warning(
             "job %s: still running %.0fs after SIGTERM; escalating to SIGKILL "
             "+ hypervisor recovery",
             job.id,
             _CANCEL_GRACE_SECONDS,
         )
-        self._signal(proc, signal.SIGKILL)
+        for proc in self._live_procs(job):
+            self._signal(proc, signal.SIGKILL)
         await self._docker_kill(job)
         await self._run_recovery(job, output_dir=job.cleanup_output)
         job.recovered = True  # the post-run handler must not recover again
@@ -2234,6 +2246,10 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             logger.warning(
                 "job %s: docker kill nc-backup-%s failed: %s", job.id, job.uuid, exc
             )
+
+    @staticmethod
+    def _live_procs(job: Job) -> list[asyncio.subprocess.Process]:
+        return [p for p in job.procs if p.returncode is None]
 
     @staticmethod
     def _signal(proc: asyncio.subprocess.Process, sig: int) -> None:
