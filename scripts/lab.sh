@@ -46,6 +46,7 @@ GATEWAY_MTLS_DIR="${NCB_ROOT}/gateway/mtls"
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/nc-backup}"
 
 SSHD_DROPIN="${SSHD_DROPIN:-/etc/ssh/sshd_config.d/10-nc-backup.conf}"
+ROOT_KNOWN_HOSTS="${ROOT_KNOWN_HOSTS:-/root/.ssh/known_hosts}"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/nc-backup}"
 APPARMOR_LOCAL="${APPARMOR_LOCAL:-/etc/apparmor.d/local/abstractions/libvirt-qemu}"
 APPARMOR_MARK="# nc-backup: allow virtnbdbackup NBD sockets/scratch"
@@ -292,6 +293,18 @@ authorize_key() {
   grep -qxF "$1" "${SSH_DIR}/authorized_keys" || echo "$1" >>"${SSH_DIR}/authorized_keys"
 }
 
+# virsh's ssh reads root's own known_hosts, not ${SSH_DIR}'s. The container
+# links the two (deploy/docker-entrypoint.sh); so does this, for runs on the
+# host. A file that is already there is kept and learns localhost's keys.
+trust_localhost_as_root() {  # <scanned host keys>
+  install -d -m 700 "$(dirname "$ROOT_KNOWN_HOSTS")"
+  if [ ! -e "$ROOT_KNOWN_HOSTS" ] && [ ! -L "$ROOT_KNOWN_HOSTS" ]; then
+    ln -s "${SSH_DIR}/known_hosts" "$ROOT_KNOWN_HOSTS"
+  elif ! ssh-keygen -F localhost -f "$ROOT_KNOWN_HOSTS" >/dev/null 2>&1; then
+    grep -v '^#' <<<"$1" >>"$ROOT_KNOWN_HOSTS"
+  fi
+}
+
 # The invoking user's on-disk key, copied into ${SSH_DIR}. Echoes the copy's
 # path; fails when there is none (agent-only session, or run as plain root).
 reuse_session_key() {
@@ -362,6 +375,7 @@ CONF
     [ -n "$line" ] || continue
     grep -qxF "$line" "${SSH_DIR}/known_hosts" || echo "$line" >>"${SSH_DIR}/known_hosts"
   done <<<"$scanned"
+  trust_localhost_as_root "$scanned"
 
   # The credentials nc-backup's runner uses; BatchMode forbids prompts, so a
   # broken drop-in/key/permission fails here instead of at the first backup.
@@ -526,6 +540,9 @@ step_teardown() {
     esac
   done
   rm -f "$SUDOERS_FILE" "$NBD_MODULES_LOAD" "$NBD_MODPROBE_CONF"
+  if [ "$(readlink "$ROOT_KNOWN_HOSTS" 2>/dev/null)" = "${SSH_DIR}/known_hosts" ]; then
+    rm -f "$ROOT_KNOWN_HOSTS"
+  fi
   if [ -f "$SSHD_DROPIN" ]; then
     rm -f "$SSHD_DROPIN"
     if have_systemd; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true; fi

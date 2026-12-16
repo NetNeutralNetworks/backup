@@ -42,7 +42,8 @@ jobs:
       - run: sudo make -C scripts ceph nbd ssh ceph-check DATA_FILL=16M
       # Root: the tests read the Ceph key from the libvirt secret, as nc-backup does.
       # ssh: the job tests run again with the host reached as root@localhost.
-      - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=ceph,nbd,ssh python -m pytest -q tests/lab
+      # sudo's own PATH: the runner's has /snap/bin first, where `rbd` is MicroCeph's.
+      - run: sudo env NC_BACKUP_LAB=ceph,nbd,ssh "$(command -v python)" -m pytest -q tests/lab
 
   cloudstack:
     name: cloudstack
