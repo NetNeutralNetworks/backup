@@ -152,7 +152,7 @@ def test_serve_gateway_hashes_password_and_generates_session_secret(
     tmp_path, monkeypatch, certs
 ):
     import yaml
-    from nc_backup import passwords
+    from nc_backup.auth import passwords
     from nc_backup.config import GatewayServiceConfig, load_gateway_config
     from nc_backup.serve import serve_gateway
 

@@ -2,9 +2,9 @@ import subprocess
 
 import pytest
 
-from nc_backup import discovery
 from nc_backup.config import Hypervisor
-from nc_backup.discovery import (
+from nc_backup.hypervisor import discovery
+from nc_backup.hypervisor.discovery import (
     DomainAmbiguous,
     DomainNotFound,
     disk_sizes,  # bound here → unaffected by the autouse disk_sizes stub

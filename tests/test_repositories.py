@@ -11,9 +11,9 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from nc_backup.api import create_api_app
+from nc_backup.auth.security import _TLS_CERT_EXT
 from nc_backup.config import ApiConfig, AppConfig, BackupRepository, CoreConfig
 from nc_backup.routers import repositories as repo_router
-from nc_backup.security import _TLS_CERT_EXT
 
 
 def _app(tmp_path, repos=None, default=None, clusters=None):
@@ -242,13 +242,13 @@ def test_mutations_allowed_for_non_admin_operator(tmp_path):
     from joserfc import jwt
     from joserfc.jwk import OKPKey
 
-    from nc_backup.config import GATEWAY_CN
-    from nc_backup.security import (
+    from nc_backup.auth.security import (
         _TLS_DER_EXT,
         ASSERTION_ALG,
         ASSERTION_AUD,
         ASSERTION_HEADER,
     )
+    from nc_backup.config import GATEWAY_CN
 
     # A ui peer cert + a matching operator assertion (channel-bound to its key).
     priv = ed25519.Ed25519PrivateKey.generate()

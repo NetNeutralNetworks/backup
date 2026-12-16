@@ -32,7 +32,7 @@ from joserfc.errors import JoseError
 from joserfc.jwk import OKPKey
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN
+from ..config import ADMIN_CN, GATEWAY_CN, METRICS_CN
 from .rbac import ALL_PERMISSIONS, Permission, effective_roles
 
 logger = logging.getLogger(__name__)

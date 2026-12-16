@@ -2,7 +2,7 @@
 
 import datetime
 
-from nc_backup.metrics import MetricsStore
+from nc_backup.metrics.store import MetricsStore
 from nc_backup.store import db_live_bytes
 
 
@@ -577,7 +577,7 @@ def _walk_row(**over):
 def test_chain_stats_reports_truncation(tmp_path, monkeypatch):
     """Over the row cap: newest rows kept, truncated flag raised — never a
     silent drop."""
-    import nc_backup.metrics as metrics_mod
+    import nc_backup.metrics.store as metrics_mod
 
     store = MetricsStore(tmp_path / "m.db")
     store.upsert_chain_walk(
@@ -871,7 +871,7 @@ def test_schema_matches_replayed_migrations(tmp_path):
     """_SCHEMA (fresh fast path) and the delta chain must produce the same DB."""
     import sqlite3
 
-    from nc_backup import metrics as metrics_mod
+    from nc_backup.metrics import store as metrics_mod
     from test_store import _fingerprint
 
     fresh = MetricsStore(tmp_path / "fresh.db")
@@ -888,7 +888,7 @@ def test_v2_db_upgrades_in_place_with_data(tmp_path):
     """A deployed pre-migration-3 metrics.db keeps its rows through upgrade."""
     import sqlite3
 
-    from nc_backup import metrics as metrics_mod
+    from nc_backup.metrics import store as metrics_mod
 
     path = tmp_path / "m.db"
     conn = sqlite3.connect(path)

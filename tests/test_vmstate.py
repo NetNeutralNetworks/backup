@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from nc_backup import vmstate
+from nc_backup.hypervisor import vmstate
 
 DOMAIN = """<domain><os>
   <loader readonly='yes' type='pflash'>/usr/share/OVMF/OVMF_CODE.fd</loader>

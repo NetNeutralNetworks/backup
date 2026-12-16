@@ -29,8 +29,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, BinaryIO, TextIO
 from urllib.parse import urlsplit
 
-from . import catalog, discovery, hostkeys, recovery
-from .config import (
+from ..config import (
     AppConfig,
     BackupRepository,
     BackupType,
@@ -41,9 +40,12 @@ from .config import (
     qemu_tls_dir,
     state_dir,
 )
-from .job_errors import JobConflict, JobError
-from .jobs_metrics import JobMetricsMixin, _ResourceSampler
-from .jobs_space import JobSpaceMixin
+from ..hypervisor import discovery, hostkeys, recovery
+from ..metrics.store import MetricsStore
+from ..repository import catalog
+from ..store import JobStore
+from ..util import offer_drop_oldest, replay_then_follow
+from ..util import utcnow_iso as _now
 from .engine import (
     ANSI_RE,
     PROGRESS_RE,
@@ -60,12 +62,11 @@ from .engine import (
     rotation_dir_name,
     with_nbd_port,
 )
-from .jobs_rbd import RbdJobsMixin, RbdRestore, RbdRun, rbd_disks
-from .metrics import MetricsStore
+from .errors import JobConflict, JobError
+from .metrics import JobMetricsMixin, _ResourceSampler
 from .notifications import Notifier
-from .store import JobStore
-from .util import offer_drop_oldest, replay_then_follow
-from .util import utcnow_iso as _now
+from .rbd import RbdJobsMixin, RbdRestore, RbdRun, rbd_disks
+from .space import JobSpaceMixin
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ class _FailureClass:
 # Matched (in order) against each message a backup/restore logs, to turn a
 # failure's exit code into an actionable reason — and, for the remediable cases, to
 # drive a single automatic recovery + retry. Mirrors how virsh host-key errors
-# are classified in discovery.py. See the virtnbdbackup troubleshooting docs.
+# are classified in hypervisor/discovery.py. See the virtnbdbackup troubleshooting docs.
 _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
     _FailureClass(
         name="state-change-lock",
@@ -277,7 +278,7 @@ class Job:
     # Whether this backup runs the post-backup verify phase (per-VM setting,
     # copied at submit time).
     verify: bool = True
-    # Set for a backup the Ceph RBD engine runs (see jobs_rbd.py).
+    # Set for a backup the Ceph RBD engine runs (see jobs/rbd.py).
     rbd: RbdRun | None = None
     # The job's phase is a series of steps (`_run`'s `primary`) that stops
     # between them when cancelled; its task is never cancelled once started.

@@ -27,10 +27,10 @@ from fastapi.responses import PlainTextResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel, ConfigDict
 
-from .. import storage
-from ..prometheus import PROM_CONTENT_TYPE, render_prometheus
-from ..rbac import Permission
-from ..security import require_perm
+from ..auth.rbac import Permission
+from ..auth.security import require_perm
+from ..metrics.prometheus import PROM_CONTENT_TYPE, render_prometheus
+from ..repository import storage
 from .common import VmUuidFilter
 
 router = APIRouter(

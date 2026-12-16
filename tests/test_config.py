@@ -756,7 +756,7 @@ _OIDC = {
 @pytest.mark.parametrize("mode", ["local", "oauth"])  # oauth: break-glass users
 def test_load_gateway_config_initialize_hardens_gateway(tmp_path, mode):
     import yaml
-    from nc_backup import passwords
+    from nc_backup.auth import passwords
 
     p = tmp_path / "gateway.yaml"
     p.write_text(

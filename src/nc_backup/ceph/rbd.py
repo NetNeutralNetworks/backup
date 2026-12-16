@@ -1,6 +1,6 @@
 """Ceph RBD command construction and output parsing.
 
-Pure, like `engine.py`: builds the `rbd` argv that runs on a hypervisor and
+Pure, like `jobs/engine.py`: builds the `rbd` argv that runs on a hypervisor and
 parses its JSON output. Every name that ends up in a command is validated at
 construction (fail closed), so a crafted domain XML can't smuggle an option.
 """

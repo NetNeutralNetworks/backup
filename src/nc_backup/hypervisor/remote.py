@@ -6,8 +6,8 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
+from ..config import Hypervisor
 from . import hostkeys
-from .config import Hypervisor
 
 
 def ssh_prefix(hv: Hypervisor, ssh_dir: Path | None) -> list[str] | None:

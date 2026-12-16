@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import datetime
 from typing import Any
-from .util import iso_to_epoch
+
+from ..util import iso_to_epoch
 
 PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 

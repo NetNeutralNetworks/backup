@@ -1,8 +1,8 @@
 import asyncio
 
 from nc_backup.config import AppConfig
-from nc_backup.jobs import JobConflict, JobManager
-from nc_backup.scheduler import BackupScheduler
+from nc_backup.jobs.manager import JobConflict, JobManager
+from nc_backup.jobs.scheduler import BackupScheduler
 
 
 def _cfg(tmp_path, schedule="0 0 * * *"):
@@ -82,7 +82,7 @@ def test_fire_unknown_vm_is_noop(tmp_path):
 def test_fire_discovery_failure_records_failed_job_and_alerts(tmp_path, monkeypatch):
     """A scheduled run that can't start leaves a failed job + a failure alert
     (a manual submission surfaces the same error as an HTTP response instead)."""
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     class FakeNotifier:
         def __init__(self):

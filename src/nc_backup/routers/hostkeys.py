@@ -2,7 +2,7 @@
 
 Scanning stages fingerprints for review but trusts nothing (`hostkey.scan`);
 **confirming or rejecting a key is a trust decision and requires
-`hostkey.trust`** (admin-tier). See `nc_backup.hostkeys`.
+`hostkey.trust`** (admin-tier). See `nc_backup.hypervisor.hostkeys`.
 """
 
 from __future__ import annotations
@@ -17,10 +17,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import hostkeys
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm
 from ..config import Hypervisor, qemu_ssh_dir
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm
+from ..hypervisor import hostkeys
 from .common import audit, child_or_404, cluster_or_404
 
 router = APIRouter(

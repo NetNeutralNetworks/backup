@@ -16,10 +16,10 @@ import shlex
 
 import pytest
 
-from nc_backup import discovery, hostkeys
+from nc_backup.hypervisor import discovery, hostkeys
 from nc_backup.cli.ca import generate_ca, issue_client_cert, issue_server_cert
 from nc_backup.config import ADMIN_CN, METRICS_CN, GATEWAY_CN
-from nc_backup.discovery import DomainLocation
+from nc_backup.hypervisor.discovery import DomainLocation
 
 
 def fake_locate(

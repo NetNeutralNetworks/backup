@@ -5,10 +5,12 @@ import os
 
 from conftest import fake_locate
 
-from nc_backup import discovery, resource, storage
 from nc_backup.config import AppConfig
-from nc_backup.jobs import Job, JobManager
-from nc_backup.metrics import MetricsStore
+from nc_backup.hypervisor import discovery
+from nc_backup.jobs.manager import Job, JobManager
+from nc_backup.metrics import resource
+from nc_backup.metrics.store import MetricsStore
+from nc_backup.repository import storage
 
 _SAMPLES = [
     (0.0, resource.Sample()),
@@ -300,7 +302,7 @@ def _chain_job(tmp_path, job_id="j1"):
 
 
 def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
-    from nc_backup import jobs_metrics
+    from nc_backup.jobs import metrics as jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
     cfg = AppConfig(
@@ -352,7 +354,7 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
 
 
 def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
-    from nc_backup import jobs_metrics
+    from nc_backup.jobs import metrics as jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
     cfg = AppConfig(
@@ -490,7 +492,7 @@ def test_finalize_publishes_summary_event(tmp_path, monkeypatch):
 
 def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
     """Sample-first cadence: a sub-interval job still records ≥1 sample."""
-    from nc_backup import jobs_metrics
+    from nc_backup.jobs import metrics as jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
     monkeypatch.setattr(jobs_metrics, "_EARLY_INTERVAL", 0.02)
@@ -538,7 +540,7 @@ def test_short_job_gets_at_least_one_sample(tmp_path, monkeypatch):
 
 def test_sampler_adds_up_the_processes_a_job_runs_in_turn(tmp_path, monkeypatch):
     """An RBD backup runs one process per disk, each counting from 0."""
-    from nc_backup import jobs_metrics
+    from nc_backup.jobs import metrics as jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
     monkeypatch.setattr(jobs_metrics, "_EARLY_INTERVAL", 0.01)

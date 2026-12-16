@@ -180,58 +180,78 @@ so the rejected alternatives matter:
 The package lives under `src/nc_backup/`. Responsibilities (see the code and
 [SPEC §3](SPEC.md) for detail):
 
+Top level — configuration, the app and its history store:
+
 - `config.py` — Pydantic v2 models, YAML load + **atomic write** (`tempfile` +
   `os.replace`), secret redaction. Two per-service files, each with a shared
   `tls` section: the API file (`tls` + `backup_server`) and the gateway file
   (`tls` + `gateway`).
-- `engine.py` — pure backup/restore/cleanup logic: builds the command from the
+- `store.py` — `JobStore` on SQLite (operational history only; `user_version`
+  migrations).
+- `api.py` + `routers/` — the FastAPI app and feature routers.
+
+`auth/` — who may call the API:
+
+- `auth/security.py` — mTLS peer-cert extraction + the authorization dependencies
+  (`require_client`, `require_admin`, `is_admin`). The server holds no CA key and
+  issues nothing; it only *verifies* client certs against the CA cert.
+
+`hypervisor/` — what is done on a hypervisor:
+
+- `hypervisor/discovery.py` — `virsh`-based UUID → `(hypervisor, name, state)` using each
+  hypervisor's `uri`, plus disk enumeration for per-VM disk selection.
+- `hypervisor/recovery.py` — conservative, idempotent hypervisor cleanup after a
+  failure/cancel (`domjobabort`, `checkpoint-delete --metadata`, stale
+  socket/scratch removal). Deliberately never touches qcow2 bitmaps.
+- `hypervisor/remote.py` — runs a command on a hypervisor (local execve, or ssh with the
+  pinned host keys); the one place that builds an ssh command line.
+- `hypervisor/vmstate.py` — what a VM needs besides its disks (firmware, NVRAM, kernel,
+  initrd, TPM state): where it lives on the hypervisor, the script that reads
+  and writes it there, and its names in a chain. Pure.
+
+`ceph/` — Ceph RBD commands, file format and mapper:
+
+- `ceph/rbd.py` / `ceph/rbddiff.py` — Ceph RBD command construction with name validation,
+  and the reader for `rbd export-diff` files. Pure, like `jobs/engine.py`.
+- `ceph/rbdmap.py` / `ceph/rbdmap_plugin.py` — maps an RBD chain to `/dev/nbdN` for file
+  restores: nbdkit serves the diff files through a Python plugin, nothing is
+  copied.
+
+`jobs/` — running and scheduling backups, restores and verifies:
+
+- `jobs/engine.py` — pure backup/restore/cleanup logic: builds the command from the
   configurable `runner` templates, UUID-keyed paths, explicit `--level`,
   injected `now`. Runs each job in its own process group (`start_new_session`)
   so it's **addressable for cancellation** regardless of runner, and consumes
   output **line-by-line** for live streaming.
-- `discovery.py` — `virsh`-based UUID → `(hypervisor, name, state)` using each
-  hypervisor's `uri`, plus disk enumeration for per-VM disk selection.
-- `recovery.py` — conservative, idempotent hypervisor cleanup after a
-  failure/cancel (`domjobabort`, `checkpoint-delete --metadata`, stale
-  socket/scratch removal). Deliberately never touches qcow2 bitmaps.
-- `remote.py` — runs a command on a hypervisor (local execve, or ssh with the
-  pinned host keys); the one place that builds an ssh command line.
-- `rbd.py` / `rbddiff.py` — Ceph RBD command construction with name validation,
-  and the reader for `rbd export-diff` files. Pure, like `engine.py`.
-- `vmstate.py` — what a VM needs besides its disks (firmware, NVRAM, kernel,
-  initrd, TPM state): where it lives on the hypervisor, the script that reads
-  and writes it there, and its names in a chain. Pure.
-- `rbdmap.py` / `rbdmap_plugin.py` — maps an RBD chain to `/dev/nbdN` for file
-  restores: nbdkit serves the diff files through a Python plugin, nothing is
-  copied.
-- `jobs_rbd.py` — the Ceph RBD engine as a `JobManager` mixin: picks the engine
+- `jobs/rbd.py` — the Ceph RBD engine as a `JobManager` mixin: picks the engine
   from the VM's disks, snapshots under one freeze, streams `rbd export-diff`
   into the chain, keeps one anchor snapshot per image, verifies the files,
   and restores a chain into new images with `rbd import-diff`.
-- `catalog.py` — filesystem-derived backup catalog: enumerate chains, per-chain
-  detail (`virtnbdrestore -o dump`), delete a chain, retention, orphan handling.
-- `storage.py` — volume free/total (`shutil.disk_usage`) and per-UUID used bytes.
-- `mount.py` — read-only file-restore mounts: maps a chain to `/dev/nbdN`,
-  mounts its filesystems, reaps idle mounts. Refuses compressed chains upfront
-  (`virtnbdmap` cannot map them), keyed off the chain's compression marker.
-- `jobs.py` — `JobManager`: the per-UUID mutex, live job registry, NBD-port
+- `jobs/manager.py` — `JobManager`: the per-UUID mutex, live job registry, NBD-port
   allocation, cancellation handles, and the **progress pub/sub** feeding the
   persisted log, an in-memory ring buffer, and SSE subscribers. Mixins keep
-  it to that core: `jobs_metrics.py` (resource sampling, the coarse per-job
-  summary, chain sizes and the `vm_state` read-model), `jobs_space.py` (the
-  free-space estimate and guard) and `jobs_rbd.py`. `job_errors.py` holds `JobConflict`/`JobError`
-  as a leaf both can raise; both are re-exported from `jobs.py`.
-- `store.py` — `JobStore` on SQLite (operational history only; `user_version`
-  migrations).
-- `scheduler.py` — the APScheduler `AsyncIOScheduler`; one cron trigger per
+  it to that core: `jobs/metrics.py` (resource sampling, the coarse per-job
+  summary, chain sizes and the `vm_state` read-model), `jobs/space.py` (the
+  free-space estimate and guard) and `jobs/rbd.py`. `jobs/errors.py` holds `JobConflict`/`JobError`
+  as a leaf both can raise; both are re-exported from `jobs/manager.py`.
+- `jobs/scheduler.py` — the APScheduler `AsyncIOScheduler`; one cron trigger per
   scheduled VM; reloads on config change; records + alerts on scheduled runs
   that can't even start.
-- `notifications.py` — provider-based failure alerts (Jira Service Management
+- `jobs/notifications.py` — provider-based failure alerts (Jira Service Management
   first), driven by config; no-op when disabled.
-- `security.py` — mTLS peer-cert extraction + the authorization dependencies
-  (`require_client`, `require_admin`, `is_admin`). The server holds no CA key and
-  issues nothing; it only *verifies* client certs against the CA cert.
-- `api.py` + `routers/` — the FastAPI app and feature routers.
+
+`repository/` — the backups on disk:
+
+- `repository/catalog.py` — filesystem-derived backup catalog: enumerate chains, per-chain
+  detail (`virtnbdrestore -o dump`), delete a chain, retention, orphan handling.
+- `repository/storage.py` — volume free/total (`shutil.disk_usage`) and per-UUID used bytes.
+- `repository/mount.py` — read-only file-restore mounts: maps a chain to `/dev/nbdN`,
+  mounts its filesystems, reaps idle mounts. Refuses compressed chains upfront
+  (`virtnbdmap` cannot map them), keyed off the chain's compression marker.
+
+The separate programs:
+
 - `cli/` — the standalone client + local PKI tooling (`nbctl`):
   `cli/client.py` (the API client CLI + `pki init`), `cli/ca.py`
   (in-process CA/leaf primitives), `cli/pki.py` (idempotent bootstrap of the
@@ -303,7 +323,7 @@ is no portable ASGI mechanism for peer certificates (the ASGI TLS-extension PR h
 sat unmerged in uvicorn since 2021), and even Hypercorn — which implements the
 standard extension — would be server-specific, so switching servers wouldn't
 remove the coupling, only relocate it. We therefore keep the adapter confined to
-`security.py` (app code depends only on its scope-key contract, never on uvicorn),
+`auth/security.py` (app code depends only on its scope-key contract, never on uvicorn),
 guard it with the real-TLS `tests/test_mtls.py` and a fast unit test of the
 adapter, and pin an upper uvicorn bound so a version that could change those
 internals is a deliberate, test-gated upgrade rather than a silent break.

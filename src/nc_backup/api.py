@@ -23,28 +23,28 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from . import __version__
-from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig, state_dir
-from .discovery import (
-    DomainAmbiguous,
-    DomainNotFound,
-    HostKeyUnverified,
-    PoolNotFound,
-    PoolQueryError,
-)
-from .jobs import JobConflict, JobManager
-from .metrics import MetricsBus, MetricsStore
-from .mount import MountConflict, MountError, MountManager, MountNotFound
-from .rbac import Permission
-from .repository_cache import DiscoveryCache, HostSampler, RepositoryCache
-from .routers import ALL_ROUTERS
-from .scheduler import BackupScheduler
-from .security import (
+from .auth.rbac import Permission
+from .auth.security import (
     ASSERTION_AUD,
     ASSERTION_HEADER,
     CallerIdentity,
     require_perm,
     resolve_identity,
 )
+from .config import ADMIN_CN, GATEWAY_CN, METRICS_CN, AppConfig, state_dir
+from .hypervisor.discovery import (
+    DomainAmbiguous,
+    DomainNotFound,
+    HostKeyUnverified,
+    PoolNotFound,
+    PoolQueryError,
+)
+from .jobs.manager import JobConflict, JobManager
+from .jobs.scheduler import BackupScheduler
+from .metrics.store import MetricsBus, MetricsStore
+from .repository.cache import DiscoveryCache, HostSampler, RepositoryCache
+from .repository.mount import MountConflict, MountError, MountManager, MountNotFound
+from .routers import ALL_ROUTERS
 
 logger = logging.getLogger(__name__)
 

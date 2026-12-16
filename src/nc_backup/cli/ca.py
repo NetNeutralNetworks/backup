@@ -9,7 +9,7 @@ CA's own: nothing can be reissued once the CA lapses.
 Key algorithms: the CA and server cert use **ECDSA P-256**, because browsers do not
 accept Ed25519 for TLS server certificates and the server cert is browser-facing.
 Client certs stay **Ed25519** — they authenticate only to the Python API, and the
-gateway client key doubles as the user-assertion signing key (see security.py).
+gateway client key doubles as the user-assertion signing key (see auth/security.py).
 """
 
 from __future__ import annotations

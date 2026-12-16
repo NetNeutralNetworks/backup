@@ -12,10 +12,10 @@ from fastapi.responses import PlainTextResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
-from .. import catalog
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm
 from ..config import Cluster, Vm
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm
+from ..repository import catalog
 from .common import (
     ChainComponent,
     VmUuid,

@@ -498,7 +498,7 @@ def _crud_client(tmp_path):
 
 
 def test_hypervisor_status_endpoint_probes_once_within_ttl(tmp_path, monkeypatch):
-    from nc_backup import discovery
+    from nc_backup.hypervisor import discovery
 
     calls = []
 
@@ -523,7 +523,7 @@ def test_hypervisor_status_endpoint_probes_once_within_ttl(tmp_path, monkeypatch
 
 
 def test_hypervisor_status_ttl_zero_disables_cache(tmp_path, monkeypatch):
-    from nc_backup import discovery
+    from nc_backup.hypervisor import discovery
 
     calls = []
     monkeypatch.setattr(
@@ -716,7 +716,7 @@ def test_bulk_vm_add_all_or_nothing(tmp_path):
 
 
 def test_cluster_domains_discovery(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     client, _ = _crud_client(tmp_path)
     client.post(
@@ -783,7 +783,7 @@ from conftest import fake_locate as _fake_locate  # noqa: E402 - shared stub
 
 def _backup_client(tmp_path, command: str, monkeypatch) -> TestClient:
     # No real libvirt in tests — resolve to the first hypervisor.
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     # After a successful backup the job verifies the chain via restore_command
@@ -895,7 +895,7 @@ def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypat
 
 
 def test_backup_requires_backup_dir(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     cfg = AppConfig(
@@ -994,7 +994,7 @@ def test_job_log_endpoint(tmp_path, monkeypatch):
 
 
 def test_backup_writes_to_assigned_repository(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     verify = tmp_path / "vnbrestore"
@@ -1250,7 +1250,7 @@ def test_storage_vms_served_from_cache(tmp_path):
 
 
 def test_restore_runs(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     pool_path = tmp_path / "pool"
     monkeypatch.setattr(discovery, "resolve_pool_path", lambda *a, **k: pool_path)
@@ -1298,7 +1298,8 @@ def test_restore_runs(tmp_path, monkeypatch):
 
 
 def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path, monkeypatch):
-    from nc_backup import catalog, discovery
+    from nc_backup.hypervisor import discovery
+    from nc_backup.repository import catalog
 
     monkeypatch.setattr(discovery, "list_pools", lambda *a, **k: [])
 
@@ -1342,7 +1343,7 @@ def test_restore_isolated_name_is_unique_but_redefine_is_verbatim(
     # redefine=True overwrites the original name verbatim.
     import re
 
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(
         discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
@@ -1405,7 +1406,7 @@ def test_restore_isolated_name_is_unique_but_redefine_is_verbatim(
 
 def test_restore_onto_different_cluster(tmp_path, monkeypatch):
     # A configured VM (home cluster c1) can be restored onto another cluster c2.
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(
         discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
@@ -1463,7 +1464,7 @@ def test_restore_onto_different_cluster(tmp_path, monkeypatch):
 def test_restore_per_disk_files_only(tmp_path, monkeypatch):
     # A files-only restore of a disk subset runs virtnbdrestore once per disk
     # (its -d takes a single dev), all in one job.
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     monkeypatch.setattr(
@@ -1514,7 +1515,7 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
 
 
 def test_restore_pools_endpoint_lists_pools(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     pools = [
         discovery.StoragePool("default", "dir", "/pools/default", True, 100, 40),
@@ -1545,7 +1546,7 @@ def test_restore_pools_endpoint_lists_pools(tmp_path, monkeypatch):
 
 
 def test_restore_rejects_unknown_pool(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     def _reject(*a, **k):
         raise discovery.PoolNotFound("bad")
@@ -1701,7 +1702,7 @@ def test_cleanup_keep_forever_and_busy_skip(tmp_path, monkeypatch):
 
 
 def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     # stub virtnbdbackup that writes a real data file → the new chain is functional
@@ -2012,8 +2013,8 @@ def test_storage_per_repository_breakdown(tmp_path):
 
 
 def test_orphan_restore(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
-    from nc_backup import catalog
+    import nc_backup.hypervisor.discovery as discovery
+    from nc_backup.repository import catalog
 
     monkeypatch.setattr(
         discovery, "resolve_pool_path", lambda *a, **k: tmp_path / "pool"
@@ -2087,7 +2088,7 @@ def test_job_records_and_exposes_commands(tmp_path, monkeypatch):
 
 
 def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
     stub = _stub(tmp_path, "echo hi\nexit 0\n")
@@ -2272,8 +2273,8 @@ def _keyscan_stub(keys_by_host):
 
 
 def test_hostkeys_scan_endpoint_routing(tmp_path, monkeypatch):
-    from nc_backup import hostkeys
-    from nc_backup.hostkeys import ScanResult
+    from nc_backup.hypervisor import hostkeys
+    from nc_backup.hypervisor.hostkeys import ScanResult
 
     client, _ = _hostkeys_client(tmp_path, _cluster_with_hv())
     seen = {}
@@ -2315,7 +2316,7 @@ def test_hostkeys_scan_endpoint_routing(tmp_path, monkeypatch):
 def test_hostkeys_pending_confirm_reject_flow(tmp_path):
     import base64
 
-    from nc_backup import hostkeys
+    from nc_backup.hypervisor import hostkeys
 
     key_a = base64.b64encode(b"a").decode()
     key_b = base64.b64encode(b"b").decode()
@@ -2367,8 +2368,8 @@ def test_hostkeys_pending_confirm_reject_flow(tmp_path):
 
 
 def test_add_hypervisor_scans_and_reports_pending(tmp_path, monkeypatch):
-    from nc_backup import hostkeys
-    from nc_backup.hostkeys import PendingEntry, ScanResult
+    from nc_backup.hypervisor import hostkeys
+    from nc_backup.hypervisor.hostkeys import PendingEntry, ScanResult
 
     client, _ = _hostkeys_client(tmp_path)
     client.post("/api/v1/clusters", json={"name": "c1"})
@@ -2440,9 +2441,9 @@ def test_add_hypervisor_scan_failure_never_fails_crud(tmp_path):
 
 
 def test_vm_engine_is_reported_and_unusable_vms_are_refused(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
-    from nc_backup import rbd
-    from nc_backup.discovery import Disk
+    import nc_backup.hypervisor.discovery as discovery
+    from nc_backup.ceph import rbd
+    from nc_backup.hypervisor.discovery import Disk
 
     ceph, mixed, plain = (f"{c * 8}-1111-1111-1111-111111111111" for c in "abc")
     image = Disk("vda", "network", rbd.Image("libvirt", "g-vda"))
@@ -2500,7 +2501,7 @@ def test_vm_engine_is_reported_and_unusable_vms_are_refused(tmp_path, monkeypatc
 
 
 def test_pools_endpoint_lists_one_kind(tmp_path, monkeypatch):
-    import nc_backup.discovery as discovery
+    import nc_backup.hypervisor.discovery as discovery
 
     seen = []
 

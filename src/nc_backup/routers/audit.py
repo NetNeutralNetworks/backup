@@ -15,8 +15,8 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel
 
-from ..rbac import Permission
-from ..security import require_perm
+from ..auth.rbac import Permission
+from ..auth.security import require_perm
 
 router = APIRouter(prefix="/api/v1", tags=["audit"])
 

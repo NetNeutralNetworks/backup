@@ -9,9 +9,9 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from nc_backup import discovery
 from nc_backup.api import create_api_app
 from nc_backup.config import AppConfig
+from nc_backup.hypervisor import discovery
 
 _UUID = "a1a1a1a1-1111-1111-1111-111111111111"
 

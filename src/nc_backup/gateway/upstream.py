@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 
 import httpx2 as httpx
 
-from ..security import ASSERTION_HEADER
+from ..auth.security import ASSERTION_HEADER
 
 logger = logging.getLogger(__name__)
 

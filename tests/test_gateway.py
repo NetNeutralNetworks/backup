@@ -19,7 +19,7 @@ from starlette.testclient import TestClient
 import nc_backup
 from nc_backup.config import GatewayConfig, server_bundle
 from nc_backup.gateway import app as gateway_app
-from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+from nc_backup.auth.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
 
 _LOOPBACK = ("127.0.0.1", 40000)  # mode=none is granted to loopback peers only
@@ -422,7 +422,7 @@ def test_security_headers_present_on_every_response(app):
 
 
 def test_login_works_against_a_hashed_stored_password(monkeypatch):
-    from nc_backup.passwords import hash_password
+    from nc_backup.auth.passwords import hash_password
 
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = _cfg()

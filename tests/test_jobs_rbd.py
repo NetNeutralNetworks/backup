@@ -16,10 +16,13 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from conftest import fake_locate
-from nc_backup import catalog, discovery, jobs_rbd, rbd, rbddiff, vmstate
+from nc_backup.repository import catalog
+from nc_backup.hypervisor import discovery, vmstate
+from nc_backup.jobs import rbd as jobs_rbd
+from nc_backup.ceph import rbd, rbddiff
 from nc_backup.config import AppConfig, state_dir
-from nc_backup.discovery import Disk
-from nc_backup.jobs import JobManager
+from nc_backup.hypervisor.discovery import Disk
+from nc_backup.jobs.manager import JobManager
 
 UUID = "11111111-1111-1111-1111-111111111111"
 

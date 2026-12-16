@@ -33,7 +33,7 @@ from nc_backup.config import (
     CoreConfig,
     RepositoriesConfig,
 )
-from nc_backup.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
+from nc_backup.auth.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 from nc_backup.serve import https_config
 
 

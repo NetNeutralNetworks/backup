@@ -29,8 +29,8 @@ import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .store import open_db, trim_to_size, upsert_sql
-from .util import offer_drop_oldest
+from ..store import open_db, trim_to_size, upsert_sql
+from ..util import offer_drop_oldest
 
 logger = logging.getLogger(__name__)
 

@@ -15,11 +15,7 @@ from collections.abc import Callable
 
 import httpx2 as httpx
 
-from .config import (
-    AppConfig,
-    JiraServiceManagementConfig,
-    NotificationProvider,
-)
+from ..config import AppConfig, JiraServiceManagementConfig, NotificationProvider
 
 logger = logging.getLogger(__name__)
 

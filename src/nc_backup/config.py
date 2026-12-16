@@ -30,8 +30,8 @@ from pydantic import (
     model_validator,
 )
 
-from .passwords import hash_password, is_hashed
-from .rbac import ALL_PERMISSIONS, Permission
+from .auth.passwords import hash_password, is_hashed
+from .auth.rbac import ALL_PERMISSIONS, Permission
 
 logger = logging.getLogger(__name__)
 

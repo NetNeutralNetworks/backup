@@ -29,8 +29,9 @@ import uuid as uuidlib
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from . import rbddiff, storage
-from .util import make_runner
+from ..ceph import rbddiff
+from ..util import make_runner
+from . import storage
 
 logger = logging.getLogger(__name__)
 

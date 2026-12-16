@@ -44,9 +44,9 @@ from joserfc.jwk import OKPKey
 
 from .. import __version__
 from ..config import AuthMode, CoreConfig, GatewayConfig, server_bundle, state_dir
-from ..passwords import hash_password, verify_password
-from ..rbac import Permission, role_grants
-from ..security import ASSERTION_HEADER, ASSERTION_TTL, mint_assertion
+from ..auth.passwords import hash_password, verify_password
+from ..auth.rbac import Permission, role_grants
+from ..auth.security import ASSERTION_HEADER, ASSERTION_TTL, mint_assertion
 from .broker import EventBroker
 from .cache import FleetCache
 from .fleet import SharedResults, make_fleet_routes

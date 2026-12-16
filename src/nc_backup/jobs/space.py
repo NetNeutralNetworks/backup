@@ -1,7 +1,7 @@
 """The free-space guard for `JobManager`, as a mixin.
 
 Estimating what a backup will write and refusing it when the repository volume
-would drop below `backup.min_free_percent`. Split out of `jobs.py`; `JobManager`
+would drop below `backup.min_free_percent`. Split out of `manager.py`; `JobManager`
 mixes it in, so `self` is the same object.
 """
 
@@ -13,13 +13,14 @@ import re
 import subprocess
 from typing import TYPE_CHECKING
 
-from . import discovery, storage
-from .config import Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir
+from ..config import Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir
+from ..hypervisor import discovery
+from ..repository import storage
 from .engine import BackupSpec, build_backup_argv, parse_log_records
-from .job_errors import JobError
+from .errors import JobError
 
 if TYPE_CHECKING:
-    from .jobs import Job
+    from .manager import Job
 
 logger = logging.getLogger(__name__)
 

@@ -33,8 +33,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-from .config import Hypervisor, _atomic_write
-from .util import Runner, make_runner, probe_map
+from ..config import Hypervisor, _atomic_write
+from ..util import Runner, make_runner, probe_map
 
 logger = logging.getLogger(__name__)
 

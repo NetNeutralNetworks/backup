@@ -15,10 +15,12 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from nc_backup import catalog, discovery, rbd, rbddiff, rbdmap
+from nc_backup.ceph import rbd, rbddiff, rbdmap
 from nc_backup.config import AppConfig, Hypervisor
-from nc_backup.jobs import JobManager
-from nc_backup.mount import MountManager
+from nc_backup.hypervisor import discovery
+from nc_backup.jobs.manager import JobManager
+from nc_backup.repository import catalog
+from nc_backup.repository.mount import MountManager
 
 pytestmark = pytest.mark.skipif(
     "ceph" not in os.environ.get("NC_BACKUP_LAB", "").split(","),

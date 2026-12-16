@@ -1,7 +1,7 @@
 """The Ceph RBD backup engine for `JobManager`, as a mixin.
 
 A VM whose disks are all RBD images is backed up with image snapshots and
-`rbd export-diff`: the commands run on the hypervisor (see `rbd.py`) and each
+`rbd export-diff`: the commands run on the hypervisor (see `ceph/rbd.py`) and each
 diff streams back into the chain folder. `JobManager` mixes this in, so `self`
 is the same object.
 """
@@ -26,13 +26,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
-from . import catalog, discovery, rbd, rbddiff, remote, vmstate
-from .config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir, state_dir
+from ..ceph import rbd, rbddiff
+from ..config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir, state_dir
+from ..hypervisor import discovery, remote, vmstate
+from ..repository import catalog
 from .engine import chain_dir_name
-from .job_errors import JobError
+from .errors import JobError
 
 if TYPE_CHECKING:
-    from .jobs import Job
+    from .manager import Job
 
 logger = logging.getLogger(__name__)
 

@@ -2,10 +2,10 @@
 
 import asyncio
 
-from nc_backup import discovery
 from nc_backup.config import AppConfig
-from nc_backup.discovery import DomainLocation
-from nc_backup.jobs import JobManager
+from nc_backup.hypervisor import discovery
+from nc_backup.hypervisor.discovery import DomainLocation
+from nc_backup.jobs.manager import JobManager
 
 
 def _slow_stub(tmp_path):

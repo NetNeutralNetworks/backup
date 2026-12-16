@@ -16,7 +16,7 @@ import httpx2 as httpx
 from nc_backup.gateway.cache import FleetCache
 from nc_backup.gateway.ingest import FleetIngest
 from nc_backup.store import db_live_bytes
-from nc_backup.security import ASSERTION_HEADER
+from nc_backup.auth.security import ASSERTION_HEADER
 
 
 def _settings(**over):
@@ -124,7 +124,7 @@ def _ingest(tmp_path, client, **over):
 
 def test_fleetcache_config_defaults():
     from nc_backup.config import GatewayConfig
-    from nc_backup.rbac import BUILTIN_ROLES, Permission
+    from nc_backup.auth.rbac import BUILTIN_ROLES, Permission
 
     c = GatewayConfig().cache
     assert c.enabled is True

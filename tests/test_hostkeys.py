@@ -11,7 +11,7 @@ import subprocess
 import pytest
 
 from nc_backup.config import Hypervisor
-from nc_backup.hostkeys import (
+from nc_backup.hypervisor.hostkeys import (
     augment_uri,
     confirm,
     fingerprint,
@@ -395,7 +395,7 @@ def test_augment_uri_keyfile_only_when_present(tmp_path):
 
 
 def test_private_key_prefers_ed25519_then_none(tmp_path):
-    from nc_backup.hostkeys import private_key
+    from nc_backup.hypervisor.hostkeys import private_key
 
     assert private_key(tmp_path) is None
     (tmp_path / "id_rsa").write_text("k")

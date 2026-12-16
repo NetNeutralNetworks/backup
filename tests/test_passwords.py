@@ -1,6 +1,6 @@
 import hashlib
 
-from nc_backup import passwords
+from nc_backup.auth import passwords
 
 
 def test_verify_plaintext_and_pbkdf2():

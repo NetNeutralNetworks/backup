@@ -16,9 +16,9 @@ from types import SimpleNamespace
 import pytest
 from conftest import json_record
 
-from nc_backup import mount
 from nc_backup.config import AppConfig
-from nc_backup.mount import (
+from nc_backup.repository import mount
+from nc_backup.repository.mount import (
     MountConflict,
     MountError,
     MountManager,
@@ -153,7 +153,7 @@ def _chain(tmp_path, *disks):
 
 
 def test_open_denies_compressed_chain(tmp_path):
-    from nc_backup import catalog
+    from nc_backup.repository import catalog
 
     cdir = _chain(tmp_path, "vda")
     catalog.write_chain_meta(cdir, compress=True, compress_level=8)
@@ -167,7 +167,8 @@ def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
     """The chain's engine picks the mapper; everything after is the same."""
     import sys
 
-    from nc_backup import catalog, rbdmap
+    from nc_backup.ceph import rbdmap
+    from nc_backup.repository import catalog
 
     cdir = _chain(tmp_path, "vda")
     catalog.write_chain_meta(cdir, False, None, engine="rbd", disks={"vda": "p/i"})
@@ -197,7 +198,7 @@ def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
 
 
 def test_open_allows_uncompressed_marked_chain(tmp_path, monkeypatch):
-    from nc_backup import catalog
+    from nc_backup.repository import catalog
 
     cdir = _chain(tmp_path, "vda")
     catalog.write_chain_meta(cdir, compress=False, compress_level=None)
@@ -309,7 +310,7 @@ def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
 
 
 def test_mount_records_metrics(tmp_path, monkeypatch):
-    from nc_backup.metrics import MetricsStore
+    from nc_backup.metrics.store import MetricsStore
 
     _chain(tmp_path, "vda")
     store = MetricsStore(tmp_path / "m.db")

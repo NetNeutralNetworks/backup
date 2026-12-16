@@ -21,9 +21,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from ..engine import BackupLevel
-from ..rbac import Permission
-from ..security import CallerIdentity, require_perm
+from ..auth.rbac import Permission
+from ..auth.security import CallerIdentity, require_perm
+from ..jobs.engine import BackupLevel
 from .common import VmUuidField, audit, strip_commands_unless_exposed, vm_or_404
 from .jobs import JobRecord
 
