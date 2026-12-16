@@ -3263,6 +3263,12 @@ components:
           type: string
           title: Engine
           default: virtnbd
+        ceph_pools:
+          items:
+            type: string
+          type: array
+          title: Ceph Pools
+          default: []
         modified:
           type: string
           title: Modified
@@ -3641,6 +3647,12 @@ components:
           type: string
           title: Engine
           default: virtnbd
+        ceph_pools:
+          items:
+            type: string
+          type: array
+          title: Ceph Pools
+          default: []
         modified:
           type: string
           title: Modified
@@ -4672,6 +4684,11 @@ components:
           - type: string
           - type: 'null'
           title: Level
+        engine:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Engine
         status:
           anyOf:
           - type: string

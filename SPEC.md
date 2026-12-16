@@ -127,7 +127,7 @@ new chain folder** when:
 - the VM's `type` is `copy`, or
 - the rotation period has no chain yet, or
 - the VM's **last job was broken** (failed / cancelled / interrupted — chain
-  suspect), or
+  suspect; not a run that took its own work back, see below), or
 - the VM's **compression was toggled** on↔off versus the latest chain (a chain
   mixing compressed and uncompressed data files is no longer mappable), or
 - the latest chain was written by the **other engine** (the VM's disks moved
@@ -884,7 +884,9 @@ for any chain (§9).
 virtnbdbackup; a VM with both, or an RBD disk with an unsafe name or no libvirt
 secret, is refused (400) whatever `disks` selects. The same check runs when a
 VM is added or updated (a VM no hypervisor defines right now is not checked),
-and `GET /vms/{uuid}/location` reports the `engine`. `compress` and `raw` are
+and `GET /vms/{uuid}/location` reports the `engine`. A job record carries the
+`engine` (`virtnbd` | `rbd`) of its backup, or of the chain its restore or
+verify reads. `compress` and `raw` are
 refused for a Ceph RBD VM. Every `rbd` and `virsh` call runs on the VM's
 hypervisor (`rbd` through the wrapper script in `ceph/rbd.py`: the cephx key is read
 from the libvirt secret into a 0600 file under `/run` and never leaves the
@@ -946,8 +948,10 @@ map. An incremental becomes a new full when that map changed or an image no
 longer has the chain's newest snapshot.
 
 - **Failure / cancel:** the run removes its own snapshots and partial files;
-  earlier points stay intact. A cancelled incremental leaves the chain
-  continuable; after a failure the next backup is a full (as for virtnbd). A
+  earlier points and the anchor snapshot stay. After a failed or cancelled
+  incremental or differential the next backup continues the chain from that
+  anchor. When a snapshot or file could not be removed, or the service was
+  stopped mid-run, the next backup is a full. A
   started RBD job is cancelled between its steps (or by SIGTERM to a running
   export), never mid-freeze.
 - **Frozen guests:** before quiescing, the release command is written to
@@ -972,7 +976,13 @@ longer has the chain's newest snapshot.
   for every disk first — it fails on a taken name, so an existing image is
   never written — then `rbd import-diff -` per chain file in order, fed from
   the repository over SSH, then the imported `ncbackup-*` snapshots are
-  removed. `define` rewrites the saved `vmconfig` as `virtnbdrestore -c`
+  removed. Each image is created with the parameters saved in its
+  `.rbd.json`: object size, features, striping and — in its original pool
+  only — the data pool. A backup without that file gets the pool's defaults
+  (noted in the job log); saved values that are not safe in a command refuse
+  the restore (400). An import reads its file from stdin, so `rbd` reports
+  no progress for it: the job publishes `Importing <file>: N% complete...`
+  frames from how far the file has been read. `define` rewrites the saved `vmconfig` as `virtnbdrestore -c`
   does — no uuid, no MAC addresses, only the restored disks, on the new
   images — and defines it (not started) as
   `<name>-restored-<YYYYmmdd_HHMMSS>`, or with `redefine` as `<name>`, which
@@ -986,8 +996,13 @@ longer has the chain's newest snapshot.
   A VM that was marked for autostart is marked again.
 - **Anchor snapshots:** deleting a chain through the API, or removing its VM
   from the config, removes the snapshots that chain left on its images
-  (best-effort, through one of the cluster's hypervisors). An orphan's chain
-  has no hypervisor to ask: remove a leftover with `rbd snap rm`.
+  (best-effort, through one of the cluster's hypervisors). An orphan's
+  chains are asked for on the cluster its `meta.json` names; when that
+  cluster is no longer configured there is no hypervisor to ask: remove a
+  leftover with `rbd snap rm`.
+- **Job I/O metrics:** the sampler reads each process some time before it
+  ends, so the last reading of a backup or restore is raised to the bytes the
+  job streamed (the size of the files exported or imported).
 - **Settings that do not apply:** `compress` and `raw` (refused when the VM is
   added or updated; noted in the job log otherwise).
 
@@ -1152,7 +1167,8 @@ distinct `command` events on the stream; suppressed by
   `?force=true`; 409 if a job runs). Both listings expose a chain's
   `restore_points` (`--until` tokens, derived from `.data` filenames: full = `0`,
   then each increment's checkpoint name; empty for single-backup chains) and its
-  `disks` (target devs), and its `engine`. Raw disks are always full-copied
+  `disks` (target devs), and its `engine`; the chain list also gives an RBD
+  chain's `ceph_pools` (the Ceph pools of its images). Raw disks are always full-copied
   (dirty bitmaps are qcow2-only).
 - **File restore (read-only mount):** `POST /mounts {uuid, rotation, chain,
   point?, disk?}` maps one disk of a chain to a `/dev/nbdN` with `virtnbdmap`
@@ -1443,7 +1459,9 @@ behaviour.
   no bitmaps and are always full-copied.
 - A **broken last job** (failed/cancelled/interrupted) makes the chain suspect,
   so the next run starts a fresh full in a new chain folder rather than layering
-  an increment on possibly-corrupt state.
+  an increment on possibly-corrupt state. A job with `chain_intact` is not
+  broken: a cancelled incremental whose leaf checkpoint was reverted, or a
+  failed or cancelled RBD incremental that removed its own snapshots and files.
 
 ### Concurrency & liveness
 

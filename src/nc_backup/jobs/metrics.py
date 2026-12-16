@@ -47,6 +47,14 @@ def _carried(done: resource.Sample, now: resource.Sample) -> resource.Sample:
     return resource.Sample(**{**summed, "rss_bytes": now.rss_bytes})
 
 
+def _at_least(s: resource.Sample, kind: str, streamed: int) -> resource.Sample:
+    """`s` with the totals a job that streamed `streamed` bytes at least has: in
+    from the hypervisor for a backup, out to it for a restore."""
+    net = "sock_rx" if kind == "backup" else "sock_tx"
+    floors = {f: max(getattr(s, f), streamed) for f in ("rchar", "wchar", net)}
+    return dataclasses.replace(s, **floors)
+
+
 class _ResourceSampler:
     """Samples a running job's process resource counters into the metrics store.
 
@@ -56,6 +64,8 @@ class _ResourceSampler:
     summary. `/proc` counters are cumulative from process start, and a job that
     runs several processes in turn (an RBD backup: one per disk) carries the
     earlier ones' totals along, so the last reading holds the run's totals.
+    A process is last read some time before it ends, so `stop` adds a reading
+    that is no lower than what the job is known to have streamed.
     Best-effort: a failed read is skipped.
     """
 
@@ -105,29 +115,31 @@ class _ResourceSampler:
                     self._done = _carried(self._done, self._last)
                 self._proc = proc
             self._last = s
-            s = _carried(self._done, s)
-            self.samples.append((time.monotonic(), s))
-            row = {
-                "ts": _now(),
-                "job_id": self._job.id,
-                "uuid": self._job.uuid,
-                "kind": self._kind,
-                "rchar": s.rchar,
-                "wchar": s.wchar,
-                "read_bytes": s.read_bytes,
-                "write_bytes": s.write_bytes,
-                "sock_rx": s.sock_rx,
-                "sock_tx": s.sock_tx,
-                "cpu_seconds": s.cpu_seconds,
-                "rss_bytes": s.rss_bytes,
-            }
-            try:
-                await asyncio.to_thread(self._metrics.append_resource, [row])
-            except Exception:  # a write failure must never disturb the job
-                logger.exception("job %s: resource sample write failed", self._job.id)
-            if self._bus is not None:
-                self._bus.publish("resource", row)
+            await self._record(_carried(self._done, s))
             await asyncio.sleep(interval)
+
+    async def _record(self, s: resource.Sample) -> None:
+        self.samples.append((time.monotonic(), s))
+        row = {
+            "ts": _now(),
+            "job_id": self._job.id,
+            "uuid": self._job.uuid,
+            "kind": self._kind,
+            "rchar": s.rchar,
+            "wchar": s.wchar,
+            "read_bytes": s.read_bytes,
+            "write_bytes": s.write_bytes,
+            "sock_rx": s.sock_rx,
+            "sock_tx": s.sock_tx,
+            "cpu_seconds": s.cpu_seconds,
+            "rss_bytes": s.rss_bytes,
+        }
+        try:
+            await asyncio.to_thread(self._metrics.append_resource, [row])
+        except Exception:  # a write failure must never disturb the job
+            logger.exception("job %s: resource sample write failed", self._job.id)
+        if self._bus is not None:
+            self._bus.publish("resource", row)
 
     async def stop(self) -> None:
         self.duration = time.monotonic() - self._t0
@@ -136,6 +148,11 @@ class _ResourceSampler:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        # A backup's verify is sampled apart and streams nothing.
+        streamed = self._job.streamed_bytes if self._kind != "verify" else 0
+        if streamed:
+            last = self.samples[-1][1] if self.samples else resource.Sample()
+            await self._record(_at_least(last, self._kind, streamed))
 
 
 class JobMetricsMixin:

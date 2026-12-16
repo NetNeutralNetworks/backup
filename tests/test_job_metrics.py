@@ -3,6 +3,8 @@
 import asyncio
 import os
 
+import pytest
+
 from conftest import fake_locate
 
 from nc_backup.config import AppConfig
@@ -579,6 +581,50 @@ def test_sampler_adds_up_the_processes_a_job_runs_in_turn(tmp_path, monkeypatch)
     assert totals == sorted(totals)  # never falls back to 0 at the second process
     assert samples[-1].sock_rx == samples[-1].wchar == 100 * reads[1] + 7 * reads[2]
     assert samples[-1].rss_bytes == 2  # memory is the running process's own
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        # rchar, wchar, sock_rx, sock_tx
+        ("backup", (100, 160, 100, 5)),
+        ("restore", (100, 160, 5, 100)),
+        ("verify", (60, 160, 5, 5)),
+    ],
+)
+def test_sampler_ends_no_lower_than_what_the_job_streamed(
+    tmp_path, monkeypatch, kind, expected
+):
+    """A process is last read some time before it ends; the bytes an RBD job
+    is known to have streamed top its totals up. Not a verify's: it streams
+    nothing."""
+    from nc_backup.jobs import metrics as jobs_metrics
+
+    store = MetricsStore(tmp_path / "m.db")
+    monkeypatch.setattr(jobs_metrics, "_EARLY_INTERVAL", 0.01)
+    read = resource.Sample(rchar=60, wchar=160, sock_rx=5, sock_tx=5)
+    monkeypatch.setattr(resource, "sample", lambda pid: read)
+
+    class _Proc:
+        pid, returncode = 1, None
+
+    job = Job(id="tail", uuid="u", cluster="c1", kind="backup", level="full")
+    job.streamed_bytes = 100
+
+    async def scenario(proc):
+        sampler = jobs_metrics._ResourceSampler(job, store, 3.0, kind)
+        sampler.start()
+        job.proc = proc
+        while proc and not sampler.samples:
+            await asyncio.sleep(0.005)
+        await sampler.stop()
+        return [s for _, s in sampler.samples]
+
+    last = asyncio.run(scenario(_Proc()))[-1]
+    assert (last.rchar, last.wchar, last.sock_rx, last.sock_tx) == expected
+    # A job too short to be read at all still gets its totals.
+    samples = asyncio.run(scenario(None))
+    assert [s.rchar for s in samples] == ([] if kind == "verify" else [100])
 
 
 def test_last_verify_recorded_for_verify_and_backup_jobs(tmp_path):

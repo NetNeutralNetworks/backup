@@ -926,6 +926,7 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
 
     job = asyncio.run(scenario())
     assert job.status == "succeeded", job.error
+    assert job.summary()["engine"] == "virtnbd"
     assert catalog.chain_is_compressed(job.output_dir) is True
     assert catalog.read_chain_meta(job.output_dir)["compress_level"] == 5
 

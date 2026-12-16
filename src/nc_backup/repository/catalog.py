@@ -222,6 +222,14 @@ def chain_engine(chain_dir: pathlib.Path | str) -> str:
     return "rbd" if meta is not None and meta.get("engine") == "rbd" else "virtnbd"
 
 
+def chain_ceph_pools(chain_dir: pathlib.Path | str) -> list[str]:
+    """The Ceph pools holding the images an RBD chain backs up; none for any
+    other chain."""
+    disks = (read_chain_meta(chain_dir) or {}).get("disks")
+    specs = disks.values() if isinstance(disks, dict) else []
+    return sorted({s.split("/")[0] for s in specs if isinstance(s, str)})
+
+
 # virtnbdbackup data files: <disk>.<level>[.<checkpointName>].data — full/copy
 # carry no checkpoint segment; inc embeds the checkpoint name that
 # `virtnbdrestore --until` matches (e.g. "virtnbdbackup.1"). A diff is named
@@ -496,6 +504,7 @@ def list_chains(
                 },
                 "disks": _disks_from_matches(matches),
                 "engine": chain_engine(chain.path),
+                "ceph_pools": chain_ceph_pools(chain.path),
                 "modified": _iso(mtime),
                 "mtime": mtime,  # cache/read-model key (see ChainSizeCache)
             }

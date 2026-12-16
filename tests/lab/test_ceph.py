@@ -571,7 +571,9 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
     restored: list[rbd.Image] = []
     chain = None
     try:
-        _rbd(image, ["create", "--size", "4M", image.spec], check=True)
+        # Not built as the pool's defaults would: a restore has to copy that.
+        built = ["--object-size", "1M", "--image-feature", "layering,exclusive-lock"]
+        _rbd(image, ["create", "--size", "4M", *built, image.spec], check=True)
         for path, content in files.items():
             with open(path, "wb") as f:
                 f.write(content)
@@ -631,6 +633,15 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
         (copy,) = set(_virsh("list", "--all", "--name").stdout.split()) - domains_before
         xml = _virsh("dumpxml", "--inactive", copy).stdout
         restored = [d.rbd for d in discovery.parse_disks(xml) if d.rbd is not None]
+        how = [
+            json.loads(_rbd(i, rbd.info(i), text=True, check=True).stdout)
+            for i in (image, *restored)
+        ]
+        assert [(i["object_size"], i["features"]) for i in how] == [
+            (1 << 20, ["layering", "exclusive-lock"])
+        ] * 2
+        assert restore.progress == "Importing vda.full.data: 100% complete...done."
+        assert restore.engine == backup.engine == "rbd"
         for path, content in files.items():
             with open(path, "rb") as f:
                 assert f.read() == content
@@ -652,12 +663,7 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
             _rbd(target, rbd.remove(target))
         if chain is not None:
             _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, 0)))
-        # A client that just closed the image can stay its watcher for 30 s.
-        for _ in range(8):
-            removed = _rbd(image, ["rm", image.spec])
-            if removed.returncode != 16:
-                break
-            time.sleep(5)
+        removed = _rbd(image, ["rm", image.spec])
         for path in [*files, *swtpm]:
             if os.path.isdir(path):
                 shutil.rmtree(path)

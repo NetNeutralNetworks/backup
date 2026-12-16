@@ -340,7 +340,9 @@ cd ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}
 cat chain.meta.json                               # disk → pool/image it came from
 sha256sum -c *.sha256                             # files are intact
 
-rbd create --size 1 ${POOL}/${NEW_IMAGE}          # import-diff resizes it
+cat vda.ncbackup.0.rbd.json                       # object size, features, data pool
+rbd create --size 1 ${POOL}/${NEW_IMAGE}          # import-diff resizes it; add
+                                                  # --object-size, --image-feature … to match
 rbd import-diff vda.full.data ${POOL}/${NEW_IMAGE}
 rbd import-diff vda.inc.ncbackup.1.data ${POOL}/${NEW_IMAGE}   # … up to the point wanted
 rbd snap purge ${POOL}/${NEW_IMAGE}               # drop the imported ncbackup-* snapshots

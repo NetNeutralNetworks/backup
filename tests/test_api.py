@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from nc_backup.api import create_api_app
 from nc_backup.config import AppConfig, load_api_config
+from nc_backup.repository import catalog
 
 
 def load_config(path):
@@ -1938,6 +1939,45 @@ def test_prune_orphan(tmp_path, monkeypatch):
         ).status_code
         == 404
     )
+
+
+def test_deleting_an_orphans_rbd_chain_asks_its_last_cluster(tmp_path, monkeypatch):
+    """The snapshots an RBD chain kept on its images go with the chain, also
+    when the VM is no longer configured: its metadata names the cluster."""
+    app = _catalog_app(tmp_path)
+    orphan = "a9a9a9a9-9999-9999-9999-999999999999"
+    asked = []
+    monkeypatch.setattr(
+        app.state.jobs,
+        "drop_rbd_anchors",
+        lambda cluster, chain: asked.append((cluster.name, chain.name)),
+    )
+    c = TestClient(app)
+
+    def seed(chain, cluster, engine="rbd"):
+        d = _seed_chain(tmp_path / "b", orphan, "r", chain)
+        catalog.write_chain_meta(d, False, None, engine=engine, disks={})
+        catalog.write_meta(
+            tmp_path / "b",
+            orphan,
+            name="gone",
+            cluster=cluster,
+            raw=False,
+            deleted_at="x",
+        )
+
+    url = f"/api/v1/vms/{orphan}/backups"
+    seed("c1", "c1")
+    seed("c2", "c1")
+    assert c.delete(f"{url}/r/c1?force=true").status_code == 204
+    assert asked == [("c1", "c1")]
+    assert c.delete(f"{url}?force=true").status_code == 204  # prune: every chain
+    assert asked == [("c1", "c1"), ("c1", "c2")]
+    # No host to ask when the cluster is gone, and nothing to remove for qcow.
+    for chain, cluster, engine in (("c3", "c1", "virtnbd"), ("c4", "gone", "rbd")):
+        seed(chain, cluster, engine)
+        assert c.delete(f"{url}?force=true").status_code == 204
+    assert len(asked) == 2
 
 
 def _two_repo_app(tmp_path, clusters=None):

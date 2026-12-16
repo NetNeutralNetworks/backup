@@ -228,9 +228,11 @@ def test_last_job_broken_respects_chain_intact(tmp_path):
     _put(store, "cancelled", chain_intact=None, created_at="2024-01-04T00:00:00")
     assert jm._last_job_broken(_UUID) is True
 
-    # A failure is always broken, regardless of the column.
-    _put(store, "failed", chain_intact=1, created_at="2024-01-05T00:00:00")
+    # A failure is broken, unless the run took its own work back (RBD).
+    _put(store, "failed", created_at="2024-01-05T00:00:00")
     assert jm._last_job_broken(_UUID) is True
+    _put(store, "failed", chain_intact=1, created_at="2024-01-05T12:00:00")
+    assert jm._last_job_broken(_UUID) is False
 
     # A clean success is not broken.
     _put(store, "succeeded", created_at="2024-01-06T00:00:00")

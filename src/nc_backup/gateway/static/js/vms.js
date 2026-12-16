@@ -1536,8 +1536,15 @@ function restoreDialog(uuid, chains, opts = {}) {
         html = note("no hypervisor to query");
       } else {
         const pools = await poolsOf(clusterName, host, rbd ? "rbd" : "file");
+        // The default needs the chain's own Ceph pools on this host (the API
+        // refuses it otherwise): without them a pool has to be chosen.
+        const missing = (selectedChain()?.ceph_pools || [])
+          .filter((ceph) => !pools.some((p) => p.active && p.path === ceph));
+        const first = missing.length
+          ? `<option value="" disabled selected>original pool (${esc(missing.join(", "))}) not available — choose one</option>`
+          : original;
         html = pools.some((p) => p.active)
-          ? original + pools.map((p) => {
+          ? first + pools.map((p) => {
             const label = `${esc(p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
               + (p.active ? "" : " (inactive)");
             return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
@@ -1557,8 +1564,9 @@ function restoreDialog(uuid, chains, opts = {}) {
     if (!clusterName) throw new Error("pick a target cluster");
     if (!autoAllowed(clusterName) && !targetSel.value) throw new Error("pick a target hypervisor");
     const pool = poolSel.value;
-    // Nothing selectable: the host has no pool. Else only RBD has a default.
-    if (!poolSel.selectedOptions.length || (!pool && !isRbd())) throw new Error("pick a storage pool");
+    // A disabled choice is a note, not a pool. Else only RBD has a default.
+    const chosen = poolSel.selectedOptions[0];
+    if (!chosen || chosen.disabled || (!pool && !isRbd())) throw new Error("pick a storage pool");
     const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
     const body = {
       mode: $("#r-mode", backdrop).value,
