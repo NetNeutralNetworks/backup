@@ -279,8 +279,9 @@ def rbd_dump(
     chain_dir: pathlib.Path, *, data_size: bool = True
 ) -> list[dict[str, Any]]:
     """An RBD chain's data files as `virtnbdrestore -o dump`-shaped records, so
-    size accounting reads both engines the same way. `dataSize` takes a walk of
-    every file; without it only their headers are read. Unreadable files are
+    size accounting reads both engines the same way. `dataSize` comes from each
+    file's index, or a walk of a file without one; without it only their headers
+    are read. Unreadable files are
     left out."""
     records: list[dict[str, Any]] = []
     for f in sorted(chain_dir.iterdir()):
@@ -288,7 +289,7 @@ def rbd_dump(
         if not m:
             continue
         try:
-            diff = rbddiff.read(f, header_only=not data_size)
+            diff = rbddiff.load(f) if data_size else rbddiff.read(f, header_only=True)
         except OSError, rbddiff.DiffError:
             continue
         record = {

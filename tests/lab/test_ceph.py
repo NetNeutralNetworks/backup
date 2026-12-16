@@ -884,6 +884,8 @@ def test_browse_a_backup(tmp_path):
         files = catalog.chain_data_files(
             tmp_path / "repo", RBD_ON, chain.parent.name, chain.name, "vda"
         )
+        for path in files:  # the mapper serves from the index the backup wrote
+            assert rbddiff.read_index(path) == rbddiff.read(path)
         mapper = subprocess.Popen(
             rbdmap.argv(files, "/dev/nbd15", 10915), stdout=subprocess.PIPE, text=True
         )

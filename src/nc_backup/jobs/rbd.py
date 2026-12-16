@@ -174,33 +174,64 @@ def _failed(what: str, result: subprocess.CompletedProcess[str]) -> JobError:
     return JobError(f"{what} failed (exit code {result.returncode}){reason}")
 
 
-def _sha256(
+def _scan(
     path: pathlib.Path, stop: Callable[[], bool], progress: Callable[[int], None]
-) -> str | None:
-    """Hex digest of a file, reporting the bytes read so far to `progress`;
-    None when `stop` turns true on the way."""
+) -> tuple[str, rbddiff.Diff] | None:
+    """One pass over a diff file: its SHA-256 and its parsed Diff, structure
+    checked. Reports the bytes read so far to `progress`; None when `stop`
+    turns true on the way."""
     digest = hashlib.sha256()
+    indexer = rbddiff.Indexer()
     done = 0
     with path.open("rb") as f:
         while chunk := f.read(_HASH_CHUNK):
             if stop():
                 return None
             digest.update(chunk)
+            indexer.feed(chunk)
             done += len(chunk)
             progress(done)
-    return digest.hexdigest()
+    return digest.hexdigest(), indexer.finish()
 
 
-def _tee_sha256(pipe: int, out: BinaryIO) -> str:
-    """Copy a pipe into a file; returns the SHA-256 of what came through. The
+def _tee(pipe: int, out: BinaryIO) -> tuple[str, rbddiff.Diff | None]:
+    """Copy a pipe into a file; returns the SHA-256 of what came through and
+    its parsed Diff, None when it does not parse (the verify reports that). The
     pipe is closed on the way out, so its writer never blocks on a dead reader."""
     digest = hashlib.sha256()
+    indexer: rbddiff.Indexer | None = rbddiff.Indexer()
     with open(pipe, "rb", buffering=0) as source:
         while chunk := source.read(_HASH_CHUNK):
             digest.update(chunk)
             out.write(chunk)
+            if indexer is not None:
+                try:
+                    indexer.feed(chunk)
+                except rbddiff.DiffError:
+                    indexer = None
     out.flush()
-    return digest.hexdigest()
+    try:
+        return digest.hexdigest(), indexer.finish() if indexer else None
+    except rbddiff.DiffError:
+        return digest.hexdigest(), None
+
+
+def _keep_index(path: pathlib.Path, diff: rbddiff.Diff, size: int) -> str:
+    """Give a verified diff file an index matching `diff`, unless it has one.
+    Returns a note for the log."""
+    try:
+        if rbddiff.read_index(path) == diff:
+            return ""
+    except Exception:  # missing or damaged: replaced below
+        pass
+    target = rbddiff.index_path(path)
+    partial = target.with_name(target.name + ".partial")
+    try:
+        rbddiff.write_index(partial, diff, size)
+        partial.replace(target)
+    except OSError as exc:
+        return f", index not written: {exc}"
+    return ", index written"
 
 
 def _partial(
@@ -222,15 +253,16 @@ def verify_files(
     """Check one disk's files in chain order. Each must be a complete rbd diff
     that starts at the snapshot the previous one ends at (`after` for the
     first) and hash to its `.sha256` sidecar — the digest of the stream as the
-    backup received it. `progress` gets (file name, bytes hashed, file size).
-    Returns the first problem, None when all is well."""
+    backup received it. `progress` gets (file name, bytes read, file size). A
+    file found sound gets an index (see `rbddiff.load`) if it lacks a matching
+    one. Returns the first problem, None when all is well."""
     for path in files:
         try:
-            diff = rbddiff.read(path)
             size = path.stat().st_size
-            digest = _sha256(path, stop, lambda done: progress(path.name, done, size))
-            if digest is None:
+            scanned = _scan(path, stop, lambda done: progress(path.name, done, size))
+            if scanned is None:
                 return "cancelled"
+            digest, diff = scanned
             if diff.from_snap != after:
                 return (
                     f"{path.name}: starts at snapshot {diff.from_snap}, "
@@ -244,6 +276,7 @@ def verify_files(
                 note = "sha256 matches"
             else:
                 note = "no sha256 recorded"
+            note += _keep_index(path, diff, size)
         except (OSError, rbddiff.DiffError) as exc:
             return f"{path.name}: {exc}"
         say(
@@ -721,8 +754,9 @@ class RbdJobsMixin:
                 self._rbd_say(
                     job, log_file, f"[nc-backup] exporting {dev}: {image.spec}"
                 )
-                rc, timed_out, digest = await self._rbd_export(
-                    job, argv, _partial(final, partials), log_file
+                partial = _partial(final, partials)
+                rc, timed_out, digest, diff = await self._rbd_export(
+                    job, argv, partial, log_file
                 )
                 if timed_out or job.status == "cancelling":
                     return rc, timed_out
@@ -734,6 +768,11 @@ class RbdJobsMixin:
                 _partial(sidecar, partials).write_text(
                     f"{digest}  {final.name}\n", encoding="utf-8"
                 )
+                if diff is not None:  # else mounts walk the file instead
+                    index = _partial(rbddiff.index_path(final), partials)
+                    await asyncio.to_thread(
+                        rbddiff.write_index, index, diff, partial.stat().st_size
+                    )
             config = chain / rbd.config_file(run.ident)
             _partial(config, partials).write_text(xml, encoding="utf-8")
             for partial, final in partials.items():
@@ -760,12 +799,12 @@ class RbdJobsMixin:
         argv: list[str],
         partial: pathlib.Path,
         log_file: TextIO | None,
-    ) -> tuple[int, bool, str]:
-        """Run one export into `partial`, hashing the stream on its way to the
-        file. Returns (rc, timed_out, sha256)."""
+    ) -> tuple[int, bool, str, rbddiff.Diff | None]:
+        """Run one export into `partial`, hashing and parsing the stream on its
+        way to the file. Returns (rc, timed_out, sha256, its Diff or None)."""
         with partial.open("wb") as out:
             read_end, write_end = os.pipe()
-            tee = asyncio.ensure_future(asyncio.to_thread(_tee_sha256, read_end, out))
+            tee = asyncio.ensure_future(asyncio.to_thread(_tee, read_end, out))
             try:
                 with open(write_end, "wb") as sink:
                     rc, timed_out = await self._exec_phase(
@@ -773,12 +812,12 @@ class RbdJobsMixin:
                     )
             finally:
                 try:
-                    digest = await tee
+                    digest, diff = await tee
                 except OSError as exc:
                     raise JobError(f"writing {partial.name}: {exc}") from exc
             await asyncio.to_thread(os.fsync, out.fileno())
             job.streamed_bytes += out.tell()
-        return rc, timed_out, digest
+        return rc, timed_out, digest, diff
 
     async def _rbd_below_threshold(
         self, job: Job, parent: str, log_file: TextIO | None

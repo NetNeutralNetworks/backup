@@ -279,15 +279,19 @@ def test_full_then_incremental_then_skipped(tmp_path, monkeypatch, lab):
         "chain.meta.json",
         "vda.full.data",
         "vda.full.data.sha256",
+        "vda.full.data.idx",
         "vdb.full.data",
         "vdb.full.data.sha256",
+        "vdb.full.data.idx",
         "vmconfig.ncbackup.0.xml",
         "vda.ncbackup.0.rbd.json",
         "vdb.ncbackup.0.rbd.json",
         "vda.inc.ncbackup.1.data",
         "vda.inc.ncbackup.1.data.sha256",
+        "vda.inc.ncbackup.1.data.idx",
         "vdb.inc.ncbackup.1.data",
         "vdb.inc.ncbackup.1.data.sha256",
+        "vdb.inc.ncbackup.1.data.idx",
         "vmconfig.ncbackup.1.xml",
         "vda.ncbackup.1.rbd.json",
         "vdb.ncbackup.1.rbd.json",
@@ -1190,6 +1194,37 @@ def test_sidecar_is_the_digest_of_the_stream(tmp_path, monkeypatch, lab):
 
     verify = asyncio.run(scenario())
     assert verify.status == "failed" and "sha256 differs" in verify.error
+
+
+def test_backup_indexes_its_files_and_verify_restores_an_index(
+    tmp_path, monkeypatch, lab
+):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def verify():
+        job = await jm.submit_verify(cluster, cluster.vms[0])
+        await job.done.wait()
+        return job
+
+    async def scenario():
+        await _backup(jm, cfg)
+        inc = await _backup(jm, cfg)
+        chain = inc.output_dir
+        for name in ("vda.full.data", "vda.inc.ncbackup.1.data"):
+            assert rbddiff.read_index(chain / name) == rbddiff.read(chain / name)
+        rbddiff.index_path(chain / "vda.full.data").unlink()
+        first = await verify()
+        again = await verify()
+        return chain, first, again
+
+    chain, first, again = asyncio.run(scenario())
+    assert first.status == "succeeded"
+    assert any("vda.full.data:" in x and "index written" in x for x in first.lines)
+    full = chain / "vda.full.data"
+    assert rbddiff.read_index(full) == rbddiff.read(full)
+    assert not any("index" in x for x in again.lines)  # sound: left alone
 
 
 def test_deleting_a_chain_drops_its_snapshots_only(tmp_path, monkeypatch, lab):
