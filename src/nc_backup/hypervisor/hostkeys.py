@@ -8,9 +8,9 @@ This module owns ``{qemu_ssh_dir()}/known_hosts`` end to end:
   (``known_hosts.pending.json``) with OpenSSH-style ``SHA256:`` fingerprints.
 * ``confirm`` / ``reject`` resolve pending entries. Only ``confirm`` writes to
   known_hosts; confirming a *changed* key also removes the key it replaces.
-* ``augment_uri`` pins every ``*+ssh`` URI to this store (``known_hosts=``, plus
-  ``keyfile=`` when the ssh dir holds a private key) so connections verify
-  against exactly the keys an operator confirmed. ``no_verify`` is never added.
+* ``augment_uri`` adds ``known_hosts=`` (read only by libvirt's libssh
+  transports; the ``ssh`` one uses ``~/.ssh/known_hosts``) and ``keyfile=`` to
+  every ``*+ssh`` URI, and strips ``no_verify``.
 
 ``ssh-keyscan`` runs through the same injectable-runner seam as `discovery`, so
 tests never spawn processes. A module lock + atomic writes serialize the
@@ -456,12 +456,11 @@ def _write_known_hosts(ssh_dir: Path, confirmed: list[PendingEntry]) -> None:
 
 
 def augment_uri(uri: str, ssh_dir: Path | None) -> str:
-    """Pin an ssh-transport libvirt URI to `{ssh_dir}/known_hosts`.
-
-    Adds `known_hosts=` (and `keyfile=` when a private key exists in ssh_dir)
-    to `*+ssh` URIs, preserving any other query params already present. A
-    caller-supplied `no_verify` is stripped, never honored — host-key
-    verification is always pinned. Non-ssh URIs pass through untouched.
+    """Add `known_hosts=` (and `keyfile=` when a private key exists in ssh_dir)
+    to `*+ssh` URIs, preserving any other query params already present. libvirt's
+    `ssh` transport ignores `known_hosts=`; its libssh transports read it. A
+    caller-supplied `no_verify` is stripped, never honored. Non-ssh URIs pass
+    through untouched.
     """
     if ssh_dir is None:
         return uri

@@ -176,12 +176,22 @@ against the bundled server CA, and the API authenticates the gateway's
 
 ## SSH host keys
 
-Hypervisors are reached over `qemu+ssh://`, and every connection (discovery,
-backups, restores, recovery) verifies the host against
-`<root>/api/qemu-ssh/known_hosts` — the service appends libvirt's
-`known_hosts=`/`keyfile=` ssh parameters to the URI, so the trust store is
-exactly the one you manage here (an explicit `known_hosts=` param wins, but a
-`no_verify` in the `uri` is stripped — verification is always pinned). Trust is
+Hypervisors are reached over `qemu+ssh://`. The trust store you manage here is
+`<root>/api/qemu-ssh/known_hosts`. Which connections check it:
+
+- **Commands nc-backup runs on the hypervisor** (`rbd`, `qemu-img`, reading VM
+  state files) use `ssh` with this file and `StrictHostKeyChecking=yes`.
+- **virsh** (discovery, backups, restores, recovery): libvirt's `qemu+ssh`
+  transport runs the `ssh` client, which ignores the URI's `known_hosts=` and
+  reads the service user's `~/.ssh/known_hosts` and `/etc/ssh/ssh_known_hosts`.
+  **virtnbdbackup**'s own SSH session reads `~/.ssh/known_hosts` as well.
+- The Docker image links `~/.ssh/known_hosts` to the trust store at start, so
+  there every connection checks it. It leaves a real file in that place alone;
+  then virsh and virtnbdbackup trust that file instead. Outside the image, link
+  it yourself.
+
+The service has no terminal, so a host key that is not trusted fails the
+connection. A `no_verify` in the `uri` is stripped. Trust is
 **review-then-confirm**, never automatic:
 
 ```bash

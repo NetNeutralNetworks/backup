@@ -115,9 +115,9 @@ def resolve_uri(
     ssh_dir: pathlib.Path | None = None,
     tls_dir: pathlib.Path | None = None,
 ) -> str:
-    """The hypervisor's connection URI, with transport verification pinned:
-    `*+ssh` to `{ssh_dir}/known_hosts` (see `hostkeys.augment_uri`) and `*+tls`
-    to `{tls_dir}` via `?pkipath=` (see `_augment_tls_uri`)."""
+    """The hypervisor's connection URI: `*+ssh` gets the managed key and
+    known_hosts (see `hostkeys.augment_uri`), `*+tls` the client certs in
+    `{tls_dir}` via `?pkipath=` (see `_augment_tls_uri`)."""
     uri = hv.uri.format(fqdn=hv.fqdn or "")
     uri = hostkeys.augment_uri(uri, ssh_dir)
     return _augment_tls_uri(uri, tls_dir)

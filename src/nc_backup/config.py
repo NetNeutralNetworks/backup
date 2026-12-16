@@ -97,7 +97,7 @@ def client_ca_cert() -> pathlib.Path:
     return pki_dir() / "cacert.pem"
 
 
-# SSH identity + pinned known_hosts for qemu+ssh:// connections.
+# SSH identity + managed known_hosts for qemu+ssh:// connections.
 def qemu_ssh_dir() -> pathlib.Path:
     return root() / "api" / "qemu-ssh"
 
