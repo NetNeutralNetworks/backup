@@ -22,6 +22,7 @@ from nc_backup.hypervisor.hostkeys import (
     scan,
     ssh_login,
     ssh_target,
+    untrusted_login,
 )
 
 KEY_A = base64.b64encode(b"key-material-a").decode()
@@ -107,6 +108,15 @@ def test_scan_covers_tls_hosts(tmp_path):
         now="t0",
     )
     assert r.error is None and [p.key for p in r.pending] == [KEY_A]
+
+
+def test_untrusted_login_covers_tls_hosts(tmp_path):
+    """Commands reach a `+tls` host over ssh too, so its key must be trusted."""
+    tls = _hv(fqdn="fd33::1", uri="qemu+tls://root@[{fqdn}]/system")
+    assert untrusted_login(tls, tmp_path) == "fd33::1"
+    (tmp_path / "known_hosts").write_text(f"fd33::1 ssh-ed25519 {KEY_A}\n")
+    assert untrusted_login(tls, tmp_path) is None
+    assert untrusted_login(_hv(uri="qemu:///system"), tmp_path) is None
 
 
 def test_known_hosts_host_field():

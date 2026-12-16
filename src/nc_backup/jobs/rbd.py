@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
 from ..ceph import rbd, rbddiff
 from ..config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir, state_dir
-from ..hypervisor import discovery, remote, vmstate
+from ..hypervisor import discovery, hostkeys, remote, vmstate
 from ..repository import catalog
 from .engine import chain_dir_name
 from .errors import JobError
@@ -283,6 +283,17 @@ class RbdJobsMixin:
         except OSError as exc:
             return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
+    @staticmethod
+    def _require_host_key(hv: Hypervisor) -> None:
+        """Refuse before the first command when ssh would reject the host."""
+        host = hostkeys.untrusted_login(hv, qemu_ssh_dir())
+        if host is not None:
+            raise ValueError(
+                f"the SSH host key of hypervisor '{hv.name}' ({host}) is not "
+                "confirmed: scan and confirm it (Clusters › Scan host keys, or "
+                "nbctl hostkeys scan)"
+            )
+
     def _on_host(self, hv: Hypervisor, argv: list[str]) -> list[str]:
         prefix = remote.ssh_prefix(hv, qemu_ssh_dir())
         if prefix is None:
@@ -521,6 +532,7 @@ class RbdJobsMixin:
         record: Record,
     ) -> tuple[pathlib.Path, str, RbdRun, int]:
         """Chain folder, level, run state and size estimate for an RBD backup."""
+        self._require_host_key(hv)
         chain, eff_level = self._resolve_chain(
             vm, level, now, last_broken, backup_dir, "rbd"
         )
@@ -993,6 +1005,7 @@ class RbdJobsMixin:
         sources = {d.dev: d.rbd for d in saved if d.rbd is not None}
         if pool is not None and pool not in pools:
             raise discovery.PoolNotFound(pool, "rbd")
+        self._require_host_key(hv)
         ceph_pool = pools[pool] if pool is not None else None
         if ceph_pool is not None and sources:
             # The VM's Ceph client must be able to use the pool too.

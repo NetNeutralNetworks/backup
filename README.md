@@ -202,9 +202,11 @@ nbctl hostkeys reject --host hv1.example.com       # or drop them
 nbctl hostkeys list         # what known_hosts currently trusts
 ```
 
-- Adding a hypervisor (API/UI) scans it automatically; the response and the
-  web UI's clusters page show the pending fingerprints until an admin
-  confirms. Connections to that host fail until then.
+- Adding a hypervisor (API/UI) scans it automatically; so does a cluster's
+  **Scan host keys** button on the web UI's clusters page. The response and
+  that page show the pending fingerprints until an admin confirms.
+  Connections to that host fail until then; a Ceph RBD backup is refused up
+  front, naming the host.
 - `confirm`/`reject` require the **`hostkey.trust`** permission (the admin role,
   or the admin certificate) — a trust decision, unlike the open `scan`.
 
