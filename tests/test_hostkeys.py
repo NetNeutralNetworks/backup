@@ -20,6 +20,7 @@ from nc_backup.hypervisor.hostkeys import (
     list_trusted,
     reject,
     scan,
+    ssh_hosts,
     ssh_login,
     ssh_target,
     untrusted_login,
@@ -30,8 +31,10 @@ KEY_B = base64.b64encode(b"key-material-b").decode()
 KEY_C = base64.b64encode(b"key-material-c").decode()
 
 
-def _hv(name="h1", fqdn="h1.example.com", uri="qemu+ssh://root@{fqdn}/system"):
-    return Hypervisor(name=name, fqdn=fqdn, uri=uri)
+def _hv(
+    name="h1", fqdn="h1.example.com", uri="qemu+ssh://root@{fqdn}/system", nbd_ip=None
+):
+    return Hypervisor(name=name, fqdn=fqdn, uri=uri, nbd_ip=nbd_ip)
 
 
 def _keyscan_runner(keys_by_host, stderr=""):
@@ -96,6 +99,43 @@ def test_ssh_login_variants():
         22,
     )
     assert ssh_login(_hv(uri="qemu:///system")) is None
+    # The NBD address carries commands and their data, whatever the transport.
+    for uri in ("qemu+ssh://root@{fqdn}/system", "qemu+tls://root@{fqdn}/system"):
+        assert ssh_login(_hv(uri=uri, nbd_ip="fd33:9999:1::131")) == (
+            "root",
+            "fd33:9999:1::131",
+            22,
+        )
+    assert ssh_login(_hv(uri="qemu:///system", nbd_ip="10.0.0.1")) is None
+
+
+def test_ssh_hosts_lists_libvirts_and_the_command_host():
+    assert ssh_hosts(_hv()) == [("h1.example.com", 22)]
+    assert ssh_hosts(_hv(nbd_ip="10.0.0.1")) == [
+        ("h1.example.com", 22),
+        ("10.0.0.1", 22),
+    ]
+    tls = _hv(uri="qemu+tls://{fqdn}/system", nbd_ip="10.0.0.1")
+    assert ssh_hosts(tls) == [("10.0.0.1", 22)]
+    assert ssh_hosts(_hv(uri="qemu:///system")) == []
+
+
+def test_scan_covers_the_nbd_address_and_libvirts_host(tmp_path):
+    results = scan(
+        [_hv(nbd_ip="10.0.0.1")],
+        tmp_path / "ssh",
+        runner=_keyscan_runner(
+            {
+                "h1.example.com": [("ssh-ed25519", KEY_A)],
+                "10.0.0.1": [("ssh-ed25519", KEY_B)],
+            }
+        ),
+        now="t0",
+    )
+    assert [(r.host, [p.key for p in r.pending]) for r in results] == [
+        ("h1.example.com", [KEY_A]),
+        ("10.0.0.1", [KEY_B]),
+    ]
 
 
 def test_scan_covers_tls_hosts(tmp_path):

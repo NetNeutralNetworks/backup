@@ -54,7 +54,7 @@ clusters:
       - name: <hv-name>                 # unique within the cluster
         fqdn: <host>                     # optional; substituted into {fqdn}
         uri: "qemu+ssh://root@{fqdn}/system"   # libvirt connection template
-        nbd_ip: <ip>                     # optional; --nbd-ip, else fqdn
+        nbd_ip: <ip>                     # optional; backup data network: --nbd-ip and ssh commands, else fqdn / URI host
         nbd_tls: false                   # optional; append --tls
         max_concurrent_backups: <n>      # optional; overrides system default
     vms:
@@ -407,7 +407,7 @@ backup_server:
         - name: hv101
           fqdn: hv101.example.com
           uri: "qemu+ssh://root@{fqdn}/system"  # {fqdn} substituted; qemu+tls://root@{fqdn}/system also supported (keep ssh user in userinfo)
-          nbd_ip: 10.0.0.101                    # optional; --nbd-ip, else fqdn
+          nbd_ip: 10.0.0.101                    # optional; backup data network: --nbd-ip and ssh commands, else fqdn / URI host
           nbd_tls: false                        # optional; append --tls to the NBD data channel
           # max_concurrent_backups: 2           # optional per-hv override
       vms:
@@ -630,7 +630,9 @@ the enrollment bundle pins the server CA.
 Hypervisors are reached over `qemu+ssh://`; every connection verifies the host
 against `<root>/api/qemu-ssh/known_hosts`. Commands run directly on a hypervisor
 (`hypervisor/remote.py`) use the same store, also for `qemu+tls://` hosts (ssh port 22, the
-URI's user), so `scan` covers those hosts too.
+URI's user). They go to the hypervisor's `nbd_ip` when it has one, else the URI's
+host, so backup data takes the NBD network for every engine. `scan` covers every
+ssh host of a hypervisor: libvirt's and the one commands run on.
 Trust is **review-then-confirm**:
 
 - `scan` runs `ssh-keyscan` and classifies each key as trusted / **new** /

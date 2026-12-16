@@ -136,24 +136,25 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     (POST /api/v1/hostkeys/confirm). Returns None for non-ssh URIs; a scan
     failure is reported in the summary, never fails the CRUD operation.
     """
-    if hostkeys.ssh_login(hv) is None:
+    if not hostkeys.ssh_hosts(hv):
         return None
     cfg = state.config
     try:
-        result = hostkeys.scan(
+        results = hostkeys.scan(
             [hv],
             qemu_ssh_dir(),
             keyscan_command=cfg.config.runner.keyscan_command,
             timeout=cfg.config.runner.discovery_timeout,
             now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
-        )[0]
+        )
     except Exception as exc:  # never let a trust-scan break config CRUD
         logger.warning("hostkeys: scan of new hypervisor '%s' failed: %s", hv.name, exc)
         return {"trusted": [], "pending": [], "error": str(exc)}
+    errors = [f"{r.host}: {r.error}" for r in results if r.error]
     return {
-        "trusted": [asdict(k) for k in result.trusted],
-        "pending": [asdict(p) for p in result.pending],
-        "error": result.error,
+        "trusted": [asdict(k) for r in results for k in r.trusted],
+        "pending": [asdict(p) for r in results for p in r.pending],
+        "error": "; ".join(errors) or None,
     }
 
 

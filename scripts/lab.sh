@@ -372,7 +372,9 @@ CONF
     pgrep -x sshd >/dev/null || /usr/sbin/sshd
   fi
 
-  scanned="$(ssh-keyscan -T 5 localhost 2>/dev/null || true)"
+  # localhost is libvirt's host, 127.0.0.1 the hypervisor's nbd_ip, which
+  # nc-backup's own ssh commands go to.
+  scanned="$(ssh-keyscan -T 5 localhost 127.0.0.1 2>/dev/null || true)"
   [ -n "$scanned" ] || die "ssh-keyscan localhost returned nothing: is sshd running?"
   touch "${SSH_DIR}/known_hosts" && chmod 600 "${SSH_DIR}/known_hosts"
   while IFS= read -r line; do
