@@ -166,20 +166,22 @@ def test_cache_upgrades_an_existing_db_in_place(tmp_path):
 
     path = tmp_path / "c.db"
     c = FleetCache(path)
-    c.upsert_vm_states("a", [{"uuid": "u1", "last_backup_status": "failed"}])
+    c.upsert_jobs("a", [{"id": "j1", "created_at": "2026-07-01", "status": "failed"}])
     c.close()
 
-    conn = sqlite3.connect(path)  # rewind to v2: drop the v3 column
+    conn = sqlite3.connect(path)  # rewind a version: drop its column
     conn.executescript(
-        "BEGIN;\nALTER TABLE vm_state DROP COLUMN last_backup_ok_at;\n"
+        "BEGIN;\nALTER TABLE jobs DROP COLUMN engine;\n"
         f"PRAGMA user_version = {cache_mod._VERSION - 1};\nCOMMIT;"
     )
     conn.close()
 
     c = FleetCache(path)
-    row = c.vm_states()[0]
-    assert row["last_backup_status"] == "failed"  # mirrored data kept
-    assert row["last_backup_ok_at"] is None  # new column, not yet written
+    row = c.list_jobs()[0]
+    assert row["status"] == "failed"  # mirrored data kept
+    assert row["engine"] is None  # new column, not yet written
+    c.upsert_jobs("a", [{"id": "j1", "created_at": "2026-07-01", "engine": "rbd"}])
+    assert c.list_jobs()[0]["engine"] == "rbd"
     c.close()
 
 

@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import time
+import types
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -23,6 +24,7 @@ from nc_backup.hypervisor import discovery
 from nc_backup.jobs.manager import JobManager
 from nc_backup.repository import catalog
 from nc_backup.repository.mount import MountManager
+from nc_backup.routers import common
 
 LAB = os.environ.get("NC_BACKUP_LAB", "").split(",")
 # The lab's key and known_hosts, read before each test gets its own root.
@@ -765,6 +767,55 @@ def test_vm_with_a_tpm_starts_again_after_a_restore(tmp_path, hypervisor):
     "nbd" not in os.environ.get("NC_BACKUP_LAB", "").split(","),
     reason="needs /dev/nbd15 (NC_BACKUP_LAB=ceph,nbd)",
 )
+def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
+    """A VM that left the config while its host could not be asked keeps its
+    chain's snapshot. Deleting the chain asks the cluster its metadata names."""
+    repo = tmp_path / "repo"
+
+    def config(vms: list[dict]) -> AppConfig:
+        return AppConfig(
+            repositories={"repositories": [{"name": "lab", "dir": str(repo)}]},
+            clusters=[{"name": "lab", "hypervisors": [hypervisor], "vms": vms}],
+        )
+
+    cfg = config([{"uuid": GUEST_RBD}])
+    jm = JobManager(lambda: cfg)
+
+    async def backup():
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], None)
+        await job.done.wait()
+        return job
+
+    def snaps(image: rbd.Image) -> list[str]:
+        return rbd.parse_snap_names(_rbd(image, rbd.snap_ls(image), text=True).stdout)
+
+    full = asyncio.run(backup())
+    chain, images = full.output_dir, full.rbd.disks
+    anchor = rbd.snap_name(chain.name, 0)
+    try:
+        assert (full.status, full.error) == ("succeeded", None), full.lines[-5:]
+        assert all(anchor in snaps(image) for image in images.values())
+        catalog.write_meta(
+            repo,
+            GUEST_RBD,
+            name="guest-rbd",
+            cluster="lab",
+            raw=False,
+            deleted_at="2026-01-01T00:00:00+00:00",
+        )
+        orphaned = config([])
+        state = types.SimpleNamespace(
+            config=orphaned, jobs=JobManager(lambda: orphaned)
+        )
+        common.drop_chain_anchors(state, GUEST_RBD, repo, chain)
+        assert not any(anchor in snaps(image) for image in images.values())
+    finally:
+        for image in images.values():
+            _rbd(image, rbd.snap_rm(image, anchor))
+    assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
+
+
 def test_browse_a_backup(tmp_path):
     """The root disk's chain, mapped with rbdmap, reads back as the image at
     its snapshot; through MountManager its filesystems mount and list."""
