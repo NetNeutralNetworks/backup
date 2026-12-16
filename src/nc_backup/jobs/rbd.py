@@ -47,7 +47,7 @@ _RETRY_SECONDS = 2.0
 _TIMED_OUT = 124
 _SSH_FAILED = 255
 _HASH_CHUNK = 1 << 20
-_PROGRESS_SECONDS = 1.0  # between two progress frames of an import
+_PROGRESS_SECONDS = 1.0  # between two progress frames of an import or verify
 
 Record = Callable[[list[str]], None]
 
@@ -174,14 +174,20 @@ def _failed(what: str, result: subprocess.CompletedProcess[str]) -> JobError:
     return JobError(f"{what} failed (exit code {result.returncode}){reason}")
 
 
-def _sha256(path: pathlib.Path, stop: Callable[[], bool]) -> str | None:
-    """Hex digest of a file; None when `stop` turns true on the way."""
+def _sha256(
+    path: pathlib.Path, stop: Callable[[], bool], progress: Callable[[int], None]
+) -> str | None:
+    """Hex digest of a file, reporting the bytes read so far to `progress`;
+    None when `stop` turns true on the way."""
     digest = hashlib.sha256()
+    done = 0
     with path.open("rb") as f:
         while chunk := f.read(_HASH_CHUNK):
             if stop():
                 return None
             digest.update(chunk)
+            done += len(chunk)
+            progress(done)
     return digest.hexdigest()
 
 
@@ -211,15 +217,18 @@ def verify_files(
     after: str | None,
     stop: Callable[[], bool],
     say: Callable[[str], None],
+    progress: Callable[[str, int, int], None],
 ) -> str | None:
     """Check one disk's files in chain order. Each must be a complete rbd diff
     that starts at the snapshot the previous one ends at (`after` for the
     first) and hash to its `.sha256` sidecar — the digest of the stream as the
-    backup received it. Returns the first problem, None when all is well."""
+    backup received it. `progress` gets (file name, bytes hashed, file size).
+    Returns the first problem, None when all is well."""
     for path in files:
         try:
             diff = rbddiff.read(path)
-            digest = _sha256(path, stop)
+            size = path.stat().st_size
+            digest = _sha256(path, stop, lambda done: progress(path.name, done, size))
             if digest is None:
                 return "cancelled"
             if diff.from_snap != after:
@@ -1318,10 +1327,21 @@ class RbdJobsMixin:
         def say(line: str) -> None:  # from the thread, as each file is done
             loop.call_soon_threadsafe(self._rbd_say, job, log_file, line)
 
+        last = 0.0
+
+        def progress(name: str, done: int, size: int) -> None:  # from the thread
+            nonlocal last
+            now = time.monotonic()
+            if done < size and now - last < _PROGRESS_SECONDS:
+                return
+            last = now
+            frame = f"Verifying {name}: {done * 100 // (size or 1)}% complete..."
+            loop.call_soon_threadsafe(self._publish, job, "progress", frame)
+
         def check() -> str | None:
             for files, after in groups:
                 problem = verify_files(
-                    files, after, lambda: job.status != "running", say
+                    files, after, lambda: job.status != "running", say, progress
                 )
                 if problem is not None:
                     return problem
