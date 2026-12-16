@@ -45,6 +45,7 @@ _JOB_COLS = (
     "commands",
     "requested_by",
     "chain_intact",
+    "engine",
 )
 _SUMMARY_COLS = (
     "server_id",
@@ -153,6 +154,7 @@ _SCHEMA = """
       uuid TEXT, cluster TEXT, hypervisor TEXT, kind TEXT, level TEXT,
       status TEXT, created_at TEXT, started_at TEXT, ended_at TEXT, error TEXT,
       exit_code INTEGER, commands TEXT, requested_by TEXT, chain_intact INTEGER,
+      engine TEXT,
       PRIMARY KEY (server_id, id)
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
@@ -257,12 +259,15 @@ _MIGRATION_V2 = """
 _MIGRATION_V3 = """
     ALTER TABLE vm_state ADD COLUMN last_backup_ok_at TEXT;
 """
-_VERSION = 3
+_MIGRATION_V4 = """
+    ALTER TABLE jobs ADD COLUMN engine TEXT;
+"""
+_VERSION = 4
 _BASELINE = 1  # the cache has always been versioned; nothing predates v1
 # A fresh DB runs _SCHEMA; deltas upgrade existing files (v1 → +schedules,
-# v2 → +last_backup_ok_at). _SCHEMA is deliberately not a delta: it tracks the
+# v2 → +last_backup_ok_at, v3 → +jobs.engine). _SCHEMA is deliberately not a delta: it tracks the
 # current shape, so replaying it would collide with the ALTERs that follow.
-_MIGRATIONS: tuple[str, ...] = (_MIGRATION_V2, _MIGRATION_V3)
+_MIGRATIONS: tuple[str, ...] = (_MIGRATION_V2, _MIGRATION_V3, _MIGRATION_V4)
 
 
 def _epoch_to_iso(epoch: float) -> str:

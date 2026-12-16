@@ -49,13 +49,14 @@ export function jobsTable(jobs, opts = {}) {
       ? ` class="clickable" onclick="openJob('${escJs(job.server_id)}','${escJs(job.id)}')"`
       : ` class="clickable" onclick="location.hash='#/jobs/${escJs(job.id)}'"`;
   return `<table>
-    <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Job</th><th>Kind</th><th>Level</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
+    <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Job</th><th>Kind</th><th>Level</th><th>Engine</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
       <tr${rowAttrs(job)}>
         ${showServer ? `<td class="small">${srvChip(job.server_id)}</td>` : ""}
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
         <td>${esc(job.level || "—")}</td>
+        <td>${esc(ENGINE_NAMES[job.engine] || "—")}</td>
         <td>${vmCell(vmNames[job.uuid], job.uuid)}</td>
         <td>${pill(job.status)}</td>
         <td class="small">${fmtTime(job.started_at || job.created_at)}</td>
