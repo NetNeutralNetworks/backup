@@ -1,3 +1,4 @@
+import json
 import pathlib
 import time
 
@@ -989,6 +990,30 @@ def test_job_log_endpoint(tmp_path, monkeypatch):
         log = c.get(f"/api/v1/jobs/{job_id}/log").text
         assert "first" in log and "second" in log
         assert c.get("/api/v1/jobs/nope/log").status_code == 404
+
+
+def test_mount_job_detail(tmp_path, monkeypatch):
+    stub = _stub(tmp_path, "exit 0\n")
+    with _backup_client(tmp_path, stub, monkeypatch) as c:
+        row = {
+            "id": "m1",
+            "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+            "kind": "mount",
+            "status": "ready",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "commands": json.dumps(["lsblk -J /dev/nbd0"]),
+        }
+        c.app.state.jobs._job_store().upsert(row)
+        # A mount row holding a plain command line reads as the one format.
+        r = c.get("/api/v1/jobs/m1")
+        assert r.status_code == 200
+        assert r.json()["commands"] == [
+            {
+                "phase": "mount",
+                "argv": ["lsblk", "-J", "/dev/nbd0"],
+                "started_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]
 
 
 # ---- catalog / storage / restore (step 7) ---------------------------------
@@ -2244,13 +2269,26 @@ def _app_with_fake_mount(tmp_path, expose):
                 "error": None,
                 "created_at": "2026-08-01T00:00:00+00:00",
                 "roots": [{"name": "nbd8p1", "fstype": "ext4"}],
-                "commands": ["virtnbdmap -f … -d /dev/nbd8"],
+                "commands": [
+                    {
+                        "phase": "mount",
+                        "argv": ["virtnbdmap", "-d", "/dev/nbd8"],
+                        "started_at": "2026-08-01T00:00:00+00:00",
+                    }
+                ],
                 "log": ["nbdkit ready"],
             }
 
         async def stream(self, mount_id):
             for ev in (
-                ("command", "virtnbdmap …"),
+                (
+                    "command",
+                    {
+                        "phase": "mount",
+                        "argv": ["virtnbdmap", "-d", "/dev/nbd8"],
+                        "started_at": "2026-08-01T00:00:00+00:00",
+                    },
+                ),
                 ("line", "hi"),
                 ("status", "ready"),
             ):

@@ -4579,6 +4579,7 @@ components:
       - argv
       - started_at
       title: JobCommand
+      description: A command a job or mount ran.
     JobCount:
       properties:
         kind:
@@ -4848,7 +4849,7 @@ components:
         commands:
           anyOf:
           - items:
-              type: string
+              $ref: '#/components/schemas/JobCommand'
             type: array
           - type: 'null'
           title: Commands

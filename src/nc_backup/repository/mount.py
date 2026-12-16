@@ -113,7 +113,9 @@ class MountSession:
     created_at: str
     status: str = "mapping"  # mapping | ready | failed
     error: str | None = None  # set when status == failed
-    commands: list[str] = field(default_factory=list)  # commands run, for visibility
+    commands: list[dict[str, Any]] = field(
+        default_factory=list
+    )  # {phase, argv, started_at}
     log: list[str] = field(default_factory=list)  # captured virtnbdmap/mount output
     filesystems: list[_Filesystem] = field(default_factory=list)
     released: bool = False  # resources freed → excluded from the device pool
@@ -354,6 +356,15 @@ class MountManager:
             return None
 
     # ---- live event pub/sub (mirrors JobManager's output stream) ------------
+
+    def _add_command(self, session: MountSession, argv: list[str]) -> None:
+        """Record + broadcast a command, shaped like a job's."""
+        entry = {
+            "phase": "mount",
+            "argv": engine.redact_argv(argv),
+            "started_at": _now(),
+        }
+        self._publish(session, "command", entry)
 
     def _publish(self, session: MountSession, kind: str, data: Any) -> None:
         """Record + fan out a mount event: 'command' | 'line' | 'progress' | 'status'."""
@@ -638,7 +649,7 @@ class MountManager:
                 backup_dir=backup_dir,
                 uuid=session.uuid,
             )
-        self._publish(session, "command", " ".join(argv))
+        self._add_command(session, argv)
         # virtnbdmap runs for the mount's lifetime (it holds the nbdkit server
         # backing the device), so keep the handle and kill it on close while a drain
         # task streams its output. start_new_session puts virtnbdmap AND its nbdkit
@@ -664,8 +675,9 @@ class MountManager:
             # left dirty (mount -o ro alone refuses to replay the journal). mount(8)
             # auto-detects the type, so a blank lsblk fstype is fine.
             for opts in ("ro", "ro,norecovery"):
-                self._publish(session, "command", f"mount -o {opts} {dev} {mp}")
-                rc, out = await _run(["mount", "-o", opts, dev, str(mp)])
+                argv = ["mount", "-o", opts, dev, str(mp)]
+                self._add_command(session, argv)
+                rc, out = await _run(argv)
                 if rc == 0:
                     mounted = True
                     break
@@ -754,7 +766,7 @@ class MountManager:
         The whole disk with no known filesystem is such an early view too, so it
         is tried only once the wait is over."""
         device = session.device
-        self._publish(session, "command", f"lsblk -J -o NAME,FSTYPE,TYPE {device}")
+        self._add_command(session, ["lsblk", "-J", "-o", "NAME,FSTYPE,TYPE", device])
         last_seen = "none"
         candidates: list[tuple[str, str]] = []
         for attempt in range(_PARTITION_RETRIES):

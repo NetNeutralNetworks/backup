@@ -217,6 +217,22 @@ _EVENT_BUFFER = 256
 Event = tuple[str, Any]
 
 
+def stored_commands(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """A history row's commands as {phase, argv, started_at}. A mount row may
+    hold plain command lines instead; those are converted."""
+    commands = json.loads(row["commands"]) if row.get("commands") else []
+    return [
+        c
+        if isinstance(c, dict)
+        else {
+            "phase": "mount",
+            "argv": str(c).split(),
+            "started_at": row.get("created_at") or "",
+        }
+        for c in commands
+    ]
+
+
 @dataclass
 class Job:
     id: str
@@ -493,7 +509,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             return None
         row = store.get(job_id)
         if row is not None:
-            row["commands"] = json.loads(row["commands"]) if row.get("commands") else []
+            row["commands"] = stored_commands(row)
         return row
 
     def live_counts(self) -> dict[str, int]:
@@ -2271,7 +2287,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         record = await asyncio.to_thread(store.get, job_id) if store else None
         if record is None:
             return
-        for command in json.loads(record["commands"]) if record.get("commands") else []:
+        for command in stored_commands(record):
             yield ("command", command)
         log_path = self._log_path(record["uuid"], job_id)
         if log_path is not None and log_path.exists():
