@@ -62,7 +62,7 @@ def restart_required(
         return False
     try:
         on_disk = load_gateway_config(config_path).gateway
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
     return [_entry_key(s) for s in on_disk.servers] != [
         _entry_key(s) for s in running.servers

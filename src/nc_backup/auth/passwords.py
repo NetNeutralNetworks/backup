@@ -34,7 +34,7 @@ def verify_password(supplied: str, stored: str) -> bool:
             dk = hashlib.pbkdf2_hmac(
                 "sha256", supplied.encode(), bytes.fromhex(salt_hex), int(iters)
             )
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return False
         return hmac.compare_digest(dk.hex(), want_hex)
     # Compare as bytes: hmac.compare_digest raises TypeError on a non-ASCII str,

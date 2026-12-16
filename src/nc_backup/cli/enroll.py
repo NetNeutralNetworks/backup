@@ -203,7 +203,7 @@ def ca_fingerprint_file(path: pathlib.Path | str) -> str | None:
     """`ca_fingerprint` of a CA cert on disk; None if it is missing or unreadable."""
     try:
         return ca_fingerprint(pathlib.Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, EnrollmentError):
+    except OSError, UnicodeDecodeError, EnrollmentError:
         return None
 
 

@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 try:
     _CLK_TCK = os.sysconf("SC_CLK_TCK") or 100
     _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") or 4096
-except (ValueError, OSError):  # pragma: no cover - non-Linux
+except ValueError, OSError:  # pragma: no cover - non-Linux
     _CLK_TCK, _PAGE_SIZE = 100, 4096
 
 # ---- /proc/<pid>/io --------------------------------------------------------
@@ -57,7 +57,7 @@ def read_proc_io(pid: int) -> dict[str, int] | None:
                 if key in _IO_KEYS:
                     values[key] = int(val.strip())
         return {k: values.get(k, 0) for k in _IO_KEYS}
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
 
 
@@ -81,7 +81,7 @@ def read_proc_stat(pid: int) -> tuple[float, int] | None:
         utime = int(fields[11])  # field 14
         stime = int(fields[12])  # field 15
         rss_pages = int(fields[21])  # field 24
-    except (IndexError, ValueError):
+    except IndexError, ValueError:
         return None
     return (utime + stime) / _CLK_TCK, rss_pages * _PAGE_SIZE
 
@@ -139,7 +139,7 @@ def read_loadavg() -> tuple[float, float, float] | None:
         with open("/proc/loadavg", encoding="ascii") as f:
             parts = f.read().split()
         return float(parts[0]), float(parts[1]), float(parts[2])
-    except (OSError, IndexError, ValueError):
+    except OSError, IndexError, ValueError:
         return None
 
 
@@ -157,7 +157,7 @@ def read_meminfo_full() -> dict[str, int] | None:
                 parts = val.split()
                 if parts:
                     info[key.strip()] = int(parts[0]) * 1024  # kB → bytes
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     total, avail = info.get("MemTotal"), info.get("MemAvailable")
     if total is None or avail is None:

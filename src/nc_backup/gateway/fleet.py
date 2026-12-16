@@ -196,7 +196,7 @@ def make_fleet_routes(
     def _limit(request: Request) -> int:
         try:
             v = int(request.query_params.get("limit", _DEFAULT_LIMIT))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             v = _DEFAULT_LIMIT
         return max(1, min(v, _MAX_LIMIT))
 
@@ -445,7 +445,7 @@ def make_fleet_routes(
             return err
         try:
             bucket = int(request.query_params.get("bucket", 86400))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             bucket = 86400
         samples = cache.backup_success_series(
             servers=scope,

@@ -71,7 +71,7 @@ def test_bootstrap_never_writes_the_ca_key():
     for f in r.pki_dir.iterdir():
         try:
             key = serialization.load_pem_private_key(f.read_bytes(), password=None)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
         spki = key.public_key().public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo

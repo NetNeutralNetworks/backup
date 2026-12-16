@@ -35,7 +35,7 @@ and configuration.
 - `libvirt-clients` (`virsh`) for discovery and recovery.
 - For Ceph RBD VMs: `rbd` (`ceph-common`) **on the hypervisor**, reachable as
   root over SSH. The backup server needs no Ceph packages, key or network.
-- Python ≥ 3.12. Runtime deps: `fastapi`, `uvicorn` (+ `uvloop` for the event
+- Python ≥ 3.14. Runtime deps: `fastapi`, `uvicorn` (+ `uvloop` for the event
   loop; not the full `[standard]`), `httpx2`, `apscheduler` (3.11.x), `croniter`,
   `PyYAML`, `cryptography`, `starlette`, `authlib`, `itsdangerous`. `pydantic` is
   transitive via FastAPI. SSE uses FastAPI's built-in `EventSourceResponse`

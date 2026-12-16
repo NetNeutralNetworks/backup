@@ -33,7 +33,7 @@ def iso_to_epoch(value: Any) -> float | None:
         return None
     try:
         dt = datetime.datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.UTC)

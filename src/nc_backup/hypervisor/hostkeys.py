@@ -141,7 +141,7 @@ def _host_matches(pattern: str, host: str) -> bool:
                 ).digest()
                 if hmac.compare_digest(mac, base64.b64decode(digest)):
                     return True
-            except (ValueError, binascii.Error):
+            except ValueError, binascii.Error:
                 continue
         elif token == host:
             return True

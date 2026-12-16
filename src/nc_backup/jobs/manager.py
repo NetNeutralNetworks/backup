@@ -1152,7 +1152,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                 tls_dir=qemu_tls_dir(),
             )
             return location.hypervisor
-        except (discovery.DomainNotFound, discovery.DomainAmbiguous):
+        except discovery.DomainNotFound, discovery.DomainAmbiguous:
             return cluster.hypervisors[0]
 
     def _resolve_restore_target(
@@ -1291,7 +1291,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         cpt = output_dir / f"{domain}.cpt"
         try:
             data = json.loads(cpt.read_text())
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return []
         if not isinstance(data, list):
             return []
@@ -2320,7 +2320,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             _, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port), _NBD_PROBE_TIMEOUT
             )
-        except (OSError, asyncio.TimeoutError):
+        except OSError, asyncio.TimeoutError:
             return True
         writer.close()
         with contextlib.suppress(OSError, asyncio.TimeoutError):

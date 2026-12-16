@@ -148,7 +148,7 @@ def backing_device(
             )
             slaves = tuple(names)
         return DeviceInfo(fstype, block, source, device, slaves)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return DeviceInfo(fstype, block, source, None, ())
 
 

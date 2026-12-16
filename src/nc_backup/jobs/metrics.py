@@ -318,7 +318,7 @@ class JobMetricsMixin:
                 )
                 if result.returncode == 0:
                     dump = catalog.parse_dump(result.stdout)
-        except (OSError, subprocess.SubprocessError):
+        except OSError, subprocess.SubprocessError:
             logger.debug("job %s: chain dump failed", job.id, exc_info=True)
         stats = catalog.parse_dump_stats(dump)
         logical = stats["logical_bytes"] if stats else None
