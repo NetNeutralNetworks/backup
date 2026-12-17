@@ -76,7 +76,7 @@ then `sudo make restart`.
 
    ```bash
    apt install libvirt-clients          # virsh — discovery + recovery
-   # virtnbdbackup >= 2.53 (for --json log output, passed to every run; and
+   # virtnbdbackup >= 2.54 (maps compressed backups; --json log output, passed to every run; and
    # --ssh-private-key, used on the qemu+ssh data
    # path). The Ubuntu archive lags — install the project's pinned .deb:
    V=2.55; curl -fsSLO "https://github.com/abbbi/virtnbdbackup/releases/download/v${V}/virtnbdbackup_${V}-1_all.deb"

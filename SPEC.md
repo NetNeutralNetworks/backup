@@ -29,9 +29,10 @@ and configuration.
 
 ### Requirements
 
-- `virtnbdbackup` **≥ 2.53** on whatever host runs the runner (needed for
-  `--json` log output, which every run uses; ≥ 2.47 for `--ssh-private-key`,
-  ≥ 2.30 for broken-chain auto-fallback-to-full).
+- `virtnbdbackup` **≥ 2.54** on whatever host runs the runner (needed for
+  mapping compressed backups; ≥ 2.53 for `--json` log output, which every run
+  uses; ≥ 2.47 for `--ssh-private-key`, ≥ 2.30 for broken-chain
+  auto-fallback-to-full).
 - `libvirt-clients` (`virsh`) for discovery and recovery.
 - For Ceph RBD VMs: `rbd` (`ceph-common`) **on the hypervisor**, reachable as
   root over SSH. The backup server needs no Ceph packages, key or network.
@@ -1383,12 +1384,10 @@ distinct `command` events on the stream; suppressed by
   `GET …/mounts/{id}/download?path=` streams a single file; `DELETE …/mounts/{id}`
   unmounts, kills the mapper, and frees the device. `GET /mounts` lists all open
   sessions. Local operation (no hypervisor). Refused (409) while a job runs for
-  the VM — the newest increment may be mid-write. **Compressed chains are refused
-  (400):** `virtnbdmap` cannot map compressed backups, so a chain whose marker
-  records compression is denied upfront (restore it instead of browsing). A
-  Ceph RBD chain is mapped by `ceph/rbdmap.py` instead: nbdkit serves the chain's
-  diff files through a Python plugin under the same COW filter, and `qemu-nbd`
-  binds the export to the device.
+  the VM — the newest increment may be mid-write. A Ceph RBD chain is mapped
+  by `ceph/rbdmap.py` instead: nbdkit serves the chain's diff files through a
+  Python plugin under the same COW filter, and `qemu-nbd` binds the export to
+  the device.
   **Path safety:** every `path`
   is resolved and confined to the mount root (`..` and symlinks that escape,
   including guest-absolute ones, are rejected); listings never follow an escaping

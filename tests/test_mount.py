@@ -153,17 +153,6 @@ def _chain(tmp_path, *disks):
     return cdir
 
 
-def test_open_denies_compressed_chain(tmp_path):
-    from nc_backup.repository import catalog
-
-    cdir = _chain(tmp_path, "vda")
-    catalog.write_chain_meta(cdir, compress=True, compress_level=8)
-    mgr = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
-    with pytest.raises(MountError, match="compressed"):
-        asyncio.run(mgr.open(tmp_path, "u1", "r", "c"))
-    assert mgr._alloc_device() == 8  # denied before the device pool was touched
-
-
 def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
     """The chain's engine picks the mapper; everything after is the same."""
     import sys
@@ -198,11 +187,14 @@ def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
     )
 
 
-def test_open_allows_uncompressed_marked_chain(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compress, level", [(False, None), (True, 8)])
+def test_open_maps_a_chain_whatever_its_compression(
+    tmp_path, monkeypatch, compress, level
+):
     from nc_backup.repository import catalog
 
     cdir = _chain(tmp_path, "vda")
-    catalog.write_chain_meta(cdir, compress=False, compress_level=None)
+    catalog.write_chain_meta(cdir, compress=compress, compress_level=level)
     mgr = make_manager(tmp_path)
 
     async def no_map(session, backup_dir, data_files):

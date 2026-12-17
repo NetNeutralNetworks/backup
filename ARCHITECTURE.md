@@ -247,8 +247,7 @@ Top level — configuration, the app and its history store:
   detail (`virtnbdrestore -o dump`), delete a chain, retention, orphan handling.
 - `repository/storage.py` — volume free/total (`shutil.disk_usage`) and per-UUID used bytes.
 - `repository/mount.py` — read-only file-restore mounts: maps a chain to `/dev/nbdN`,
-  mounts its filesystems, reaps idle mounts. Refuses compressed chains upfront
-  (`virtnbdmap` cannot map them), keyed off the chain's compression marker.
+  mounts its filesystems, reaps idle mounts.
 
 The separate programs:
 
