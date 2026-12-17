@@ -105,28 +105,24 @@ ceph-purge: _root ## Remove the cluster with all its data: CONFIRM=yes
 	@[ "$(CONFIRM)" = yes ] || { echo "This removes the Ceph cluster and every image in it. Add CONFIRM=yes."; exit 1; }
 	@$(LAB) ceph_purge
 
-## CloudStack (management server and database containers, a KVM host, a zone; root and docker)
+## CloudStack (management server and database containers, a guest hypervisor, a zone; root and docker)
 #   CLOUDSTACK_PORT=8080          API on http://127.0.0.1:<port>/client/api, UI on …/client/
 #   CLOUDSTACK_BIND=127.0.0.1     publish address (the login is a fresh install's admin / password)
 #   CLOUDSTACK_IMAGE=<ref>        management server image (default: 4.23.0.0, pinned by digest)
 #   CS_NET_IP=10.252.0.1          this machine on the management network (a /24, bridge cloudbr0;
 #                                 the management server is .2, the guest hypervisor .10)
-#   CS_HOST=local|guest           the KVM host: this machine (a throwaway one, as in CI) or the guest hypervisor
+#   CS_GUEST_MEM_MIB=3072         the guest hypervisor's memory
 
 .PHONY: cloudstack
 cloudstack: _root ## Management server and database on bridge cloudbr0, admin API keys made
 	@$(LAB) cloudstack
 
-.PHONY: cloudstack-agent
-cloudstack-agent: _root ## The 4.23 KVM agent on this machine (refused where netfilter-persistent is installed)
-	@$(LAB) cloudstack_agent
-
 .PHONY: cloudstack-guest
-cloudstack-guest: ceph-cluster cloudstack ## Guest hypervisor cs-kvm (Ubuntu on RBD, nested KVM) with the agent
+cloudstack-guest: ceph-cluster cloudstack ## Guest hypervisor cs-kvm (Ubuntu on RBD, nested KVM) with the 4.23 KVM agent
 	@$(LAB) cloudstack_guest
 
 .PHONY: cloudstack-zone
-cloudstack-zone: _root ## Zone (disabled), pod, cluster, the KVM host (CS_HOST) Up, primary storage on Ceph Up
+cloudstack-zone: _root ## Zone (disabled), pod, cluster, the guest hypervisor Up, primary storage on Ceph Up
 	@$(LAB) cloudstack_zone
 
 .PHONY: cloudstack-vm
