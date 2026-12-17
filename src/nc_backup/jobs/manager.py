@@ -790,9 +790,8 @@ class JobManager(
             nbd_port=allocated_port,
             reserved_bytes=reserved,
             output_dir=output_dir,
-            # compress and raw are virtnbdbackup options.
-            compress=vm.compress and run is None,
-            compress_level=vm.compress_level if run is None else None,
+            compress=vm.compress,
+            compress_level=vm.compress_level,
             raw=vm.raw,
             verify=vm.verify,
             rbd=run,
@@ -1342,8 +1341,9 @@ class JobManager(
             or last_broken
             or raw
         )
-        # Toggling compression on↔off makes the chain unmappable (an inc of a
-        # different compression state than its base), so start a fresh one. A missing
+        # Toggling compression on↔off makes a virtnbd chain unmappable (an inc of
+        # a different compression state than its base), so start a fresh one; an
+        # RBD chain takes plain and compressed files alike. A missing
         # marker is "unknown" → leave it be; it self-heals when the chain next
         # rotates. Level-only changes are mappability-neutral, so compare on/off only.
         if latest is not None and not new_full:

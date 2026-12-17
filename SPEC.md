@@ -36,6 +36,8 @@ and configuration.
 - `libvirt-clients` (`virsh`) for discovery and recovery.
 - For Ceph RBD VMs: `rbd` (`ceph-common`) **on the hypervisor**, reachable as
   root over SSH. The backup server needs no Ceph packages, key or network.
+  Browsing a compressed RBD chain needs `nbdkit`'s Python to be ≥ 3.14 too
+  (`compression.zstd`).
 - Python ≥ 3.14. Runtime deps: `fastapi`, `uvicorn` (+ `uvloop` for the event
   loop; not the full `[standard]`), `httpx2`, `apscheduler` (3.11.x), `croniter`,
   `PyYAML`, `cryptography`, `starlette`, `authlib`, `itsdangerous`. `pydantic` is
@@ -94,8 +96,8 @@ clusters:
 
 # backup settings, with the value that applies when no level sets one
 type: auto | copy                # auto
-compress: false
-compress_level: <1-16>           # with compress only
+compress: false                  # lz4; zstd for Ceph RBD disks
+compress_level: <1-16>           # with compress only; 2 when left out
 raw: false                       # also back up raw (non-qcow2) disks: full/copy only
 verify: true                     # post-backup verify phase
 schedule: "<5-field cron>"       # unset: manual only
@@ -260,8 +262,9 @@ new chain folder** when:
 - the rotation period has no chain yet, or
 - the VM's **last job was broken** (failed / cancelled / interrupted — chain
   suspect; not a run that took its own work back, see below), or
-- the VM's **compression was toggled** on↔off versus the latest chain (a chain
-  mixing compressed and uncompressed data files is no longer mappable), or
+- the VM's **compression was toggled** on↔off versus the latest chain, when
+  that is a virtnbdbackup chain (one mixing compressed and uncompressed data
+  files is no longer mappable; an RBD chain continues, see §6), or
 - the latest chain was written by the **other engine** (the VM's disks moved
   between Ceph RBD and file/block storage), or
 - the backup includes **raw disks** (`raw: true`, raw file/block disks among
@@ -277,8 +280,8 @@ Each chain's base (full/copy) records the engine (`virtnbd` | `rbd`) and the
 compression it was written with in a `chain.meta.json` marker in the chain
 folder (`catalog.chain_engine`, `catalog.chain_is_compressed`). The marker
 drives the engine and compression-toggle decisions above and the mount guards
-below; an unmarked chain reads as `virtnbd`. A `compress_level` change alone keeps the chain (lz4 frames are
-self-describing per file, so it stays restorable). Chains created before the
+below; an unmarked chain reads as `virtnbd`. A `compress_level` change alone keeps the chain (lz4 and
+zstd frames are self-describing per file, so it stays restorable). Chains created before the
 marker existed read as "unknown" and are left unchanged until they next rotate.
 
 ---
@@ -1134,8 +1137,8 @@ secret, is refused (400) whatever `disks` selects. The same check runs when a
 VM is added or updated (a VM no hypervisor defines right now is not checked),
 and `GET /vms/{uuid}/location` reports the `engine`. A job record carries the
 `engine` (`virtnbd` | `rbd`) of its backup, or of the chain its restore or
-verify reads. `compress` and `raw` are
-refused for a Ceph RBD VM. Every `rbd` and `virsh` call runs on the VM's
+verify reads. `raw` is
+refused for a Ceph RBD VM; `compress` applies to it (zstd). Every `rbd` and `virsh` call runs on the VM's
 hypervisor (`rbd` through the wrapper script in `ceph/rbd.py`: the cephx key is read
 from the libvirt secret into a 0600 file under `/run` and never leaves the
 host).
@@ -1159,7 +1162,8 @@ One run, restore point `N` of chain `<chain>`:
    over its own hypervisor session (at most 4 at once), their output lines
    prefixed with the disk; one that fails stops the others. The stream is hashed and parsed on its
    way to the file: the SHA-256 goes to `<file>.sha256`, the extent index to
-   `<file>.idx` (see File restore).
+   `<file>.idx` (see File restore). With `compress`, the file holds the stream
+   as zstd frames (see Compression); digest and index are still the stream's.
 5. **Anchor:** the parent snapshot is removed, so each image keeps exactly one
    `ncbackup-*` snapshot — the newest point's. A `copy` keeps none and leaves
    the chain's anchor in place.
@@ -1210,7 +1214,19 @@ longer has the chain's newest snapshot.
   The release is retried, a guest that stays frozen fails the job, and markers
   left by a crashed process are acted on at startup and before the VM's next
   RBD backup.
-- **Verify:** each new file is read back once, parsed as an rbd diff
+- **Compression:** the backup server compresses, at zstd level
+  `compress_level` (2 when left out); the stream crosses the network as Ceph
+  sends it. A compressed file has the name of a plain one and is told apart
+  by its first bytes. It is a standard zstd file of independent frames, each
+  holding 1 MiB of the stream (the last one the rest) with a checksum, so
+  `zstd -dc <file>` gives the `rbd export-diff` stream back and a read unpacks
+  only the frames it touches. Frames of any other size are refused. A chain
+  may hold plain and compressed files: a toggle takes effect at the VM's next
+  backup and starts no new chain, and the chain marker records the setting of
+  the full only. The space reserved for a backup stays the uncompressed
+  estimate.
+- **Verify:** each new file is read back once, unpacked if compressed, parsed
+  as an rbd diff
   (complete, starts at the parent snapshot) and compared with the SHA-256 of
   the stream as it was received. On-demand verify checks every file of the
   chain the same way, replaced differentials included. A sound file whose index
@@ -1219,9 +1235,11 @@ longer has the chain's newest snapshot.
   mapper. `ChainImage` (`ceph/rbddiff.py`) resolves each read to the newest write
   or zero record across the chain's files up to the chosen point, so nothing
   is copied. It takes each file's extents from its `<file>.idx` (header with
-  the data file's size and a SHA-256 of the extent table, then 24 bytes per
-  extent); a file whose index is missing, damaged or of another size is walked
-  record by record instead, which reads about the whole file.
+  the data file's size and a SHA-256 of the tables, then 24 bytes per
+  extent and, for a compressed file, 8 bytes per frame: its offset in the
+  file); a file whose index is missing, damaged or of another size is walked
+  record by record instead, which reads about the whole file and unpacks all
+  of a compressed one. A mount keeps up to 32 unpacked frames per disk.
 - **Restore** (§9): every disk goes into a new image
   `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original Ceph pool or in that
   of the request's `pool` — a libvirt rbd pool on the target hypervisor
@@ -1235,7 +1253,8 @@ longer has the chain's newest snapshot.
   `.rbd.json`: object size, features, striping and — in its original pool
   only — the data pool. A backup without that file gets the pool's defaults
   (noted in the job log); saved values that are not safe in a command refuse
-  the restore (400). An import reads its file from stdin, so `rbd` reports
+  the restore (400). An import reads its file from stdin, a compressed one unpacked
+  on the way, so `rbd` reports
   no progress for it: the job publishes `Importing <file>: N% complete...`
   frames from how far the file has been read. `define` rewrites the saved `vmconfig` as `virtnbdrestore -c`
   does — no uuid, no MAC addresses, only the restored disks, on the new
@@ -1257,8 +1276,9 @@ longer has the chain's newest snapshot.
   leftover with `rbd snap rm`.
 - **Job I/O metrics:** the sampler reads each process some time before it
   ends, so the last reading of a backup or restore is raised to the bytes the
-  job streamed (the size of the files exported or imported).
-- **Settings that do not apply:** `compress` and `raw` (refused when the VM is
+  job streamed (the length of the streams exported or imported, before
+  compression).
+- **Settings that do not apply:** `raw` (refused when the VM is
   added or updated; noted in the job log otherwise).
 
 ### Cancellation (clean hypervisor teardown)

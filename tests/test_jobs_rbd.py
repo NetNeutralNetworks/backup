@@ -13,6 +13,7 @@ import stat
 import sys
 import time
 import xml.etree.ElementTree as ET
+from compression import zstd
 
 import pytest
 
@@ -368,7 +369,7 @@ def test_copy_keeps_no_snapshot(tmp_path, monkeypatch, lab):
 
 def test_one_off_copy_leaves_the_chain_continuable(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda")
-    jm, cfg = _manager(tmp_path, compress=True)
+    jm, cfg = _manager(tmp_path, raw=True)
 
     async def scenario():
         full = await _backup(jm, cfg)
@@ -381,7 +382,7 @@ def test_one_off_copy_leaves_the_chain_continuable(tmp_path, monkeypatch, lab):
     assert copy.output_dir != full.output_dir
     assert (inc.level, inc.output_dir) == ("inc", full.output_dir)
     assert lab.snaps() == {"libvirt/guest-vda": [f"ncbackup-{full.output_dir.name}-1"]}
-    assert any("`compress` setting does not apply" in line for line in full.lines)
+    assert any("`raw` setting does not apply" in line for line in full.lines)
     assert any("exporting vda: libvirt/guest-vda" in line for line in full.lines)
 
 
@@ -1301,6 +1302,91 @@ def test_sidecar_is_the_digest_of_the_stream(tmp_path, monkeypatch, lab):
 
     verify = asyncio.run(scenario())
     assert verify.status == "failed" and "sha256 differs" in verify.error
+
+
+def test_compressed_backup_verifies_and_restores_the_stream(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path, compress=True, compress_level=5)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        inc = await _backup(jm, cfg)
+        verify = await jm.submit_verify(cluster, cluster.vms[0])
+        await verify.done.wait()
+        restore = await jm.submit_restore(cluster, cluster.vms[0])
+        await restore.done.wait()
+        return full, inc, verify, restore
+
+    full, inc, verify, restore = asyncio.run(scenario())
+    chain = full.output_dir
+    assert [j.status for j in (full, inc, verify, restore)] == ["succeeded"] * 4
+    assert (inc.level, inc.output_dir) == ("inc", chain)
+    assert catalog.read_chain_meta(chain)["compress"] is True
+    assert catalog.read_chain_meta(chain)["compress_level"] == 5
+    streams = []
+    for name in ("vda.full.data", "vda.inc.ncbackup.1.data"):
+        path = chain / name
+        stream = zstd.decompress(path.read_bytes())
+        assert stream.startswith(rbddiff.MAGIC)
+        streams.append(stream)
+        # The digest is that of the stream, the index that of the file.
+        recorded = (chain / f"{name}.sha256").read_text().split()
+        assert recorded == [hashlib.sha256(stream).hexdigest(), name]
+        diff = rbddiff.read_index(path)
+        assert diff.frames == (0,) and diff == rbddiff.read(path)
+    assert any("vda.full.data:" in x and "sha256 matches" in x for x in verify.lines)
+    # The import got each stream, not the file; both count as streamed.
+    assert [int(size) for _, _, size in lab.imports()] == [len(s) for s in streams]
+    assert full.streamed_bytes == len(streams[0])
+    assert restore.streamed_bytes == sum(len(s) for s in streams)
+
+    # A damaged file fails a verify and a restore.
+    raw = bytearray((chain / "vda.full.data").read_bytes())
+    raw[-6] ^= 1
+    (chain / "vda.full.data").write_bytes(raw)
+
+    async def damaged():
+        verify = await jm.submit_verify(cluster, cluster.vms[0])
+        await verify.done.wait()
+        await asyncio.sleep(1.1)  # restored images are named to the second
+        restore = await jm.submit_restore(cluster, cluster.vms[0])
+        await restore.done.wait()
+        return verify, restore
+
+    verify, restore = asyncio.run(damaged())
+    assert verify.status == "failed" and "zstd frame" in verify.error
+    assert restore.status == "failed" and "zstd frame" in restore.error
+
+
+def test_compression_toggle_continues_the_chain(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        cluster.vms[0].compress = True
+        inc = await _backup(jm, cfg)
+        verify = await jm.submit_verify(cluster, cluster.vms[0])
+        await verify.done.wait()
+        restore = await jm.submit_restore(cluster, cluster.vms[0])
+        await restore.done.wait()
+        return full, inc, verify, restore
+
+    full, inc, verify, restore = asyncio.run(scenario())
+    chain = full.output_dir
+    assert [j.status for j in (full, inc, verify, restore)] == ["succeeded"] * 4
+    assert (inc.level, inc.output_dir) == ("inc", chain)
+    # A plain full and a compressed increment, verified and restored as one chain.
+    plain, packed = chain / "vda.full.data", chain / "vda.inc.ncbackup.1.data"
+    assert plain.read_bytes().startswith(rbddiff.MAGIC)
+    stream = zstd.decompress(packed.read_bytes())
+    assert stream.startswith(rbddiff.MAGIC)
+    assert [int(size) for _, _, size in lab.imports()] == [
+        plain.stat().st_size,
+        len(stream),
+    ]
 
 
 def test_backup_indexes_its_files_and_verify_restores_an_index(

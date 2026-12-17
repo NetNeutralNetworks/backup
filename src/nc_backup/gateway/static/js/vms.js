@@ -156,10 +156,9 @@ export async function vmEditDialog(vm) {
     own, inherited, from, level: "this VM", originalCompress: row?.settings?.compress,
   });
   $("#e-revert-all", backdrop).addEventListener("click", form.revertAll);
-  // Ceph RBD backups take no compress/raw options. Looked up after the dialog
-  // opens (discovery can be slow); an unknown engine leaves the options on.
+  // Ceph RBD backups take no raw option. Looked up after the dialog opens
+  // (discovery can be slow); an unknown engine leaves the option on.
   api(`/vms/${encodeURIComponent(vm.uuid)}/location`).then((loc) => {
-    form.hide("compress", loc.engine === "rbd");
     form.hide("raw", loc.engine === "rbd");
     const problem = $("#e-problem", backdrop);
     problem.textContent = loc.problem ? `⚠ ${loc.problem}` : "";
@@ -250,7 +249,7 @@ export async function vmAddDialog(clusterName, opts = {}) {
       <div class="section-head"><span class="sh-title">Backup settings for the added VMs</span>
         <span class="muted small">inherited unless set here</span></div>
       ${settingsFormHtml("a", ctx, { own: {} })}
-      <p class="muted small" id="a-rbd-note" hidden>Compress and raw do not apply to Ceph RBD VMs: they stay off for those.</p>
+      <p class="muted small" id="a-rbd-note" hidden>Raw does not apply to Ceph RBD VMs: it stays off for those.</p>
       <div class="form-error" id="a-error"></div>
       <div class="modal-actions">
         <button data-cancel>Cancel</button>
@@ -271,7 +270,7 @@ export async function vmAddDialog(clusterName, opts = {}) {
     const boxes = available.map((_, i) => $(`[data-dom="${i}"]`, backdrop));
     const checkedDomains = () => available.filter((_, i) => boxes[i].checked);
     /* Unchecks and disables domains that can't be backed up, showing why, and
-     * says so when compress/raw will be left off for a checked Ceph RBD domain. */
+     * says so when raw will be left off for a checked Ceph RBD domain. */
     const vetChecked = async () => {
       await Promise.all(checkedDomains().map(lookup));
       if (mine !== seq) return;
@@ -295,8 +294,8 @@ export async function vmAddDialog(clusterName, opts = {}) {
       const manual = $("#a-uuids", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
       const picked = [...checkedDomains(), ...manual.map((uuid) => ({ uuid, name: null }))];
       if (!picked.length) throw new Error("check at least one domain or enter a UUID");
-      // compress and raw do not apply to a Ceph RBD VM (the API refuses them).
-      const { compress, compress_level, raw, ...plain } = shared;
+      // raw does not apply to a Ceph RBD VM (the API refuses it).
+      const { raw, ...plain } = shared;
       const batch = await Promise.all(picked.map(async (d) => ({
         uuid: d.uuid, name: d.cloudstack?.name || d.name,
         ...((await lookup(d)).engine === "rbd" ? plain : shared),

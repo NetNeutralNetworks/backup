@@ -116,8 +116,8 @@ export function settingsFormHtml(p, ctx, { own }) {
       </div>
       <div class="muted small" id="${p}-ret-note"></div></div>`)}
     ${inh("compress", has("compress"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-compress"> compress</label>
-      <div class="form-warning" id="${p}-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data.</div>
-      <label class="field" id="${p}-clevel-row"><span>Compression level (lz4; higher = smaller but slower)</span>
+      <div class="form-warning" id="${p}-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data. A Ceph RBD VM's chain continues.</div>
+      <label class="field" id="${p}-clevel-row"><span>Compression level (lz4, zstd for Ceph RBD; higher = smaller but slower)</span>
         <select id="${p}-clevel">${levels}</select></label>`)}
     ${inh("raw", has("raw"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-raw"> include raw (non-qcow2) disks (full/copy backups only)</label>`)}
     ${inh("verify", has("verify"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-verify"> verify each backup after it completes</label>`)}

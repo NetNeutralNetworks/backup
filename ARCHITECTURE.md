@@ -212,7 +212,7 @@ Top level — configuration, the app and its history store:
 `ceph/` — Ceph RBD commands, file format and mapper:
 
 - `ceph/rbd.py` / `ceph/rbddiff.py` — Ceph RBD command construction with name validation,
-  and the reader for `rbd export-diff` files. Pure, like `jobs/engine.py`.
+  and the reader for `rbd export-diff` files, plain or zstd-compressed. Pure, like `jobs/engine.py`.
 - `ceph/rbdmap.py` / `ceph/rbdmap_plugin.py` — maps an RBD chain to `/dev/nbdN` for file
   restores: nbdkit serves the diff files through a Python plugin, nothing is
   copied.

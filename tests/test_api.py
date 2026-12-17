@@ -2615,11 +2615,12 @@ def test_vm_engine_is_reported_and_unusable_vms_are_refused(tmp_path, monkeypatc
         assert resp.status_code == 400 and "both kinds" in resp.json()["detail"]
         assert c.get(vms + f"/{plain}").status_code == 404
         assert c.post(vms, json={"uuid": plain, "compress": True}).status_code == 201
-        # compress and raw mean nothing for Ceph RBD disks.
-        for setting in ("compress", "raw"):
-            resp = c.put(f"{vms}/{ceph}", json={"uuid": ceph, setting: True})
-            assert resp.status_code == 400
-            assert f"`{setting}` does not apply" in resp.json()["detail"]
+        # raw means nothing for Ceph RBD disks; compress applies to them too.
+        resp = c.put(f"{vms}/{ceph}", json={"uuid": ceph, "raw": True})
+        assert resp.status_code == 400
+        assert "`raw` does not apply" in resp.json()["detail"]
+        resp = c.put(f"{vms}/{ceph}", json={"uuid": ceph, "compress": True})
+        assert resp.status_code == 200
         assert c.put(f"{vms}/{ceph}", json={"uuid": ceph}).status_code == 200
         # A domain no hypervisor knows can't be checked: it is not refused.
         monkeypatch.setattr(

@@ -24,7 +24,8 @@ from ..ceph import rbd
 from ..config import Vm
 from ..hypervisor import vmstate
 
-# lz4 level used when a VM enables compression without picking one. Low on
+# lz4 level, zstd for Ceph RBD, used when a VM enables compression without
+# picking one. Low on
 # purpose: the high levels cost far more CPU than they save bytes.
 DEFAULT_COMPRESS_LEVEL = 2
 

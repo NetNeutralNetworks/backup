@@ -88,18 +88,23 @@ def _rbd(image: rbd.Image, args: list[str], **kwargs) -> subprocess.CompletedPro
     )
 
 
-def test_backup_job_and_restore_by_hand(tmp_path, hypervisor):
+# A test taking `compress` runs on plain and on compressed backups.
+both_ways = pytest.mark.parametrize("compress", [False, True], ids=["plain", "zstd"])
+
+
+@both_ways
+def test_backup_job_and_restore_by_hand(tmp_path, hypervisor, compress):
     """Full then incremental of the running two-disk guest (no guest agent, so
     it is suspended for the snapshots), then the documented manual restore:
-    `rbd import-diff` every file into a new image, which must equal the source
-    at the newest snapshot."""
+    `rbd import-diff` every file, through `zstd -dc` when compressed, into a
+    new image, which must equal the source at the newest snapshot."""
     cfg = AppConfig(
         repositories={"repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]},
         clusters=[
             {
                 "name": "lab",
                 "hypervisors": [hypervisor],
-                "vms": [{"uuid": RBD_TWO}],
+                "vms": [{"uuid": RBD_TWO, "compress": compress}],
             }
         ],
     )
@@ -157,12 +162,19 @@ def test_backup_job_and_restore_by_hand(tmp_path, hypervisor):
             )
             for f in files:
                 with f.open("rb") as data:
+                    assert rbddiff.is_compressed(data) is compress
+                    unpack = subprocess.Popen(
+                        ["zstd", "-dc"] if compress else ["cat"],
+                        stdin=data,
+                        stdout=subprocess.PIPE,
+                    )
                     _rbd(
                         scratch[dev],
                         ["import-diff", "-", scratch[dev].spec],
-                        stdin=data,
+                        stdin=unpack.stdout,
                         check=True,
                     )
+                    assert unpack.wait() == 0
             restored = _rbd(
                 scratch[dev], ["export", scratch[dev].spec, "-"], check=True
             )
@@ -221,7 +233,8 @@ def test_backup_of_a_shut_off_guest(tmp_path, hypervisor):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
-def test_restore_job(tmp_path, hypervisor):
+@both_ways
+def test_restore_job(tmp_path, hypervisor, compress):
     """Full then incremental, then a restore job: both disks land in new images
     equal to the source at the newest snapshot, and a copy of the VM is defined
     on them, not started. A `redefine` restore is refused by libvirt while the
@@ -232,7 +245,7 @@ def test_restore_job(tmp_path, hypervisor):
             {
                 "name": "lab",
                 "hypervisors": [hypervisor],
-                "vms": [{"uuid": RBD_TWO, "name": "rbd-twodisk"}],
+                "vms": [{"uuid": RBD_TWO, "name": "rbd-twodisk", "compress": compress}],
             }
         ],
     )
@@ -828,7 +841,8 @@ def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
 
 
 @needs_nbd
-def test_browse_a_backup(tmp_path):
+@both_ways
+def test_browse_a_backup(tmp_path, compress):
     """The running one-disk guest's chain, mapped with rbdmap, reads back as the image at
     its snapshot; through MountManager its filesystems mount and list."""
     cfg = AppConfig(
@@ -844,7 +858,7 @@ def test_browse_a_backup(tmp_path):
             {
                 "name": "lab",
                 "hypervisors": [{"name": "local", "uri": "qemu:///system"}],
-                "vms": [{"uuid": RBD_ON}],
+                "vms": [{"uuid": RBD_ON, "compress": compress}],
             }
         ],
     )
@@ -888,6 +902,7 @@ def test_browse_a_backup(tmp_path):
         )
         for path in files:  # the mapper serves from the index the backup wrote
             assert rbddiff.read_index(path) == rbddiff.read(path)
+            assert bool(rbddiff.read_index(path).frames) is compress
         mapper = subprocess.Popen(
             rbdmap.argv(files, "/dev/nbd15", 10915), stdout=subprocess.PIPE, text=True
         )

@@ -469,16 +469,15 @@ def domain_engine(
 
 def require_backupable(state: State, cluster: Cluster, vms: list[Vm]) -> None:
     """400 for a VM that would not be backed up as configured: Ceph RBD and
-    other disks together, or `compress`/`raw` set for Ceph RBD disks. A VM
-    that can't be found right now is not checked."""
+    other disks together, or `raw` set for Ceph RBD disks. A VM that can't be
+    found right now is not checked."""
     with ThreadPoolExecutor(max_workers=8) as workers:
         found = list(
             workers.map(lambda vm: domain_engine(state, cluster, vm.uuid), vms)
         )
     for vm, (engine, problem) in zip(vms, found, strict=True):
-        unused = [n for n in ("compress", "raw") if getattr(vm, n)]
-        if problem is None and engine == "rbd" and unused:
-            problem = f"`{'`, `'.join(unused)}` does not apply to Ceph RBD disks"
+        if problem is None and engine == "rbd" and vm.raw:
+            problem = "`raw` does not apply to Ceph RBD disks"
         if problem is not None:
             raise HTTPException(HTTPStatus.BAD_REQUEST, f"VM {vm.uuid}: {problem}")
 
