@@ -167,8 +167,8 @@ def write_chain_meta(
     """Record how a chain was written in its `chain.meta.json` (best-effort).
 
     Written when the chain's base full/copy is created: the engine, the
-    compression (read by `chain_is_compressed` to deny mounts of compressed
-    chains and to force a new chain when compression is toggled) and, for an
+    compression (read by `chain_is_compressed` to force a new chain when
+    compression is toggled) and, for an
     RBD chain, each disk's image. Atomic (tmp + rename); never raises, so a
     write hiccup can't fail the backup — an unmarked chain reads as an
     uncompressed-unknown virtnbd chain.
@@ -206,8 +206,7 @@ def chain_is_compressed(chain_dir: pathlib.Path | str) -> bool | None:
     """Whether a chain's base was compressed: True/False, or None when unknown.
 
     None means no readable marker. Callers must treat that as "don't know", never
-    as "not compressed" — the mount path falls back to virtnbdmap's own guard and
-    chain resolution leaves the chain unchanged.
+    as "not compressed": chain resolution leaves the chain unchanged.
     """
     meta = read_chain_meta(chain_dir)
     if meta is None:

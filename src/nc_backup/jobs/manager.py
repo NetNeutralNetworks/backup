@@ -288,8 +288,8 @@ class Job:
     # kept so metrics finalize can dump+stat the chain without re-resolving.
     output_dir: pathlib.Path | None = None
     # The compression this backup was submitted with — recorded into the chain's
-    # marker when it starts a new chain (full/copy), so mounts of compressed
-    # chains can be denied and a compression toggle can force a fresh chain.
+    # marker when it starts a new chain (full/copy), so a compression toggle
+    # can force a fresh chain.
     compress: bool = False
     compress_level: int | None = None
     # Whether this backup also covers raw (non-qcow2) disks; recorded into the
@@ -2085,8 +2085,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     # A clean backup clears the VM's successive-failure streak.
                     await self._reset_failure_streak(job.uuid)
                     # A new chain's base (full/copy) records the compression it
-                    # was written with, so mounts of a compressed chain can be
-                    # denied and a later compression toggle forces a fresh chain.
+                    # was written with, so a later compression toggle forces a
+                    # fresh chain.
                     # inc/diff continue an existing chain and must not overwrite.
                     # An RBD chain is marked when its folder is created.
                     if (

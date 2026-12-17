@@ -530,16 +530,6 @@ class MountManager:
         if not chain_dir.is_dir():
             raise MountNotFound(f"no such chain {rotation}/{chain} for VM '{uuid}'")
 
-        # virtnbdmap cannot map compressed backups; deny early with a clear reason
-        # instead of failing deep in the mapper. Marker-based, so an unmarked chain
-        # (chain_is_compressed → None) falls through to virtnbdmap's own guard,
-        # which reports the same limitation.
-        if catalog.chain_is_compressed(chain_dir):
-            raise MountError(
-                f"chain {rotation}/{chain} is compressed; virtnbdmap cannot map "
-                "compressed backups — restore the chain instead of browsing it."
-            )
-
         disks = catalog.chain_disks(p.name for p in chain_dir.iterdir())
         if not disks:
             raise MountNotFound(f"chain {rotation}/{chain} contains no disks")
