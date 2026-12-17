@@ -1006,6 +1006,13 @@ step_cloudstack_agent() {
   echo "deb [signed-by=${keyring}] ${CLOUDSTACK_REPO}/ubuntu ${suite} ${CLOUDSTACK_VERSION}" \
     >/etc/apt/sources.list.d/cloudstack.list
   apt_install cloudstack-agent qemu-block-extra qemu-utils openssh-server
+  # The agent runs /usr/bin/java and refuses any Java but 11, 17 or 21; a newer
+  # default (GitHub's runners: 25) satisfies its package but not its start.
+  case "$(/usr/bin/java --version 2>/dev/null | grep -oE '[0-9]+' | head -1)" in
+    11|17|21) ;;
+    *) apt_install openjdk-17-jre-headless
+       update-alternatives --set java /usr/lib/jvm/java-17-openjdk-amd64/bin/java >/dev/null ;;
+  esac
   if have_systemd; then systemctl enable --now ssh >/dev/null 2>&1 || true; fi
   log "CloudStack agent $(dpkg-query -W -f '${Version}' cloudstack-agent) installed."
 }
