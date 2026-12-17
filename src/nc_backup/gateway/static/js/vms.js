@@ -6,6 +6,7 @@ import {
   api,
   cachedApi,
   currentServerInfo,
+  debounce,
   elapsedHtml,
   esc,
   escJs,
@@ -18,6 +19,7 @@ import {
   focusServer,
   gatePerms,
   hvCells,
+  indexVmNames,
   isAllScope,
   loadVmNames,
   main,
@@ -344,26 +346,31 @@ function lastBackupCell(vm) {
   return `${pill(job.status)} <span class="${cls} small"${title}>${fmtTime(at)}</span>`;
 }
 
-/* VM rows for the current scope, normalized to ONE shape so both scopes render
- * through the same table: the config entry (type/schedule/rotation) plus
- * `server`, live `state`, and the last/next backup hints. Per-server reads the
- * active server; all-scope reads every server through the shared fan-out. The
- * only rendered difference is the leading Server column. `clusters` is the
- * uniform [{name, server}] the Add VM picker targets. */
+/* The VMs page's data for the current scope. `page(q, first)` gives
+ * {total, vms}: one page of the VMs that match, in ONE row shape so both
+ * scopes render through the same table: the effective settings plus `server`,
+ * live `state`, and the last/next backup hints. A server pages and searches
+ * its own VMs; all servers' are merged here from the shared fan-out. `clusters`
+ * gives the uniform [{name, server}] the Add VM picker targets. */
 async function loadVms() {
   if (!isAllScope()) {
-    const [{ clusters, vms }, orphans, status] = await Promise.all([
-      fetchAllVms(),
-      api("/orphans").then((d) => d.orphans || []).catch(() => []),
-      api("/status").catch(() => null),
-    ]);
-    const discovered = await discoverByVm([...new Set(vms.map((v) => v.cluster))]);
-    const nextRuns = status?.scheduler?.next_runs || {};
     return {
-      clusters: clusters.map((c) => ({ name: c.name, server: null })),
       asOf: null,
-      vms: vms.map((vm) => ({ ...vm, ...discovered[vm.uuid], next: nextRuns[vm.uuid] })),
-      orphans,
+      orphans: await api("/orphans").then((d) => d.orphans || []).catch(() => []),
+      clusters: async () =>
+        ((await api("/clusters")).clusters || []).map((c) => ({ name: c.name, server: null })),
+      page: async (q, first) => {
+        const d = await api(`/vms?${new URLSearchParams({ q, offset: first, limit: VM_PAGE })}`);
+        const vms = d.vms.map((vm) => ({
+          ...vm,
+          last: vm.last_backup_at
+            ? { status: vm.last_backup_status, ended_at: vm.last_backup_at }
+            : null,
+          next: vm.next_run,
+        }));
+        indexVmNames(vms);
+        return { total: d.total, vms };
+      },
     };
   }
   const [cfg, state, orphanResults, sched] = await Promise.all([
@@ -396,38 +403,21 @@ async function loadVms() {
       })
     )
   );
+  const clusters = cfg.flatMap((r) =>
+    (r.clusters || []).map((c) => ({ name: c.name, server: r.server_id })));
   return {
-    clusters: cfg.flatMap((r) =>
-      (r.clusters || []).map((c) => ({ name: c.name, server: r.server_id }))),
+    clusters: async () => clusters,
     asOf: state.as_of,
-    vms,
+    page: async (q, first) => {
+      const found = q
+        ? vms.filter((vm) => `${vm.name || ""} ${vm.uuid} ${vm.cluster || ""}`.toLowerCase().includes(q.toLowerCase()))
+        : vms;
+      return { total: found.length, vms: found.slice(first, first + VM_PAGE) };
+    },
     orphans: orphanResults.flatMap((r) =>
       (r.orphans || []).map((o) => ({ server: r.server_id, ...o }))
     ),
   };
-}
-
-/* uuid -> {state, hypervisor, last, last_backup_ok_at} per cluster discovery,
- * plus `name` for a CloudStack VM: its name in CloudStack. */
-async function discoverByVm(clusterNames) {
-  const lists = await Promise.all(
-    clusterNames.map((n) =>
-      api(`/clusters/${encodeURIComponent(n)}/discover`).catch(() => ({ domains: [] }))
-    )
-  );
-  const map = {};
-  for (const dl of lists)
-    for (const d of dl.domains || [])
-      map[d.uuid] = {
-        ...(d.cloudstack ? { name: d.cloudstack.name } : {}),
-        state: d.state,
-        hypervisor: d.hypervisor,
-        last: d.last_backup_status
-          ? { status: d.last_backup_status, ended_at: d.last_backup_at }
-          : null,
-        last_backup_ok_at: d.last_backup_ok_at,
-      };
-  return map;
 }
 
 /* A leading Server cell, present only in all-scope. */
@@ -448,7 +438,7 @@ function vmsTableHtml(vms, simple, allScope, picked) {
   const cols = allScope ? `<col style="width:130px">` : "";
   return `<table class="fixed-cols">
     <colgroup><col style="width:28px">${cols}<col>${simple ? "" : `<col style="width:150px">`}<col style="width:80px"><col style="width:150px">${simple ? "" : `<col style="width:110px">`}<col style="width:180px">${simple ? "" : `<col style="width:150px">`}<col style="width:220px"></colgroup>
-    <thead><tr><th><input type="checkbox" id="vm-all" title="select all found"></th>${srvHead(allScope)}<th>VM</th>${simple ? "" : "<th>Cluster</th>"}<th>Type</th><th>Schedule</th>${simple ? "" : "<th>State</th>"}<th>Last backup</th>${simple ? "" : "<th>Next backup</th>"}<th></th></tr></thead>
+    <thead><tr><th><input type="checkbox" id="vm-all" title="select this page"></th>${srvHead(allScope)}<th>VM</th>${simple ? "" : "<th>Cluster</th>"}<th>Type</th><th>Schedule</th>${simple ? "" : "<th>State</th>"}<th>Last backup</th>${simple ? "" : "<th>Next backup</th>"}<th></th></tr></thead>
     <tbody>${vms.map((vm) => `
       <tr class="clickable" onclick="openVm('${escJs(vm.server || "")}','${escJs(vm.uuid)}')">
         <td onclick="event.stopPropagation()"><input type="checkbox" data-pick="${esc(vmKey(vm))}"${picked.has(vmKey(vm)) ? " checked" : ""}></td>
@@ -502,16 +492,16 @@ window.openVm = (server, uuid) => {
  * holds across pages and searches, to back up several VMs in one go. */
 export async function renderVms() {
   const allScope = isAllScope();
-  const { vms, orphans, asOf, clusters } = await loadVms();
+  const { page, orphans, asOf, clusters } = await loadVms();
   const simple = vmView === "simple";
-  const picked = new Set();
-  let found = vms;
-  let page = 0;
+  const picked = new Map();  // vmKey -> {server, uuid}
+  let rows = [];
+  let first = 0;
+  let seq = 0;  // drops a slow page superseded by another
   main.innerHTML = `
     <div class="toolbar"><h1>VMs</h1><span class="spacer"></span>
       ${segmentedHtml("vm-view", simple)}
-      <button class="primary" data-perm="inventory.write" id="vm-add"
-        ${clusters.length ? "" : `disabled title="add a cluster first"`}>Add VM…</button>
+      <button class="primary" data-perm="inventory.write" id="vm-add">Add VM…</button>
     </div>
     ${scopeContextHtml(asOf)}
     <div class="toolbar">
@@ -533,44 +523,55 @@ export async function renderVms() {
 
   const drawBulk = () => {
     const all = $("#vm-all", table);
-    if (all) all.checked = found.length > 0 && found.every((vm) => picked.has(vmKey(vm)));
+    if (all) all.checked = rows.length > 0 && rows.every((vm) => picked.has(vmKey(vm)));
     const bulk = $("#vm-bulk");
     if (!bulk) return;  // removed: the caller may not run backups
     bulk.hidden = !picked.size;
     $("#vm-bulk-n", bulk).textContent = `${picked.size} selected`;
   };
-  const draw = () => {
-    const q = $("#vm-q").value.trim().toLowerCase();
-    found = q
-      ? vms.filter((vm) => `${vm.name || ""} ${vm.uuid} ${vm.cluster || ""}`.toLowerCase().includes(q))
-      : vms;
-    page = Math.max(0, Math.min(page, Math.ceil(found.length / VM_PAGE) - 1));
-    const first = page * VM_PAGE;
-    const rows = found.slice(first, first + VM_PAGE);
+  const draw = async () => {
+    const mine = ++seq;
+    const q = $("#vm-q").value.trim();
+    let found;
+    try {
+      found = await page(q, first);
+      if (!found.vms.length && found.total) {  // past the end: the list shrank
+        first = Math.floor((found.total - 1) / VM_PAGE) * VM_PAGE;
+        found = await page(q, first);
+      }
+    } catch (err) {
+      if (mine === seq) table.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+      return;
+    }
+    if (mine !== seq || !table.isConnected) return;
+    rows = found.vms;
+    const { total } = found;
     table.innerHTML = rows.length
       ? vmsTableHtml(rows, simple, allScope, picked)
-      : `<div class="empty">${vms.length ? "no VMs match" : "no VMs configured"}</div>`;
-    $("#vm-count").textContent = found.length > VM_PAGE
-      ? `${first + 1}–${first + rows.length} of ${found.length}` : `${found.length} VMs`;
-    $("#vm-prev").hidden = $("#vm-next").hidden = found.length <= VM_PAGE;
-    $("#vm-prev").disabled = page === 0;
-    $("#vm-next").disabled = first + VM_PAGE >= found.length;
+      : `<div class="empty">${q ? "no VMs match" : "no VMs configured"}</div>`;
+    $("#vm-count").textContent = total > VM_PAGE
+      ? `${first + 1}–${first + rows.length} of ${total}` : `${total} VMs`;
+    $("#vm-prev").hidden = $("#vm-next").hidden = total <= VM_PAGE;
+    $("#vm-prev").disabled = first === 0;
+    $("#vm-next").disabled = first + VM_PAGE >= total;
     wireBackupButtons(table);
-    wireVmEditButtons(vms, table);
-    wireVmRemoveButtons(vms, table);
+    wireVmEditButtons(rows, table);
+    wireVmRemoveButtons(rows, table);
     drawBulk();
   };
 
-  $("#vm-q").addEventListener("input", () => { page = 0; draw(); });
-  $("#vm-prev").addEventListener("click", () => { page -= 1; draw(); });
-  $("#vm-next").addEventListener("click", () => { page += 1; draw(); });
+  $("#vm-q").addEventListener("input", debounce(() => { first = 0; draw(); }, 250));
+  $("#vm-prev").addEventListener("click", () => { first -= VM_PAGE; draw(); });
+  $("#vm-next").addEventListener("click", () => { first += VM_PAGE; draw(); });
   table.addEventListener("change", (e) => {
-    const set = (key) => (e.target.checked ? picked.add(key) : picked.delete(key));
+    const set = (vm) => (e.target.checked
+      ? picked.set(vmKey(vm), { server: vm.server || currentServer, uuid: vm.uuid })
+      : picked.delete(vmKey(vm)));
     if (e.target.id === "vm-all") {
-      found.forEach((vm) => set(vmKey(vm)));
+      rows.forEach(set);
       draw();
     } else if (e.target.dataset.pick) {
-      set(e.target.dataset.pick);
+      set(rows.find((vm) => vmKey(vm) === e.target.dataset.pick));
       drawBulk();
     }
   });
@@ -579,14 +580,16 @@ export async function renderVms() {
     if (k === "clear") { picked.clear(); draw(); }
     if (k === "backup") {
       scheduleDialog({
-        targets: vms.filter((vm) => picked.has(vmKey(vm)))
-          .map((vm) => ({ server: vm.server || currentServer, uuid: vm.uuid })),
+        targets: [...picked.values()],
         onDone: () => { picked.clear(); draw(); },
       });
     }
   });
-  $("#vm-add")?.addEventListener("click", () =>
-    vmAddDialog(clusters[0].name, { clusters }));
+  $("#vm-add")?.addEventListener("click", async () => {
+    const list = await clusters().catch(() => []);
+    if (list.length) vmAddDialog(list[0].name, { clusters: list });
+    else toast("add a cluster first", "error");
+  });
   draw();
   wireOrphanButtons(orphans);
   wireViewToggle("#vm-view", vmView, "nc-vm-view", (v) => { setVmView(v); renderVms(); });
