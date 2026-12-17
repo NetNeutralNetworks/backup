@@ -138,7 +138,7 @@ cloudstack-tls: _root ## libvirt TLS listener on the KVM host; nc-backup's certi
 	@$(LAB) cloudstack_tls
 
 .PHONY: cloudstack-env
-cloudstack-env: ## Print CLOUDSTACK_URL / _API_KEY / _SECRET_KEY (for eval, or GITHUB_ENV in CI)
+cloudstack-env: ## Print CLOUDSTACK_URL and the keys of nc-backup's role (_API_KEY / _SECRET_KEY) and of the admin (_ADMIN_…)
 	@$(LAB) cloudstack_env
 
 .PHONY: cloudstack-check

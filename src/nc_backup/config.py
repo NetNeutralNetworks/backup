@@ -560,7 +560,7 @@ class Cluster(_Model):
 
 
 class CloudStackServer(_Model):
-    """A CloudStack management server, read with a read-only API key."""
+    """A CloudStack management server and the API key it is called with."""
 
     type: Literal["cloudstack"] = "cloudstack"
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")

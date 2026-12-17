@@ -16,12 +16,13 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from conftest import fake_locate
+from conftest import FakeCloudStack, fake_locate
 from nc_backup.repository import catalog
 from nc_backup.hypervisor import discovery, vmstate
+from nc_backup.jobs import cloudstack as cs_jobs
 from nc_backup.jobs import rbd as jobs_rbd
 from nc_backup.ceph import rbd, rbddiff
-from nc_backup.config import AppConfig, state_dir
+from nc_backup.config import AppConfig, CloudStackZone, state_dir
 from nc_backup.hypervisor.discovery import Disk
 from nc_backup.jobs.manager import JobManager
 
@@ -1356,3 +1357,52 @@ def test_guest_os_info_and_bitlocker_keys_are_saved(tmp_path, monkeypatch, lab):
     assert keys == {
         "bitlocker.recovery.key.C.ncbackup.1": "manage-bde -protectors -get C:"
     }
+
+
+def test_restore_into_a_zone_hands_the_images_to_cloudstack(tmp_path, monkeypatch, lab):
+    """In a CloudStack zone no domain is defined: each new image becomes a
+    volume on the storage pool its host's libvirt pool is named after, and
+    those the stopped VM's disks. A hand-over that fails keeps the images."""
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path, name="web")
+    servers = [
+        {"name": "lab", "url": "https://cs/api", "api_key": "k", "secret_key": "s"}
+    ]
+    zone = cfg.clusters[0].model_copy(
+        update={"cloudstack": CloudStackZone(server="lab", zone="dc1")}
+    )
+    cfg = AppConfig.model_validate(
+        cfg.model_dump() | {"virtual_infrastructure": servers}
+    ).model_copy(update={"clusters": [zone]})
+    jm = JobManager(lambda: cfg)
+    vm = {"id": UUID, "name": "web", "state": "Stopped", "zonename": "dc1"}
+    own = [{"id": "root", "name": "ROOT-1", "virtualmachineid": UUID, "deviceid": 0}]
+    api = FakeCloudStack(vm, own, [{"id": "vms", "zonename": "dc1", "state": "Up"}])
+    monkeypatch.setattr(cs_jobs, "Api", api)
+    _, job = _restore_scenario(jm, cfg, mode="replace")
+    assert (job.status, job.error, job.level) == ("succeeded", None, "replace")
+    vda, vdb = lab.images()
+    assert "virsh define" not in lab.calls()
+    imports = [params for command, params in api.jobs if command == "importVolume"]
+    assert [(p["storageid"], f"libvirt/{p['path']}") for p in imports] == [
+        ("vms", vda),
+        ("vms", vdb),
+    ]
+    assert [c for c, _ in api.jobs][2:] == ["detachVolume"] + ["attachVolume"] * 2
+    # No description of the VM to deploy one from: refused before any image.
+    with pytest.raises(ValueError, match="neither CloudStack nor this backup"):
+        asyncio.run(jm.submit_restore(zone, zone.vms[0], mode="new_vm"))
+    api.refuse = {"importVolume"}
+
+    async def again():
+        await asyncio.sleep(1.1)  # the images are named by the second
+        failed = await jm.submit_restore(zone, zone.vms[0], mode="volumes")
+        await failed.done.wait()
+        return failed
+
+    failed = asyncio.run(again())
+    assert (failed.status, failed.error) == (
+        "failed",
+        "CloudStack: importVolume: refused",
+    )
+    assert len(lab.images()) == 4 and not any("rbd rm" in c for c in lab.calls())

@@ -40,6 +40,11 @@ router = APIRouter(
 class RestoreMode(str, enum.Enum):
     FILES_ONLY = "files_only"
     DEFINE = "define"
+    # A CloudStack zone's: the disks as volumes, those in place of the VM's
+    # own disks, or as the disks of a new VM.
+    VOLUMES = "volumes"
+    REPLACE = "replace"
+    NEW_VM = "new_vm"
 
 
 class JobRecord(BaseModel):
@@ -91,7 +96,8 @@ class RestoreRequest(BaseModel):
     )
     mode: RestoreMode = RestoreMode.DEFINE
     redefine: bool = False  # define over the original domain name (default: isolated)
-    disks: list[str] = []  # files-only: restore just these target devs ([] = all)
+    # Restore just these target devs ([] = all). Not for define or new_vm.
+    disks: list[str] = []
 
 
 def _orphan_vm(state: Any, uuid: str) -> Vm:
@@ -324,6 +330,12 @@ async def trigger_restore(
     required for any other chain. Either way the target hypervisor must have
     an active libvirt storage pool for where the images go, or the request is
     refused.
+
+    A CloudStack zone defines no domain. There `mode` is `files_only`, or the
+    disks are handed to CloudStack: `volumes` imports each as a volume of the
+    VM's owner, `replace` attaches those in place of the stopped VM's own
+    volumes, which stay detached, and `new_vm` deploys a VM like the original,
+    not started, on them.
     """
     state = request.app.state
     cluster, vm = _restore_target_vm(

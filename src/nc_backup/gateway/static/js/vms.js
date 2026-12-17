@@ -1156,6 +1156,16 @@ function restoreDialog(uuid, chains, opts = {}) {
     + clusters.map((c) =>
       `<option value="${esc(c.name)}"${c.name === opts.defaultCluster ? " selected" : ""}>${esc(c.name)}</option>`
     ).join("");
+  // A CloudStack zone's VMs are CloudStack's: a restore hands the disks to it
+  // instead of defining a domain. Replacing disks is for the VM's own zone.
+  const isZone = (name) => Boolean(clusters.find((c) => c.name === name)?.cloudstack);
+  const modeOptionsFor = (clusterName) => (isZone(clusterName)
+    ? `<option value="volumes">CloudStack volumes (disks imported, not attached)</option>
+       <option value="replace"${autoAllowed(clusterName) ? "" : " disabled"}>replace the VM's disks (VM stopped; its own disks stay as volumes)</option>
+       <option value="new_vm">new CloudStack VM (like the original, not started)</option>
+       <option value="files_only">disks only (not imported into CloudStack)</option>`
+    : `<option value="define">define (restore + define as new domain)</option>
+       <option value="files_only">disks only (VM not defined)</option>`);
   const targetOptionsFor = (clusterName) =>
     (autoAllowed(clusterName)
       ? `<option value="">auto (current owner)</option>`
@@ -1184,14 +1194,11 @@ function restoreDialog(uuid, chains, opts = {}) {
       <select id="r-pool"></select>
     </label>
     <label class="field"><span>Mode</span>
-      <select id="r-mode">
-        <option value="define">define (restore + define as new domain)</option>
-        <option value="files_only">disks only (VM not defined)</option>
-      </select>
+      <select id="r-mode">${modeOptionsFor(opts.orphan ? "" : opts.defaultCluster)}</select>
     </label>
-    <label class="check"><input type="checkbox" class="toggle" id="r-redefine"> redefine over the original domain name</label>
+    <label class="check" id="r-redefine-row"><input type="checkbox" class="toggle" id="r-redefine"> redefine over the original domain name</label>
     <div class="field" id="r-disks-field">
-      <span>Disks to restore (disks-only mode; none checked = all)</span>
+      <span>Disks to restore (none checked = all)</span>
       <div id="r-disks" class="domain-list"></div>
     </div>
     <div class="modal-actions">
@@ -1216,11 +1223,14 @@ function restoreDialog(uuid, chains, opts = {}) {
     $("#r-until-field", backdrop).style.display = points.length ? "" : "none";
   };
   populateUntil();
-  // Per-disk file restore: a multi-select of the selected chain's disks, shown
-  // only in files-only mode (a define restore always does the whole domain).
+  // Per-disk restore: a multi-select of the selected chain's disks, shown for
+  // the modes that take a subset (a defined or new VM gets every disk).
+  const perDisk = () => ["files_only", "volumes", "replace"].includes($("#r-mode", backdrop).value);
   const populateDisks = () => {
-    const filesOnly = $("#r-mode", backdrop).value === "files_only";
+    const filesOnly = perDisk();
     const disks = selectedChain()?.disks || [];
+    $("#r-redefine-row", backdrop).style.display =
+      $("#r-mode", backdrop).value === "define" ? "" : "none";
     $("#r-disks", backdrop).innerHTML = disks.map((d) =>
       `<label class="check"><input type="checkbox" data-disk="${esc(d)}" checked> <span class="mono">${esc(d)}</span></label>`
     ).join("");
@@ -1236,6 +1246,8 @@ function restoreDialog(uuid, chains, opts = {}) {
   const targetSel = $("#r-target", backdrop);
   clusterSel.addEventListener("change", () => {
     targetSel.innerHTML = targetOptionsFor(clusterSel.value);
+    $("#r-mode", backdrop).innerHTML = modeOptionsFor(clusterSel.value);
+    populateDisks();
     vetHosts();
     loadPools();
   });
@@ -1351,15 +1363,13 @@ function restoreDialog(uuid, chains, opts = {}) {
     const chosen = poolSel.selectedOptions[0];
     if (!chosen || chosen.disabled || (!pool && !isRbd())) throw new Error("pick a storage pool");
     const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
-    const body = {
-      mode: $("#r-mode", backdrop).value,
-      redefine: $("#r-redefine", backdrop).checked,
-    };
+    const body = { mode: $("#r-mode", backdrop).value };
+    if (body.mode === "define") body.redefine = $("#r-redefine", backdrop).checked;
     if (pool) body.pool = pool;
     if (rotation) { body.rotation = rotation; body.chain = chain; }
     const until = $("#r-until", backdrop).value;
     if (until) body.until = until;
-    if (body.mode === "files_only") {
+    if (perDisk()) {
       const boxes = [...backdrop.querySelectorAll("#r-disks [data-disk]")];
       const checked = boxes.filter((b) => b.checked).map((b) => b.dataset.disk);
       if (boxes.length && !checked.length) throw new Error("select at least one disk (or switch mode)");

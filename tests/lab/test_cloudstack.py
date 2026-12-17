@@ -5,9 +5,11 @@ host: Ceph (`sudo make -C scripts cloudstack-vm`), NFS and local
 cloudstack_exec` (the host's name and libnbd's certificate, as in the image):
 set NC_BACKUP_LAB=cloudstack. Skipped otherwise. The host is reached as
 nc-backup reaches any CloudStack host: libvirt and NBD over TLS, its own
-commands over ssh with the lab's key."""
+commands over ssh with the lab's key. CloudStack is called with the keys of
+the lab's nc-backup role; what a test itself does to a VM, with the admin's."""
 
 import asyncio
+import functools
 import hashlib
 import os
 import pathlib
@@ -31,7 +33,7 @@ from nc_backup.config import (
 )
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs.manager import JobManager
-from nc_backup.virtual_infrastructure import cloudstack
+from nc_backup.virtual_infrastructure import cloudstack, restore
 
 pytestmark = pytest.mark.skipif(
     "cloudstack" not in LAB,
@@ -50,23 +52,12 @@ RBD = shutil.which("microceph.rbd") or "rbd"  # as admin: the images are CloudSt
 
 async def _cs(server: CloudStackServer, command: str, **params: str) -> dict:
     """A CloudStack call, an async job's waited out."""
-    async with cloudstack._client(server, 30) as client:
-        reply = await cloudstack._call(client, server, command, **params)
-        while job := reply.get("jobid"):
-            reply = await cloudstack._call(
-                client, server, "queryAsyncJobResult", jobid=job
-            )
-            if reply["jobstatus"] == 0:
-                await asyncio.sleep(2)
-            else:
-                assert reply["jobstatus"] == 1, reply
-                break
-    return reply
+    async with cloudstack.Api(server, timeout=30) as api:
+        return await api.job(command, **params)
 
 
-@pytest.fixture(scope="module")
-def cloud():
-    """The lab's CloudStack (admin keys), its VMs by name and their KVM host."""
+@functools.cache
+def _server(prefix: str) -> CloudStackServer:
     out = subprocess.run(
         ["bash", str(LAB_SH), "cloudstack_env"],
         capture_output=True,
@@ -74,12 +65,23 @@ def cloud():
         check=True,
     ).stdout
     env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    server = CloudStackServer(
+    return CloudStackServer(
         name="lab",
         url=env["CLOUDSTACK_URL"],
-        api_key=env["CLOUDSTACK_API_KEY"],
-        secret_key=env["CLOUDSTACK_SECRET_KEY"],
+        api_key=env[f"{prefix}API_KEY"],
+        secret_key=env[f"{prefix}SECRET_KEY"],
     )
+
+
+@pytest.fixture(scope="module")
+def admin():
+    return _server("CLOUDSTACK_ADMIN_")
+
+
+@pytest.fixture(scope="module")
+def cloud():
+    """The lab's CloudStack (nc-backup's keys), its VMs by name and their KVM host."""
+    server = _server("CLOUDSTACK_")
     found = asyncio.run(cloudstack.read(server, timeout=30))
     vms = {v.name: v for v in found.vms}
     hosts = {v.host for v in vms.values()}
@@ -331,14 +333,14 @@ def test_backup_and_restore_on_ceph(tmp_path, cloud, cs_host):
 
 
 @pytest.mark.parametrize("storage", ["nfs", "local"])
-def test_backup_restart_and_restore_of_qcow(tmp_path, cloud, cs_host, storage):
+def test_backup_restart_and_restore_of_qcow(tmp_path, cloud, admin, cs_host, storage):
     """Full and incremental with virtnbdbackup, NBD over TLS. CloudStack's
     domains are transient: stopping the VM drops the domain with its
     checkpoints, and a backup then finds no VM. After a start the next
     incremental continues the chain (virtnbdbackup redefines the checkpoints
     from the repository). One more with the VM paused is restored as files
     only into the VM's own pool and must equal its disk."""
-    server, vms, ip = cloud
+    _, vms, ip = cloud
     vm = vms[VMS[storage][0]]
     cfg = _config(tmp_path, cs_host, vm)
     jm = JobManager(lambda: cfg)
@@ -365,10 +367,10 @@ def test_backup_restart_and_restore_of_qcow(tmp_path, cloud, cs_host, storage):
         inc = await run(jm.submit_backup, None)
         # A forced stop: CirrOS ignores ACPI, so a clean one ends the same way
         # after CloudStack's timeout.
-        await _cs(server, "stopVirtualMachine", id=vm.id, forced="true")
+        await _cs(admin, "stopVirtualMachine", id=vm.id, forced="true")
         with pytest.raises(discovery.DomainNotFound):
             await jm.submit_backup(cluster, cluster.vms[0], None)
-        await _cs(server, "startVirtualMachine", id=vm.id)
+        await _cs(admin, "startVirtualMachine", id=vm.id)
         restarted = await run(jm.submit_backup, None)
         _on_host(ip, f"virsh suspend {domain}")
         try:
@@ -399,3 +401,146 @@ def test_backup_restart_and_restore_of_qcow(tmp_path, cloud, cs_host, storage):
     finally:
         _on_host(ip, f"rm -rf {shlex.quote(str(target))}")
     assert "running" in _on_host(ip, f"virsh domstate {domain}")
+
+
+def test_the_role_is_refused_what_nc_backup_does_not_call(cloud):
+    """The lab's role names nc-backup's commands and denies the rest."""
+    server, _, _ = cloud
+    for command in (
+        "createNetwork",
+        "deleteStoragePool",
+        "stopVirtualMachine",
+        "destroyVirtualMachine",
+        "updateConfiguration",
+        "listUsers",
+        "getUserKeys",
+    ):
+        with pytest.raises(cloudstack.CloudStackError, match="not available"):
+            asyncio.run(_cs(server, command))
+
+
+@pytest.mark.parametrize("storage", VMS)
+def test_restore_into_cloudstack(tmp_path, cloud, admin, storage):
+    """A zone VM's backup is restored through CloudStack, with the keys of
+    nc-backup's role: as a volume of the VM's owner, as the disk of a new VM
+    that starts, and in place of the stopped VM's own disk, which stays as a
+    volume. A running VM keeps its disks, and no domain is defined in a zone."""
+    server, vms, ip = cloud
+    vm = vms[VMS[storage][0]]
+    for mine, lab in ((qemu_ssh_dir(), LAB_SSH_DIR), (qemu_tls_dir(), LAB_TLS_DIR)):
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.symlink_to(lab)
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]},
+        clusters=[
+            {"name": "zone", "cloudstack": _zone(vm), "protection": {"mode": "all"}}
+        ],
+        virtual_infrastructure=[server],
+    )
+    app = create_api_app(config=cfg, config_path=tmp_path / "c.yaml")
+    tag = f"{vm.name}-restored-"
+
+    async def listed(command: str, key: str) -> list[dict]:
+        async with cloudstack.Api(admin, timeout=30) as api:
+            return await api.list(command, key)
+
+    def volumes() -> list[dict]:
+        return asyncio.run(listed("listVolumes", "volume"))
+
+    def made_vms() -> list[dict]:
+        found = asyncio.run(listed("listVirtualMachines", "virtualmachine"))
+        return [v for v in found if v["name"].startswith(tag)]
+
+    (own,) = [v for v in volumes() if v.get("virtualmachineid") == vm.id]
+    # Where a file restore leaves the saved definition: beside the VM's disk.
+    leftover = None
+    if storage != "ceph":
+        blocks = _on_host(ip, f"virsh domblklist {vm.instance_name} --details")
+        (disk,) = [b.split()[3] for b in blocks.splitlines() if "disk" in b.split()]
+        leftover = pathlib.PurePosixPath(disk).parent / vm.id
+
+    async def scenario():
+        await app.state.inventory.refresh()
+        effective = app.state.inventory.effective()
+        (cluster,) = effective.clusters
+        target = next(v for v in cluster.vms if v.uuid == vm.id)
+        jm = JobManager(lambda: effective)
+
+        async def run(submit, *args, **kwargs):
+            job = await submit(cluster, target, *args, **kwargs)
+            await job.done.wait()
+            return job
+
+        full = await run(jm.submit_backup, None)
+        pool = None if full.engine == "rbd" else own["storageid"]
+        with pytest.raises(ValueError, match="CloudStack zone"):
+            await jm.submit_restore(cluster, target, pool=pool, mode="define")
+        with pytest.raises(ValueError, match="stop it"):
+            await jm.submit_restore(cluster, target, pool=pool, mode="replace")
+        as_volume = await run(jm.submit_restore, pool=pool, mode="volumes")
+        new = await run(jm.submit_restore, pool=pool, mode="new_vm")
+        await _cs(admin, "stopVirtualMachine", id=vm.id, forced="true")
+        replaced = await run(jm.submit_restore, pool=pool, mode="replace")
+        await _cs(admin, "startVirtualMachine", id=vm.id)
+        return full, as_volume, new, replaced
+
+    def undo() -> None:
+        """The VM back on its own disk; what the restores made, removed."""
+        for made in made_vms():
+            asyncio.run(
+                _cs(admin, "destroyVirtualMachine", id=made["id"], expunge="true")
+            )
+        found = volumes()
+        if any(v["id"] == own["id"] and "vmname" not in v for v in found):
+            asyncio.run(_cs(admin, "stopVirtualMachine", id=vm.id, forced="true"))
+            for volume in found:
+                if volume.get("virtualmachineid") == vm.id:
+                    asyncio.run(_cs(admin, "detachVolume", id=volume["id"]))
+            place = {"virtualmachineid": vm.id, "deviceid": "0"}
+            asyncio.run(_cs(admin, "attachVolume", id=own["id"], **place))
+            asyncio.run(_cs(admin, "startVirtualMachine", id=vm.id))
+        for volume in volumes():
+            if volume["name"].startswith(tag) and "vmname" not in volume:
+                asyncio.run(_cs(admin, "deleteVolume", id=volume["id"]))
+        if leftover is None:
+            image = f"cloudstack/{own['path']}"
+            for snap in _own_snaps(image):
+                subprocess.run([RBD, "snap", "rm", "--no-progress", f"{image}@{snap}"])
+        else:
+            _on_host(ip, f"rm -rf {shlex.quote(str(leftover))}")
+
+    try:
+        full, as_volume, new, replaced = asyncio.run(scenario())
+        _succeeded(full, as_volume, new, replaced)
+        spec = restore.VmSpec.model_validate_json(
+            (full.output_dir / restore.SPEC_FILE).read_text()
+        )
+        assert (spec.name, spec.zone_name) == (vm.name, vm.zone)
+        found = volumes()
+        mine = {v["id"]: v for v in found if v["name"].startswith(tag)}
+        assert len(mine) == 3 and {v["state"] for v in mine.values()} == {"Ready"}
+        assert {v["account"] for v in mine.values()} == {own["account"]}
+        assert {v["storageid"] for v in mine.values()} == {own["storageid"]}
+        (loose,) = [v for v in mine.values() if "vmname" not in v]
+        assert loose["type"] == "DATADISK"
+        if leftover is not None:  # each file by its own name in the pool
+            files = _on_host(ip, f"ls {shlex.quote(str(leftover.parent))}").split()
+            assert {v["path"] for v in mine.values()} <= set(files)
+        # The new VM: stopped, like the VM, on the restored disk alone.
+        (made,) = made_vms()
+        assert (made["state"], made["serviceofferingid"]) == ("Stopped", spec.offering)
+        (root,) = [v for v in found if v.get("virtualmachineid") == made["id"]]
+        assert root["id"] in mine and (root["type"], root["deviceid"]) == ("ROOT", 0)
+        assert not [v for v in found if v["state"] == "Allocated"]
+        started = asyncio.run(_cs(admin, "startVirtualMachine", id=made["id"]))
+        assert started["virtualmachine"]["state"] == "Running"
+        # The VM itself: on the restored disk, its own kept beside it.
+        (now,) = [v for v in found if v.get("virtualmachineid") == vm.id]
+        assert now["id"] in mine and (now["type"], now["deviceid"]) == ("ROOT", 0)
+        (kept,) = [v for v in found if v["id"] == own["id"]]
+        assert "vmname" not in kept and kept["state"] == "Ready"
+    finally:
+        undo()
+    (back,) = [v for v in volumes() if v.get("virtualmachineid") == vm.id]
+    assert back["id"] == own["id"]
+    assert "running" in _on_host(ip, f"virsh domstate {vm.instance_name}")

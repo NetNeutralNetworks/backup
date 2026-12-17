@@ -364,6 +364,7 @@ class Disk:
     # the disk instead of raised, so listing never fails for the other disks.
     problem: str | None = None
     format: str = ""  # the driver's type: qcow2 | raw | …
+    path: str = ""  # a file or block disk's source
 
 
 def _rbd_image(disk: ET.Element) -> rbd.Image | None:
@@ -435,7 +436,9 @@ def parse_disks(xml: str) -> list[Disk]:
             problem = str(exc)
         driver = disk.find("driver")
         fmt = (driver.get("type") if driver is not None else None) or ""
-        disks.append(Disk(dev, disk.get("type") or "", image, problem, fmt))
+        source = disk.find("source")
+        path = source.get("file") or source.get("dev") if source is not None else ""
+        disks.append(Disk(dev, disk.get("type") or "", image, problem, fmt, path or ""))
     return disks
 
 

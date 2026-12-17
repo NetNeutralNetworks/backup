@@ -380,3 +380,67 @@ def test_changed_settings_are_read_afresh(client, fake_cloud):
 def test_no_server_means_no_reads(client, fake_cloud):
     assert client.get("/api/v1/clusters/c1/discover").json()["errors"] == []
     assert fake_cloud["reads"] == 0
+
+
+def test_a_change_is_posted_signed_and_its_job_waited_out(monkeypatch):
+    monkeypatch.setattr(cloudstack, "_JOB_POLL", 0)
+    seen: list[tuple[str, dict]] = []
+    polls = iter([0, 0, 1, 2])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = request.content.decode() or urlsplit(str(request.url)).query
+        q = {k: v[0] for k, v in parse_qs(query).items()}
+        seen.append((request.method, q))
+        if q["command"] == "queryAsyncJobResult":
+            status = next(polls)
+            result = {"volume": {"id": "v1"}} if status == 1 else {"errortext": "full"}
+            body = {"jobstatus": status, "jobresult": result if status else None}
+            return httpx.Response(200, json={"queryasyncjobresultresponse": body})
+        if q["command"] == "deleteVolume":
+            return httpx.Response(200, json={"deletevolumeresponse": {"success": True}})
+        return httpx.Response(200, json={"importvolumeresponse": {"jobid": "j1"}})
+
+    _use(monkeypatch, httpx.MockTransport(handler))
+
+    async def scenario():
+        async with cloudstack.Api(_server(), timeout=5) as api:
+            done = await api.job("importVolume", storageid="p", path="a b")
+            plain = await api.job("deleteVolume", id="v1")  # no job: its reply
+            with pytest.raises(CloudStackError, match="importVolume: full"):
+                await api.job("importVolume", storageid="p", path="c")
+            return done, plain
+
+    assert asyncio.run(scenario()) == ({"volume": {"id": "v1"}}, {"success": True})
+    method, q = seen[0]
+    # The key and signature are in the body, not in the URL a server logs.
+    assert method == "POST" and (q["path"], q["apikey"]) == ("a b", "AK")
+    assert q["signature"] and q["signatureversion"] == "3"
+    assert [m for m, q in seen if q["command"] == "queryAsyncJobResult"] == ["GET"] * 4
+
+
+def test_one_vm_is_looked_up_in_projects_too(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q = {k: v[0] for k, v in parse_qs(urlsplit(str(request.url)).query).items()}
+        seen.append(q)
+        if q["id"] == VM3:
+            body = {"errorcode": 530, "errortext": "down"}
+        elif q["id"] == VM2 or "projectid" not in q:
+            # As CloudStack answers for an id the key sees nothing by.
+            body = {"errorcode": 431, "errortext": "entity does not exist"}
+        else:
+            body = {"virtualmachine": [_vm(VM1.upper(), "web")]}
+        return httpx.Response(200, json={"listvirtualmachinesresponse": body})
+
+    _use(monkeypatch, httpx.MockTransport(handler))
+
+    async def vm(uuid):
+        async with cloudstack.Api(_server(), timeout=5) as api:
+            return await api.vm(uuid)
+
+    assert asyncio.run(vm(VM1))["name"] == "web"
+    assert [q.get("projectid") for q in seen] == [None, "-1"]
+    assert asyncio.run(vm(VM2)) is None
+    with pytest.raises(CloudStackError, match="down"):
+        asyncio.run(vm(VM3))

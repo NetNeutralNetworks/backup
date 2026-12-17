@@ -3353,7 +3353,18 @@ paths:
 
         an active libvirt storage pool for where the images go, or the request is
 
-        refused.'
+        refused.
+
+
+        A CloudStack zone defines no domain. There `mode` is `files_only`, or the
+
+        disks are handed to CloudStack: `volumes` imports each as a volume of the
+
+        VM''s owner, `replace` attaches those in place of the stopped VM''s own
+
+        volumes, which stay detached, and `new_vm` deploys a VM like the original,
+
+        not started, on them.'
       operationId: trigger_restore_api_v1_vms__uuid__restore_post
       parameters:
       - name: uuid
@@ -4340,7 +4351,7 @@ components:
       - api_key
       - secret_key
       title: CloudStackServer
-      description: A CloudStack management server, read with a read-only API key.
+      description: A CloudStack management server and the API key it is called with.
     CloudStackZone:
       properties:
         server:
@@ -6578,6 +6589,9 @@ components:
       enum:
       - files_only
       - define
+      - volumes
+      - replace
+      - new_vm
       title: RestoreMode
     RestoreRequest:
       properties:
