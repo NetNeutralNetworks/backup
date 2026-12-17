@@ -466,11 +466,11 @@ class JobManager(
     # Thin pass-throughs so the scheduler/router reach persistence through the
     # JobManager (the single owner of the store) rather than the store directly.
 
-    def add_oneoff(self, row: dict[str, Any]) -> None:
+    def add_oneoff(self, *rows: dict[str, Any]) -> None:
         store = self._job_store()
         if store is None:
             raise RuntimeError("history store unavailable; cannot schedule backups")
-        store.add_oneoff(row)
+        store.add_oneoff(*rows)
 
     def list_oneoff(
         self, *, status: str | None = None, limit: int = 200

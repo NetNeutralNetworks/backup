@@ -577,27 +577,28 @@ class JobStore:
         "job_id",
     )
 
-    def add_oneoff(self, row: dict[str, Any]) -> None:
-        """Insert a pending one-off backup request."""
+    def add_oneoff(self, *rows: dict[str, Any]) -> None:
+        """Insert pending one-off backup requests: all of them or none."""
         cols = self._ONEOFF_COLUMNS
-        with self._lock:
-            self._conn.execute(
+        with self._lock, self._conn:
+            self._conn.executemany(
                 f"INSERT INTO oneoff_backups ({', '.join(cols)}) "
                 f"VALUES ({', '.join('?' * len(cols))})",
-                [row.get(c) for c in cols],
+                [[row.get(c) for c in cols] for row in rows],
             )
-            self._conn.commit()
 
     def list_oneoff(
         self, *, status: str | None = None, limit: int = 200
     ) -> list[dict[str, Any]]:
-        """One-off rows, soonest run_at first; optionally filtered by status."""
+        """One-off rows: pending ones soonest first, then the rest newest first,
+        so the limit drops the oldest finished ones. Optionally one status."""
         where = " WHERE status = ?" if status is not None else ""
         params: list[Any] = [status] if status is not None else []
         params.append(max(1, min(limit, 1000)))
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM oneoff_backups{where} ORDER BY run_at ASC LIMIT ?",
+                f"SELECT * FROM oneoff_backups{where} ORDER BY status = 'pending' DESC, "
+                "CASE WHEN status = 'pending' THEN run_at END ASC, run_at DESC LIMIT ?",
                 params,
             ).fetchall()
         return [dict(r) for r in rows]

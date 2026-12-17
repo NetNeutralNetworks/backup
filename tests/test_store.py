@@ -479,6 +479,25 @@ def test_oneoff_add_list_get(tmp_path):
     assert [r["id"] for r in store.list_oneoff(status="pending")] == ["o1", "o2"]
 
 
+def test_oneoff_list_keeps_pending_and_newest(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    store.add_oneoff(
+        _oneoff("old", run_at="2026-07-01T00:00:00+00:00", status="fired"),
+        _oneoff("new", run_at="2026-07-02T00:00:00+00:00", status="fired"),
+        _oneoff("p2", run_at="2026-08-02T00:00:00+00:00"),
+        _oneoff("p1", run_at="2026-08-01T00:00:00+00:00"),
+    )
+    assert [r["id"] for r in store.list_oneoff()] == ["p1", "p2", "new", "old"]
+    assert [r["id"] for r in store.list_oneoff(limit=3)] == ["p1", "p2", "new"]
+
+
+def test_oneoff_add_is_all_or_nothing(tmp_path):
+    store = JobStore(tmp_path / "db.sqlite")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_oneoff(_oneoff("o1"), _oneoff("o1"))
+    assert store.list_oneoff() == []
+
+
 def test_oneoff_claim_is_single_winner(tmp_path):
     store = JobStore(tmp_path / "db.sqlite")
     store.add_oneoff(_oneoff("o1"))

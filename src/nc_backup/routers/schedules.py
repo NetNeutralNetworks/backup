@@ -9,6 +9,9 @@ A one-off unifies "run now" and "run later" behind one endpoint: `POST
 a normal tracked job, while a future `run_at` persists a durable pending request
 the scheduler fires at that time (surviving restart/reload) and that
 `DELETE /schedules/oneoff/{id}` can cancel while still pending.
+
+`POST /schedules/oneoff/batch` takes several VMs. Each becomes a pending
+request whatever its `run_at`, so the call does not wait for any backup to start.
 """
 
 from __future__ import annotations
@@ -19,10 +22,11 @@ from http import HTTPStatus
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
+from ..config import Cluster, Vm
 from ..jobs.engine import BackupLevel
 from .common import (
     VmUuidField,
@@ -49,6 +53,26 @@ class OneoffRequest(BaseModel):
     level: BackupLevel | None = Field(
         default=None, description="Backup level override; defaults to the VM's type."
     )
+
+
+class OneoffBatchRequest(BaseModel):
+    uuids: list[VmUuidField] = Field(
+        min_length=1, max_length=500, description="The VMs to back up, each once."
+    )
+    run_at: str | None = Field(
+        default=None,
+        description="ISO 8601 time to run at; omitted or in the past runs now.",
+    )
+    level: BackupLevel | None = Field(
+        default=None, description="Backup level override; defaults to each VM's type."
+    )
+
+    @field_validator("uuids")
+    @classmethod
+    def _unique(cls, uuids: list[str]) -> list[str]:
+        if len(set(uuids)) != len(uuids):
+            raise ValueError("a VM is listed more than once")
+        return uuids
 
 
 class RecurringSchedule(BaseModel):
@@ -78,6 +102,10 @@ class ScheduleList(BaseModel):
     oneoff: list[Oneoff]
 
 
+class OneoffBatch(BaseModel):
+    oneoffs: list[Oneoff]
+
+
 class OneoffOutcome(BaseModel):
     """Immediate runs carry the started job; future ones the persisted one-off."""
 
@@ -103,6 +131,48 @@ def _parse_run_at(run_at: str) -> datetime.datetime:
     return dt.astimezone(datetime.UTC)
 
 
+def _schedule(
+    state: Any,
+    ident: CallerIdentity,
+    targets: list[tuple[Cluster, Vm]],
+    level: str | None,
+    run_at: datetime.datetime,
+) -> list[dict[str, Any]]:
+    """Persist a pending one-off per VM, all or none, and register its trigger."""
+    created = _now().isoformat()
+    rows = [
+        {
+            "id": uuidlib.uuid4().hex[:12],
+            "uuid": vm.uuid,
+            "cluster": cluster.name,
+            "name": vm.name,
+            "level": level,
+            "run_at": run_at.isoformat(),
+            "status": "pending",
+            "requested_by": ident.subject,
+            "created_at": created,
+            "job_id": None,
+        }
+        for cluster, vm in targets
+    ]
+    try:
+        state.jobs.add_oneoff(*rows)
+    except RuntimeError as exc:  # history store unavailable
+        raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
+    for row in rows:
+        if state.scheduler is not None:
+            state.scheduler.schedule_oneoff(row["id"], row["run_at"])
+        audit(
+            state,
+            ident,
+            "schedule.oneoff.create",
+            target=row["uuid"],
+            detail=f"id={row['id']} run_at={row['run_at']}"
+            + (f" level={level}" if level else ""),
+        )
+    return rows
+
+
 @router.get("/schedules", response_model=ScheduleList)
 def list_schedules(request: Request) -> dict[str, Any]:
     """Recurring cron schedules (with next-run times) + one-off requests."""
@@ -121,7 +191,7 @@ def list_schedules(request: Request) -> dict[str, Any]:
         for vm in cluster.vms
         if vm.schedule
     ]
-    return {"recurring": recurring, "oneoff": state.jobs.list_oneoff()}
+    return {"recurring": recurring, "oneoff": state.jobs.list_oneoff(limit=1000)}
 
 
 # exclude_unset: the outcome carries `job` or `oneoff`, never a null other half.
@@ -166,34 +236,29 @@ async def create_oneoff(
         }
 
     # Future: persist a durable pending request and register its trigger.
-    oneoff_id = uuidlib.uuid4().hex[:12]
-    row = {
-        "id": oneoff_id,
-        "uuid": vm.uuid,
-        "cluster": cluster.name,
-        "name": vm.name,
-        "level": level,
-        "run_at": run_at.isoformat(),
-        "status": "pending",
-        "requested_by": ident.subject,
-        "created_at": _now().isoformat(),
-        "job_id": None,
-    }
-    try:
-        state.jobs.add_oneoff(row)
-    except RuntimeError as exc:  # history store unavailable
-        raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
-    if state.scheduler is not None:
-        state.scheduler.schedule_oneoff(oneoff_id, row["run_at"])
-    audit(
-        state,
-        ident,
-        "schedule.oneoff.create",
-        target=body.uuid,
-        detail=f"id={oneoff_id} run_at={row['run_at']}"
-        + (f" level={level}" if level else ""),
-    )
+    (row,) = _schedule(state, ident, [(cluster, vm)], level, run_at)
     return {"mode": "scheduled", "oneoff": row}
+
+
+@router.post(
+    "/schedules/oneoff/batch",
+    response_model=OneoffBatch,
+    status_code=HTTPStatus.ACCEPTED,
+)
+def create_oneoff_batch(
+    request: Request,
+    body: OneoffBatchRequest,
+    ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
+) -> Any:
+    """Back up several VMs, now or at `run_at`: one pending one-off each, which
+    the scheduler fires. An unknown VM refuses the whole request (404). A VM
+    that is busy or can't start when its turn comes shows as a skipped or
+    failed job."""
+    state = request.app.state
+    targets = [vm_or_404(state, uuid) for uuid in body.uuids]
+    run_at = _parse_run_at(body.run_at) if body.run_at else _now()
+    level = body.level.value if body.level else None
+    return {"oneoffs": _schedule(state, ident, targets, level, max(run_at, _now()))}
 
 
 @router.delete("/schedules/oneoff/{oneoff_id}", status_code=HTTPStatus.NO_CONTENT)

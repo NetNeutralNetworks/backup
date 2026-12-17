@@ -762,12 +762,20 @@ def _crud(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
-    body: dict[str, Any] = {"uuid": args.uuid}
+    body: dict[str, Any] = {}
     if args.level:
         body["level"] = args.level
     if getattr(args, "at", None):
         body["run_at"] = args.at
-    response = _api_request(args, "POST", "/api/v1/schedules/oneoff", json=body)
+    path = "/api/v1/schedules/oneoff"
+    if len(args.uuid) > 1:  # each becomes a pending one-off: no job to follow
+        if getattr(args, "follow", False):
+            print("--follow takes one VM", file=sys.stderr)
+            return 2
+        body["uuids"] = args.uuid
+        return _emit(args, _api_request(args, "POST", f"{path}/batch", json=body))
+    body["uuid"] = args.uuid[0]
+    response = _api_request(args, "POST", path, json=body)
     # Immediate runs return {"mode":"started","job":{...}}; a future --at returns
     # {"mode":"scheduled","oneoff":{...}} — only the former is followable.
     if response.is_success:
@@ -1442,9 +1450,9 @@ def _add_inventory_commands(subparsers: Any) -> None:
 def _add_backup_commands(subparsers: Any) -> None:
     """Running backups, VM discovery and SSH host-key trust."""
     backup = subparsers.add_parser(
-        "backup", help="back up a VM now, or schedule one with --at"
+        "backup", help="back up VMs now, or schedule them with --at"
     )
-    backup.add_argument("uuid", help="VM uuid")
+    backup.add_argument("uuid", nargs="+", help="VM uuid (several: one batch)")
     backup.add_argument(
         "--level",
         choices=["auto", "full", "inc", "diff", "copy"],

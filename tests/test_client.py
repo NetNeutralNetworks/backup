@@ -154,7 +154,7 @@ def test_parser_wires_backup_locate_jobs():
     b = parser.parse_args(
         ["backup", "u-1", "--level", "full", "--at", "2026-08-01T02:00"]
     )
-    assert b.func is client._cmd_backup and b.uuid == "u-1" and b.level == "full"
+    assert b.func is client._cmd_backup and b.uuid == ["u-1"] and b.level == "full"
     assert b.at == "2026-08-01T02:00"
 
     loc = parser.parse_args(["locate", "u-1"])
@@ -638,7 +638,7 @@ def test_backup_follow_streams_the_started_job(monkeypatch):
         return 0
 
     monkeypatch.setattr(client, "_stream_sse", fake_stream)
-    rc = client._cmd_backup(_args(uuid="u-4", level="full", follow=True))
+    rc = client._cmd_backup(_args(uuid=["u-4"], level="full", follow=True))
     assert rc == 0
     assert streamed["path"] == "/api/v1/jobs/abc123/stream"
     assert streamed["reflect_status"] is True  # followed job's status sets exit code
@@ -649,7 +649,7 @@ def test_backup_without_follow_does_not_stream(monkeypatch):
     monkeypatch.setattr(client, "_api_request", lambda *a, **k: resp)
     called = []
     monkeypatch.setattr(client, "_stream_sse", lambda *a, **k: called.append(1))
-    client._cmd_backup(_args(uuid="u-4", level="full", follow=False))
+    client._cmd_backup(_args(uuid=["u-4"], level="full", follow=False))
     assert not called
 
 
@@ -665,12 +665,29 @@ def test_backup_at_sends_run_at_and_does_not_stream(monkeypatch):
     called = []
     monkeypatch.setattr(client, "_stream_sse", lambda *a, **k: called.append(1))
     rc = client._cmd_backup(
-        _args(uuid="u-4", level=None, at="2026-08-01T02:00", follow=True)
+        _args(uuid=["u-4"], level=None, at="2026-08-01T02:00", follow=True)
     )
     assert rc == 0
     assert captured["path"] == "/api/v1/schedules/oneoff"
     assert captured["json"] == {"uuid": "u-4", "run_at": "2026-08-01T02:00"}
     assert not called
+
+
+def test_backup_of_several_vms_is_one_batch(monkeypatch):
+    captured = {}
+
+    def fake_req(args, method, path, **kw):
+        captured.update(path=path, json=kw.get("json"))
+        return httpx.Response(202, json={"oneoffs": []})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    assert client._cmd_backup(_args(uuid=["u-4", "u-5"], level="full")) == 0
+    assert captured["path"] == "/api/v1/schedules/oneoff/batch"
+    assert captured["json"] == {"uuids": ["u-4", "u-5"], "level": "full"}
+    # A batch starts no job right away, so there is none to follow.
+    captured.clear()
+    assert client._cmd_backup(_args(uuid=["u-4", "u-5"], level=None, follow=True)) == 2
+    assert not captured
 
 
 def test_parse_size_units():

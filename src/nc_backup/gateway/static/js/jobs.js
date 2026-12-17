@@ -340,20 +340,25 @@ async function cancelOneoff(serverId, id, done) {
  * Posts to /schedules/oneoff on the target server: no/past run_at runs
  * immediately (returns a job), a future run_at persists a pending one-off.
  *
- * opts: { uuid?, server?, onDone? }. With `uuid` the VM is fixed (its "Backup"
- * button) — no VM/server pickers, server defaults to the active one; without it
- * the full picker is shown (server picker only when >1 server). `onDone` runs
+ * opts: { uuid?, server?, targets?, onDone? }. With `uuid` the VM is fixed (its
+ * "Backup" button) — no VM/server pickers, server defaults to the active one;
+ * without it the full picker is shown (server picker only when >1 server).
+ * `targets` ([{server, uuid}]) backs up several VMs: one batch per server to
+ * /schedules/oneoff/batch, each VM a pending one-off whatever the time. `onDone` runs
  * after a successful future schedule (e.g. re-render the Scheduled page). */
 export async function scheduleDialog(opts = {}) {
   const onDone = opts.onDone;
+  const targets = opts.targets || null;
   const fixedUuid = opts.uuid || null;
   const fixedServer = opts.server || currentServer;
-  const multi = availableServers.length > 1 && !fixedUuid;  // choose across servers
+  const multi = availableServers.length > 1 && !fixedUuid && !targets;  // choose across servers
   const serverField = multi ? `
     <label class="field"><span>Server</span>
       <select id="sd-server">${serverOptionsHtml()}</select>
     </label>` : "";
-  const vmField = fixedUuid
+  const vmField = targets
+    ? `<label class="field"><span>VMs</span><span>${targets.length} selected</span></label>`
+    : fixedUuid
     ? `<label class="field"><span>VM</span><span class="mono">${esc(vmNames[fixedUuid] || fixedUuid)}</span></label>`
     : `<label class="field"><span>VM</span><select id="sd-vm"><option value="">loading…</option></select></label>`;
   const backdrop = openModal("Schedule backup", `
@@ -381,7 +386,7 @@ export async function scheduleDialog(opts = {}) {
     </div>`);
 
   const serverOf = () => (fixedUuid ? fixedServer : (multi ? $("#sd-server", backdrop).value : currentServer));
-  const vmSel = fixedUuid ? null : $("#sd-vm", backdrop);
+  const vmSel = fixedUuid || targets ? null : $("#sd-vm", backdrop);
   async function loadVms() {
     vmSel.innerHTML = `<option value="">loading…</option>`;
     try {
@@ -411,16 +416,36 @@ export async function scheduleDialog(opts = {}) {
   };
 
   wireForm(backdrop, async () => {
-    const uuid = fixedUuid || vmSel.value;
-    if (!uuid) throw new Error("select a VM");
+    const uuid = targets ? null : fixedUuid || vmSel.value;
+    if (!targets && !uuid) throw new Error("select a VM");
     const level = $("#sd-level", backdrop).value;
-    const body = { uuid };
+    const body = {};
     if (level) body.level = level;
     if (whenSel.value === "later") {
       const when = new Date(atInput.value);
       if (!atInput.value || isNaN(when.getTime())) throw new Error("pick a valid time");
       body.run_at = when.toISOString();
     }
+    if (targets) {
+      const byServer = new Map();
+      for (const t of targets) byServer.set(t.server, [...(byServer.get(t.server) || []), t.uuid]);
+      const servers = [...byServer.keys()];
+      const sent = await Promise.allSettled(servers.map((server) =>
+        apiOn(server, "/schedules/oneoff/batch", {
+          method: "POST", body: { ...body, uuids: byServer.get(server) },
+        })));
+      // Closed whatever the outcome: sending again would repeat what went through.
+      backdrop.remove();
+      const queued = sent.reduce((n, r) => n + (r.value?.oneoffs.length || 0), 0);
+      if (queued) toast(`${queued} backup${queued === 1 ? "" : "s"} queued`, "success");
+      sent.forEach((r, i) => {
+        if (r.reason) toast(`${serverLabel(servers[i])}: ${r.reason.message}`, "error");
+      });
+      if (onDone) onDone();
+      if (queued) location.hash = "#/schedules";
+      return;
+    }
+    body.uuid = uuid;
     const res = await apiOn(serverOf(), "/schedules/oneoff", { method: "POST", body });
     backdrop.remove();
     if (res.mode === "started") {
@@ -431,7 +456,7 @@ export async function scheduleDialog(opts = {}) {
       if (onDone) onDone();
     }
   });
-  if (!fixedUuid) await loadVms();
+  if (vmSel) await loadVms();
 }
 
 /* ---------------- job detail ---------------- */
