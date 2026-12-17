@@ -443,17 +443,20 @@ async def list_cluster_discovered_vms(
 
     Served instantly from the last-known snapshot (survives a restart) with its
     `as_of` timestamp; each domain is flagged `configured` when its uuid is a VM
-    in any cluster, and carries the CloudStack VM of its uuid, if any.
+    in any cluster, and carries the CloudStack VM of its uuid, if any. A KVM
+    cluster leaves out the domains CloudStack runs, unless picked by hand in it.
     `?refresh=true` forces a live `virsh` fan-out and a CloudStack read first and
     updates the snapshot. A cold snapshot is computed inline on first read.
     """
     state = request.app.state
-    _, _c = cluster_or_404(state, cluster)
+    _, c = cluster_or_404(state, cluster)
     errors: list[str] = []
     if refresh:
         errors = await state.discovery_cache.refresh_cluster(cluster)
     snapshot = await state.discovery_cache.get(cluster)
     infra = await state.virtual_infrastructure.all(refresh=refresh)
+    picked = {vm.uuid for vm in c.vms}
+    cloud = set() if c.cloudstack else {u for s in infra for u in s.domains} - picked
     errors += [f"{s.server}: {s.error}" for s in infra if s.error]
     known = {
         vm.id: {"server": s.server, "name": vm.name, "display_name": vm.display_name}
@@ -470,6 +473,7 @@ async def list_cluster_discovered_vms(
                 "cloudstack": known.get(r["uuid"]),
             }
             for r in snapshot["domains"]
+            if r["uuid"] not in cloud
         ],
         "as_of": snapshot["as_of"],
         "errors": errors,

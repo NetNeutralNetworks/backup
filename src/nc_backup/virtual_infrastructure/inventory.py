@@ -49,10 +49,16 @@ class Snapshot:
     vms: list[cloudstack.CloudStackVm] = field(default_factory=list)
     hosts: list[cloudstack.CloudStackHost] = field(default_factory=list)
     zones: list[str] = field(default_factory=list)
+    system: list[str] = field(default_factory=list)
     as_of: str | None = None  # last successful read
     error: str | None = None  # why the last read failed
     config: VirtualInfrastructure | None = None  # what it was read with
     read_at: float = field(default_factory=time.monotonic)
+
+    @property
+    def domains(self) -> set[str]:
+        """The libvirt domains it runs, by UUID."""
+        return {vm.id for vm in self.vms} | set(self.system)
 
     def current(self, server: VirtualInfrastructure) -> bool:
         if self.config != server:  # settings changed: read afresh
@@ -113,6 +119,7 @@ class VirtualInfrastructureCache:
             vms=found.vms,
             hosts=found.hosts,
             zones=found.zones,
+            system=found.system,
             as_of=utcnow_iso(),
             config=server,
         )
@@ -271,13 +278,18 @@ class Inventory:
         async with self._refreshing:
             cfg = self._config()
             clusters = [c for c in cfg.clusters if only in (None, c.name)]
-            servers = {s.name: s for s in cfg.virtual_infrastructure}
-            wanted = {c.cloudstack.server for c in clusters if c.cloudstack}
+            linked = {c.cloudstack.server for c in clusters if c.cloudstack}
+            # A KVM cluster needs every server's domains, as last read.
+            kvm = any(c.cloudstack is None for c in clusters)
             snaps = {
-                name: await self._infrastructure.get(servers[name], refresh=not missing)
-                for name in sorted(wanted)
-                if name in servers
+                s.name: await self._infrastructure.get(
+                    s, refresh=not missing and (only is None or s.name in linked)
+                )
+                for s in sorted(cfg.virtual_infrastructure, key=lambda s: s.name)
+                if kvm or s.name in linked
             }
+            cloud = {uuid for snap in snaps.values() for uuid in snap.domains}
+            unread = [name for name, snap in snaps.items() if snap.as_of is None]
             before = self.effective()
             changed = False
             for cluster in clusters:
@@ -287,7 +299,9 @@ class Inventory:
                 elif missing and old is not None:
                     continue
                 else:
-                    new = await asyncio.to_thread(self._domains, cluster, old)
+                    new = await asyncio.to_thread(
+                        self._domains, cluster, old, cloud, unread
+                    )
                 with self._lock:
                     self._load()[cluster.name] = new
                 changed = (
@@ -340,7 +354,12 @@ class Inventory:
             errors=tuple(errors),
         )
 
-    def _domains(self, cluster: Cluster, old: Seen | None) -> Seen:
+    def _domains(
+        self, cluster: Cluster, old: Seen | None, cloud: set[str], unread: list[str]
+    ) -> Seen:
+        """The domains on a KVM cluster's hypervisors. `cloud` are CloudStack's:
+        its zone's, unless picked by hand here. While a server is `unread` its
+        domains can't be told apart, so no new one is taken up."""
         runner = self._config().config.runner
         domains, errors = discovery.list_domains(
             cluster.hypervisors,
@@ -349,16 +368,30 @@ class Inventory:
             ssh_dir=qemu_ssh_dir(),
             tls_dir=qemu_tls_dir(),
         )
+        picked = {vm.uuid for vm in cluster.vms}
+        known = picked | ({vm.uuid for vm in old.vms} if old else set())
+
+        def ours(uuid: str) -> bool:
+            if uuid in picked:
+                return True
+            return uuid not in cloud and (not unread or uuid in known)
+
         vms = {
             d.uuid: Candidate(
                 uuid=d.uuid, name=d.name, state=d.state, hypervisor=d.hypervisor
             )
             for d in domains
+            if ours(d.uuid)
         }
         if errors and old is not None:
             # A host that could not be read still runs its VMs.
             for vm in old.vms:
-                vms.setdefault(vm.uuid, vm)
+                if ours(vm.uuid):
+                    vms.setdefault(vm.uuid, vm)
+        errors = errors + [
+            f"CloudStack server '{name}' is not read yet: new VMs are not listed"
+            for name in unread
+        ]
         return Seen(
             source=_source(cluster),
             vms=tuple(vms.values()),

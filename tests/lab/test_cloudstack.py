@@ -158,6 +158,17 @@ def _succeeded(*jobs) -> None:
         assert (job.status, job.error) == ("succeeded", None), job.lines[-10:]
 
 
+def _zone(vm) -> dict:
+    """The VM's zone as a cluster's link, its host reached as the lab sets it up."""
+    return {
+        "server": "lab",
+        "zone": vm.zone,
+        "uri": "qemu+tls://root@{fqdn}/system",
+        "address": "ip",
+        "nbd_tls": True,
+    }
+
+
 @pytest.mark.parametrize("storage", VMS)
 def test_vms_are_matched_by_uuid_and_named(tmp_path, cloud, cs_host, storage):
     """The VM is listed under its CloudStack name and matched to the domain
@@ -166,10 +177,11 @@ def test_vms_are_matched_by_uuid_and_named(tmp_path, cloud, cs_host, storage):
     name, display = VMS[storage]
     vm = vms[name]
     cfg = AppConfig(
-        clusters=[{"name": "cloudstack", "hypervisors": [cs_host]}],
+        clusters=[{"name": "cloudstack", "cloudstack": _zone(vm)}],
         virtual_infrastructure=[server],
     )
     client = TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml"))
+    assert client.get("/api/v1/clusters/cloudstack/inventory").json()["errors"] == []
 
     data = client.get("/api/v1/virtual-infrastructure/lab/vms?refresh=true").json()
     assert data["errors"] == []
@@ -192,19 +204,17 @@ def test_vms_are_matched_by_uuid_and_named(tmp_path, cloud, cs_host, storage):
 def test_a_zone_is_a_cluster_of_its_hosts_and_vms(tmp_path, cloud, cs_host):
     """The lab's zone as a cluster: its KVM host is read from CloudStack and
     reached at the address CloudStack reports, every VM is backed up by the
-    cluster's default, and a VM's domain is found on that host."""
+    cluster's default, and a VM's domain is found on that host. The same host
+    in a KVM cluster brings none of CloudStack's VMs into it."""
     server, vms, ip = cloud
     vm = vms[VMS["local"][0]]
-    zone = {
-        "server": "lab",
-        "zone": vm.zone,
-        "uri": "qemu+tls://root@{fqdn}/system",
-        "address": "ip",
-        "nbd_tls": True,
-    }
+    zone = _zone(vm)
     default = {"mode": "all", "settings": {"schedule": "0 3 * * *"}}
     cfg = AppConfig(
-        clusters=[{"name": "zone", "cloudstack": zone, "protection": default}],
+        clusters=[
+            {"name": "kvm", "hypervisors": [cs_host], "protection": {"mode": "all"}},
+            {"name": "zone", "cloudstack": zone, "protection": default},
+        ],
         virtual_infrastructure=[server],
     )
     client = TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml"))
@@ -224,7 +234,13 @@ def test_a_zone_is_a_cluster_of_its_hosts_and_vms(tmp_path, cloud, cs_host):
         assert seen[name]["status"] == "protected"
         assert seen[name]["settings"]["schedule"] == "0 3 * * *"
 
-    (backed,) = client.get("/api/v1/inventory").json()["clusters"]
+    cloud_vms = {v.id for v in vms.values()}
+    plain = client.get("/api/v1/clusters/kvm/inventory").json()
+    assert plain["errors"] == []
+    assert not {v["uuid"] for v in plain["vms"]} & cloud_vms
+
+    kvm, backed = client.get("/api/v1/inventory").json()["clusters"]
+    assert not {v["uuid"] for v in kvm["vms"]} & cloud_vms
     assert [h["name"] for h in backed["hypervisors"]] == [vm.host]
     assert vm.id in {v["uuid"] for v in backed["vms"]}
     where = client.get(f"/api/v1/vms/{vm.id}/location").json()

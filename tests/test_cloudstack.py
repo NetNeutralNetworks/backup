@@ -23,6 +23,8 @@ URL = "https://cloud.example/client/api"
 VM1 = "a1a1a1a1-1111-4111-8111-111111111111"
 VM2 = "a2a2a2a2-2222-4222-8222-222222222222"
 VM3 = "a3a3a3a3-3333-4333-8333-333333333333"
+VM4 = "a4a4a4a4-4444-4444-8444-444444444444"
+VM5 = "a5a5a5a5-5555-4555-8555-555555555555"
 
 
 def _server(**kw) -> CloudStackServer:
@@ -89,9 +91,9 @@ def _vm(vm_id, name, **kw):
     return {"id": vm_id, "name": name, **kw}
 
 
-def _transport(pages, seen, hosts=(), zones=()):
+def _transport(pages, seen, hosts=(), zones=(), system=(), routers=None):
     """Serves `listVirtualMachines` pages, `pages[(project, page)]`, and one
-    page of hosts and of zones."""
+    page of hosts, of zones, of system VMs and of routers by project."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         q = {k: v[0] for k, v in parse_qs(urlsplit(str(request.url)).query).items()}
@@ -101,6 +103,12 @@ def _transport(pages, seen, hosts=(), zones=()):
             body = {"listhostsresponse": {"host": list(hosts) if first else []}}
         elif q["command"] == "listZones":
             body = {"listzonesresponse": {"zone": list(zones) if first else []}}
+        elif q["command"] == "listSystemVms":
+            items = list(system) if first else []
+            body = {"listsystemvmsresponse": {"systemvm": items}}
+        elif q["command"] == "listRouters":
+            items = (routers or {}).get(q.get("projectid"), []) if first else []
+            body = {"listroutersresponse": {"router": items}}
         else:
             items = pages.get((q.get("projectid"), q["page"]), [])
             body = {"listvirtualmachinesresponse": {"virtualmachine": items}}
@@ -137,8 +145,12 @@ def test_read_pages_projects_and_matches_by_uuid(monkeypatch):
         },
         {"name": "esx1", "hypervisor": "VMware", "zonename": "z1"},
     ]
-    _use(monkeypatch, _transport(pages, seen, hosts, [{"name": "z1"}]))
+    system = [{"id": VM4.upper(), "name": "v-1-VM"}]
+    routers = {None: [{"id": VM5, "name": "r-7-VM"}], "-1": [{"id": "junk"}]}
+    transport = _transport(pages, seen, hosts, [{"name": "z1"}], system, routers)
+    _use(monkeypatch, transport)
     found = asyncio.run(cloudstack.read(_server(), timeout=5))
+    assert found.system == [VM4, VM5]
     vms = found.vms
     assert [(v.id, v.name) for v in vms] == [(VM1, "app"), (VM3, "proj"), (VM2, "web")]
     web = vms[2]
@@ -301,11 +313,15 @@ def test_vms_are_matched_to_domains_and_configured_vms(client, fake_cloud):
     assert by_id[VM3]["configured"] is True
     assert data["errors"] == [] and data["as_of"]
 
-    # The discover list names the domain as CloudStack does.
-    domains = client.get("/api/v1/clusters/c1/discover").json()["domains"]
-    refs = {d["uuid"]: d["cloudstack"] for d in domains}
-    assert refs[VM1] == {"server": "cs", "name": "app", "display_name": "App"}
-    assert refs[VM2] is None
+    # A KVM cluster's discover list leaves CloudStack's domains out, unless
+    # picked by hand in it: then it names the domain as CloudStack does.
+    def refs():
+        domains = client.get("/api/v1/clusters/c1/discover").json()["domains"]
+        return {d["uuid"]: d["cloudstack"] for d in domains}
+
+    assert VM1 not in refs() and refs()[VM2] is None
+    client.post("/api/v1/clusters/c1/vms", json={"uuid": VM1, "name": "app"})
+    assert refs()[VM1] == {"server": "cs", "name": "app", "display_name": "App"}
     assert fake_cloud["reads"] == 1  # served from the last read
 
     client.get("/api/v1/clusters/c1/discover?refresh=true")

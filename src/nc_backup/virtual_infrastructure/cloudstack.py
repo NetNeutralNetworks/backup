@@ -111,13 +111,18 @@ async def _call(
     return inner
 
 
-def _vm(item: dict) -> CloudStackVm | None:
-    """One `listVirtualMachines` entry, or None when it can't be matched."""
+def _id(item: dict) -> str | None:
+    """An entry's id as libvirt writes a domain's UUID."""
     try:
-        vm_id = str(uuidlib.UUID(item["id"]))
+        return str(uuidlib.UUID(item["id"]))
     except KeyError, TypeError, ValueError, AttributeError:
         return None
-    if not isinstance(item.get("name"), str):
+
+
+def _vm(item: dict) -> CloudStackVm | None:
+    """One `listVirtualMachines` entry, or None when it can't be matched."""
+    vm_id = _id(item)
+    if vm_id is None or not isinstance(item.get("name"), str):
         return None
 
     def text(key: str) -> str | None:
@@ -196,17 +201,21 @@ class Inventory(BaseModel):
     vms: list[CloudStackVm] = []
     hosts: list[CloudStackHost] = []
     zones: list[str] = []
+    system: list[str] = []  # ids of its system VMs and virtual routers
 
 
 async def read(server: CloudStackServer, *, timeout: float) -> Inventory:
-    """Its zones, KVM hosts and every user VM the key can see, project VMs
-    included."""
+    """Its zones, KVM hosts and every VM the key can see: user VMs, project
+    VMs included, and the ids of system VMs and virtual routers."""
     async with _client(server, timeout) as client:
         items = await _list(client, server, "listVirtualMachines", "virtualmachine")
         # Project VMs are listed only when asked for (-1: every project).
         items += await _list(
             client, server, "listVirtualMachines", "virtualmachine", projectid="-1"
         )
+        system = await _list(client, server, "listSystemVms", "systemvm")
+        system += await _list(client, server, "listRouters", "router")
+        system += await _list(client, server, "listRouters", "router", projectid="-1")
         hosts = await _list(client, server, "listHosts", "host", type="Routing")
         zones = await _list(client, server, "listZones", "zone")
     vms = {vm.id: vm for vm in map(_vm, items) if vm is not None}
@@ -214,4 +223,5 @@ async def read(server: CloudStackServer, *, timeout: float) -> Inventory:
         vms=sorted(vms.values(), key=lambda v: (v.name.lower(), v.id)),
         hosts=sorted(filter(None, map(_host, hosts)), key=lambda h: h.name),
         zones=sorted({z["name"] for z in zones if isinstance(z.get("name"), str)}),
+        system=sorted(set(filter(None, map(_id, system)))),
     )
