@@ -375,7 +375,9 @@ paths:
 
         `as_of` timestamp; each domain is flagged `configured` when its uuid is a VM
 
-        in any cluster, and carries the CloudStack VM of its uuid, if any.
+        in any cluster, and carries the CloudStack VM of its uuid, if any. A KVM
+
+        cluster leaves out the domains CloudStack runs, unless picked by hand in it.
 
         `?refresh=true` forces a live `virsh` fan-out and a CloudStack read first and
 

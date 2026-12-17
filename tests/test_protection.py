@@ -23,6 +23,7 @@ VM1 = "a1a1a1a1-1111-4111-8111-111111111111"
 VM2 = "a2a2a2a2-2222-4222-8222-222222222222"
 VM3 = "a3a3a3a3-3333-4333-8333-333333333333"
 VM4 = "a4a4a4a4-4444-4444-8444-444444444444"
+VM5 = "a5a5a5a5-5555-4555-8555-555555555555"
 SERVER = {
     "name": "cs",
     "url": "https://cloud.example/client/api",
@@ -274,13 +275,15 @@ def cloud(monkeypatch):
             CloudStackHost(name="kvm9", ip="10.0.0.9", zone="z2"),
         ],
         "zones": ["z1", "z2"],
+        "system": [],
         "error": None,
     }
 
     async def read(server, *, timeout):
         if state["error"]:
             raise cloudstack.CloudStackError(state["error"])
-        return cloudstack.Inventory(**{k: state[k] for k in ("vms", "hosts", "zones")})
+        keys = ("vms", "hosts", "zones", "system")
+        return cloudstack.Inventory(**{k: state[k] for k in keys})
 
     monkeypatch.setattr(cloudstack, "read", read)
     return state
@@ -446,6 +449,76 @@ def test_a_kvm_cluster_protects_every_domain_when_asked(client, monkeypatch):
     found["errors"] = []
     view = client.get("/api/v1/clusters/office/inventory?refresh=true").json()
     assert {v["name"] for v in view["vms"]} == {"crm"}
+
+
+def _office(client, monkeypatch, found, **extra):
+    """A KVM cluster that backs up every domain on its one host."""
+    monkeypatch.setattr(discovery, "list_domains", lambda *a, **k: (list(found), []))
+    client.post("/api/v1/virtual-infrastructure", json=SERVER)
+    cluster = {
+        "name": "office",
+        "hypervisors": [{"name": "kvm1", "fqdn": "h"}],
+        "protection": {"mode": "all"},
+        **extra,
+    }
+    assert client.post("/api/v1/clusters", json=cluster).status_code == 201
+
+
+def test_a_kvm_cluster_leaves_cloudstack_domains_to_their_zone(
+    client, cloud, monkeypatch
+):
+    """A host can run both kinds. CloudStack's VMs, system VMs and routers are
+    not the KVM cluster's, unless picked by hand in it."""
+    cloud["system"] = [VM4]
+    found = [
+        discovery.DomainInfo("kvm1", VM1, "i-2-4-VM", "running"),
+        discovery.DomainInfo("kvm1", VM2, "i-2-5-VM", "running"),
+        discovery.DomainInfo("kvm1", VM4, "v-1-VM", "running"),
+        discovery.DomainInfo("kvm1", VM5, "wiki", "running"),
+    ]
+    _office(client, monkeypatch, found, vms=[{"uuid": VM2, "name": "web"}])
+    view = client.get("/api/v1/clusters/office/inventory").json()
+    assert {v["uuid"]: v["status"] for v in view["vms"]} == {
+        VM2: "protected",
+        VM5: "protected",
+    }
+    assert view["errors"] == []
+    backed = client.get("/api/v1/inventory").json()["clusters"][0]
+    assert {v["uuid"] for v in backed["vms"]} == {VM2, VM5}
+    found = client.get("/api/v1/clusters/office/discover?refresh=true").json()
+    assert {d["uuid"] for d in found["domains"]} == {VM2, VM5}
+
+
+def test_no_new_domain_is_taken_up_while_cloudstack_is_unread(
+    client, cloud, monkeypatch
+):
+    """Until a server is read its domains can't be told apart."""
+    cloud["error"] = "connection refused"
+    found = [
+        discovery.DomainInfo("kvm1", VM1, "i-2-4-VM", "running"),
+        discovery.DomainInfo("kvm1", VM5, "wiki", "running"),
+    ]
+    _office(client, monkeypatch, found)
+    view = client.get("/api/v1/clusters/office/inventory").json()
+    assert view["vms"] == []
+    assert view["errors"] == [
+        "CloudStack server 'cs' is not read yet: new VMs are not listed"
+    ]
+    assert client.get("/api/v1/inventory").json()["clusters"][0]["vms"] == []
+
+    cloud["error"] = None
+    inventory = client.app.state.inventory
+    client.portal.call(inventory.refresh)
+    view = client.get("/api/v1/clusters/office/inventory").json()
+    assert [v["uuid"] for v in view["vms"]] == [VM5] and view["errors"] == []
+
+    # As after a restart: what was seen before stays, nothing new comes in.
+    cloud["error"] = "connection refused"
+    client.app.state.virtual_infrastructure._entries.clear()
+    found.append(discovery.DomainInfo("kvm1", VM3, "crm", "running"))
+    client.portal.call(inventory.refresh)
+    view = client.get("/api/v1/clusters/office/inventory").json()
+    assert [v["uuid"] for v in view["vms"]] == [VM5] and len(view["errors"]) == 1
 
 
 def test_views_serve_the_last_read(client, cloud, monkeypatch):
