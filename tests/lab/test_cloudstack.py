@@ -1,7 +1,7 @@
 """Runs against the lab's CloudStack VMs, one per primary storage of their KVM
 host: Ceph (`sudo make -C scripts cloudstack-vm`), NFS and local
 (`cloudstack-qcow`), with nc-backup's certificate from CloudStack's CA
-(`cloudstack-tls`); CS_HOST as there. As root, under `scripts/lab.sh
+(`cloudstack-tls`). As root, under `scripts/lab.sh
 cloudstack_exec` (the host's name and libnbd's certificate, as in the image):
 set NC_BACKUP_LAB=cloudstack. Skipped otherwise. The host is reached as
 nc-backup reaches any CloudStack host: libvirt and NBD over TLS, its own

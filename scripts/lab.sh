@@ -119,9 +119,8 @@ CLOUDSTACK_KEY_FPR="549A7B269985045A6CA8F3343D62B837F100E758"
 CS_NET_IP="${CS_NET_IP:-10.252.0.1}"
 CS_NET_PREFIX="${CS_NET_IP%.*}"
 CS_MGMT_IP="${CS_NET_PREFIX}.2"
-# The KVM host CloudStack manages: this machine (local, CI) or a guest
-# hypervisor on cloudbr0 (guest), which keeps the agent's host changes off this one.
-CS_HOST="${CS_HOST:-local}"
+# The KVM host CloudStack manages: a guest hypervisor on cloudbr0, which keeps
+# the agent's host changes off this machine.
 CS_GUEST="${CS_GUEST:-cs-kvm}"
 CS_GUEST_UUID="cafe0000-0000-4000-8000-000000000031"
 CS_GUEST_IP="${CS_NET_PREFIX}.10"
@@ -983,14 +982,13 @@ step_cloudstack() {
   log "CloudStack ready: API $(cs_url), UI $(cs_url | sed 's|/api$||')/ (admin / password). Keys: make cloudstack-env"
 }
 
-# The KVM agent on this machine. CloudStack's addHost then sets it up over SSH:
-# libvirt's AppArmor profiles off, guests as root, a libvirt TLS listener. Its
-# ufw dependency removes netfilter-persistent, so a host whose firewall rules
-# must survive a reboot gets the guest hypervisor instead.
+# The KVM agent on this machine: run in the guest hypervisor. CloudStack's
+# addHost then sets it up over SSH: libvirt's AppArmor profiles off, guests as
+# root, a libvirt TLS listener. Its ufw dependency removes netfilter-persistent.
 step_cloudstack_agent() {
   local keyring=/usr/share/keyrings/cloudstack.gpg tmp fpr suite
   ! dpkg -s netfilter-persistent >/dev/null 2>&1 \
-    || die "installing the agent would remove netfilter-persistent here: use CS_HOST=guest (make cloudstack-guest)."
+    || die "installing the agent would remove netfilter-persistent here: it belongs in the guest hypervisor (make cloudstack-guest)."
   if [ ! -s "$keyring" ]; then
     tmp="$(mktemp -d)"
     curl -fsSL -o "${tmp}/release.asc" "${CLOUDSTACK_REPO}/release.asc"
@@ -1013,11 +1011,6 @@ step_cloudstack_agent() {
 cs_ssh() {
   ssh -i "$CS_GUEST_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 \
     -o UserKnownHostsFile="$CS_GUEST_KNOWN" -o StrictHostKeyChecking=yes "root@${CS_GUEST_IP}" "$@"
-}
-
-# A shell command, as root, on the KVM host.
-cs_on_host() {  # <command>   (stdin passed on)
-  if [ "$CS_HOST" = guest ]; then cs_ssh "$1"; else bash -c "$1"; fi
 }
 
 # The Ubuntu cloud image on RBD, checked against its signed checksums.
@@ -1089,6 +1082,7 @@ step_cloudstack_guest() {
   mon="$(ceph_mon)"
   [ -n "$mon" ] || die "no Ceph cluster on this host (make ceph-cluster)."
   if ! virsh -c "$URI" dominfo "$CS_GUEST" >/dev/null 2>&1; then
+    apt_install dosfstools gpgv ubuntu-keyring
     dir="$(mktemp -d -p "$IMAGES_DIR")"
     cs_guest_disk "$dir"
     cs_guest_seed "$dir" "$seed"
@@ -1139,20 +1133,12 @@ cs_wait_state() {  # <list command> <id> <state>
   die "$1 ${2}: ${state}, not $3."
 }
 
-cs_host_ip() {
-  case "$CS_HOST" in
-    local) echo "$CS_NET_IP" ;;
-    guest) echo "$CS_GUEST_IP" ;;
-    *) die "CS_HOST is local or guest, not '${CS_HOST}'." ;;
-  esac
-}
-
 # A zone with one pod, cluster and KVM host, and the Ceph pool CS_POOL as
 # primary storage. Disabled until cloudstack_vm: there is no secondary storage
 # and there are no system VMs.
 step_cloudstack_zone() {
   local ip mon pub zone pn type pod cluster host pool urlfile rc=0
-  ip="$(cs_host_ip)"
+  ip="$CS_GUEST_IP"
   mon="$(ceph_mon)"
   [ -n "$mon" ] || die "no Ceph cluster on this host (make ceph-cluster)."
   # addHost logs in as root with the management server's key (an empty password
@@ -1160,7 +1146,7 @@ step_cloudstack_zone() {
   pub="$("$DOCKER" exec "$CLOUDSTACK_NAME" sh -c 'cat ~cloud/.ssh/id_rsa.pub')"
   [ -n "$pub" ] || die "no management server (make cloudstack)."
   # shellcheck disable=SC2016
-  printf 'from="%s" %s\n' "$CS_MGMT_IP" "$pub" | cs_on_host 'line="$(cat)"; f=/root/.ssh/authorized_keys
+  printf 'from="%s" %s\n' "$CS_MGMT_IP" "$pub" | cs_ssh 'line="$(cat)"; f=/root/.ssh/authorized_keys
     install -d -m 700 /root/.ssh; touch "$f"; chmod 600 "$f"
     grep -qxF "$line" "$f" || echo "$line" >>"$f"'
 
@@ -1221,11 +1207,11 @@ cs_serve_template() {  # <host ip>
     || { rm -rf "$dir"; die "${CIRROS_IMAGE} does not match its checksum."; }
   gzip -kn "${dir}/cirros.qcow2"
   tar -C "$dir" -c cirros.qcow2 cirros.qcow2.gz \
-    | cs_on_host "install -d -m 755 /var/lib/nc-backup-lab && tar -C /var/lib/nc-backup-lab -x"
+    | cs_ssh "install -d -m 755 /var/lib/nc-backup-lab && tar -C /var/lib/nc-backup-lab -x"
   sha256sum "${dir}/cirros.qcow2.gz" | cut -d' ' -f1
   rm -rf "$dir"
   # TCPServer, not http.server's, which looks its own name up in DNS first.
-  cs_on_host "systemctl stop nc-backup-lab-templates 2>/dev/null; systemctl reset-failed nc-backup-lab-templates 2>/dev/null
+  cs_ssh "systemctl stop nc-backup-lab-templates 2>/dev/null; systemctl reset-failed nc-backup-lab-templates 2>/dev/null
     systemd-run -q --collect --unit=nc-backup-lab-templates \
     python3 -c '$CS_HTTP' $1 ${CS_TEMPLATE_PORT} /var/lib/nc-backup-lab
     for _ in \$(seq 1 20); do curl -fsI -o /dev/null http://$1:${CS_TEMPLATE_PORT}/cirros.qcow2.gz && exit 0; sleep 0.5; done
@@ -1236,7 +1222,7 @@ cs_serve_template() {  # <host ip>
 # virtual router), and nc-backup's key and known_hosts for its KVM host.
 step_cloudstack_vm() {
   local ip zone vm tmpl sum os offering l2 net line
-  ip="$(cs_host_ip)"
+  ip="$CS_GUEST_IP"
   cs_login
   zone="$(cs_id command=listZones name=lab)"
   [ -n "$zone" ] || die "no zone lab (make cloudstack-zone)."
@@ -1262,21 +1248,16 @@ step_cloudstack_vm() {
     log "Deploying ${CS_VM}…"
     vm="$(cs_id command=deployVirtualMachine "zoneid=${zone}" "templateid=${tmpl}" \
       "serviceofferingid=${offering}" "networkids=${net}" "name=${CS_VM}" "displayname=CloudStack lab VM")"
-    cs_on_host "systemctl stop nc-backup-lab-templates 2>/dev/null || true"
+    cs_ssh "systemctl stop nc-backup-lab-templates 2>/dev/null || true"
   fi
   cs_wait_state listVirtualMachines "$vm" Running
 
   # nc-backup reaches the KVM host as root with its own key; rbd runs there.
-  cs_on_host 'command -v rbd >/dev/null || { apt-get update -q >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -yq ceph-common >/dev/null; }'
-  if [ "$CS_HOST" = guest ]; then
-    # shellcheck disable=SC2016
-    cs_on_host 'line="$(cat)"; f=/root/.ssh/authorized_keys
-      grep -qxF "$line" "$f" || echo "$line" >>"$f"' <"$(client_key).pub"
-    line="$(cat "$CS_GUEST_KNOWN")"
-  else
-    line="$(ssh-keyscan -T 5 "$ip" 2>/dev/null)"
-    [ -n "$line" ] || die "ssh-keyscan ${ip} returned nothing."
-  fi
+  cs_ssh 'command -v rbd >/dev/null || { apt-get update -q >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -yq ceph-common >/dev/null; }'
+  # shellcheck disable=SC2016
+  cs_ssh 'line="$(cat)"; f=/root/.ssh/authorized_keys
+    grep -qxF "$line" "$f" || echo "$line" >>"$f"' <"$(client_key).pub"
+  line="$(cat "$CS_GUEST_KNOWN")"
   # libvirt's ssh transport reads root's known_hosts, not nc-backup's.
   local file keys="$line"
   for file in "${SSH_DIR}/known_hosts" "$ROOT_KNOWN_HOSTS"; do
@@ -1292,7 +1273,7 @@ step_cloudstack_vm() {
 # RBD pool needs the archive.
 step_cloudstack_qcow() {
   local ip zone pod cluster host pool tmpl offering net vm name opt
-  ip="$(cs_host_ip)"
+  ip="$CS_GUEST_IP"
   cs_login
   zone="$(cs_id command=listZones name=lab)"
   net="$(cs_id command=listNetworks "zoneid=${zone}" name=lab-l2)"
@@ -1301,7 +1282,7 @@ step_cloudstack_qcow() {
   cluster="$(cs_id command=listClusters "zoneid=${zone}" name=cluster1)"
   host="$(cs_id command=listHosts "zoneid=${zone}" type=Routing)"
 
-  cs_on_host "command -v exportfs >/dev/null || { apt-get update -q >/dev/null \
+  cs_ssh "command -v exportfs >/dev/null || { apt-get update -q >/dev/null \
       && DEBIAN_FRONTEND=noninteractive apt-get install -yq nfs-kernel-server >/dev/null; }
     install -d -m 755 ${CS_NFS_EXPORT}
     line='${CS_NFS_EXPORT} ${ip}(rw,sync,no_subtree_check,no_root_squash)'
@@ -1346,7 +1327,7 @@ step_cloudstack_qcow() {
     fi
     cs_wait_state listVirtualMachines "$(cs_id command=listVirtualMachines listall=true "name=${vm}")" Running
   done
-  cs_on_host "systemctl stop nc-backup-lab-templates 2>/dev/null || true"
+  cs_ssh "systemctl stop nc-backup-lab-templates 2>/dev/null || true"
   log "CloudStack VMs ${CS_NFS_VM} (NFS) and ${CS_LOCAL_VM} (local storage) Running on ${ip}."
 }
 
@@ -1360,7 +1341,7 @@ step_cloudstack_qcow() {
 step_cloudstack_tls() {
   local tmp reply
   # shellcheck disable=SC2016
-  cs_on_host 'test -r /etc/pki/libvirt-vnc/server-cert.pem || exit 1
+  cs_ssh 'test -r /etc/pki/libvirt-vnc/server-cert.pem || exit 1
     [ -e /etc/pki/qemu ] || ln -s libvirt-vnc /etc/pki/qemu
     if ! grep -qx "LIBVIRTD_ARGS=\"--listen\"" /etc/default/libvirtd; then
       echo "LIBVIRTD_ARGS=\"--listen\"" >>/etc/default/libvirtd
@@ -1391,8 +1372,8 @@ step_cloudstack_tls() {
 # when run as root, finds nc-backup's in ${QEMU_TLS_DIR}.
 step_cloudstack_exec() {  # <command>…
   local ip names tmp rc=0
-  ip="$(cs_host_ip)"
-  names="$(cs_on_host 'hostname -f; hostname -s' | sort -u | tr '\n' ' ')"
+  ip="$CS_GUEST_IP"
+  names="$(cs_ssh 'hostname -f; hostname -s' | sort -u | tr '\n' ' ')"
   tmp="$(mktemp -d)"
   { cat /etc/hosts; echo "${ip} ${names}"; } >"${tmp}/hosts"
   [ ! -d /etc/pki ] || cp -a /etc/pki/. "${tmp}/pki"

@@ -70,7 +70,7 @@ jobs:
   cloudstack:
     name: cloudstack
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -79,10 +79,16 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
-      # Ceph's loop-file OSDs need 13G: drop toolchains the lab does not use.
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
-      # The runner is the KVM host: the agent's changes to it don't outlive the job.
-      - run: sudo make -C scripts ceph-cluster cloudstack-agent cloudstack cloudstack-zone cloudstack-check
+      # Ceph's loop-file OSDs need 22G: drop toolchains the lab does not use.
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h / && free -m
+      # Docker drops forwarded traffic that is not its own; the guest hypervisor
+      # fetches its packages through libvirt's NAT network.
+      - run: |
+          sudo iptables -I DOCKER-USER -i virbr0 -j ACCEPT
+          sudo iptables -I DOCKER-USER -o virbr0 -j ACCEPT
+      # Sized for the runner: 8G of memory, and OSDs that hold three replicas of
+      # the guest hypervisor's disk.
+      - run: sudo make -C scripts cloudstack-guest cloudstack-zone cloudstack-check CEPH_OSD_SIZE=7G CS_GUEST_MEM_MIB=2560
       # As in the ceph job: nc-backup's rbd runs are ceph-common's, not MicroCeph's alias.
       - run: sudo snap unalias microceph
       - run: sudo make -C scripts ssh cloudstack-vm cloudstack-qcow cloudstack-tls
@@ -92,6 +98,11 @@ jobs:
         run: |
           {
             sudo docker exec nc-backup-cloudstack tail -n 400 /var/log/cloudstack/management/management-server.log
-            sudo tail -n 200 /var/log/cloudstack/agent/setup.log /var/log/cloudstack/agent/agent.log
+            sudo ssh -i /root/.ssh/cs-kvm -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 \
+              -o UserKnownHostsFile=/root/.ssh/cs-kvm.known_hosts root@10.252.0.10 \
+              'tail -n 200 /var/log/cloudstack/agent/setup.log /var/log/cloudstack/agent/agent.log; free -m'
+            sudo virsh list --all
+            sudo microceph.ceph df
+            free -m
           } 2>&1 | sed -E 's#(rbd://[^:/@]+:)[^@]+@#\1***@#g' || true
           df -h /

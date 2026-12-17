@@ -1631,10 +1631,10 @@ behaviour.
     network on bridge `cloudbr0`, which agents reach directly, so the server
     sees the address each agent's certificate is for.
     `cloudstack-zone` adds a disabled zone with one KVM host and the
-    CloudStack Ceph pool as primary storage. The KVM host is either this
-    machine (`cloudstack-agent`, for a throwaway one: the agent reconfigures
-    libvirt and AppArmor and replaces `netfilter-persistent` with `ufw`) or
-    the guest hypervisor `cs-kvm` (`cloudstack-guest`, `CS_HOST=guest`).
+    CloudStack Ceph pool as primary storage. The KVM host is the guest
+    hypervisor `cs-kvm` (`cloudstack-guest`), a nested-KVM VM on the bridge:
+    the agent reconfigures libvirt and AppArmor and replaces
+    `netfilter-persistent` with `ufw`, which stays inside the guest.
     `cloudstack-vm` enables the zone and runs a CloudStack VM, `cs-lab`, on
     the Ceph primary storage: CirrOS registered as a direct-download template
     (the KVM host downloads it, so no secondary storage or system VMs) on an
@@ -1664,8 +1664,7 @@ behaviour.
   the chain; one more, with the VM paused, is verified and restored as files
   into the VM's own pool, equal to its disk.
 - `.github/workflows/lab.yml` runs the `qcow`, `ceph` and `cloudstack` parts in
-  separate jobs, each with its `tests/lab`; the `cloudstack` job makes the
-  runner the KVM host.
+  separate jobs, each with its `tests/lab`.
 
 ---
 
