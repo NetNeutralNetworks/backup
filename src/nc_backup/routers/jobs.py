@@ -18,10 +18,11 @@ from ..config import Cluster, Vm
 from ..repository import catalog
 from .common import (
     ChainComponent,
-    VmUuid,
     JobCommand,
+    VmUuid,
     VmUuidFilter,
     audit,
+    effective,
     find_vm,
     index_by,
     repositories_for_uuid,
@@ -126,16 +127,17 @@ def _restore_target_vm(
     (gone from config) borrows one via an unambiguous `target_hypervisor`.
     Raises HTTPException per the API contract.
     """
-    found = find_vm(state.config, uuid)
+    clusters = effective(state).clusters
+    found = find_vm(effective(state), uuid)
     home, vm = found if found is not None else (None, _orphan_vm(state, uuid))
 
     if target_cluster is not None:
-        idx = index_by(state.config.clusters, "name", target_cluster)
+        idx = index_by(clusters, "name", target_cluster)
         if idx < 0:
             raise HTTPException(
                 HTTPStatus.BAD_REQUEST, f"unknown cluster '{target_cluster}'"
             )
-        return state.config.clusters[idx], vm
+        return clusters[idx], vm
     if home is not None:
         return home, vm
 
@@ -146,10 +148,7 @@ def _restore_target_vm(
             "restoring an orphaned VM requires 'target_cluster' or 'target_hypervisor'",
         )
     matches = [
-        (c, h)
-        for c in state.config.clusters
-        for h in c.hypervisors
-        if h.name == target_hypervisor
+        (c, h) for c in clusters for h in c.hypervisors if h.name == target_hypervisor
     ]
     if not matches:
         raise HTTPException(
@@ -378,7 +377,7 @@ async def trigger_verify(
     """
     state = request.app.state
     body = body or VerifyRequest()
-    found = find_vm(state.config, uuid)
+    found = find_vm(effective(state), uuid)
     if found is not None:
         cluster, vm = found
     else:

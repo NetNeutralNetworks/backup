@@ -88,14 +88,21 @@ def _vm(vm_id, name, **kw):
     return {"id": vm_id, "name": name, **kw}
 
 
-def _transport(pages, seen):
-    """Serves `listVirtualMachines` pages: `pages[(project, page)]`."""
+def _transport(pages, seen, hosts=(), zones=()):
+    """Serves `listVirtualMachines` pages, `pages[(project, page)]`, and one
+    page of hosts and of zones."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         q = {k: v[0] for k, v in parse_qs(urlsplit(str(request.url)).query).items()}
         seen.append(q)
-        items = pages.get((q.get("projectid"), q["page"]), [])
-        body = {"listvirtualmachinesresponse": {"virtualmachine": items}}
+        first = q["page"] == "1"
+        if q["command"] == "listHosts":
+            body = {"listhostsresponse": {"host": list(hosts) if first else []}}
+        elif q["command"] == "listZones":
+            body = {"listzonesresponse": {"zone": list(zones) if first else []}}
+        else:
+            items = pages.get((q.get("projectid"), q["page"]), [])
+            body = {"listvirtualmachinesresponse": {"virtualmachine": items}}
         return httpx.Response(200, json=body)
 
     return httpx.MockTransport(handler)
@@ -109,7 +116,7 @@ def _use(monkeypatch, transport):
     )
 
 
-def test_list_vms_pages_projects_and_matches_by_uuid(monkeypatch):
+def test_read_pages_projects_and_matches_by_uuid(monkeypatch):
     monkeypatch.setattr(cloudstack, "_PAGE_SIZE", 2)
     seen: list[dict] = []
     pages = {
@@ -120,11 +127,25 @@ def test_list_vms_pages_projects_and_matches_by_uuid(monkeypatch):
         (None, "2"): [_vm(VM1, "app", state="Stopped", zonename="z1")],
         ("-1", "1"): [_vm(VM3, "proj", project="p1"), _vm(VM1, "app")],
     }
-    _use(monkeypatch, _transport(pages, seen))
-    vms = asyncio.run(cloudstack.list_vms(_server(), timeout=5))
+    hosts = [
+        {
+            "name": "kvm1",
+            "hypervisor": "KVM",
+            "ipaddress": "10.0.0.1",
+            "zonename": "z1",
+        },
+        {"name": "esx1", "hypervisor": "VMware", "zonename": "z1"},
+    ]
+    _use(monkeypatch, _transport(pages, seen, hosts, [{"name": "z1"}]))
+    found = asyncio.run(cloudstack.read(_server(), timeout=5))
+    vms = found.vms
     assert [(v.id, v.name) for v in vms] == [(VM1, "app"), (VM3, "proj"), (VM2, "web")]
     web = vms[2]
     assert (web.display_name, web.instance_name) == ("Web server", "i-2-5-VM")
+    assert [(h.name, h.ip, h.zone) for h in found.hosts] == [("kvm1", "10.0.0.1", "z1")]
+    assert found.zones == ["z1"]
+    assert {q["command"]: q.get("type") for q in seen}["listHosts"] == "Routing"
+    seen = [q for q in seen if q["command"] == "listVirtualMachines"]
     assert [(q.get("projectid"), q["page"]) for q in seen] == [
         (None, "1"),
         (None, "2"),
@@ -134,7 +155,8 @@ def test_list_vms_pages_projects_and_matches_by_uuid(monkeypatch):
     q = seen[0]
     assert q["command"] == "listVirtualMachines" and q["listall"] == "true"
     assert q["apikey"] == "AK" and q["signatureversion"] == "3" and q["expires"]
-    assert "SK" not in str(seen)
+    # The signature is base64 and may hold "SK" by chance.
+    assert not any("SK" in v for q in seen for k, v in q.items() if k != "signature")
 
 
 def test_api_errors_are_raised_without_the_key(monkeypatch):
@@ -146,19 +168,19 @@ def test_api_errors_are_raised_without_the_key(monkeypatch):
 
     _use(monkeypatch, httpx.MockTransport(refused))
     with pytest.raises(CloudStackError, match="listVirtualMachines: no"):
-        asyncio.run(cloudstack.list_vms(_server(), timeout=5))
+        asyncio.run(cloudstack.read(_server(), timeout=5))
 
     def down(request):
         raise httpx.ConnectError(f"cannot reach {request.url}")
 
     _use(monkeypatch, httpx.MockTransport(down))
     with pytest.raises(CloudStackError) as exc:
-        asyncio.run(cloudstack.list_vms(_server(api_key="KEY123"), timeout=5))
+        asyncio.run(cloudstack.read(_server(api_key="KEY123"), timeout=5))
     assert "KEY123" not in str(exc.value) and "signature" not in str(exc.value)
 
     _use(monkeypatch, httpx.MockTransport(lambda r: httpx.Response(200, text="<html>")))
     with pytest.raises(CloudStackError, match="not a JSON reply"):
-        asyncio.run(cloudstack.list_vms(_server(), timeout=5))
+        asyncio.run(cloudstack.read(_server(), timeout=5))
 
 
 # ---- API --------------------------------------------------------------------
@@ -166,16 +188,18 @@ def test_api_errors_are_raised_without_the_key(monkeypatch):
 
 @pytest.fixture
 def fake_cloud(monkeypatch):
-    """`list_vms` answering from a dict, counting reads."""
-    state = {"vms": [], "reads": 0, "error": None}
+    """`read` answering from a dict, counting reads."""
+    state = {"vms": [], "hosts": [], "zones": [], "reads": 0, "error": None}
 
-    async def list_vms(server, *, timeout):
+    async def read(server, *, timeout):
         state["reads"] += 1
         if state["error"]:
             raise CloudStackError(state["error"])
-        return state["vms"]
+        return cloudstack.Inventory(
+            vms=state["vms"], hosts=state["hosts"], zones=state["zones"]
+        )
 
-    monkeypatch.setattr(cloudstack, "list_vms", list_vms)
+    monkeypatch.setattr(cloudstack, "read", read)
     return state
 
 

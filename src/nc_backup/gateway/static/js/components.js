@@ -5,7 +5,7 @@
  * warning because APScheduler counts 0 = Monday — names are unambiguous. */
 
 import { availableServers, currentServer } from "./state.js";
-import { $, esc, toast } from "./core.js";
+import { $, esc, main, toast } from "./core.js";
 
 /* <option> list of the session's servers, the active one preselected. */
 export function serverOptionsHtml() {
@@ -430,4 +430,22 @@ export function logView(node) {
       if (atBottom) node.scrollTop = node.scrollHeight;
     },
   };
+}
+
+/* Simple/Advanced segmented toggle: markup + wiring (Virtual infrastructure + VMs pages).
+ * `apply` receives the new mode after it's persisted to `storageKey`. */
+export function segmentedHtml(id, simple) {
+  return `<div class="segmented" id="${id}">
+    <button class="${simple ? "active" : ""}" data-view-mode="simple">Simple</button>
+    <button class="${simple ? "" : "active"}" data-view-mode="advanced">Advanced</button>
+  </div>`;
+}
+export function wireViewToggle(sel, current, storageKey, apply) {
+  main.querySelectorAll(`${sel} [data-view-mode]`).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.viewMode === current) return;
+      localStorage.setItem(storageKey, btn.dataset.viewMode);
+      apply(btn.dataset.viewMode);
+    });
+  });
 }

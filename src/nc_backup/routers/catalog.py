@@ -25,6 +25,7 @@ from .common import (
     all_vm_uuids,
     audit,
     drop_chain_anchors,
+    effective,
     find_vm,
     repositories_for_uuid,
     repositories_or_400,
@@ -149,7 +150,7 @@ def run_cleanup(
     delete = force
     if delete:
         ident.require(Permission.CATALOG_DELETE)
-    cfg = state.config
+    cfg = effective(state)
     repos = [(r.name, r.dir) for r in repositories_or_400(state)]
     now = datetime.datetime.now(datetime.UTC)
     report: list[dict[str, Any]] = []
@@ -205,7 +206,7 @@ def list_orphans(request: Request) -> dict[str, Any]:
     orphaned in several repositories appears once per repository.
     """
     state = request.app.state
-    configured = all_vm_uuids(state.config.clusters)
+    configured = all_vm_uuids(effective(state).clusters)
     repos = repositories_or_400(state)
     orphans: list[Any] = []
     for r in repos:
@@ -234,7 +235,7 @@ def prune_vm_backups(
         raise HTTPException(
             HTTPStatus.BAD_REQUEST, "pruning a VM's backups requires ?force=true"
         )
-    if find_vm(state.config, uuid) is not None:
+    if find_vm(effective(state), uuid) is not None:
         raise HTTPException(
             409,
             f"VM '{uuid}' is in the config; delete individual chains or "
@@ -378,7 +379,7 @@ def vm_storage_usage(request: Request, uuid: VmUuid) -> Any:
         if used:
             per_repo.append({"repository": r.name, "used_bytes": used})
             total += used
-    found = find_vm(state.config, uuid)
+    found = find_vm(effective(state), uuid)
     write_repo = state.config.repository_for(found[1]).name if found else None
     return {
         "uuid": uuid,

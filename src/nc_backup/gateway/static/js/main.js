@@ -39,7 +39,7 @@ import {
 } from "./live.js";
 import { renderDashboard } from "./dashboard.js";
 import { renderMetrics } from "./metrics.js";
-import { renderClusters, renderServerDetail, renderServers } from "./inventory.js";
+import { renderServerDetail, renderServers } from "./inventory.js";
 import { renderVirtualInfrastructure } from "./virtual-infrastructure.js";
 import { renderVmDetail, renderVms } from "./vms.js";
 import { renderRepositories, renderRepositoryDetail } from "./repositories.js";
@@ -56,7 +56,7 @@ const routes = {
   dashboard: renderDashboard,
   servers: renderServers,
   "virtual-infrastructure": renderVirtualInfrastructure,
-  clusters: renderClusters,
+  clusters: renderVirtualInfrastructure,  // its former address
   vms: renderVms,
   repositories: renderRepositories,
   jobs: renderJobs,
@@ -80,7 +80,6 @@ const NAV = [
   ] },
   { group: "Inventory", items: [
     { id: "virtual-infrastructure", icon: "☁", label: "Virtual infrastructure" },
-    { id: "clusters", icon: "⬡", label: "Clusters" },
     { id: "vms", icon: "▣", label: "VMs" },
   ] },
   { group: "Jobs", items: [
@@ -121,6 +120,11 @@ export async function route() {
 }
 
 window.addEventListener("hashchange", route);
+
+/* Go to `hash`, rendering again when it is already the address. */
+export function navigate(hash) {
+  if (location.hash === hash) route(); else location.hash = hash;
+}
 
 /* ---------------- theme + user menu ---------------- */
 

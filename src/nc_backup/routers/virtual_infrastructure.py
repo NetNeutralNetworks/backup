@@ -19,6 +19,7 @@ from ..virtual_infrastructure.cloudstack import CloudStackVm
 from .common import (
     audit,
     dump,
+    effective,
     index_by,
     merge_patch,
     persist_config,
@@ -40,9 +41,22 @@ class VirtualInfrastructureList(BaseModel):
 
 
 class VirtualInfrastructureVm(CloudStackVm):
-    cluster: str | None  # the cluster that configures or runs it
+    cluster: str | None  # the cluster that backs it up or runs it
     hypervisor: str | None  # where its libvirt domain was last found
-    configured: bool  # backed up: a VM of this UUID is configured
+    configured: bool  # backed up: picked by hand or by a rule
+
+
+class VirtualInfrastructureZone(BaseModel):
+    name: str
+    hosts: int  # KVM hosts
+    vms: int
+    cluster: str | None  # the cluster that takes its hosts and VMs from it
+
+
+class VirtualInfrastructureZoneList(BaseModel):
+    zones: list[VirtualInfrastructureZone]
+    as_of: str | None
+    errors: list[str]
 
 
 class VirtualInfrastructureVmList(BaseModel):
@@ -153,10 +167,21 @@ def delete_server(
     name: str,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
-    """Remove a virtual infrastructure; its VMs stay configured."""
+    """Remove a virtual infrastructure; 409 while a cluster takes a zone from
+    it. VMs picked by hand in other clusters stay backed up."""
     state = request.app.state
     with state.config_lock:
         idx, _ = _server_or_404(state, name)
+        used = [
+            c.name
+            for c in state.config.clusters
+            if c.cloudstack is not None and c.cloudstack.server == name
+        ]
+        if used:
+            raise HTTPException(
+                HTTPStatus.CONFLICT,
+                f"'{name}' is used by cluster(s): {', '.join(used)}",
+            )
         servers = [dump(s) for i, s in enumerate(state.config.virtual_infrastructure)]
         del servers[idx]
         _save(state, servers)
@@ -164,24 +189,55 @@ def delete_server(
 
 
 @router.get(
+    "/virtual-infrastructure/{name}/zones", response_model=VirtualInfrastructureZoneList
+)
+async def list_server_zones(request: Request, name: str, refresh: bool = False) -> Any:
+    """Its zones, each with the cluster that backs it up, if any. Served from
+    the last read; `?refresh=true` reads the server again."""
+    state = request.app.state
+    _, server = _server_or_404(state, name)
+    snap = await state.virtual_infrastructure.get(server, refresh=refresh)
+    clusters = {
+        c.cloudstack.zone: c.name
+        for c in state.config.clusters
+        if c.cloudstack is not None and c.cloudstack.server == name
+    }
+    zones = [
+        {
+            "name": zone,
+            "hosts": sum(h.zone == zone for h in snap.hosts),
+            "vms": sum(vm.zone == zone for vm in snap.vms),
+            "cluster": clusters.get(zone),
+        }
+        for zone in sorted(set(snap.zones) | clusters.keys())
+    ]
+    return {
+        "zones": zones,
+        "as_of": snap.as_of,
+        "errors": [snap.error] if snap.error else [],
+    }
+
+
+@router.get(
     "/virtual-infrastructure/{name}/vms", response_model=VirtualInfrastructureVmList
 )
 async def list_server_vms(request: Request, name: str, refresh: bool = False) -> Any:
     """Its VMs, each matched by UUID to a libvirt domain and a
-    configured VM. Served from the last read; `?refresh=true` reads the server
+    backed-up VM. Served from the last read; `?refresh=true` reads the server
     and the clusters' hypervisors again."""
     state = request.app.state
     _, server = _server_or_404(state, name)
     snap = await state.virtual_infrastructure.get(server, refresh=refresh)
     errors = [snap.error] if snap.error else []
+    clusters = effective(state).clusters
     where: dict[str, tuple[str, str | None]] = {}
-    for c in state.config.clusters:
+    for c in clusters:
         if refresh:
             errors += await state.discovery_cache.refresh_cluster(c.name)
         for row in (await state.discovery_cache.get(c.name))["domains"]:
             if row.get("hypervisor"):
                 where[row["uuid"]] = (c.name, row["hypervisor"])
-    configured = {v.uuid: c.name for c in state.config.clusters for v in c.vms}
+    configured = {v.uuid: c.name for c in clusters for v in c.vms}
     vms = []
     for vm in snap.vms:
         cluster, hypervisor = where.get(vm.id, (None, None))

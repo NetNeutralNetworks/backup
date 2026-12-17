@@ -309,6 +309,34 @@ paths:
         "415": { description: Content type is not application/json. }
         "422": { description: Body outside the allowlist or out of bounds (never fanned out). }
 
+  /fleet/inventory:
+    get:
+      tags: [fleet]
+      summary: Cross-server clusters as they are backed up (live fan-out, shared)
+      description: >
+        Each backend's GET /inventory: its clusters with the hypervisors they
+        are reached on and every protected VM, picked by hand or by a rule,
+        with its effective settings. Same freshness contract as
+        /fleet/clusters.
+      parameters: [ { $ref: "#/components/parameters/Servers" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        server_id: { type: string }
+                        clusters: { type: array, items: { type: object } }
+                        error: { type: string }
+        "400": { $ref: "#/components/responses/BadServers" }
+
   /fleet/jobs:
     get:
       tags: [fleet]

@@ -25,6 +25,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
 from ..config import AppConfig, Cluster, Vm
+from ..hypervisor.discovery import DomainNotFound
 from .manager import Job, JobConflict, JobManager
 
 logger = logging.getLogger(__name__)
@@ -34,10 +35,15 @@ _ONEOFF_PREFIX = "oneoff:"  # APScheduler job-id namespace for one-off triggers
 
 class BackupScheduler:
     def __init__(
-        self, job_manager: JobManager, config_getter: Callable[[], AppConfig]
+        self,
+        job_manager: JobManager,
+        config_getter: Callable[[], AppConfig],
+        *,
+        stopped: Callable[[Cluster, str], bool] | None = None,
     ) -> None:
         self._jobs = job_manager
-        self._config = config_getter
+        self._config = config_getter  # the config as it is backed up
+        self._stopped = stopped  # whether CloudStack reports a VM stopped
         self._scheduler = AsyncIOScheduler(timezone="UTC")
 
     @property
@@ -172,18 +178,25 @@ class BackupScheduler:
             )
             return "fired", job
         except JobConflict:
-            logger.info("%s skipped: a backup is already running for %s", what, vm.uuid)
-            try:
-                await self._jobs.record_skipped_backup(
-                    cluster,
-                    vm,
-                    "skipped: a backup is already running for this VM",
-                    requested_by=requested_by,
-                )
-            except Exception:  # pragma: no cover - defensive
-                logger.exception("could not record skipped %s", what)
+            await self._record_skipped(
+                cluster,
+                vm,
+                "skipped: a backup is already running for this VM",
+                requested_by,
+                what,
+            )
             return "skipped", None
         except Exception as exc:
+            if (
+                isinstance(exc, DomainNotFound)
+                and cluster.protection.skip_stopped
+                and self._stopped is not None
+                and self._stopped(cluster, vm.uuid)
+            ):
+                await self._record_skipped(
+                    cluster, vm, "skipped: the VM is stopped", requested_by, what
+                )
+                return "skipped", None
             logger.exception("%s failed to start", what)
             try:
                 await self._jobs.record_failed_submission(
@@ -192,6 +205,17 @@ class BackupScheduler:
             except Exception:  # pragma: no cover - defensive
                 logger.exception("could not record failed %s", what)
             return "missed", None
+
+    async def _record_skipped(
+        self, cluster: Cluster, vm: Vm, reason: str, requested_by: str, what: str
+    ) -> None:
+        logger.info("%s %s", what, reason)
+        try:
+            await self._jobs.record_skipped_backup(
+                cluster, vm, reason, requested_by=requested_by
+            )
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("could not record skipped %s", what)
 
     def next_runs(self) -> dict[str, str | None]:
         runs: dict[str, str | None] = {}

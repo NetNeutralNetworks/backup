@@ -1,6 +1,6 @@
 /* ---------------- VMs ---------------- */
 
-import { availableServers, currentServer, setVmView, vmNames, vmView } from "./state.js";
+import { currentServer, setVmView, vmNames, vmView } from "./state.js";
 import {
   $,
   api,
@@ -18,11 +18,9 @@ import {
   focusServer,
   gatePerms,
   hvCells,
-  hypervisorUriError,
   isAllScope,
   loadVmNames,
   main,
-  parseSize,
   pill,
   restorePointOptions,
   scopeContextHtml,
@@ -34,16 +32,16 @@ import {
   vmCell,
 } from "./core.js";
 import { C_GOLD, C_GREEN, C_TERRA, backupBarLabel, fmtSecs, ncChart } from "./charts.js";
-import { ROTATION_HELP, SCHEDULE_HELP, cronFieldHtml, cronNextFires, cronShort, logView, openModal, parseCron, serverOptionsHtml, wireCronField, wireForm, wireTypedConfirm } from "./components.js";
-import { segmentedHtml, wireViewToggle } from "./inventory.js";
+import { cronNextFires, cronShort, logView, openModal, parseCron, segmentedHtml, wireForm, wireTypedConfirm, wireViewToggle } from "./components.js";
 import { jobsTable, scheduleDialog } from "./jobs.js";
-import { configSchema, schemaDef } from "./config.js";
+import { excludeDialog } from "./protection-editor.js";
+import { BUILTIN_SOURCE, collectSettings, inheritFrom, ownSettings, settingRows, settingsContext, settingsFormHtml, wireSettingsForm } from "./settings-form.js";
 import { onCleanup, route } from "./main.js";
 
 /* Backup / Edit / Remove actions for a VM row (permission-gated) — shared by
  * the cluster fold tables and the VMs page. In all-scope, `server` tags each
  * button with its owning server; the wire* handlers focus it before acting. */
-export function vmActionsCell(vm, server = null) {
+function vmActionsCell(vm, server = null) {
   const srv = server ? ` data-server="${esc(server)}"` : "";
   return `<td class="row-actions" onclick="event.stopPropagation()">
     <div class="actions">
@@ -66,90 +64,9 @@ export function wireBackupButtons(root = main) {
 }
 
 
-/* ---- per-VM retention (override vs fall back to backup.retention) ---- */
-
-function fmtRetention(policy) {
-  return policy ? `keep ${policy.count} ${policy.unit}` : "keep forever";
-}
-
-/* Unit options come from the pydantic RetentionUnit enum via /ui/schema. */
-async function retentionUnits() {
-  try {
-    await configSchema();
-    return schemaDef("RetentionUnit").enum;
-  } catch {
-    return ["rotations", "days", "weeks", "months"];
-  }
-}
-
-function retentionFieldHtml(prefix, current, defaultPolicy, units) {
-  const override = current != null;
-  return `
-    <label class="field"><span>Retention</span>
-      <select id="${prefix}-ret-mode">
-        <option value="default" ${override ? "" : "selected"}>default — ${esc(fmtRetention(defaultPolicy))}</option>
-        <option value="custom" ${override ? "selected" : ""}>custom for this VM</option>
-      </select></label>
-    <div id="${prefix}-ret-fields" style="display:${override ? "flex" : "none"}; gap:10px">
-      <label class="field" style="flex:1"><span>Keep count</span>
-        <input type="number" id="${prefix}-ret-count" min="1" step="1" value="${esc(current?.count ?? 2)}"></label>
-      <label class="field" style="flex:1"><span>Unit</span>
-        <select id="${prefix}-ret-unit">
-          ${units.map((u) => `<option ${u === (current?.unit || "months") ? "selected" : ""}>${esc(u)}</option>`).join("")}
-        </select></label>
-    </div>`;
-}
-
-function wireRetentionField(backdrop, prefix) {
-  const mode = $(`#${prefix}-ret-mode`, backdrop);
-  mode.addEventListener("change", () => {
-    $(`#${prefix}-ret-fields`, backdrop).style.display =
-      mode.value === "custom" ? "flex" : "none";
-  });
-}
-
-/* null = no override → the server falls back to backup.retention. */
-function collectRetention(backdrop, prefix) {
-  if ($(`#${prefix}-ret-mode`, backdrop).value !== "custom") return null;
-  const count = $(`#${prefix}-ret-count`, backdrop).value;
-  return {
-    count: count === "" ? null : Number(count),
-    unit: $(`#${prefix}-ret-unit`, backdrop).value,
-  };
-}
-
-/* lz4 compression-level picker (virtnbdbackup --compress=<level>). Only
- * meaningful when the VM's compress checkbox is on; default level is 2
- * (must match engine.DEFAULT_COMPRESS_LEVEL). */
-function compressLevelFieldHtml(prefix, current) {
-  const lvl = current != null ? current : 2;
-  const opts = Array.from({ length: 16 }, (_, i) => {
-    const v = i + 1;
-    const label = v === 1 ? "1 (fastest)" : v === 2 ? "2 (default)" : v === 16 ? "16 (smallest)" : String(v);
-    return `<option value="${v}" ${v === lvl ? "selected" : ""}>${label}</option>`;
-  }).join("");
-  return `<label class="field" id="${prefix}-clevel-row"><span>Compression level (lz4; higher = smaller but slower)</span>
-    <select id="${prefix}-clevel">${opts}</select></label>`;
-}
-
-/* Show the compression-level row only while the compress toggle is on, and (when
- * editing an existing VM) warn that flipping compression starts a new full chain.
- * `originalCompress` is the VM's saved value; omit it to skip the warning (add). */
-function wireCompressToggle(backdrop, prefix, originalCompress) {
-  const cb = $(`#${prefix}-compress`, backdrop);
-  const row = $(`#${prefix}-clevel-row`, backdrop);
-  const warn = $(`#${prefix}-compress-warning`, backdrop);
-  const toggle = () => {
-    row.style.display = cb.checked ? "" : "none";  // label.field's display beats [hidden]
-    if (warn) warn.hidden = cb.checked === !!originalCompress;
-  };
-  cb.addEventListener("change", toggle);
-  toggle();
-}
-
-/* Edit a VM's backup settings — PUT /clusters/{cluster}/vms/{uuid} (full
- * replace; uuid is fixed, the injected `cluster` key is stripped). */
-export function wireVmEditButtons(vms, root = main) {
+/* Edit a VM: its name, disks and the backup settings it sets itself. Every
+ * other setting is inherited from its rule or its cluster's default. */
+function wireVmEditButtons(vms, root = main) {
   root.querySelectorAll("[data-edit-vm]").forEach((btn) => {
     btn.addEventListener("click", () => {
       focusServer(btn.dataset.server);
@@ -159,112 +76,117 @@ export function wireVmEditButtons(vms, root = main) {
   });
 }
 
-async function vmEditDialog(vm) {
-  const [backupCfg, units, repositories] = await Promise.all([
-    api("/config/backup").catch(() => null),
-    retentionUnits(),
-    api("/repositories").then((d) => d.repositories || []).catch(() => []),
+/* A VM's effective settings and the level each comes from; one the VM sets
+ * itself can be reverted to the inherited value. `row`: its inventory row. */
+function settingsTableHtml(vm, row, backupCfg) {
+  const from = {
+    vm: "this VM",
+    rule: `rule ${row?.rule}`,
+    default: "the cluster default",
+  };
+  return `<table>
+    <thead><tr><th>Setting</th><th>Value</th><th>From</th><th></th></tr></thead>
+    <tbody>${settingRows(vm, backupCfg).map(([field, label, value]) => {
+      const source = row?.sources?.[field];
+      return `<tr>
+        <td>${esc(label)}</td>
+        <td>${esc(value)}</td>
+        <td class="small ${source === "vm" ? "" : "muted"}">${esc(from[source] || BUILTIN_SOURCE)}</td>
+        <td class="row-actions"><div class="actions">${source === "vm"
+          ? `<button class="slim" data-perm="inventory.write" data-revert="${field}">Revert to inherited</button>` : ""}</div></td>
+      </tr>`;
+    }).join("")}</tbody></table>`;
+}
+
+/* Drop one setting from the VM's entry, so it is inherited again. */
+async function revertSetting(vm, field) {
+  const path = `/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`;
+  try {
+    const entry = await api(path);
+    delete entry[field];
+    if (field === "compress") delete entry.compress_level;
+    await api(path, { method: "PUT", body: entry });
+    toast(`${field} is inherited again`, "success");
+    route();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+/* How a VM comes to be backed up, in a few words. */
+function protectionText(row) {
+  if (!row) return "";
+  const by = row.rule ? `rule ${row.rule}` : "the cluster default";
+  return row.listed ? `picked by hand · inherits from ${by}` : `backed up by ${by}`;
+}
+
+/* `vm`: {uuid, cluster, name}. A VM that only a rule backs up gets an entry of
+ * its own on the first save (POST); one picked by hand is replaced (PUT). */
+export async function vmEditDialog(vm) {
+  const base = `/clusters/${encodeURIComponent(vm.cluster)}`;
+  const [ctx, cluster, view] = await Promise.all([
+    settingsContext(), api(base), api(`${base}/inventory`),
   ]);
-  const repoOptions =
-    `<option value="">(default repository)</option>` +
-    repositories.map((r) =>
-      `<option value="${esc(r.name)}" ${vm.repository === r.name ? "selected" : ""}>` +
-      `${esc(r.name)}${r.default ? " · default" : ""}</option>`).join("");
-  const backdrop = openModal(`Edit VM ${vm.name || vm.uuid.slice(0, 8)}`, `
+  const row = view.vms.find((v) => v.uuid === vm.uuid);
+  const entry = (cluster.vms || []).find((v) => v.uuid === vm.uuid);
+  const rule = cluster.protection.rules.find((r) => r.name === row?.rule);
+  const { values: inherited, from } = inheritFrom([
+    ["the cluster default", cluster.protection.settings],
+    ...(rule ? [[`rule ${rule.name}`, rule.settings]] : []),
+  ]);
+  const own = ownSettings(entry);
+  const name = entry?.name || row?.name || vm.name;
+  const backdrop = openModal(`Edit VM ${name || vm.uuid.slice(0, 8)}`, `
     <div class="form-warning" id="e-problem" hidden></div>
     <label class="field"><span>UUID (fixed)</span><span class="mono">${esc(vm.uuid)}</span></label>
     <label class="field"><span>Name</span>
-      <input type="text" id="e-name" value="${esc(vm.name || "")}"></label>
-    <label class="field"><span>Type</span>
-      <select id="e-type">
-        <option value="auto" ${vm.type === "auto" ? "selected" : ""}>auto (full + incremental chain)</option>
-        <option value="copy" ${vm.type === "copy" ? "selected" : ""}>copy (standalone full)</option>
-      </select></label>
-    <label class="field"><span>Backup repository (where new backups are written)</span>
-      <select id="e-repository">${repoOptions}</select></label>
-    ${cronFieldHtml("e-schedule", "Schedule", vm.schedule || "", "0 2 * * *", SCHEDULE_HELP, "schedule")}
-    <div id="e-rotation-row">${cronFieldHtml("e-rotation", "Rotation", vm.rotation || "", "0 0 1 * *", ROTATION_HELP, "rotation")}</div>
+      <input type="text" id="e-name" value="${esc(entry?.name || "")}" placeholder="${esc(row?.name || "")}"></label>
     <label class="field"><span>Disks (comma-separated target devs, empty = all)</span>
-      <input type="text" id="e-disks" class="mono" value="${esc((vm.disks || []).join(", "))}"></label>
-    <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
-      <input type="text" id="e-threshold" value="${vm.threshold != null ? vm.threshold : ""}"></label>
-    ${retentionFieldHtml("e", vm.retention, backupCfg?.retention, units)}
-    <div id="e-virtnbd-opts">
-      <label class="check"><input type="checkbox" class="toggle" id="e-compress" ${vm.compress ? "checked" : ""}> compress</label>
-      <div class="form-warning" id="e-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data.</div>
-      ${compressLevelFieldHtml("e", vm.compress_level)}
-      <label class="check"><input type="checkbox" class="toggle" id="e-raw" ${vm.raw ? "checked" : ""}> include raw (non-qcow2) disks (full/copy backups only)</label>
-    </div>
-    <label class="check"><input type="checkbox" class="toggle" id="e-verify" ${vm.verify === false ? "" : "checked"}> verify each backup after it completes</label>
+      <input type="text" id="e-disks" class="mono" value="${esc((entry?.disks || []).join(", "))}"></label>
+    <div class="section-head"><span class="sh-title">Backup settings</span>
+      <span class="muted small">${esc(protectionText(row))}</span><span style="flex:1"></span>
+      <button type="button" class="link" id="e-revert-all">Revert all to inherited</button></div>
+    ${settingsFormHtml("e", ctx, { own })}
     <div class="form-error" id="e-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>
       <button class="primary" data-go>Save</button>
     </div>`);
-  wireCronField(backdrop, "e-schedule", "schedule");
-  wireCronField(backdrop, "e-rotation", "rotation");
-  wireRetentionField(backdrop, "e");
-  wireRotationToggle(backdrop, "e");
-  wireCompressToggle(backdrop, "e", vm.compress);
+  const form = wireSettingsForm(backdrop, "e", ctx, {
+    own, inherited, from, level: "this VM", originalCompress: row?.settings?.compress,
+  });
+  $("#e-revert-all", backdrop).addEventListener("click", form.revertAll);
   // Ceph RBD backups take no compress/raw options. Looked up after the dialog
   // opens (discovery can be slow); an unknown engine leaves the options on.
-  let rbd = false;
   api(`/vms/${encodeURIComponent(vm.uuid)}/location`).then((loc) => {
-    rbd = loc.engine === "rbd";
-    $("#e-virtnbd-opts", backdrop).hidden = rbd;
+    form.hide("compress", loc.engine === "rbd");
+    form.hide("raw", loc.engine === "rbd");
     const problem = $("#e-problem", backdrop);
     problem.textContent = loc.problem ? `⚠ ${loc.problem}` : "";
     problem.hidden = !loc.problem;
   }).catch(() => {});
   wireForm(backdrop, async () => {
-    /* Built from scratch, not spread from `vm`: the table's rows carry view-only
-     * fields (cluster, server, hypervisor, state, last, next) and the Vm model
-     * forbids unknown keys. Every editable field is assigned below, so a full
-     * replace loses nothing — uuid is all the row contributes. */
-    const body = { uuid: vm.uuid };
-    body.retention = collectRetention(backdrop, "e");
-    body.name = $("#e-name", backdrop).value.trim() || null;
-    body.type = $("#e-type", backdrop).value;
-    body.repository = $("#e-repository", backdrop).value || null;  // null → default
-    body.schedule = $("#e-schedule", backdrop).value.trim() || null;
-    // copy VMs have no rotation; auto VMs send their cron (blank → server default)
-    body.rotation = body.type === "copy" ? null : ($("#e-rotation", backdrop).value.trim() || null);
-    body.disks = $("#e-disks", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
-    body.compress = !rbd && $("#e-compress", backdrop).checked;
-    body.compress_level = body.compress ? Number($("#e-clevel", backdrop).value) : null;
-    body.raw = !rbd && $("#e-raw", backdrop).checked;
-    body.verify = $("#e-verify", backdrop).checked;
-    body.threshold = thresholdValue(backdrop, "e");
-    await api(`/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
+    const body = {
+      uuid: vm.uuid,
+      name: $("#e-name", backdrop).value.trim() || null,
+      disks: $("#e-disks", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean),
+      ...collectSettings(backdrop, "e"),
+    };
+    if (entry) await api(`${base}/vms/${encodeURIComponent(vm.uuid)}`, { method: "PUT", body });
+    else await api(`${base}/vms`, { method: "POST", body });
     backdrop.remove();
-    toast(`VM ${body.name || vm.uuid.slice(0, 8)} updated`, "success");
+    toast(`VM ${body.name || name || vm.uuid.slice(0, 8)} updated`, "success");
     route();
   });
 }
 
-/* A copy VM is a standalone full (its own folder per backup) — no rotation. */
-function wireRotationToggle(backdrop, prefix) {
-  const typeSel = $(`#${prefix}-type`, backdrop);
-  const toggle = () => { $(`#${prefix}-rotation-row`, backdrop).hidden = typeSel.value === "copy"; };
-  typeSel.addEventListener("change", toggle);
-  toggle();
-}
-
-/* The dialog's incremental-threshold field, parsed; throws on junk. */
-function thresholdValue(backdrop, prefix) {
-  const threshold = parseSize($(`#${prefix}-threshold`, backdrop).value);
-  if (Number.isNaN(threshold)) throw new Error("invalid incremental threshold (try e.g. 1MB, 2.3GB)");
-  return threshold;
-}
-
-/* Add VMs to a cluster: discover the hypervisors' domains, check the ones to
- * add, give them shared backup properties, POST as one batch.
+/* Pick VMs by hand: discover the hypervisors' domains, check the ones to add,
+ * optionally give them settings of their own, POST as one batch.
  *
  * `opts.clusters` ([{name, server}], from the VMs page) turns the target into a
- * picker; without it the cluster is fixed and this behaves as the Clusters-page
- * fold button always has. Changing the pick rebuilds the whole form, since both
- * the discovered domains and the default retention come from that cluster's
- * server. */
+ * picker; without it the cluster is fixed. Changing the pick rebuilds the whole
+ * form, since the discovered domains and the inherited settings come from that
+ * cluster. */
 export async function vmAddDialog(clusterName, opts = {}) {
   const picks = opts.clusters?.length ? opts.clusters : null;
   let sel = picks ? Math.max(0, picks.findIndex((c) => c.name === clusterName)) : 0;
@@ -285,30 +207,30 @@ export async function vmAddDialog(clusterName, opts = {}) {
 
   async function renderBody() {
     const target = picks ? picks[sel] : { name: clusterName, server: null };
+    const base = `/clusters/${encodeURIComponent(target.name)}`;
     const mine = ++seq;
     focusServer(target.server);  // no-op per-server
     $(".modal-body", backdrop).innerHTML =
       `${pickerHtml()}<p class="muted">discovering domains on ${esc(target.name)}…</p>`;
     wirePicker();
 
-    const [backupCfg, units] = await Promise.all([
-      api("/config/backup").catch(() => null),
-      retentionUnits(),
-    ]);
+    const [ctx, cluster] = await Promise.all([settingsContext(), api(base).catch(() => null)]);
     let data;
     try {
-      data = await api(`/clusters/${encodeURIComponent(target.name)}/discover`);
+      data = await api(`${base}/discover`);
     } catch (err) {
       data = { domains: [], errors: [err.message] };
     }
     if (!backdrop.isConnected || mine !== seq) return;  // closed, or superseded
     const available = (data.domains || []).filter((d) => !d.configured);
+    const { values: inherited, from } = inheritFrom(
+      [["the cluster default", cluster?.protection?.settings]]);
 
     $(".modal-body", backdrop).innerHTML = `
       ${pickerHtml()}
       ${data.errors?.length ? `<div class="form-error" style="margin:0 0 10px">${data.errors.map((e) => `⚠ ${esc(e)}`).join("<br>")}</div>` : ""}
       ${available.length ? `
-        <span class="field-label">Domains not yet configured — check to add</span>
+        <span class="field-label">Domains not yet backed up — check to add</span>
         <div class="domain-list">
           ${available.map((d, i) => `
             <label class="check">
@@ -321,45 +243,28 @@ export async function vmAddDialog(clusterName, opts = {}) {
               <span class="form-warning" style="flex-basis:100%; margin:0" hidden></span>
             </label>`).join("")}
         </div>`
-      : `<p class="muted small">No unconfigured domains were discovered.</p>`}
+      : `<p class="muted small">No domains were discovered that are not backed up yet.</p>`}
       <label class="field"><span>Manual UUIDs (comma-separated, optional)</span>
         <input type="text" id="a-uuids" class="mono" autocomplete="off"></label>
 
-      <h2 class="muted small">Shared properties for all added VMs</h2>
-      <label class="field"><span>Type</span>
-        <select id="a-type">
-          <option value="auto">auto (full + incremental chain)</option>
-          <option value="copy">copy (standalone full)</option>
-        </select></label>
-      ${cronFieldHtml("a-schedule", "Schedule", "", "0 2 * * *", SCHEDULE_HELP, "schedule")}
-      <div id="a-rotation-row">${cronFieldHtml("a-rotation", "Rotation", "0 0 1 * *", "0 0 1 * *", ROTATION_HELP, "rotation")}</div>
-      <label class="field"><span>Incremental threshold (e.g. 1MB; skip an inc/diff when less than this changed — fulls always run)</span>
-        <input type="text" id="a-threshold"></label>
-      ${retentionFieldHtml("a", null, backupCfg?.retention, units)}
-      <label class="check"><input type="checkbox" class="toggle" id="a-compress"> compress</label>
-      ${compressLevelFieldHtml("a", null)}
-      <label class="check"><input type="checkbox" class="toggle" id="a-raw"> include raw (non-qcow2) disks (full/copy backups only)</label>
+      <div class="section-head"><span class="sh-title">Backup settings for the added VMs</span>
+        <span class="muted small">inherited unless set here</span></div>
+      ${settingsFormHtml("a", ctx, { own: {} })}
       <p class="muted small" id="a-rbd-note" hidden>Compress and raw do not apply to Ceph RBD VMs: they stay off for those.</p>
-      <label class="check"><input type="checkbox" class="toggle" id="a-verify" checked> verify each backup after it completes</label>
       <div class="form-error" id="a-error"></div>
       <div class="modal-actions">
         <button data-cancel>Cancel</button>
         <button class="primary" data-go>Add selected</button>
       </div>`;
     wirePicker();
-    wireCronField(backdrop, "a-schedule", "schedule");
-    wireCronField(backdrop, "a-rotation", "rotation");
-    wireRetentionField(backdrop, "a");
-    wireRotationToggle(backdrop, "a");
-    wireCompressToggle(backdrop, "a");
+    wireSettingsForm(backdrop, "a", ctx, { own: {}, inherited, from, level: "the added VMs" });
 
     // Engine of a domain, looked up once per uuid; {} = unknown.
     const engines = new Map();  // uuid -> {engine, problem}, or its pending lookup
     const lookup = (d) => {
       if (!engines.has(d.uuid)) {
-        engines.set(d.uuid, api(
-          `/clusters/${encodeURIComponent(target.name)}/domains/${encodeURIComponent(d.uuid)}/engine`,
-        ).catch(() => ({})).then((e) => { engines.set(d.uuid, e); return e; }));
+        engines.set(d.uuid, api(`${base}/domains/${encodeURIComponent(d.uuid)}/engine`)
+          .catch(() => ({})).then((e) => { engines.set(d.uuid, e); return e; }));
       }
       return engines.get(d.uuid);
     };
@@ -385,139 +290,24 @@ export async function vmAddDialog(clusterName, opts = {}) {
     boxes.forEach((box) => box.addEventListener("change", vetChecked));
 
     wireForm(backdrop, async () => {
-      const threshold = thresholdValue(backdrop, "a");
-      const addType = $("#a-type", backdrop).value;
+      const shared = collectSettings(backdrop, "a");
       await vetChecked();
-      const compress = $("#a-compress", backdrop).checked;
-      const shared = {
-        type: addType,
-        schedule: $("#a-schedule", backdrop).value.trim() || null,
-        rotation: addType === "copy" ? null : ($("#a-rotation", backdrop).value.trim() || null),
-        compress,
-        compress_level: compress ? Number($("#a-clevel", backdrop).value) : null,
-        raw: $("#a-raw", backdrop).checked,
-        verify: $("#a-verify", backdrop).checked,
-        disks: [],
-        threshold,
-        retention: collectRetention(backdrop, "a"),
-      };
       const manual = $("#a-uuids", backdrop).value.split(",").map((s) => s.trim()).filter(Boolean);
       const picked = [...checkedDomains(), ...manual.map((uuid) => ({ uuid, name: null }))];
       if (!picked.length) throw new Error("check at least one domain or enter a UUID");
       // compress and raw do not apply to a Ceph RBD VM (the API refuses them).
-      const off = { compress: false, compress_level: null, raw: false };
+      const { compress, compress_level, raw, ...plain } = shared;
       const batch = await Promise.all(picked.map(async (d) => ({
-        uuid: d.uuid, name: d.cloudstack?.name || d.name, ...shared,
-        ...((await lookup(d)).engine === "rbd" ? off : {}),
+        uuid: d.uuid, name: d.cloudstack?.name || d.name,
+        ...((await lookup(d)).engine === "rbd" ? plain : shared),
       })));
-      await api(`/clusters/${encodeURIComponent(target.name)}/vms`, { method: "POST", body: batch });
+      await api(`${base}/vms`, { method: "POST", body: batch });
       backdrop.remove();
       toast(`${batch.length} VM${batch.length === 1 ? "" : "s"} added to ${target.name}`, "success");
       route();
     });
   }
   renderBody();
-}
-
-/* opts.pickServer (all-scope): choose the backup server the cluster lands on. */
-export function clusterAddDialog(opts = {}) {
-  const pick = opts.pickServer && availableServers.length > 1;
-  const serverField = pick ? `
-    <label class="field"><span>Server</span>
-      <select id="c-server">${serverOptionsHtml()}</select></label>` : "";
-  const backdrop = openModal("Add cluster", `
-    ${serverField}
-    <label class="field"><span>Name</span>
-      <input type="text" id="c-name" placeholder="cluster-a" autocomplete="off"></label>
-    <div class="form-error" id="c-error"></div>
-    <div class="modal-actions">
-      <button data-cancel>Cancel</button>
-      <button class="primary" data-go>Add cluster</button>
-    </div>`);
-  wireForm(backdrop, async () => {
-    const name = $("#c-name", backdrop).value.trim();
-    if (!name) throw new Error("name is required");
-    if (pick) focusServer($("#c-server", backdrop).value);
-    await api("/clusters", { method: "POST", body: { name, hypervisors: [], vms: [] } });
-    backdrop.remove();
-    toast(`cluster ${name} added`, "success");
-    route();
-  });
-}
-
-/* Edit (PUT) or add (POST) a hypervisor in a cluster. */
-export function hypervisorEditDialog(clusterName, hv, isNew = false) {
-  const backdrop = openModal(
-    isNew ? `Add hypervisor to ${clusterName}` : `Edit hypervisor ${hv.name}`, `
-    ${isNew
-    ? `<label class="field"><span>Name</span>
-          <input type="text" id="h-name" class="mono" placeholder="hv101" autocomplete="off"></label>`
-    : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(hv.name)}</span></label>`}
-    <label class="field"><span>FQDN</span>
-      <input type="text" id="h-fqdn" class="mono" value="${esc(hv.fqdn || "")}"></label>
-    <label class="field"><span>Libvirt URI ({fqdn} substituted; no query params; qemu, qemu+ssh, qemu+tls)</span>
-      <input type="text" id="h-uri" class="mono" value="${esc(hv.uri)}"></label>
-    <label class="field"><span>NBD IP: backup data network, NBD and ssh commands (empty = use fqdn / URI host)</span>
-      <input type="text" id="h-nbd-ip" class="mono" value="${esc(hv.nbd_ip || "")}"></label>
-    <label class="check"><input type="checkbox" class="toggle" id="h-nbd-tls" ${hv.nbd_tls ? "checked" : ""}> NBD over TLS</label>
-    <label class="field"><span>Max concurrent backups (empty = use system default)</span>
-      <input type="number" id="h-maxconc" class="mono" step="1" min="1" value="${esc(hv.max_concurrent_backups ?? "")}"></label>
-    <div class="form-error" id="h-error"></div>
-    <div class="modal-actions">
-      <button data-cancel>Cancel</button>
-      <button class="primary" data-go>Save</button>
-    </div>`);
-  wireForm(backdrop, async () => {
-    const name = isNew ? $("#h-name", backdrop).value.trim() : hv.name;
-    if (!name) throw new Error("name is required");
-    const fqdn = $("#h-fqdn", backdrop).value.trim();
-    const uri = $("#h-uri", backdrop).value.trim();
-    const uriError = hypervisorUriError(uri, fqdn);
-    if (uriError) throw new Error(uriError);
-    const maxconc = $("#h-maxconc", backdrop).value.trim();
-    // Spread the current hypervisor first so fields without a form input (and any
-    // future field) are preserved through the full-replace PUT, then override.
-    const body = { ...hv };
-    body.name = name;
-    body.fqdn = fqdn;
-    body.uri = uri;
-    body.nbd_ip = $("#h-nbd-ip", backdrop).value.trim() || null;
-    body.nbd_tls = $("#h-nbd-tls", backdrop).checked;
-    body.max_concurrent_backups = maxconc ? Number(maxconc) : null;
-    const saved = isNew
-      ? await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors`, { method: "POST", body })
-      : await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hv.name)}`, { method: "PUT", body });
-    backdrop.remove();
-    toast(`hypervisor ${name} ${isNew ? "added" : "updated"}`, "success");
-    // The server keyscans a new/changed host; unconfirmed keys need review.
-    const pending = saved?.hostkeys?.pending?.length || 0;
-    if (pending) toast(`${pending} SSH host key(s) awaiting confirmation`, "info");
-    route();
-  });
-}
-
-export const NEW_HYPERVISOR = {
-  name: "", fqdn: "", uri: "qemu+ssh://root@{fqdn}/system", nbd_ip: null, nbd_tls: false,
-  max_concurrent_backups: null,
-};
-
-export function hypervisorRemoveDialog(clusterName, hvName) {
-  const backdrop = openModal(`Remove hypervisor ${hvName}`, `
-    <p>Remove <b class="mono">${esc(hvName)}</b> from cluster <b>${esc(clusterName)}</b>?</p>
-    <p class="muted small">Only the config entry is removed — nothing on the host is touched.
-    VMs of this cluster stay configured; they just can no longer be discovered or backed up
-    via this hypervisor.</p>
-    <div class="form-error" id="hr-error"></div>
-    <div class="modal-actions">
-      <button data-cancel>Cancel</button>
-      <button class="danger" data-go>Remove hypervisor</button>
-    </div>`);
-  wireForm(backdrop, async () => {
-    await api(`/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(hvName)}`, { method: "DELETE" });
-    backdrop.remove();
-    toast(`hypervisor ${hvName} removed`, "success");
-    route();
-  });
 }
 
 /* Scheduled backups that have come and gone since the last *good* one (cap 3).
@@ -578,7 +368,7 @@ async function loadVms() {
     };
   }
   const [cfg, state, orphanResults, sched] = await Promise.all([
-    fleet("/clusters").then((d) => d.servers || []),
+    fleet("/inventory").then((d) => d.servers || []),
     fleet("/vms").then((d) => d).catch(() => ({ vms: [], as_of: {} })),
     fleet("/orphans").then((d) => d.servers || []).catch(() => []),
     fleet("/schedules").catch(() => ({})),
@@ -757,12 +547,15 @@ function wireOrphanButtons(orphans, root = main) {
 export async function renderVmDetail(uuid) {
   const { clusters, vms } = await fetchAllVms();
   const vm = vms.find((v) => v.uuid === uuid);
-  const [storage, chains, jobs, orphans, backupCfg] = await Promise.all([
+  const [storage, chains, jobs, orphans, backupCfg, row] = await Promise.all([
     api(`/vms/${encodeURIComponent(uuid)}/storage`).catch(() => null),
     api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
     api(`/jobs?uuid=${encodeURIComponent(uuid)}&limit=15`).then((d) => d.jobs || []).catch(() => []),
     vm ? Promise.resolve([]) : api("/orphans").then((d) => d.orphans || []).catch(() => []),
     vm ? api("/config/backup").catch(() => null) : Promise.resolve(null),
+    // How the VM comes to be backed up, and where each setting comes from.
+    vm ? api(`/clusters/${encodeURIComponent(vm.cluster)}/inventory`)
+      .then((d) => d.vms.find((v) => v.uuid === uuid)).catch(() => null) : Promise.resolve(null),
   ]);
   const cluster = clusters.find((c) => c.name === vm?.cluster);
   const orphan = vm ? null : orphans.find((o) => o.uuid === uuid) || null;
@@ -781,12 +574,7 @@ export async function renderVmDetail(uuid) {
           <dt>Last cluster</dt><dd>${esc(orphan.cluster || "unknown")}</dd>
           <dt>Deleted</dt><dd>${fmtTime(orphan.deleted_at)}</dd>` : `
           <dt>Cluster</dt><dd>${esc(vm?.cluster || "not in config")}</dd>
-          <dt>Type / schedule</dt><dd>${esc(vm?.type || "—")} · <span class="mono">${esc(vm?.schedule || "manual")}</span></dd>
-          <dt>Retention</dt><dd>${vm?.retention
-      ? `${esc(fmtRetention(vm.retention))} <span class="muted small">(this VM)</span>`
-      : backupCfg
-        ? `${esc(fmtRetention(backupCfg.retention))} <span class="muted small">(default)</span>`
-        : "—"}</dd>`}
+          <dt>Protection</dt><dd>${esc(protectionText(row)) || "—"}</dd>`}
           <dt>Storage used</dt><dd>${fmtBytes(storage?.used_bytes)}</dd>
           <dt>Last backup</dt><dd id="vm-last-backup" class="muted">—</dd>
           <dt>Last verify</dt><dd id="vm-last-verify" class="muted">—</dd>
@@ -815,6 +603,9 @@ export async function renderVmDetail(uuid) {
         </tr>`).join("")}</tbody>
       </table>
     </div>` : ""}
+
+    ${vm ? `<h2>Backup settings</h2>
+    <div class="panel table-wrap">${settingsTableHtml(vm, row, backupCfg)}</div>` : ""}
 
     <h2>Backups (${chains.length} chain${chains.length === 1 ? "" : "s"})</h2>
     <div class="panel" id="chains-panel">
@@ -853,6 +644,9 @@ export async function renderVmDetail(uuid) {
 
   wireVmEditButtons(vms);
   wireVmRemoveButtons(vms);
+  main.querySelectorAll("[data-revert]").forEach((btn) =>
+    btn.addEventListener("click", () => revertSetting(vm, btn.dataset.revert)));
+  gatePerms();
 
   // chain delete from the summary row (don't toggle the <details>)
   main.querySelectorAll("[data-del-chain]").forEach((btn) => {
@@ -1281,13 +1075,20 @@ function deleteChainDialog(uuid, rotation, chain) {
   });
 }
 
-/* Remove a VM from config: the server trims its backups to the newest chain,
+/* Remove a VM's entry from config. Unless a rule or its cluster's default
+ * still backs the VM up, the server trims its backups to the newest chain,
  * which stays on disk as an orphan. */
-function vmRemoveDialog(vm) {
+export async function vmRemoveDialog(vm) {
+  const base = `/clusters/${encodeURIComponent(vm.cluster)}`;
+  // No entry of its own: a rule or the default backs it up, so exclude it.
+  const listed = await api(`${base}/vms/${encodeURIComponent(vm.uuid)}`).then(() => true, () => false);
+  if (!listed) return excludeDialog(base, [vm]);
   const backdrop = openModal(`Remove VM ${vm.name || vm.uuid.slice(0, 8)}`, `
     <p>Remove <b>${esc(vm.name || vm.uuid)}</b> from cluster <b>${esc(vm.cluster)}</b>?</p>
-    <p class="muted small">Its backups are trimmed to the <b>newest chain</b>, which stays on
-    disk as an <i>orphaned backup</i> — still visible, restorable and prunable later. All
+    <p class="muted small">This removes the VM's own entry and the settings it sets. If a rule
+    or the cluster's default still backs the VM up, it carries on with inherited settings and its
+    backups are kept. Otherwise its backups are trimmed to the <b>newest chain</b>, which stays on
+    disk as an <i>orphaned backup</i> — still visible, restorable and prunable later — and all
     older chains are deleted now. Refused while a job is running for this VM.</p>
     <div class="form-error" id="vr-error"></div>
     <div class="modal-actions">
@@ -1295,14 +1096,14 @@ function vmRemoveDialog(vm) {
       <button class="danger" data-go>Remove VM</button>
     </div>`);
   wireForm(backdrop, async () => {
-    await api(`/clusters/${encodeURIComponent(vm.cluster)}/vms/${encodeURIComponent(vm.uuid)}`, { method: "DELETE" });
+    await api(`${base}/vms/${encodeURIComponent(vm.uuid)}`, { method: "DELETE" });
     backdrop.remove();
-    toast(`VM ${vm.name || vm.uuid.slice(0, 8)} removed — newest chain kept as orphan`, "success");
+    toast(`VM ${vm.name || vm.uuid.slice(0, 8)} removed`, "success");
     route();
   });
 }
 
-export function wireVmRemoveButtons(vms, root = main) {
+function wireVmRemoveButtons(vms, root = main) {
   root.querySelectorAll("[data-rm-vm]").forEach((btn) => {
     btn.addEventListener("click", () => {
       focusServer(btn.dataset.server);
@@ -1333,32 +1134,6 @@ function pruneOrphanDialog(uuid, name) {
     backdrop.remove();
     toast(`orphan ${name || confirmation} pruned`, "success");
     location.hash = "#/vms";
-    route();
-  });
-}
-
-/* Delete a whole cluster: every VM in it is trimmed to its newest chain and
- * orphaned. Typed confirmation (the cluster name). */
-export function clusterRemoveDialog(cluster) {
-  const vmCount = (cluster.vms || []).length;
-  const backdrop = openModal(`Delete cluster ${cluster.name}`, `
-    <p>Delete cluster <b>${esc(cluster.name)}</b>
-    (${cluster.hypervisors?.length || 0} hypervisor(s), ${vmCount} VM(s))?</p>
-    <p class="muted small">Every VM's backups are trimmed to the <b>newest chain</b> and kept
-    on disk as <i>orphaned backups</i> (restorable, prunable). Older chains are deleted now.
-    Refused while any of its VMs has a running job.</p>
-    <label class="field"><span>Type the cluster name to confirm</span>
-      <input type="text" id="cr-confirm" class="mono" placeholder="${esc(cluster.name)}" autocomplete="off"></label>
-    <div class="form-error" id="cr-error"></div>
-    <div class="modal-actions">
-      <button data-cancel>Cancel</button>
-      <button class="danger" data-go disabled>Delete cluster</button>
-    </div>`);
-  wireTypedConfirm(backdrop, "#cr-confirm", cluster.name);
-  wireForm(backdrop, async () => {
-    await api(`/clusters/${encodeURIComponent(cluster.name)}`, { method: "DELETE" });
-    backdrop.remove();
-    toast(`cluster ${cluster.name} deleted — its VMs' backups are now orphans`, "success");
     route();
   });
 }

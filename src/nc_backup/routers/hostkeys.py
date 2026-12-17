@@ -21,7 +21,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Hypervisor, qemu_ssh_dir
 from ..hypervisor import hostkeys
-from .common import audit, child_or_404, cluster_or_404
+from .common import audit, child_or_404, reached_cluster_or_404, effective
 
 router = APIRouter(
     prefix="/api/v1",
@@ -136,7 +136,7 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
         )
     hvs: list[Hypervisor] = []
     if body.cluster is not None:
-        _, c = cluster_or_404(state, body.cluster)
+        c = reached_cluster_or_404(state, body.cluster)
         if body.hypervisor is not None:
             hvs = [
                 child_or_404(
@@ -146,7 +146,7 @@ async def scan(request: Request, body: ScanRequest | None = None) -> Any:
         else:
             hvs = list(c.hypervisors)
     else:
-        hvs = [h for c in state.config.clusters for h in c.hypervisors]
+        hvs = [h for c in effective(state).clusters for h in c.hypervisors]
     cfg = state.config
     results = await asyncio.to_thread(
         hostkeys.scan,

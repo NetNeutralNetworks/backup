@@ -370,17 +370,21 @@ def make_fleet_routes(
                 )
         return out
 
-    def _live_fanout(key: str) -> Callable[[Request], Awaitable[Response]]:
-        """Handler for a live shared fan-out of `GET /api/v1/{key}`: not
+    def _live_fanout(
+        path: str, key: str | None = None
+    ) -> Callable[[Request], Awaitable[Response]]:
+        """Handler for a live shared fan-out of `GET /api/v1/{path}`, whose
+        reply holds its rows under `key` (default: the path): not
         mirrored into the cache (a post-edit read must not be stale, and a
         mount is a live device on its own server); instead identical sweeps
         are shared briefly and the proxy invalidates on mutating requests."""
+        key = key or path
 
         async def handler(request: Request) -> Response:
             scope, err = await _gate(request, Permission.ALL_READ)
             if err is not None:
                 return err
-            results, errors = await _shared_fanout(request, scope, f"/{key}", {})
+            results, errors = await _shared_fanout(request, scope, f"/{path}", {})
             return JSONResponse(
                 {"servers": _per_server_fanout_payload(scope, results, errors, key)}
             )
@@ -388,6 +392,7 @@ def make_fleet_routes(
         return handler
 
     fleet_clusters = _live_fanout("clusters")
+    fleet_inventory = _live_fanout("inventory", "clusters")
     fleet_repositories = _live_fanout("repositories")
     fleet_orphans = _live_fanout("orphans")
     fleet_mounts = _live_fanout("mounts")
@@ -740,6 +745,7 @@ def make_fleet_routes(
         Route("/fleet/jobs", fleet_jobs, methods=["GET"]),
         Route("/fleet/vms", fleet_vms, methods=["GET"]),
         Route("/fleet/clusters", fleet_clusters, methods=["GET"]),
+        Route("/fleet/inventory", fleet_inventory, methods=["GET"]),
         Route("/fleet/repositories", fleet_repositories, methods=["GET"]),
         Route("/fleet/orphans", fleet_orphans, methods=["GET"]),
         Route("/fleet/mounts", fleet_mounts, methods=["GET"]),

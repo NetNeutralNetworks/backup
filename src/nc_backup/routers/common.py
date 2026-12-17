@@ -3,7 +3,10 @@
 Routers reach app-wide state through `request.app.state` (set up by
 `api.create_api_app`):
 
-- `state.config` — the live AppConfig (a BackupServerConfig on a real server)
+- `state.config` — the live AppConfig (a BackupServerConfig on a real server),
+  as written: what CRUD reads and saves
+- `state.inventory` — `effective()` is that config as it is backed up, with
+  CloudStack hosts and the VMs protected by a rule filled in
 - `state.config_path` — YAML file to persist to (None = read-only app)
 - `state.config_lock` — serializes every config read-modify-write
 - `state.jobs` — the JobManager
@@ -138,6 +141,11 @@ def index_by(items: list, attr: str, value: str) -> int:
         if getattr(item, attr) == value:
             return i
     return -1
+
+
+def effective(state: State) -> AppConfig:
+    """The config as it is backed up: see `Inventory.effective`."""
+    return state.inventory.effective()
 
 
 def all_vm_uuids(clusters: list[Cluster]) -> set[str]:
@@ -323,6 +331,7 @@ def persist_config(state: State, new_config: AppConfig) -> None:
     state.config = new_config
     if state.scheduler is not None:  # pick up schedule changes
         state.scheduler.reload()
+    state.inventory.poke()  # a new zone or rule may need a read
 
 
 def save_clusters(state: State, clusters: list[Cluster]) -> None:
@@ -355,7 +364,8 @@ def repository_or_404(state: State, name: str) -> BackupRepository:
 
 
 def vm_or_404(state: State, uuid: str) -> tuple[Cluster, Vm]:
-    found = find_vm(state.config, uuid)
+    """A backed-up VM and its cluster, both as they are backed up."""
+    found = find_vm(effective(state), uuid)
     if found is None:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}'")
     return found
@@ -372,6 +382,14 @@ def cluster_or_404(state: State, name: str) -> tuple[int, Cluster]:
     if idx < 0:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown cluster '{name}'")
     return idx, state.config.clusters[idx]
+
+
+def reached_cluster_or_404(state: State, name: str) -> Cluster:
+    """The cluster as it is backed up: to reach its hosts, not to edit it."""
+    cluster = next((c for c in effective(state).clusters if c.name == name), None)
+    if cluster is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown cluster '{name}'")
+    return cluster
 
 
 def child_or_404(
@@ -473,12 +491,12 @@ def drop_chain_anchors(
     when that cluster is gone there is no host to ask."""
     if catalog.chain_engine(chain_dir) != "rbd":
         return
-    found = find_vm(state.config, uuid)
+    found = find_vm(effective(state), uuid)
     if found is not None:
         cluster = found[0]
     else:
         name = (catalog.read_meta(backup_dir, uuid) or {}).get("cluster")
-        cluster = next((c for c in state.config.clusters if c.name == name), None)
+        cluster = next((c for c in effective(state).clusters if c.name == name), None)
     if cluster is None:
         logger.warning(
             "chain %s: no cluster to remove its Ceph snapshots on", chain_dir

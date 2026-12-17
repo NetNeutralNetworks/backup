@@ -815,7 +815,9 @@ def test_deleting_an_orphans_chain_removes_its_snapshot(tmp_path, hypervisor):
         )
         orphaned = config([])
         state = types.SimpleNamespace(
-            config=orphaned, jobs=JobManager(lambda: orphaned)
+            config=orphaned,
+            inventory=types.SimpleNamespace(effective=lambda: orphaned),
+            jobs=JobManager(lambda: orphaned),
         )
         common.drop_chain_anchors(state, RBD_TWO, repo, chain)
         assert not any(anchor in snaps(image) for image in images.values())

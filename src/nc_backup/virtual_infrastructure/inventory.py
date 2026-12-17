@@ -1,18 +1,39 @@
-"""The VMs each virtual infrastructure last reported, held in memory.
+"""What each virtual infrastructure last reported, and what is backed up.
 
-Read only on demand (a cold read or a refresh), like hypervisor discovery, and
-display-only: a backup never routes on it.
+`VirtualInfrastructureCache` holds each CloudStack server's last read.
+`Inventory` joins it, and the domains of the KVM clusters that need them, with
+the config: `effective()` is the config with every cluster's hosts and
+protected VMs filled in, which is what jobs and schedules run on.
+
+A backup never routes on what was seen here: it locates its VM live.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import datetime
+import json
 import logging
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
-from ..config import AppConfig, VirtualInfrastructure
+from pydantic import ValidationError
+
+from .. import protection
+from ..config import (
+    AppConfig,
+    Cluster,
+    Hypervisor,
+    VirtualInfrastructure,
+    qemu_ssh_dir,
+    qemu_tls_dir,
+    state_dir,
+)
+from ..hypervisor import discovery, hostkeys
+from ..protection import Candidate, Resolved
 from ..util import utcnow_iso
 from . import cloudstack
 
@@ -26,6 +47,8 @@ _RETRY_SECONDS = 60
 class Snapshot:
     server: str
     vms: list[cloudstack.CloudStackVm] = field(default_factory=list)
+    hosts: list[cloudstack.CloudStackHost] = field(default_factory=list)
+    zones: list[str] = field(default_factory=list)
     as_of: str | None = None  # last successful read
     error: str | None = None  # why the last read failed
     config: VirtualInfrastructure | None = None  # what it was read with
@@ -69,15 +92,347 @@ class VirtualInfrastructureCache:
     ) -> Snapshot:
         timeout = self._config().config.runner.discovery_timeout
         try:
-            vms = await cloudstack.list_vms(server, timeout=timeout)
+            found = await cloudstack.read(server, timeout=timeout)
         except cloudstack.CloudStackError as exc:
             logger.warning("cloudstack: reading '%s' failed: %s", server.name, exc)
             kept = cached if cached is not None and cached.config == server else None
-            return Snapshot(
-                server=server.name,
-                vms=kept.vms if kept else [],
-                as_of=kept.as_of if kept else None,
+            return replace(
+                kept or Snapshot(server=server.name),
                 error=str(exc),
                 config=server,
+                read_at=time.monotonic(),
             )
-        return Snapshot(server=server.name, vms=vms, as_of=utcnow_iso(), config=server)
+        return Snapshot(
+            server=server.name,
+            vms=found.vms,
+            hosts=found.hosts,
+            zones=found.zones,
+            as_of=utcnow_iso(),
+            config=server,
+        )
+
+
+@dataclass(frozen=True)
+class Seen:
+    """What the last read of a cluster found."""
+
+    source: str  # what was read: `_source(cluster)`
+    vms: tuple[Candidate, ...] = ()
+    hosts: tuple[cloudstack.CloudStackHost, ...] = ()  # a CloudStack zone's
+    as_of: str | None = None
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Host:
+    """A CloudStack host and the hypervisor entry it is reached with."""
+
+    host: cloudstack.CloudStackHost
+    hypervisor: Hypervisor | None
+    error: str | None = None  # why it can't be reached as CloudStack names it
+
+
+def _source(cluster: Cluster) -> str:
+    zone = cluster.cloudstack
+    return "kvm" if zone is None else f"cloudstack/{zone.server}/{zone.zone}"
+
+
+def zone_hosts(cluster: Cluster, seen: Seen | None) -> list[Host]:
+    out = []
+    for host in seen.hosts if seen and cluster.cloudstack else ():
+        try:
+            out.append(Host(host, cluster.cloudstack.hypervisor(host.name, host.ip)))
+        except ValidationError as exc:  # not a name to hand to ssh or virsh
+            out.append(Host(host, None, exc.errors()[0]["msg"]))
+        except ValueError as exc:
+            out.append(Host(host, None, str(exc)))
+    return out
+
+
+class Inventory:
+    def __init__(
+        self,
+        config_getter: Callable[[], AppConfig],
+        infrastructure: VirtualInfrastructureCache,
+    ) -> None:
+        self._config = config_getter
+        self._infrastructure = infrastructure
+        self._seen: dict[str, Seen] | None = None  # by cluster; None: not loaded
+        self._lock = threading.Lock()
+        self._built: tuple[AppConfig, AppConfig] | None = None  # (from, effective)
+        self._refreshing = asyncio.Lock()
+        self._on_change: Callable[[], None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake: asyncio.Event | None = None
+        self._task: asyncio.Task | None = None
+
+    # -- what was seen ------------------------------------------------------
+
+    def _load(self) -> dict[str, Seen]:
+        """The last reads, kept across a restart so schedules resume at once."""
+        if self._seen is None:
+            self._seen = {}
+            try:
+                stored = json.loads((state_dir() / "inventory.json").read_text())
+                for name, item in stored.items():
+                    self._seen[name] = Seen(
+                        source=item["source"],
+                        vms=tuple(Candidate(**vm) for vm in item["vms"]),
+                        hosts=tuple(
+                            cloudstack.CloudStackHost.model_validate(h)
+                            for h in item["hosts"]
+                        ),
+                        as_of=item["as_of"],
+                    )
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.warning("inventory: ignoring the saved inventory: %s", exc)
+                self._seen = {}
+        return self._seen
+
+    def _save(self) -> None:
+        data = {
+            name: {
+                "source": seen.source,
+                "vms": [asdict(vm) for vm in seen.vms],
+                "hosts": [h.model_dump() for h in seen.hosts],
+                "as_of": seen.as_of,
+            }
+            for name, seen in self._load().items()
+        }
+        path = state_dir() / "inventory.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(path)
+        except OSError as exc:
+            logger.warning("inventory: could not save to %s: %s", path, exc)
+
+    def seen(self, cluster: Cluster) -> Seen | None:
+        """The cluster's last read, unless it was of something else."""
+        with self._lock:
+            seen = self._load().get(cluster.name)
+        return seen if seen is not None and seen.source == _source(cluster) else None
+
+    def stale(self, cluster: Cluster) -> bool:
+        """Whether a view of the cluster should read it first: never read, or
+        not read in the background and last read an interval ago."""
+        seen = self.seen(cluster)
+        if seen is None or seen.as_of is None:
+            return True
+        if cluster.cloudstack is not None or protection.needs_discovery(cluster):
+            return False
+        interval = self._config().config.system.inventory_refresh_seconds
+        try:
+            read = datetime.datetime.fromisoformat(seen.as_of)
+            age = datetime.datetime.now(datetime.UTC) - read
+        except ValueError, TypeError:  # not a time this service wrote
+            return True
+        return age.total_seconds() > interval
+
+    def stopped(self, cluster: Cluster, uuid: str) -> bool:
+        """Whether CloudStack last reported the VM stopped."""
+        seen = self.seen(cluster) if cluster.cloudstack is not None else None
+        return any(
+            vm.uuid == uuid and vm.state == "Stopped"
+            for vm in (seen.vms if seen else ())
+        )
+
+    # -- what is backed up --------------------------------------------------
+
+    def resolved(self, cluster: Cluster) -> list[Resolved]:
+        seen = self.seen(cluster)
+        return protection.resolve(cluster, seen.vms if seen else ())
+
+    def effective(self) -> AppConfig:
+        """The config as it is backed up: each cluster with the hypervisors it
+        is reached on and every protected VM with its effective settings."""
+        cfg = self._config()
+        built = self._built
+        if built is not None and built[0] is cfg:
+            return built[1]
+        # A VM picked by hand in one cluster is not also a rule's in another.
+        taken = {vm.uuid for c in cfg.clusters for vm in c.vms}
+        clusters = []
+        for cluster in cfg.clusters:
+            vms = []
+            for item in self.resolved(cluster):
+                if item.vm is None or (not item.listed and item.vm.uuid in taken):
+                    continue
+                taken.add(item.vm.uuid)
+                vms.append(item.vm)
+            update: dict[str, object] = {"vms": vms}
+            if cluster.cloudstack is not None:
+                hosts = zone_hosts(cluster, self.seen(cluster))
+                update["hypervisors"] = [h.hypervisor for h in hosts if h.hypervisor]
+            clusters.append(cluster.model_copy(update=update))
+        effective = cfg.model_copy(update={"clusters": clusters})
+        self._built = (cfg, effective)
+        return effective
+
+    # -- reading ------------------------------------------------------------
+
+    async def refresh(self, only: str | None = None) -> None:
+        """Read CloudStack and the clusters whose VM list decides what is
+        backed up; `only` reads that one cluster whether it needs it or not."""
+        async with self._refreshing:
+            cfg = self._config()
+            clusters = [c for c in cfg.clusters if only in (None, c.name)]
+            servers = {s.name: s for s in cfg.virtual_infrastructure}
+            wanted = {c.cloudstack.server for c in clusters if c.cloudstack}
+            snaps = {
+                name: await self._infrastructure.get(servers[name], refresh=True)
+                for name in sorted(wanted)
+                if name in servers
+            }
+            before = self.effective()
+            changed = False
+            for cluster in clusters:
+                old = self.seen(cluster)
+                if cluster.cloudstack is not None:
+                    new = self._zone(cluster, snaps.get(cluster.cloudstack.server), old)
+                elif only or protection.needs_discovery(cluster):
+                    new = await asyncio.to_thread(self._domains, cluster, old)
+                else:
+                    continue
+                with self._lock:
+                    self._load()[cluster.name] = new
+                changed = (
+                    changed
+                    or old is None
+                    or (old.vms, old.hosts)
+                    != (
+                        new.vms,
+                        new.hosts,
+                    )
+                )
+                await self._scan_new_hosts(cluster, old, new)
+            with self._lock:
+                gone = self._load().keys() - {c.name for c in cfg.clusters}
+                for name in gone:
+                    del self._load()[name]
+            if not changed and not gone:
+                return
+            self._built = None
+            await asyncio.to_thread(self._save)
+        if self._on_change is not None and self.effective() != before:
+            self._on_change()
+
+    @staticmethod
+    def _zone(cluster: Cluster, snap: Snapshot | None, old: Seen | None) -> Seen:
+        zone = cluster.cloudstack
+        assert zone is not None
+        if snap is None or snap.as_of is None:  # never read: keep what was seen
+            error = snap.error if snap else f"unknown server '{zone.server}'"
+            return replace(old or Seen(source=_source(cluster)), errors=(error or "",))
+        errors = [snap.error] if snap.error else []
+        if zone.zone not in snap.zones:
+            errors.append(f"'{zone.server}' has no zone '{zone.zone}'")
+        return Seen(
+            source=_source(cluster),
+            vms=tuple(
+                Candidate(
+                    uuid=vm.id,
+                    name=vm.name,
+                    state=vm.state,
+                    hypervisor=vm.host,
+                    account=vm.account,
+                    project=vm.project,
+                )
+                for vm in snap.vms
+                if vm.zone == zone.zone
+            ),
+            hosts=tuple(h for h in snap.hosts if h.zone == zone.zone),
+            as_of=snap.as_of,
+            errors=tuple(errors),
+        )
+
+    def _domains(self, cluster: Cluster, old: Seen | None) -> Seen:
+        runner = self._config().config.runner
+        domains, errors = discovery.list_domains(
+            cluster.hypervisors,
+            runner.virsh_command,
+            timeout=runner.discovery_timeout,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
+        )
+        vms = {
+            d.uuid: Candidate(
+                uuid=d.uuid, name=d.name, state=d.state, hypervisor=d.hypervisor
+            )
+            for d in domains
+        }
+        if errors and old is not None:
+            # A host that could not be read still runs its VMs.
+            for vm in old.vms:
+                vms.setdefault(vm.uuid, vm)
+        return Seen(
+            source=_source(cluster),
+            vms=tuple(vms.values()),
+            as_of=utcnow_iso(),
+            errors=tuple(errors),
+        )
+
+    async def _scan_new_hosts(
+        self, cluster: Cluster, old: Seen | None, new: Seen
+    ) -> None:
+        """Collect the SSH host keys of hosts CloudStack newly reports. Nothing
+        is trusted: the keys wait for an admin's confirmation."""
+        known = {h.name for h in old.hosts} if old else set()
+        hvs = [
+            h.hypervisor
+            for h in zone_hosts(cluster, new)
+            if h.hypervisor is not None and h.host.name not in known
+        ]
+        hvs = [hv for hv in hvs if hostkeys.ssh_hosts(hv)]
+        if not hvs:
+            return
+        runner = self._config().config.runner
+        try:
+            await asyncio.to_thread(
+                hostkeys.scan,
+                hvs,
+                qemu_ssh_dir(),
+                keyscan_command=runner.keyscan_command,
+                timeout=runner.discovery_timeout,
+                now=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+            )
+        except Exception as exc:  # a failed scan is retried by hand
+            logger.warning("hostkeys: scan of new hosts in '%s': %s", cluster.name, exc)
+
+    # -- background ---------------------------------------------------------
+
+    def start(self, on_change: Callable[[], None]) -> None:
+        """Refresh now and then every `system.inventory_refresh_seconds`;
+        `on_change` runs when what is backed up changed."""
+        self._on_change = on_change
+        self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
+        self._task = asyncio.create_task(self._run(), name="inventory-refresh")
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        self._loop = None
+
+    def poke(self) -> None:
+        """Refresh soon: the config changed. Safe from any thread."""
+        if self._loop is not None and self._wake is not None:
+            self._loop.call_soon_threadsafe(self._wake.set)
+
+    async def _run(self) -> None:
+        assert self._wake is not None
+        while True:
+            try:
+                await self.refresh()
+            except Exception:  # a failed read must never take the loop down
+                logger.exception("inventory refresh failed")
+            interval = self._config().config.system.inventory_refresh_seconds
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), interval)
+            self._wake.clear()

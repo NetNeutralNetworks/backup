@@ -385,7 +385,7 @@ export async function scheduleDialog(opts = {}) {
   async function loadVms() {
     vmSel.innerHTML = `<option value="">loading…</option>`;
     try {
-      const clusters = (await apiOn(serverOf(), "/clusters")).clusters || [];
+      const clusters = (await apiOn(serverOf(), "/inventory")).clusters || [];
       const vms = [];
       for (const c of clusters) for (const v of c.vms || []) vms.push({ cluster: c.name, ...v });
       vms.sort((a, b) => (a.name || a.uuid).localeCompare(b.name || b.uuid));
