@@ -232,6 +232,11 @@ def create_api_app(
             await asyncio.to_thread(app.state.jobs.release_frozen_guests)
         except Exception:  # pragma: no cover - defensive
             logger.exception("releasing frozen guests failed")
+        # Backups the previous process left queued start again.
+        try:
+            await app.state.jobs.resume_queued(app.state.inventory.effective)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("resuming queued backups failed")
         # Daily retention prune of metrics + old job rows.
         prune_task = asyncio.create_task(_prune_loop(app), name="metrics-prune")
         # Reap idle file-restore mounts; also tears every mount down on shutdown.

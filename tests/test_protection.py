@@ -629,6 +629,7 @@ def test_a_failed_first_read_is_not_repeated_by_every_view(client, cloud):
 def test_a_stopped_vm_is_skipped_only_when_asked(tmp_path, monkeypatch):
     def cfg(skip):
         return AppConfig(
+            repositories={"repositories": [{"name": "d", "dir": str(tmp_path / "b")}]},
             virtual_infrastructure=[SERVER],
             clusters=[
                 {
@@ -640,8 +641,15 @@ def test_a_stopped_vm_is_skipped_only_when_asked(tmp_path, monkeypatch):
             ],
         )
 
-    async def gone(cluster, vm, level, *, requested_by=None):
-        raise discovery.DomainNotFound(vm.uuid)
+    def gone(hypervisors, uuid, *a, **k):
+        raise discovery.DomainNotFound(uuid)
+
+    monkeypatch.setattr(discovery, "locate", gone)
+
+    async def fire(sched, jobs):
+        await sched._fire("z", VM1)
+        (job,) = jobs._jobs.values()
+        await job.done.wait()
 
     for skip, stopped, status in (
         (True, True, "skipped"),
@@ -650,7 +658,6 @@ def test_a_stopped_vm_is_skipped_only_when_asked(tmp_path, monkeypatch):
     ):
         config = cfg(skip)
         jobs = JobManager(lambda: config)
-        monkeypatch.setattr(jobs, "submit_backup", gone)
         sched = BackupScheduler(jobs, lambda: config, stopped=lambda c, u: stopped)
-        asyncio.run(sched._fire("z", VM1))
+        asyncio.run(fire(sched, jobs))
         assert [j.status for j in jobs._jobs.values()] == [status]

@@ -40,6 +40,7 @@ _COLUMNS = (
     "requested_by",
     "chain_intact",
     "engine",
+    "requested_level",
 )
 
 # The CURRENT schema (version _VERSION), executed directly on a fresh DB — the
@@ -55,7 +56,8 @@ _SCHEMA = """
       commands TEXT,
       requested_by TEXT,
       chain_intact INTEGER,
-      engine TEXT
+      engine TEXT,
+      requested_level TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_uuid ON jobs(uuid);
     CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
@@ -78,7 +80,7 @@ _SCHEMA = """
     );
     CREATE INDEX IF NOT EXISTS idx_oneoff_status ON oneoff_backups(status);
 """
-_VERSION = 8  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 9  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. `PRAGMA user_version` is
@@ -140,6 +142,9 @@ _MIGRATIONS: tuple[str, ...] = (
     # 8 — the engine a job ran with (virtnbd | rbd); NULL when it never got
     # that far.
     "ALTER TABLE jobs ADD COLUMN engine TEXT",
+    # 9 — the level a backup was asked for (NULL: by the VM's type), so a
+    # queued one can be taken up again after a restart
+    "ALTER TABLE jobs ADD COLUMN requested_level TEXT",
 )
 
 # Non-terminal statuses: a row left in one of these by a crashed process is an
@@ -792,13 +797,25 @@ class JobStore:
         return ids
 
     def recover_orphans(self) -> int:
-        """Mark jobs left active by a previous (crashed) process as interrupted."""
+        """Mark jobs left active by a previous (crashed) process as interrupted.
+        A backup still queued had not started: it stays, to be taken up again
+        (`queued_backups`)."""
         placeholders = ", ".join("?" * len(_ACTIVE))
         with self._lock:
             cur = self._conn.execute(
                 f"UPDATE jobs SET status = 'interrupted', ended_at = ? "
-                f"WHERE status IN ({placeholders})",
+                f"WHERE status IN ({placeholders}) "
+                "AND NOT (status = 'queued' AND kind = 'backup')",
                 (_now(), *_ACTIVE),
             )
             self._conn.commit()
             return cur.rowcount
+
+    def queued_backups(self) -> list[dict[str, Any]]:
+        """The backups still queued, oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE status = 'queued' AND kind = 'backup' "
+                "ORDER BY created_at, id"
+            ).fetchall()
+        return [dict(row) for row in rows]

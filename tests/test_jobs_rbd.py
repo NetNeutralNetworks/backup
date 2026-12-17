@@ -681,17 +681,13 @@ def test_chain_of_the_other_engine_is_not_continued(tmp_path):
 
 def test_mixed_and_unusable_disks_are_refused(tmp_path, monkeypatch, lab):
     jm, cfg = _manager(tmp_path)
-    cluster = cfg.clusters[0]
-
-    async def submit():
-        await jm.submit_backup(cluster, cluster.vms[0], None)
-
     _disks(monkeypatch, "vda", extra=[Disk("vdb", "file")])
-    with pytest.raises(ValueError, match="Ceph RBD disks .vda. and other disks .vdb."):
-        asyncio.run(submit())
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "failed"
+    assert "Ceph RBD disks (vda) and other disks (vdb)" in job.error
     _disks(monkeypatch, extra=[Disk("vda", "network", None, "invalid pool name")])
-    with pytest.raises(ValueError, match="vda: invalid pool name"):
-        asyncio.run(submit())
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "failed" and "vda: invalid pool name" in job.error
     assert jm._active == {}
 
 
@@ -699,8 +695,9 @@ def test_mixed_vm_is_refused_whatever_disks_selects(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda", extra=[Disk("vdb", "file")])
     for selected in (["vda"], ["vdb"]):
         jm, cfg = _manager(tmp_path, disks=selected)
-        with pytest.raises(ValueError, match="a VM with both kinds is not backed up"):
-            asyncio.run(_backup(jm, cfg))
+        job = asyncio.run(_backup(jm, cfg))
+        assert job.status == "failed"
+        assert "a VM with both kinds is not backed up" in job.error
     assert lab.calls() == []
 
 
@@ -711,8 +708,8 @@ def test_unconfirmed_host_key_is_refused_before_any_command(tmp_path, monkeypatc
     jm, cfg = _manager(tmp_path)
     hv = cfg.clusters[0].hypervisors[0]
     hv.fqdn, hv.uri = "fd33::1", "qemu+tls://root@[{fqdn}]/system"
-    with pytest.raises(ValueError, match=r"'hv1' \(fd33::1\) is not confirmed"):
-        asyncio.run(_backup(jm, cfg))
+    job = asyncio.run(_backup(jm, cfg))
+    assert job.status == "failed" and "'hv1' (fd33::1) is not confirmed" in job.error
     assert lab.calls() == [] and jm._active == {}
 
 

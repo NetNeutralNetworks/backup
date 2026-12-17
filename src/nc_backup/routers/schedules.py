@@ -208,7 +208,8 @@ async def create_oneoff(
 ) -> Any:
     """Run a backup now (no/past `run_at`) or schedule one for a future time.
 
-    Immediate runs return the started job; a future run persists a pending
+    An immediate run returns its queued job, which finds its VM itself: one
+    that can't start shows as a failed job. A future run persists a pending
     one-off (409 if the VM is busy only applies to the immediate path)."""
     state = request.app.state
     cluster, vm = vm_or_404(state, body.uuid)
@@ -217,12 +218,9 @@ async def create_oneoff(
     run_at = _parse_run_at(body.run_at) if body.run_at else None
     if run_at is None or run_at <= _now():
         # Immediate: a normal tracked backup (JobConflict → 409 via app handler).
-        try:
-            job = await state.jobs.submit_backup(
-                cluster, vm, level, requested_by=ident.subject
-            )
-        except ValueError as exc:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
+        job = await state.jobs.submit_backup(
+            cluster, vm, level, requested_by=ident.subject
+        )
         audit(
             state,
             ident,

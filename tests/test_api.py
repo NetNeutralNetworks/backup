@@ -903,7 +903,7 @@ def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypat
         assert log.strip() == "INFO Finished successfully"
 
 
-def test_backup_requires_backup_dir(tmp_path, monkeypatch):
+def test_backup_without_a_repository_fails_its_job(tmp_path, monkeypatch):
     import nc_backup.hypervisor.discovery as discovery
 
     monkeypatch.setattr(discovery, "locate", _fake_locate)
@@ -917,7 +917,12 @@ def test_backup_requires_backup_dir(tmp_path, monkeypatch):
         ]
     )
     with TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml")) as c:
-        assert _start_backup(c).status_code == 400
+        started = _start_backup(c)
+        assert started.status_code == 202
+        job_id = started.json()["job"]["id"]
+        assert _wait(c, job_id) == "failed"
+        error = c.get(f"/api/v1/jobs/{job_id}").json()["error"]
+        assert error == "failed to start: no backup repository is configured"
 
 
 def test_manual_level_override_reaches_command(tmp_path, monkeypatch):

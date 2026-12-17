@@ -2855,7 +2855,9 @@ paths:
       description: 'Run a backup now (no/past `run_at`) or schedule one for a future time.
 
 
-        Immediate runs return the started job; a future run persists a pending
+        An immediate run returns its queued job, which finds its VM itself: one
+
+        that can''t start shows as a failed job. A future run persists a pending
 
         one-off (409 if the VM is busy only applies to the immediate path).'
       operationId: create_oneoff_api_v1_schedules_oneoff_post

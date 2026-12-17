@@ -1063,10 +1063,20 @@ least-privilege `metrics` identity). Nothing is stored.
   and verify mutually exclusive for a VM. Scheduler records a **`skipped`** job
   for a busy VM; manual API calls get **409** with the running job's id.
 - Concurrency across VMs is bounded by `system.max_workers` (default CPU count).
-- **Scheduled submits:** the scheduler starts at most 8 backups at a time,
-  cron runs and one-offs alike, as each start locates its VM on the cluster's
-  hosts. The rest of a shared cron minute or of a batch wait their turn; a
-  one-off stays `pending`, and cancellable, while it waits.
+- **Submit, then plan:** a backup request only records a `queued` job and
+  returns; nothing on a hypervisor is asked first. The job then plans itself:
+  it locates its VM, lists the disks, picks the engine, the chain and the
+  level, and estimates the size (`job.planned`; until then its `level` is the
+  one asked for, or the VM's type). At most 8 jobs plan at a time, as each
+  logs in to its cluster's hosts; the rest of a shared cron minute or of a
+  batch wait their turn and can be cancelled while they do. A job that cannot
+  be planned (no repository, VM not found, disks that can't be backed up) ends
+  `failed` with `failed to start: …` and alerts like any failure, but neither
+  runs recovery nor counts against the chain: the next backup continues it if
+  the previous one could.
+- **Queued backups survive a restart:** at startup every backup still `queued`
+  is taken up again under its id, at the level it was asked for. One whose VM
+  is no longer configured ends `interrupted`.
 - **Per-hypervisor cap:** at most `system.max_concurrent_backups_per_hypervisor` backups
   (default **2**) run at once on any one hypervisor; a per-hypervisor
   `max_concurrent_backups` overrides it. Excess backups **queue** (stay `queued`,
@@ -1090,7 +1100,7 @@ least-privilege `metrics` identity). Nothing is stored.
   (`start_new_session=True`) so it is addressable for cancellation.
 - Job **states:** `queued` → `running` → `succeeded` | `failed` | `cancelled` |
   `skipped`; `cancelling` is transient; `interrupted` is set for jobs found
-  active at boot after a crash.
+  active at boot after a crash, queued backups aside.
 - **`skipped`** (a clean no-op, not a failure — no alert, no recovery, chain
   untouched, and the previous run isn't treated as broken): a scheduled backup
   for a VM that already has a running job, or an increment below the VM's
@@ -1372,7 +1382,7 @@ distinct `command` events on the stream; suppressed by
   restore, delete, and storage never read the DB.
 - **SSE:** `GET /jobs/{id}/stream` replays buffered output then follows to
   completion (or replays the stored log for a finished job); `GET /jobs/stream`
-  streams global lifecycle events (`job.queued`/`started`/`progress`/`finished`).
+  streams global lifecycle events (`job.queued`/`planned`/`started`/`progress`/`finished`).
 - Memory is bounded: SSE subscriber/event queues drop oldest on overflow;
   finished jobs are evicted from the live registry beyond a cap (served from the
   store + on-disk log thereafter).
@@ -1415,13 +1425,13 @@ distinct `command` events on the stream; suppressed by
 
 - **Manual backup:** `POST /schedules/oneoff {uuid, level?}` with no (or a past)
   `run_at` — `level` ∈ `auto|full|inc|diff|copy` overrides the VM's `type`. 409 if
-  busy. Subject to the free-space guard, the per-VM `threshold` (may end
+  busy. The answer is the queued job (§6): what keeps it from starting shows
+  as that job failing, not as an error of the request. Subject to the free-space guard, the per-VM `threshold` (may end
   `skipped`), and a post-backup verify phase (§6). A future `run_at` schedules it
   instead (§ scheduling).
 - **Several VMs at once:** `POST /schedules/oneoff/batch {uuids, level?,
   run_at?}` (1–500 VMs, each once). Every VM becomes a pending one-off, due
-  now when `run_at` is omitted or past, and the scheduler fires them: the call
-  does not wait for a backup to start. An unknown VM refuses the whole request
+  now when `run_at` is omitted or past, and the scheduler queues a job for each. An unknown VM refuses the whole request
   (404). A VM that is busy when its turn comes is recorded `skipped`, one that
   can't start as a failed job. The web UI's VMs page sends this for the VMs
   selected there, `nbctl backup` for more than one uuid.
@@ -1815,7 +1825,7 @@ behaviour.
 - Backups for a UUID **missing from config** still list (as orphans); config only
   enriches names/labels.
 - Per-job logs on disk and virtnbdbackup's own logfiles survive DB loss.
-- A running/interrupted job found at boot is marked `interrupted`.
+- A running job found at boot is marked `interrupted`; a queued backup is taken up again (§6).
 - **Schema versioning** (`history.db` + `metrics.db`, shared
   `store.open_versioned`): `PRAGMA user_version`, no migration library. A
   fresh DB executes the store's full current `_SCHEMA` directly; existing DBs
