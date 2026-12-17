@@ -1,6 +1,8 @@
 """rbddiff: parse and structure-check rbd diff v1 files."""
 
+import os
 import struct
+from compression import zstd
 
 import pytest
 
@@ -246,3 +248,136 @@ def test_a_damaged_index_falls_back_to_a_walk(tmp_path):
     assert rbddiff.load(path) == diff
     index.write_bytes(b"\xff" * 100)
     assert rbddiff.load(path) == diff
+
+
+def _big(tmp_path):
+    """A diff whose stream spans four frames, one write across a frame edge."""
+    return _file(
+        tmp_path,
+        _name(b"t", b"ncbackup-c-0"),
+        _size(8 << 20),
+        _write(0, os.urandom(rbddiff.FRAME + 4096)),
+        _zero(2 << 20, 4096),
+        _write(3 << 20, b"C" * rbddiff.FRAME),
+        _write(6 << 20, os.urandom(rbddiff.FRAME)),
+        b"e",
+    )
+
+
+def _compressed(path, name="packed.data"):
+    packed = path.with_name(name)
+    raw = path.read_bytes()
+    with packed.open("wb") as out:
+        packer = rbddiff.Compressor(out, 2)
+        for i in range(0, len(raw), 65536):  # as a pipe hands it over
+            packer.write(raw[i : i + 65536])
+        frames = packer.finish()
+    return packed, frames
+
+
+def test_a_compressed_file_holds_the_same_stream(tmp_path):
+    path = _big(tmp_path)
+    raw = path.read_bytes()
+    packed, frames = _compressed(path)
+    assert len(frames) == 4 and frames[0] == 0
+    assert packed.stat().st_size < len(raw)
+    assert zstd.decompress(packed.read_bytes()) == raw  # what `zstd -dc` gives
+    found: list[int] = []
+    with packed.open("rb") as f:
+        assert rbddiff.is_compressed(f)
+        assert b"".join(rbddiff.stream(f, found)) == raw
+    assert tuple(found) == frames
+    # Its extents sit where they do in the stream.
+    diff = rbddiff.read(packed)
+    plain = rbddiff.read(path)
+    assert (diff.frames, diff.extents) == (frames, plain.extents)
+    assert rbddiff.read(packed, header_only=True) == rbddiff.read(
+        path, header_only=True
+    )
+    with path.open("rb") as f:
+        assert not rbddiff.is_compressed(f)
+        assert b"".join(rbddiff.stream(f)) == raw
+
+
+def test_compressed_index_round_trip(tmp_path):
+    packed, _ = _compressed(_big(tmp_path))
+    diff, size = rbddiff.read(packed), packed.stat().st_size
+    rbddiff.write_index(rbddiff.index_path(packed), diff, size)
+    assert rbddiff.read_index(packed) == diff
+    # Frames that do not tile the file are refused.
+    for frames in (
+        diff.frames[1:],
+        (*diff.frames[:-1], size),
+        (0, *(f + rbddiff.FRAME * 2 for f in diff.frames[1:])),
+        (*diff.frames[:2], *diff.frames[:2]),
+    ):
+        bad = rbddiff.Diff(None, diff.to_snap, diff.size, diff.extents, frames)
+        rbddiff.write_index(rbddiff.index_path(packed), bad, size)
+        with pytest.raises(rbddiff.DiffError, match="frame offsets"):
+            rbddiff.read_index(packed)
+    # An extent past the frames' stream too.
+    far = rbddiff.Extent(0, 4096, 5 * rbddiff.FRAME)
+    bad = rbddiff.Diff(None, diff.to_snap, diff.size, (far,), diff.frames)
+    rbddiff.write_index(rbddiff.index_path(packed), bad, size)
+    with pytest.raises(rbddiff.DiffError, match="outside the diff file"):
+        rbddiff.read_index(packed)
+    assert rbddiff.load(packed) == diff  # walked instead
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_chain_image_reads_compressed_and_plain_files_alike(tmp_path, indexed):
+    full = _big(tmp_path)
+    inc = _layer(tmp_path, "inc.data", 8 << 20, _write(rbddiff.FRAME - 10, b"D" * 20))
+    packed, _ = _compressed(full)
+    packed_inc, _ = _compressed(inc, "packed-inc.data")
+    if indexed:
+        for path in (packed, packed_inc):
+            rbddiff.write_index(
+                rbddiff.index_path(path), rbddiff.read(path), path.stat().st_size
+            )
+    plain = rbddiff.ChainImage([full, inc])
+    for chain in ([packed, packed_inc], [packed, inc], [full, packed_inc]):
+        image = rbddiff.ChainImage(chain)
+        assert image.size == plain.size
+        for offset, length in (
+            (0, 4096),
+            (rbddiff.FRAME - 100, 300),  # two frames, and the increment's write
+            (rbddiff.FRAME, 8192),
+            ((2 << 20) - 10, 5000),  # into a zeroed extent
+            (3 << 20, rbddiff.FRAME),
+            (0, 8 << 20),
+        ):
+            assert image.pread(offset, length) == plain.pread(offset, length)
+        image.close()
+    plain.close()
+
+
+def test_damaged_compressed_files_are_refused(tmp_path):
+    path = _big(tmp_path)
+    packed, frames = _compressed(path)
+    rbddiff.write_index(
+        rbddiff.index_path(packed), rbddiff.read(packed), packed.stat().st_size
+    )
+    raw = bytearray(packed.read_bytes())
+    raw[frames[1] + 100] ^= 1  # inside the second frame; the size is unchanged
+    packed.write_bytes(raw)
+    with pytest.raises(rbddiff.DiffError, match="zstd frame"):
+        rbddiff.read(packed)
+    image = rbddiff.ChainImage([packed])  # the index is sound
+    assert image.pread(0, 4096)
+    with pytest.raises(rbddiff.DiffError, match="zstd frame"):
+        image.pread(rbddiff.FRAME, 4096)
+    image.close()
+    # Frames of another size: not written by Compressor, so not read.
+    whole = tmp_path / "whole.data"
+    whole.write_bytes(zstd.compress(path.read_bytes()))
+    with pytest.raises(rbddiff.DiffError, match="oversized"):
+        rbddiff.read(whole)
+    short = tmp_path / "short.data"
+    short.write_bytes(zstd.compress(rbddiff.MAGIC) + zstd.compress(_size(16) + b"e"))
+    with pytest.raises(rbddiff.DiffError, match="wrong size"):
+        rbddiff.read(short)
+    cut = tmp_path / "cut.data"
+    cut.write_bytes(bytes(raw[: frames[1] - 5]))
+    with pytest.raises(rbddiff.DiffError, match="zstd frame"):
+        rbddiff.read(cut)

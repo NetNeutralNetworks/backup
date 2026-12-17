@@ -9,6 +9,11 @@ kept next to the file as an index (`<file>.idx`); `load` uses that index when it
 matches the file, so a large file need not be walked again. `ChainImage` reads a
 chain of them as the disk they add up to.
 
+A compressed file holds the same stream as zstd frames of `FRAME` stream bytes
+each (the last one the rest), written by `Compressor`: `zstd -dc` gives the
+stream back. Its index lists where each frame starts, so a read unpacks only
+the frames it touches.
+
 Standard library only: the nbdkit plugin loads this file by path.
 """
 
@@ -19,7 +24,10 @@ import hashlib
 import json
 import os
 import struct
-from collections.abc import Sequence
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
+from compression import zstd
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -27,6 +35,14 @@ from typing import BinaryIO
 MAGIC = b"rbd diff v1\n"
 INDEX_MAGIC = b"ncbackup rbd index v1\n"
 _INDEX_EXTENT = struct.Struct("<QQq")  # offset, length, data position or -1
+_INDEX_FRAME = struct.Struct("<Q")  # file offset of a zstd frame
+
+FRAME = 1 << 20  # stream bytes per zstd frame
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+# Bound on a stored frame (zstd adds under 1% to data it cannot shrink), so a
+# corrupt index can't drive a huge read.
+_MAX_STORED = FRAME + (FRAME >> 6)
+_CACHED_FRAMES = 32  # unpacked frames a ChainImage keeps
 
 # Bound on a snapshot-name record, so a corrupt length can't drive a huge read.
 _MAX_NAME = 4096
@@ -40,7 +56,7 @@ class DiffError(ValueError):
 class Extent:
     offset: int  # position in the image
     length: int
-    data: int | None  # file offset of the bytes; None = zeroed
+    data: int | None  # position of the bytes in the stream; None = zeroed
 
 
 @dataclass(frozen=True)
@@ -49,6 +65,7 @@ class Diff:
     to_snap: str | None
     size: int  # image size at `to_snap`
     extents: tuple[Extent, ...]
+    frames: tuple[int, ...] = ()  # compressed: file offset of each zstd frame
 
     @property
     def data_bytes(self) -> int:
@@ -62,14 +79,97 @@ def _exact(f: BinaryIO, n: int) -> bytes:
     return data
 
 
+class Compressor:
+    """Write a stream to `out` as zstd frames of FRAME bytes, each with a
+    checksum and readable by itself."""
+
+    def __init__(self, out: BinaryIO, level: int) -> None:
+        self._out = out
+        self._zstd = zstd.ZstdCompressor(
+            options={
+                zstd.CompressionParameter.compression_level: level,
+                zstd.CompressionParameter.checksum_flag: 1,
+            }
+        )
+        self._pending = bytearray()
+        self._frames: list[int] = []
+
+    def write(self, chunk: bytes) -> None:
+        self._pending += chunk
+        while len(self._pending) >= FRAME:
+            self._frame(bytes(self._pending[:FRAME]))
+            del self._pending[:FRAME]
+
+    def finish(self) -> tuple[int, ...]:
+        """Write what is left; returns the file offset of every frame."""
+        if self._pending:
+            self._frame(bytes(self._pending))
+            self._pending.clear()
+        return tuple(self._frames)
+
+    def _frame(self, data: bytes) -> None:
+        self._frames.append(self._out.tell())
+        self._out.write(self._zstd.compress(data, zstd.ZstdCompressor.FLUSH_FRAME))
+
+
+def _unpack(stored: bytes) -> tuple[bytes, int]:
+    """The first zstd frame of `stored`: its stream bytes and its stored length."""
+    unpacker = zstd.ZstdDecompressor()
+    try:
+        data = unpacker.decompress(stored, max_length=FRAME + 1)
+    except zstd.ZstdError as exc:
+        raise DiffError(f"damaged zstd frame: {exc}") from exc
+    if not unpacker.eof:
+        raise DiffError("truncated or oversized zstd frame")
+    return data, len(stored) - len(unpacker.unused_data)
+
+
+def is_compressed(f: BinaryIO) -> bool:
+    """Whether the open diff file is a compressed one. Leaves its offset alone:
+    a process handed the file reads from there."""
+    return os.pread(f.fileno(), len(_ZSTD_MAGIC), 0) == _ZSTD_MAGIC
+
+
+def stream(f: BinaryIO, frames: list[int] | None = None) -> Iterator[bytes]:
+    """The stream held by the diff file open at its start, in pieces of up to
+    FRAME bytes, unpacked when the file is compressed; `frames` then collects
+    each frame's file offset."""
+    if not is_compressed(f):
+        while chunk := f.read(FRAME):
+            yield chunk
+        return
+    stored, position, full = b"", 0, True
+    while True:
+        stored += f.read(_MAX_STORED - len(stored))
+        if not stored:
+            return
+        if not full:
+            raise DiffError("a zstd frame of the wrong size")
+        data, used = _unpack(stored)
+        full = len(data) == FRAME
+        if frames is not None:
+            frames.append(position)
+        position += used
+        stored = stored[used:]
+        yield data
+
+
 def read(path: Path | str, *, header_only: bool = False) -> Diff:
     """Parse one diff file; raises DiffError unless it is complete and valid.
     `header_only` stops at the first extent: snapshot names and image size
-    without a walk of the file, no structure check and no extents."""
+    without a walk of the file, no structure check and no extents. A
+    compressed file is unpacked as far as it is read."""
     names: dict[bytes, str] = {}
     size: int | None = None
     extents: list[Extent] = []
     with open(path, "rb") as f:
+        if is_compressed(f):
+            indexer, frames = Indexer(), []
+            for chunk in stream(f, frames):
+                indexer.feed(chunk)
+                if header_only:
+                    return indexer.header()
+            return indexer.finish(frames)
         end = os.fstat(f.fileno()).st_size
         if f.read(len(MAGIC)) != MAGIC:
             raise DiffError("not an rbd diff v1 file")
@@ -185,7 +285,14 @@ class Indexer:
             else:
                 raise DiffError(f"unknown record {tag!r} at offset {self._pos}")
 
-    def finish(self) -> Diff:
+    def header(self) -> Diff:
+        """Snapshot names and image size as parsed so far, without extents."""
+        if self._size is None:
+            raise DiffError("no image size record")
+        return Diff(self._names.get(b"f"), self._names.get(b"t"), self._size, ())
+
+    def finish(self, frames: Sequence[int] = ()) -> Diff:
+        """The Diff of the stream fed, stored in zstd frames at `frames`."""
         if not self._ended:
             raise DiffError("no end record (truncated)")
         if self._size is None:
@@ -197,6 +304,7 @@ class Indexer:
             self._names.get(b"t"),
             self._size,
             tuple(self._extents),
+            tuple(frames),
         )
 
 
@@ -209,13 +317,14 @@ def write_index(target: Path | str, diff: Diff, file_size: int) -> None:
     pack = _INDEX_EXTENT.pack
     body = b"".join(
         pack(e.offset, e.length, -1 if e.data is None else e.data) for e in diff.extents
-    )
+    ) + b"".join(map(_INDEX_FRAME.pack, diff.frames))
     head = {
         "file_size": file_size,
         "size": diff.size,
         "from_snap": diff.from_snap,
         "to_snap": diff.to_snap,
         "extents": len(diff.extents),
+        "frames": len(diff.frames),
         "sha256": hashlib.sha256(body).hexdigest(),
     }
     with open(target, "wb") as f:
@@ -238,27 +347,38 @@ def read_index(path: Path | str) -> Diff:
     if not isinstance(head, dict):
         raise DiffError("unreadable index header")
     size, count = head.get("size"), head.get("extents")
+    frame_count = head.get("frames", 0)
     names = head.get("from_snap"), head.get("to_snap")
     if head.get("file_size") != file_size:
         raise DiffError("the index belongs to another file")
-    if not all(isinstance(v, int) and v >= 0 for v in (size, count)):
+    if not all(isinstance(v, int) and v >= 0 for v in (size, count, frame_count)):
         raise DiffError("bad index header")
     if not all(
         n is None or (isinstance(n, str) and len(n) <= _MAX_NAME) for n in names
     ):
         raise DiffError("bad snapshot name in the index")
-    if len(body) != count * _INDEX_EXTENT.size:
-        raise DiffError("index length does not match its extent count")
+    split = count * _INDEX_EXTENT.size
+    if len(body) != split + frame_count * _INDEX_FRAME.size:
+        raise DiffError("index length does not match its extent and frame counts")
     if head.get("sha256") != hashlib.sha256(body).hexdigest():
         raise DiffError("index checksum mismatch")
+    frames = tuple(f for (f,) in _INDEX_FRAME.iter_unpack(body[split:]))
+    # Each frame ends where the next starts, the last at the end of the file.
+    ends = (*frames[1:], file_size)
+    if frames and not (
+        frames[0] == 0
+        and all(0 < e - s <= _MAX_STORED for s, e in zip(frames, ends, strict=True))
+    ):
+        raise DiffError("bad frame offsets in the index")
+    stream_size = len(frames) * FRAME if frames else file_size
     extents = []
-    for offset, length, data in _INDEX_EXTENT.iter_unpack(body):
+    for offset, length, data in _INDEX_EXTENT.iter_unpack(body[:split]):
         if offset + length > size:
             raise DiffError("extent beyond the image size")
-        if data != -1 and not (len(MAGIC) <= data and data + length <= file_size):
+        if data != -1 and not (len(MAGIC) <= data and data + length <= stream_size):
             raise DiffError("extent outside the diff file")
         extents.append(Extent(offset, length, None if data == -1 else data))
-    return Diff(names[0], names[1], size, tuple(extents))
+    return Diff(names[0], names[1], size, tuple(extents), frames)
 
 
 def load(path: Path | str) -> Diff:
@@ -276,21 +396,26 @@ class ChainImage:
 
     def __init__(self, paths: Sequence[Path | str]) -> None:
         self.size = 0
-        # Per file, oldest first: (fd, extent start offsets, extents by offset).
-        self._layers: list[tuple[int, list[int], list[Extent]]] = []
+        # Per file, oldest first: (fd, extent start offsets, extents by offset,
+        # the bounds of its zstd frames or () for a file stored as it is).
+        self._layers: list[tuple[int, list[int], list[Extent], tuple[int, ...]]] = []
+        # Unpacked frames by (fd, frame number), least recently used first.
+        self._frames: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+        self._lock = threading.Lock()  # nbdkit reads in parallel
         for path in paths:
             diff = load(path)
             extents = sorted(diff.extents, key=lambda e: e.offset)
             if diff.size < self.size:  # shrunk: what lay beyond is gone
                 extents.append(Extent(diff.size, self.size - diff.size, None))
             fd = os.open(path, os.O_RDONLY)
-            self._layers.append((fd, [e.offset for e in extents], extents))
+            bounds = (*diff.frames, os.fstat(fd).st_size) if diff.frames else ()
+            self._layers.append((fd, [e.offset for e in extents], extents, bounds))
             self.size = diff.size
 
     def pread(self, offset: int, length: int) -> bytes:
         end = min(offset + length, self.size)
         buf = bytearray(max(0, end - offset))
-        for fd, starts, extents in self._layers:
+        for fd, starts, extents, bounds in self._layers:
             i = max(bisect.bisect_right(starts, offset) - 1, 0)
             while i < len(extents) and extents[i].offset < end:
                 extent = extents[i]
@@ -301,13 +426,45 @@ class ChainImage:
                     continue
                 data = bytes(hi - lo)
                 if extent.data is not None:
-                    data = os.pread(fd, hi - lo, extent.data + lo - extent.offset)
+                    at = extent.data + lo - extent.offset
+                    if bounds:
+                        data = self._unpacked(fd, bounds, at, hi - lo)
+                    else:
+                        data = os.pread(fd, hi - lo, at)
                     if len(data) != hi - lo:
                         raise DiffError("short read from a diff file")
                 buf[lo - offset : hi - offset] = data
         return bytes(buf)
 
+    def _unpacked(self, fd: int, bounds: tuple[int, ...], at: int, n: int) -> bytes:
+        """`n` bytes at `at` of a compressed file's stream."""
+        out = bytearray()
+        while len(out) < n:
+            number, skip = divmod(at + len(out), FRAME)
+            piece = self._frame(fd, bounds, number)[skip : skip + n - len(out)]
+            if not piece:
+                break
+            out += piece
+        return bytes(out)
+
+    def _frame(self, fd: int, bounds: tuple[int, ...], number: int) -> bytes:
+        if number >= len(bounds) - 1:
+            return b""
+        with self._lock:
+            data = self._frames.get((fd, number))
+            if data is not None:
+                self._frames.move_to_end((fd, number))
+                return data
+        start, end = bounds[number], bounds[number + 1]
+        data, _ = _unpack(os.pread(fd, end - start, start))
+        with self._lock:
+            self._frames[fd, number] = data
+            while len(self._frames) > _CACHED_FRAMES:
+                self._frames.popitem(last=False)
+        return data
+
     def close(self) -> None:
-        for fd, _, _ in self._layers:
+        for fd, *_ in self._layers:
             os.close(fd)
         self._layers = []
+        self._frames.clear()

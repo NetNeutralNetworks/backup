@@ -31,7 +31,7 @@ from ..ceph import rbd, rbddiff
 from ..config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir, state_dir
 from ..hypervisor import discovery, hostkeys, remote, vmstate
 from ..repository import catalog
-from .engine import chain_dir_name
+from .engine import DEFAULT_COMPRESS_LEVEL, chain_dir_name
 from .errors import JobError
 
 if TYPE_CHECKING:
@@ -181,43 +181,62 @@ def _failed(what: str, result: subprocess.CompletedProcess[str]) -> JobError:
 def _scan(
     path: pathlib.Path, stop: Callable[[], bool], progress: Callable[[int], None]
 ) -> tuple[str, rbddiff.Diff] | None:
-    """One pass over a diff file: its SHA-256 and its parsed Diff, structure
-    checked. Reports the bytes read so far to `progress`; None when `stop`
-    turns true on the way."""
+    """One pass over a diff file: the SHA-256 of its stream and its parsed
+    Diff, structure checked. Reports the bytes of the file read so far to
+    `progress`; None when `stop` turns true on the way."""
     digest = hashlib.sha256()
     indexer = rbddiff.Indexer()
-    done = 0
+    frames: list[int] = []
     with path.open("rb") as f:
-        while chunk := f.read(_HASH_CHUNK):
+        for chunk in rbddiff.stream(f, frames):
             if stop():
                 return None
             digest.update(chunk)
             indexer.feed(chunk)
-            done += len(chunk)
-            progress(done)
-    return digest.hexdigest(), indexer.finish()
+            progress(f.tell())
+    return digest.hexdigest(), indexer.finish(frames)
 
 
-def _tee(pipe: int, out: BinaryIO) -> tuple[str, rbddiff.Diff | None]:
-    """Copy a pipe into a file; returns the SHA-256 of what came through and
-    its parsed Diff, None when it does not parse (the verify reports that). The
-    pipe is closed on the way out, so its writer never blocks on a dead reader."""
+def _tee(
+    pipe: int, out: BinaryIO, level: int | None
+) -> tuple[str, rbddiff.Diff | None, int]:
+    """Copy a pipe into a file, compressed at zstd `level` unless that is None;
+    returns the SHA-256 of what came through, its parsed Diff (None when it
+    does not parse: the verify reports that) and its length. The pipe is closed
+    on the way out, so its writer never blocks on a dead reader."""
     digest = hashlib.sha256()
     indexer: rbddiff.Indexer | None = rbddiff.Indexer()
+    packer = None if level is None else rbddiff.Compressor(out, level)
+    write = out.write if packer is None else packer.write
+    size = 0
     with open(pipe, "rb", buffering=0) as source:
         while chunk := source.read(_HASH_CHUNK):
             digest.update(chunk)
-            out.write(chunk)
+            write(chunk)
+            size += len(chunk)
             if indexer is not None:
                 try:
                     indexer.feed(chunk)
                 except rbddiff.DiffError:
                     indexer = None
+    frames = () if packer is None else packer.finish()
     out.flush()
     try:
-        return digest.hexdigest(), indexer.finish() if indexer else None
+        diff = indexer.finish(frames) if indexer else None
     except rbddiff.DiffError:
-        return digest.hexdigest(), None
+        diff = None
+    return digest.hexdigest(), diff, size
+
+
+def _unpack_into(data: BinaryIO, pipe: int) -> int:
+    """Write the stream of a compressed diff file to a pipe, closed on the way
+    out so its reader sees the end; returns the stream's length."""
+    size = 0
+    with open(pipe, "wb") as sink:  # buffered: a write is never partial
+        for chunk in rbddiff.stream(data):
+            sink.write(chunk)
+            size += len(chunk)
+    return size
 
 
 def _keep_index(path: pathlib.Path, diff: rbddiff.Diff, size: int) -> str:
@@ -257,7 +276,8 @@ def verify_files(
     """Check one disk's files in chain order. Each must be a complete rbd diff
     that starts at the snapshot the previous one ends at (`after` for the
     first) and hash to its `.sha256` sidecar — the digest of the stream as the
-    backup received it. `progress` gets (file name, bytes read, file size). A
+    backup received it, before any compression. `progress` gets (file name,
+    bytes read, file size). A
     file found sound gets an index (see `rbddiff.load`) if it lacks a matching
     one. Returns the first problem, None when all is well."""
     for path in files:
@@ -613,11 +633,10 @@ class RbdJobsMixin:
             except JobError as exc:  # best-effort, like the virtnbd estimate
                 logger.warning("size estimate for %s failed: %s", vm.uuid, exc)
                 reserved = self._rbd_provisioned(hv, disks, record)
-        unused = [n for n in ("compress", "raw") if getattr(vm, n)]
-        run.notes = tuple(
-            f"[nc-backup] the VM's `{n}` setting does not apply to Ceph RBD disks"
-            for n in unused
-        )
+        if vm.raw:
+            run.notes = (
+                "[nc-backup] the VM's `raw` setting does not apply to Ceph RBD disks",
+            )
         return chain, eff_level, run, reserved
 
     def _rbd_provisioned(
@@ -712,8 +731,8 @@ class RbdJobsMixin:
                 await asyncio.to_thread(
                     catalog.write_chain_meta,
                     chain,
-                    False,
-                    None,
+                    job.compress,
+                    job.compress_level,
                     engine="rbd",
                     disks={dev: image.spec for dev, image in disks.items()},
                 )
@@ -851,11 +870,12 @@ class RbdJobsMixin:
         label: str,
     ) -> tuple[int, bool, str, rbddiff.Diff | None]:
         """Run one export into `partial`, hashing and parsing the stream on its
-        way to the file; its output lines carry `label`. Returns (rc, timed_out,
-        sha256, its Diff or None)."""
+        way to the file, where it is compressed if the job says so; its output
+        lines carry `label`. Returns (rc, timed_out, sha256, its Diff or None)."""
+        level = (job.compress_level or DEFAULT_COMPRESS_LEVEL) if job.compress else None
         with partial.open("wb") as out:
             read_end, write_end = os.pipe()
-            tee = asyncio.ensure_future(asyncio.to_thread(_tee, read_end, out))
+            tee = asyncio.ensure_future(asyncio.to_thread(_tee, read_end, out, level))
             try:
                 with open(write_end, "wb") as sink:
                     rc, timed_out = await self._exec_phase(
@@ -863,11 +883,11 @@ class RbdJobsMixin:
                     )
             finally:
                 try:
-                    digest, diff = await tee
+                    digest, diff, streamed = await tee
                 except OSError as exc:
                     raise JobError(f"writing {partial.name}: {exc}") from exc
             await asyncio.to_thread(os.fsync, out.fileno())
-            job.streamed_bytes += out.tell()
+            job.streamed_bytes += streamed
         return rc, timed_out, digest, diff
 
     async def _rbd_below_threshold(
@@ -1227,12 +1247,11 @@ class RbdJobsMixin:
                             self._rbd_import_progress(job, data, path.name)
                         )
                         try:
-                            rc, timed_out = await self._exec_phase(
-                                job, argv, "restore", log_file, stdin=data
+                            rc, timed_out = await self._rbd_import(
+                                job, argv, data, log_file
                             )
                         finally:
                             progress.cancel()
-                        job.streamed_bytes += data.tell()
                     if timed_out or job.status == "cancelling":
                         return rc, timed_out
                     if rc != 0:
@@ -1297,6 +1316,34 @@ class RbdJobsMixin:
         result = self._rbd(hv, image, rbd.create(image, options), record)
         if result.returncode != 0:
             raise _failed(f"rbd create {image.spec}", result)
+
+    async def _rbd_import(
+        self, job: Job, argv: list[str], data: BinaryIO, log_file: TextIO | None
+    ) -> tuple[int, bool]:
+        """Run one import fed with the stream of diff file `data`: the file
+        itself, or what a compressed one unpacks to. Returns (rc, timed_out)."""
+        if not rbddiff.is_compressed(data):
+            result = await self._exec_phase(job, argv, "restore", log_file, stdin=data)
+            job.streamed_bytes += data.tell()
+            return result
+        read_end, write_end = os.pipe()
+        pump = asyncio.ensure_future(asyncio.to_thread(_unpack_into, data, write_end))
+        rc = -1
+        try:
+            # Closed when the import is over, so a pump still writing stops.
+            with open(read_end, "rb") as source:
+                rc, timed_out = await self._exec_phase(
+                    job, argv, "restore", log_file, stdin=source
+                )
+        finally:
+            try:
+                job.streamed_bytes += await pump
+            except BrokenPipeError:  # the import ended first
+                if rc == 0:
+                    raise JobError("the import ended before its stream") from None
+            except (OSError, rbddiff.DiffError) as exc:
+                raise JobError(f"reading {data.name}: {exc}") from exc
+        return rc, timed_out
 
     async def _rbd_import_progress(self, job: Job, data: BinaryIO, name: str) -> None:
         """Publish how far the import has read `data`, whose offset its reader

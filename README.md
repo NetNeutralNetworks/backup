@@ -351,7 +351,7 @@ access to the pool:
 ```bash
 cd ${BACKUP_DIR}/${VM_UUID}/${ROTATION}/${CHAIN}
 cat chain.meta.json                               # disk → pool/image it came from
-sha256sum -c *.sha256                             # files are intact
+sha256sum -c *.sha256                             # files are intact (plain files)
 
 cat vda.ncbackup.0.rbd.json                       # object size, features, data pool
 rbd create --size 1 ${POOL}/${NEW_IMAGE}          # import-diff resizes it; add
@@ -359,6 +359,15 @@ rbd create --size 1 ${POOL}/${NEW_IMAGE}          # import-diff resizes it; add
 rbd import-diff vda.full.data ${POOL}/${NEW_IMAGE}
 rbd import-diff vda.inc.ncbackup.1.data ${POOL}/${NEW_IMAGE}   # … up to the point wanted
 rbd snap purge ${POOL}/${NEW_IMAGE}               # drop the imported ncbackup-* snapshots
+```
+
+A backup taken with `compress` is a zstd file under the same name (`file`
+tells which a file is; a chain can hold both). Unpack it on the way; the
+`.sha256` is that of the unpacked stream:
+
+```bash
+zstd -dc vda.full.data | sha256sum                # equals vda.full.data.sha256
+zstd -dc vda.full.data | rbd import-diff - ${POOL}/${NEW_IMAGE}
 ```
 
 Repeat per disk, then define the VM from `vmconfig.ncbackup.<N>.xml` with its
