@@ -5,15 +5,21 @@ list the job tests run a second time with the host reached as root@localhost, as
 a remote hypervisor is (`make -C scripts ssh`; NC_BACKUP_ROOT as given to make)."""
 
 import asyncio
+import os
 import pathlib
+import re
 import shutil
+import signal
 import subprocess
+import time
 
 import pytest
 from .labenv import LAB, needs_nbd, virsh
 
 from nc_backup.config import AppConfig
+from nc_backup.jobs import engine
 from nc_backup.jobs.manager import JobManager
+from nc_backup.repository import catalog
 from nc_backup.repository.mount import MountManager
 
 pytestmark = pytest.mark.skipif(
@@ -74,6 +80,20 @@ def test_copy_of_a_shut_off_guest(tmp_path, hypervisor):
     assert virsh("domstate", QCOW_OFF).stdout.strip() == "shut off"
 
 
+def _write_data_disk(pattern: str, at: str) -> None:
+    """64 KiB of `pattern` at `at` on the two-disk guest's data disk. Through
+    qemu, so the write lands in the dirty bitmap."""
+    written = virsh(
+        "qemu-monitor-command",
+        QCOW_TWO,
+        "--hmp",
+        "qemu-io -d /machine/peripheral/virtio-disk1/virtio-backend "
+        f'"write -P {pattern} {at} 64k"',
+    )
+    # The monitor reports a refused write on stdout, with exit status 0.
+    assert (written.returncode, written.stdout.strip()) == (0, ""), written
+
+
 def test_full_inc_and_restore(tmp_path, hypervisor):
     """Full, a write to the data disk, incremental. A restore job defines a
     copy of the VM in the restore pool, shut off, whose data disk equals the
@@ -85,13 +105,7 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
 
     async def scenario():
         (full,) = await _backups(jm, cfg, "full")
-        # Through qemu, so the write lands in the dirty bitmap.
-        written = virsh(
-            "qemu-monitor-command",
-            QCOW_TWO,
-            "--hmp",
-            'qemu-io -d /machine/peripheral/virtio-disk1/virtio-backend "write -P 0x5a 1M 64k"',
-        )
+        _write_data_disk("0x5a", "1M")
         (inc,) = await _backups(jm, cfg, None)
         verify = await jm.submit_verify(cfg.clusters[0], cfg.clusters[0].vms[0])
         await verify.done.wait()
@@ -99,12 +113,10 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
             cfg.clusters[0], cfg.clusters[0].vms[0], pool=RESTORE_POOL
         )
         await restore.done.wait()
-        return written, full, inc, verify, restore
+        return full, inc, verify, restore
 
     try:
-        written, full, inc, verify, restore = asyncio.run(scenario())
-        # The monitor reports a refused write on stdout, with exit status 0.
-        assert (written.returncode, written.stdout.strip()) == (0, ""), written
+        full, inc, verify, restore = asyncio.run(scenario())
         _succeeded(full, inc, verify, restore)
         chain = full.output_dir
         assert (full.level, inc.level, inc.output_dir) == ("full", "inc", chain)
@@ -134,6 +146,109 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
         )
         assert compare.returncode == 0, compare.stdout + compare.stderr
     finally:
+        for domain in (
+            set(virsh("list", "--all", "--name").stdout.split()) - domains_before
+        ):
+            virsh("undefine", domain)
+        shutil.rmtree(target, ignore_errors=True)
+        _drop_checkpoints(QCOW_TWO)
+    assert virsh("domstate", QCOW_TWO).stdout.strip() == "running"
+
+
+@needs_nbd
+def test_compression_switched_within_a_chain(tmp_path):
+    """Plain full, compressed incremental, plain incremental, a write to the
+    data disk before each increment: one chain, which verifies, and restores
+    and maps to a data disk equal to the source."""
+    hypervisor = {"name": "local", "uri": "qemu:///system"}
+    cfg = _config(tmp_path, hypervisor, {"uuid": QCOW_TWO, "name": "qcow-twodisk"})
+    cluster = cfg.clusters[0]
+    vm = cluster.vms[0]
+    jm = JobManager(lambda: cfg)
+    domains_before = set(virsh("list", "--all", "--name").stdout.split())
+    target = pathlib.Path("/var/lib/libvirt/images", RESTORE_POOL, QCOW_TWO)
+    source = "/var/lib/libvirt/images/qcow-twodisk-vdb.qcow2"
+
+    async def scenario():
+        jobs = await _backups(jm, cfg, "full")
+        for compress, pattern, at in ((True, "0x5a", "1M"), (False, "0xa5", "2M")):
+            _write_data_disk(pattern, at)
+            vm.compress = compress
+            jobs += await _backups(jm, cfg, None)
+        verify = await jm.submit_verify(cluster, vm)
+        await verify.done.wait()
+        restore = await jm.submit_restore(cluster, vm, pool=RESTORE_POOL)
+        await restore.done.wait()
+        return *jobs, verify, restore
+
+    mapper = None
+    try:
+        full, packed, plain, verify, restore = asyncio.run(scenario())
+        _succeeded(full, packed, plain, verify, restore)
+        chain = full.output_dir
+        assert [j.level for j in (full, packed, plain)] == ["full", "inc", "inc"]
+        assert packed.output_dir == plain.output_dir == chain
+        files = catalog.chain_data_files(
+            tmp_path / "repo", QCOW_TWO, chain.parent.name, chain.name, "vdb"
+        )
+        assert [f.name for f in files] == [
+            "vdb.full.data",
+            "vdb.inc.virtnbdbackup.1.data",
+            "vdb.inc.virtnbdbackup.2.data",
+        ]
+        # Each file's header says how it is stored.
+        stored = [
+            re.search(rb'"compressed": (\w+)', f.read_bytes()[:4096]).group(1)
+            for f in files
+        ]
+        assert stored[0] == stored[2] == b"false" and stored[1] != b"false", stored
+
+        (copy,) = set(virsh("list", "--all", "--name").stdout.split()) - domains_before
+        restored = next(target.glob("*vdb*"))
+        for image, fmt in ((str(restored), "qcow2"), ("/dev/nbd15", "raw")):
+            if fmt == "raw":  # the chain's data disk, mapped as a mount maps it
+                argv = engine.build_map_argv(
+                    cfg.config.runner.map_command,
+                    files,
+                    image,
+                    listen_port=10915,
+                    backup_dir=tmp_path / "repo",
+                    uuid=QCOW_TWO,
+                )
+                mapper = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    start_new_session=True,
+                )
+                log = []
+                for line in mapper.stdout:
+                    log.append(line)
+                    if "Done mapping backup image" in line:
+                        break
+                else:
+                    pytest.fail("virtnbdmap ended early: " + "".join(log[-10:]))
+                for _ in range(100):  # the kernel publishes the size a moment later
+                    size = subprocess.run(
+                        ["lsblk", "-bndo", "SIZE", image],
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+                    if size not in ("", "0"):
+                        break
+                    time.sleep(0.1)
+            compare = subprocess.run(
+                ["qemu-img", "compare", "-U", "-f", "qcow2", "-F", fmt, source, image],
+                capture_output=True,
+                text=True,
+            )
+            assert compare.returncode == 0, (image, compare.stdout + compare.stderr)
+    finally:
+        if mapper is not None:
+            os.killpg(mapper.pid, signal.SIGTERM)
+            mapper.wait(timeout=30)
+            subprocess.run(["qemu-nbd", "-d", "/dev/nbd15"], capture_output=True)
         for domain in (
             set(virsh("list", "--all", "--name").stdout.split()) - domains_before
         ):

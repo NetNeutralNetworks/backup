@@ -262,9 +262,6 @@ new chain folder** when:
 - the rotation period has no chain yet, or
 - the VM's **last job was broken** (failed / cancelled / interrupted — chain
   suspect; not a run that took its own work back, see below), or
-- the VM's **compression was toggled** on↔off versus the latest chain, when
-  that is a virtnbdbackup chain (one mixing compressed and uncompressed data
-  files is no longer mappable; an RBD chain continues, see §6), or
 - the latest chain was written by the **other engine** (the VM's disks moved
   between Ceph RBD and file/block storage), or
 - the backup includes **raw disks** (`raw: true`, raw file/block disks among
@@ -278,11 +275,11 @@ points; multiple chains coexist in one rotation period.
 
 Each chain's base (full/copy) records the engine (`virtnbd` | `rbd`) and the
 compression it was written with in a `chain.meta.json` marker in the chain
-folder (`catalog.chain_engine`, `catalog.chain_is_compressed`). The marker
-drives the engine and compression-toggle decisions above and the mount guards
-below; an unmarked chain reads as `virtnbd`. A `compress_level` change alone keeps the chain (lz4 and
-zstd frames are self-describing per file, so it stays restorable). Chains created before the
-marker existed read as "unknown" and are left unchanged until they next rotate.
+folder (`catalog.chain_engine`). The marker drives the engine decision above;
+an unmarked chain reads as `virtnbd`. A change of `compress` or
+`compress_level` keeps the chain: every data file says by itself how it is
+stored, so a chain may hold plain and compressed files and is restored, verified and
+mounted the same.
 
 ---
 
@@ -1221,9 +1218,8 @@ longer has the chain's newest snapshot.
   holding 1 MiB of the stream (the last one the rest) with a checksum, so
   `zstd -dc <file>` gives the `rbd export-diff` stream back and a read unpacks
   only the frames it touches. Frames of any other size are refused. A chain
-  may hold plain and compressed files: a toggle takes effect at the VM's next
-  backup and starts no new chain, and the chain marker records the setting of
-  the full only. The space reserved for a backup stays the uncompressed
+  may hold plain and compressed files (§2): the chain marker records the
+  setting of the full only. The space reserved for a backup stays the uncompressed
   estimate.
 - **Verify:** each new file is read back once, unpacked if compressed, parsed
   as an rbd diff

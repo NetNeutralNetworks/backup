@@ -116,7 +116,6 @@ export function settingsFormHtml(p, ctx, { own }) {
       </div>
       <div class="muted small" id="${p}-ret-note"></div></div>`)}
     ${inh("compress", has("compress"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-compress"> compress</label>
-      <div class="form-warning" id="${p}-compress-warning" hidden>Changing compression starts a new full backup chain on the next run — the existing chain can't mix compressed and uncompressed data. A Ceph RBD VM's chain continues.</div>
       <label class="field" id="${p}-clevel-row"><span>Compression level (lz4, zstd for Ceph RBD; higher = smaller but slower)</span>
         <select id="${p}-clevel">${levels}</select></label>`)}
     ${inh("raw", has("raw"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-raw"> include raw (non-qcow2) disks (full/copy backups only)</label>`)}
@@ -124,9 +123,8 @@ export function settingsFormHtml(p, ctx, { own }) {
   </div>`;
 }
 
-/* `level`: what this level is called ("this VM"). `originalCompress`: warn
- * when the compress toggle leaves it (an existing chain would restart). */
-export function wireSettingsForm(root, p, ctx, { own, inherited, from, level, originalCompress }) {
+/* `level`: what this level is called ("this VM"). */
+export function wireSettingsForm(root, p, ctx, { own, inherited, from, level }) {
   const q = (id) => $(`#${p}-${id}`, root);
   const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
   const fill = {
@@ -155,7 +153,6 @@ export function wireSettingsForm(root, p, ctx, { own, inherited, from, level, or
   q("type").addEventListener("change", () => { q("rotation-row").hidden = q("type").value === "copy"; });
   q("compress").addEventListener("change", () => {
     q("clevel-row").style.display = q("compress").checked ? "" : "none";  // label.field's display beats [hidden]
-    q("compress-warning").hidden = originalCompress === undefined || q("compress").checked === !!originalCompress;
   });
 
   const show = (el) => {
