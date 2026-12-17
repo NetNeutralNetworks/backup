@@ -225,7 +225,10 @@ function serverDialog(on, s) {
       : `<label class="field"><span>Name (fixed)</span><span class="mono">${esc(s.name)}</span></label>`}
     <label class="field"><span>CloudStack API URL</span>
       <input type="text" id="i-url" class="mono" placeholder="https://cloud.example/client/api" value="${esc(s?.url || "")}"></label>
-    <p class="muted small">Use the keys of an account with the Read-Only Admin role: nc-backup only reads.</p>
+    <p class="muted small">The Read-Only Admin role is enough to back up. To restore into CloudStack, use an Admin-type role that allows
+      <span class="mono">listVirtualMachines, listSystemVms, listRouters, listHosts, listStoragePools, listZones, listVolumes,
+      queryAsyncJobResult, importVolume, detachVolume, attachVolume, deployVirtualMachine, deleteVolume</span>
+      and ends with a rule that denies <span class="mono">*</span>.</p>
     <label class="field"><span>API key</span>
       <input type="password" id="i-api" class="mono" autocomplete="off"${keep}></label>
     <label class="field"><span>Secret key</span>

@@ -1,4 +1,4 @@
-"""Read-only CloudStack API client.
+"""CloudStack API client.
 
 Requests are signed (HMAC-SHA1 over the sorted, lower-cased query, version 3
 with a short expiry), so the secret key never crosses the wire. A CloudStack
@@ -7,6 +7,7 @@ VM's `id` is the UUID libvirt gives its domain, so it matches `Vm.uuid`.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import datetime
 import hashlib
@@ -25,10 +26,15 @@ _PAGE_SIZE = 500
 _MAX_PAGES = 200
 _MAX_BODY = 64 * 1024 * 1024
 _EXPIRES = datetime.timedelta(minutes=5)
+_JOB_POLL = 2.0  # seconds between two looks at an async job
+_JOB_TIMEOUT = 900.0
+_NO_ENTITY = 431  # a parameter names nothing the key can see
 
 
 class CloudStackError(Exception):
-    pass
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code  # CloudStack's errorcode, when it gave one
 
 
 class CloudStackVm(BaseModel):
@@ -74,7 +80,12 @@ def _client(server: CloudStackServer, timeout: float) -> httpx.AsyncClient:
 
 
 async def _call(
-    client: httpx.AsyncClient, server: CloudStackServer, command: str, **params: str
+    client: httpx.AsyncClient,
+    server: CloudStackServer,
+    command: str,
+    *,
+    post: bool = False,
+    **params: str,
 ) -> dict:
     query = signed_query(
         {
@@ -87,8 +98,13 @@ async def _call(
         },
         server.secret_key,
     )
+    if post:
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        request = client.stream("POST", str(server.url), content=query, headers=form)
+    else:
+        request = client.stream("GET", f"{server.url}?{query}")
     try:
-        async with client.stream("GET", f"{server.url}?{query}") as resp:
+        async with request as resp:
             body = bytearray()
             async for chunk in resp.aiter_bytes():
                 body += chunk
@@ -107,7 +123,8 @@ async def _call(
         raise CloudStackError(f"{command}: HTTP {resp.status_code}, not a JSON reply")
     if resp.status_code != 200 or "errortext" in inner:
         text = inner.get("errortext") or f"HTTP {resp.status_code}"
-        raise CloudStackError(f"{command}: {text}")
+        code = inner.get("errorcode")
+        raise CloudStackError(f"{command}: {text}", code if type(code) is int else None)
     return inner
 
 
@@ -277,3 +294,63 @@ async def read(server: CloudStackServer, *, timeout: float) -> Inventory:
         system=sorted(set(filter(None, map(_id, system)))),
         pools=sorted(filter(None, map(_pool, pools)), key=lambda p: (p.name, p.id)),
     )
+
+
+class Api:
+    """A server's API over one connection, for a run of calls."""
+
+    def __init__(self, server: CloudStackServer, *, timeout: float) -> None:
+        self._server = server
+        self._client = _client(server, timeout)
+
+    async def __aenter__(self) -> Api:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self._client.aclose()
+
+    async def list(self, command: str, key: str, **params: str) -> list[dict]:
+        return await _list(self._client, self._server, command, key, **params)
+
+    async def job(self, command: str, **params: str) -> dict:
+        """A call that changes state, sent as a POST. Where it starts a job,
+        waits for it and returns its result."""
+        inner = await _call(self._client, self._server, command, post=True, **params)
+        job_id = inner.get("jobid")
+        if not isinstance(job_id, str):
+            return inner
+        deadline = asyncio.get_running_loop().time() + _JOB_TIMEOUT
+        while True:
+            reply = await _call(
+                self._client, self._server, "queryAsyncJobResult", jobid=job_id
+            )
+            status, result = reply.get("jobstatus"), reply.get("jobresult")
+            if not isinstance(result, dict):
+                result = {}
+            if status == 1:
+                return result
+            if status != 0:
+                text = result.get("errortext") or "failed"
+                raise CloudStackError(f"{command}: {text}")
+            if asyncio.get_running_loop().time() > deadline:
+                raise CloudStackError(
+                    f"{command}: job {job_id} did not end in {_JOB_TIMEOUT:.0f} s"
+                )
+            await asyncio.sleep(_JOB_POLL)
+
+    async def vm(self, uuid: str) -> dict | None:
+        """The `listVirtualMachines` entry of one VM, in a project or not;
+        None when CloudStack has no such VM."""
+        for scope in ({}, {"projectid": "-1"}):
+            try:
+                items = await self.list(
+                    "listVirtualMachines", "virtualmachine", id=uuid, **scope
+                )
+            except CloudStackError as exc:
+                if exc.code != _NO_ENTITY:
+                    raise
+                continue
+            for item in items:
+                if _id(item) == uuid:
+                    return item
+        return None

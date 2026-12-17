@@ -47,6 +47,7 @@ from ..repository import catalog
 from ..store import JobStore
 from ..util import offer_drop_oldest, replay_then_follow
 from ..util import utcnow_iso as _now
+from . import cloudstack as cs_jobs
 from .engine import (
     ANSI_RE,
     PROGRESS_RE,
@@ -350,7 +351,9 @@ class Job:
         return data
 
 
-class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
+class JobManager(
+    JobMetricsMixin, JobSpaceMixin, RbdJobsMixin, cs_jobs.CloudStackJobsMixin
+):
     def __init__(
         self,
         config_getter: Callable[[], AppConfig],
@@ -925,9 +928,26 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         if vm.uuid in self._active:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
         cfg = self._config()
+        cloud = mode in cs_jobs.MODES
+        if cloud and cluster.cloudstack is None:
+            raise ValueError(
+                f"mode '{mode}' takes a CloudStack zone, which cluster "
+                f"'{cluster.name}' is not"
+            )
+        if mode == "define" and cluster.cloudstack is not None:
+            # A domain defined behind CloudStack's back is no VM of its own.
+            raise ValueError(
+                f"cluster '{cluster.name}' is a CloudStack zone: restore with "
+                f"mode {', '.join(cs_jobs.MODES)} or files_only"
+            )
+        if mode == "new_vm" and disks:
+            raise ValueError("mode 'new_vm' restores every disk")
         self._active[vm.uuid] = "pending"
         probes: list[list[str]] = []
         allocated_port: int | None = None
+        handover: cs_jobs.CloudStackRestore | None = None
+        volumes: dict[str, tuple[str, str]] = {}
+        staged: dict[pathlib.Path, pathlib.Path] = {}
         try:
             hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, probes)
             # Locate the chain across repositories (off the loop — it stats dirs).
@@ -965,6 +985,13 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     redefine=redefine,
                     disks=disks or [],
                 )
+                if cloud:
+                    # CloudStack's pool id is the libvirt pool's name.
+                    storage = {p.path: p.name for p in rbd_pools if p.active}
+                    volumes = {
+                        dev: (storage[image.pool], image.name)
+                        for dev, (image, _) in plan.disks.items()
+                    }
             elif pool is None:
                 raise ValueError("'pool' is required to restore this chain")
             else:
@@ -974,6 +1001,14 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
                 pool_path = await pools_of(discovery.resolve_pool_path, pool=pool)
                 output_dir = pool_path / vm.uuid
+                if cloud:
+                    # CloudStack lists a pool's own directory only, and its
+                    # volumes by a UUID there.
+                    names = cs_jobs.restored_files(chain_dir, until, disks or [])
+                    for dev, name in names.items():
+                        listed = str(uuidlib.uuid4())
+                        volumes[dev] = (pool, listed)
+                        staged[output_dir / name] = pool_path / listed
                 define = mode == "define"
                 if define and vm.raw and self._chain_has_raw_disks(chain_dir):
                     # virtnbdrestore copies them but leaves the copy's
@@ -1025,6 +1060,11 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                     ]
                 else:
                     argvs = [build_restore_argv(rspec)]
+            if cloud:
+                handover = await self._cloudstack_restore_plan(
+                    cluster, vm, hv, mode, chain_dir, cfg, volumes
+                )
+                handover.staged = staged
         except BaseException:
             # See submit_backup: release the reservation (and nbd port) even on
             # cancellation.
@@ -1052,6 +1092,11 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
             self._add_command(job, "discovery", argv)
         await self._persist_job(job)
         self._emit_event("job.queued", job)
+        finish = (
+            functools.partial(self._cloudstack_handover, job, handover)
+            if handover is not None
+            else None
+        )
         if plan is not None:
             work = self._run(
                 job,
@@ -1059,6 +1104,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                 [],
                 "restore",
                 primary=functools.partial(self._rbd_restore, job, plan),
+                finish=finish,
             )
         else:
             work = self._run(
@@ -1068,6 +1114,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                 "restore",
                 extra_phases=argvs[1:],
                 nbd_host=rspec.nbd_ip,
+                finish=finish,
             )
         job.run_task = asyncio.create_task(work)
         return job
@@ -1864,10 +1911,12 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
         extra_phases: list[list[str]] | None = None,
         nbd_host: str | None = None,
         primary: "Callable[[TextIO | None], Awaitable[tuple[int, bool]]] | None" = None,
+        finish: "Callable[[TextIO | None], Awaitable[None]] | None" = None,
     ) -> None:
         """Run a job to its terminal state. Its main phase is the subprocess
         `argv`, or `primary` (given the log file, returning (rc, timed_out))
-        when the phase is more than one command."""
+        when the phase is more than one command. `finish` runs once every
+        phase succeeded; the job fails when it raises."""
         job.stepwise = primary is not None
         log_file = None
         sampler: _ResourceSampler | None = None
@@ -1978,6 +2027,7 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                         # drop cleanup_output so a cancel or crash during verify keeps
                         # the good chain instead of deleting it.
                         job.cleanup_output = None
+                        await self._cloudstack_save_spec(job, log_file)
                         if job.verify:
                             await self._verify_after_backup(job, mkdirs, log_file)
                         else:
@@ -2002,6 +2052,8 @@ class JobManager(JobMetricsMixin, JobSpaceMixin, RbdJobsMixin):
                                 job.status = "failed"
                                 job.error = job.error or self._failure_reason(job, erc)
                                 break
+                        if job.status == "running" and finish is not None:
+                            await finish(log_file)
                         if job.status == "running":
                             job.status = "succeeded"
                 else:

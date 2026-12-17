@@ -168,3 +168,46 @@ def certs(tmp_path_factory) -> dict[str, str]:
         path.write_text(pem)
         paths[name] = str(path)
     return paths
+
+
+class FakeCloudStack:
+    """Stands in for `cloudstack.Api`: one VM, the volumes and the zone's
+    pools. Every call that changes state is kept in `jobs`; one in `refuse`,
+    by its command or (command, id), fails."""
+
+    def __init__(self, vm=None, volumes=(), pools=(), refuse=()):
+        self._vm, self.volumes, self.pools = vm, list(volumes), list(pools)
+        self.refuse, self.jobs = set(refuse), []
+
+    def __call__(self, server, *, timeout):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def vm(self, uuid):
+        return self._vm if self._vm and self._vm["id"] == uuid else None
+
+    async def list(self, command, key, **params):
+        if command == "listStoragePools":
+            return self.pools
+        assert command == "listVolumes", command
+        of = params["virtualmachineid"]
+        return [v for v in self.volumes if v.get("virtualmachineid") == of]
+
+    async def job(self, command, **params):
+        from nc_backup.virtual_infrastructure.cloudstack import CloudStackError
+
+        self.jobs.append((command, params))
+        if command in self.refuse or (command, params.get("id")) in self.refuse:
+            raise CloudStackError(f"{command}: refused")
+        if command == "importVolume":
+            return {"volume": {"id": f"vol-{len(self.jobs)}"}}
+        if command == "deployVirtualMachine":
+            empty = {"id": "empty", "name": "ROOT-9", "state": "Allocated"}
+            self.volumes.append({**empty, "virtualmachineid": "new", "deviceid": 0})
+            return {"virtualmachine": {"id": "new"}}
+        return {}

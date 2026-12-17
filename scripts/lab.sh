@@ -1246,7 +1246,8 @@ step_cloudstack_vm() {
     [ -n "$net" ] || net="$(cs_id command=createNetwork "zoneid=${zone}" "networkofferingid=${l2}" \
       name=lab-l2 displaytext=lab-l2)"
     log "Deploying ${CS_VM}…"
-    vm="$(cs_id command=deployVirtualMachine "zoneid=${zone}" "templateid=${tmpl}" \
+    # A root disk of 1 GiB: CloudStack imports no smaller volume.
+    vm="$(cs_id command=deployVirtualMachine "zoneid=${zone}" "templateid=${tmpl}" rootdisksize=1 \
       "serviceofferingid=${offering}" "networkids=${net}" "name=${CS_VM}" "displayname=CloudStack lab VM")"
     cs_ssh "systemctl stop nc-backup-lab-templates 2>/dev/null || true"
   fi
@@ -1321,7 +1322,7 @@ step_cloudstack_qcow() {
       "displaytext=lab-${name}" cpunumber=1 cpuspeed=500 memory=256 "$opt")"
     if [ -z "$(cs_id command=listVirtualMachines listall=true "name=${vm}")" ]; then
       log "Deploying ${vm}…"
-      cs_id command=deployVirtualMachine "zoneid=${zone}" "templateid=${tmpl}" \
+      cs_id command=deployVirtualMachine "zoneid=${zone}" "templateid=${tmpl}" rootdisksize=1 \
         "serviceofferingid=${offering}" "networkids=${net}" "name=${vm}" \
         "displayname=CloudStack ${name} VM" >/dev/null
     fi
@@ -1402,12 +1403,56 @@ step_cloudstack_exec() {  # <command>…
   return "$rc"
 }
 
-# The admin's API keys, as nc-backup's cluster link takes them.
+# nc-backup's role: the commands it calls, and a last rule that denies the
+# rest. Without it an Admin role is given every admin command no rule names.
+CS_ROLE=nc-backup
+CS_ROLE_RULES="listVirtualMachines listSystemVms listRouters listHosts listStoragePools listZones \
+listVolumes queryAsyncJobResult importVolume detachVolume attachVolume deployVirtualMachine deleteVolume"
+
+# The id of that role's user, both made on first use; the role's rules are
+# made again when they differ from the list.
+cs_backup_user() {
+  local role rule have user
+  role="$(cs_id command=listRoles "name=${CS_ROLE}")"
+  [ -n "$role" ] || role="$(cs_id command=createRole "name=${CS_ROLE}" type=Admin)"
+  have="$(cs_session_call command=listRolePermissions "roleid=${role}" \
+    | json '" ".join(p["rule"] for p in d["listrolepermissionsresponse"].get("rolepermission", []))')"
+  if [ "$have" != "$(echo $CS_ROLE_RULES) *" ]; then
+    for rule in $(cs_session_call command=listRolePermissions "roleid=${role}" \
+        | json '" ".join(p["id"] for p in d["listrolepermissionsresponse"].get("rolepermission", []))'); do
+      cs_session_call command=deleteRolePermission "id=${rule}" >/dev/null
+    done
+    for rule in $CS_ROLE_RULES; do
+      cs_session_call command=createRolePermission "roleid=${role}" "rule=${rule}" permission=allow >/dev/null
+    done
+    cs_session_call command=createRolePermission "roleid=${role}" 'rule=*' permission=deny >/dev/null
+  fi
+  user="$(cs_session_call command=listAccounts "name=${CS_ROLE}" listall=true \
+    | json 'next((a["user"][0]["id"] for a in d["listaccountsresponse"].get("account", [])), "")')"
+  # The account is used by its keys only: its password is kept nowhere.
+  [ -n "$user" ] || user="$(cs_session_call command=createAccount "username=${CS_ROLE}" \
+      "password@"<(openssl rand -hex 16 | tr -d '\n') email=nc-backup@lab.invalid firstname=nc lastname=backup "roleid=${role}" \
+    | json 'd["createaccountresponse"]["account"]["user"][0]["id"]')"
+  echo "$user"
+}
+
+cs_user_keys() {  # <user id> <variable prefix>
+  if [ "$(cs_session_call command=getUserKeys "id=$1" | json '"apikey" in d["getuserkeysresponse"]["userkeys"]')" = False ]; then
+    cs_session_call command=registerUserKeys "id=$1" >/dev/null
+  fi
+  cs_session_call command=getUserKeys "id=$1" \
+    | json "\"$2API_KEY={apikey}\\n$2SECRET_KEY={secretkey}\".format(**d[\"getuserkeysresponse\"][\"userkeys\"])"
+}
+
+# The keys nc-backup's server link takes, of its own role, and the admin's.
 step_cloudstack_env() {
   cs_login
   echo "CLOUDSTACK_URL=$(cs_url)"
-  cs_session_call command=getUserKeys "id=${CS_ADMIN_ID}" \
-    | json '"CLOUDSTACK_API_KEY={apikey}\nCLOUDSTACK_SECRET_KEY={secretkey}".format(**d["getuserkeysresponse"]["userkeys"])'
+  local user
+  user="$(cs_backup_user)"
+  [ -n "$user" ] || die "no user with role ${CS_ROLE}."
+  cs_user_keys "$user" CLOUDSTACK_
+  cs_user_keys "$CS_ADMIN_ID" CLOUDSTACK_ADMIN_
 }
 
 # A signed request: lower-cased sorted query, HMAC-SHA1. The secret reaches
@@ -1417,8 +1462,8 @@ step_cloudstack_check() {
   while IFS='=' read -r name value; do
     case "$name" in
       CLOUDSTACK_URL) url="$value" ;;
-      CLOUDSTACK_API_KEY) key="$value" ;;
-      CLOUDSTACK_SECRET_KEY) secret="$value" ;;
+      CLOUDSTACK_ADMIN_API_KEY) key="$value" ;;
+      CLOUDSTACK_ADMIN_SECRET_KEY) secret="$value" ;;
     esac
   done < <(step_cloudstack_env)
   [ -n "$key" ] && [ -n "$secret" ] || die "no admin API keys."

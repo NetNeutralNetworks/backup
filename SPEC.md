@@ -177,11 +177,25 @@ virtual_infrastructure:
     ca_cert: <PEM>                       # optional; trusted instead of the system store
 ```
 
-- A CloudStack management server is read with a read-only API key (an account
-  with the built-in *Read-Only Admin* role): `listVirtualMachines` with
-  `listall=true`, then again with `projectid=-1` for project VMs. Requests are
-  signed (HMAC-SHA1, signature version 3, 5-minute expiry); the secret key never
-  leaves the server.
+- A CloudStack management server is called with one API key. The inventory
+  reads `listVirtualMachines` with `listall=true`, then again with
+  `projectid=-1` for project VMs. Requests are signed (HMAC-SHA1, signature
+  version 3, 5-minute expiry); the secret key never leaves the server. Calls
+  that change state are sent as a POST, so the key and signature are in no URL.
+- **The key's role.** The key needs these commands and no other:
+
+  | For | Commands |
+  |---|---|
+  | inventory and backup | `listVirtualMachines`, `listSystemVms`, `listRouters`, `listHosts`, `listStoragePools`, `listZones` |
+  | restore `volumes` | `importVolume`, `queryAsyncJobResult` |
+  | restore `replace` | the above, `listVolumes`, `detachVolume`, `attachVolume` |
+  | restore `new_vm` | the above, `deployVirtualMachine`; `deleteVolume` to remove the unwritten disk the VM is deployed with, which is left detached without it |
+
+  The built-in *Read-Only Admin* role covers the first row. For the rest, give
+  the key's account a role of type *Admin* with one `allow` rule per command
+  and a last rule `*` `deny`. Without that last rule CloudStack gives an Admin
+  role every admin command no rule names. The lab's key has exactly this role
+  (`scripts/lab.sh`, `CS_ROLE_RULES`), and `tests/lab` runs with it.
 - A CloudStack VM's `id` is the UUID of its libvirt domain, and its
   `instancename` (`i-<account>-<n>-VM`) the domain name. nc-backup matches on
   the UUID: a CloudStack VM is the domain of that UUID on a cluster's hypervisor
@@ -200,6 +214,11 @@ virtual_infrastructure:
   the host's IP address). CloudStack's pool id is the name of the libvirt pool
   on the host, which is what a restore is given. A restore still checks the
   pool on the host when it starts.
+- **A zone VM's description** is saved with each backup, as `cloudstack.json`
+  in the chain: its name, zone, service offering, template, networks, security
+  groups, owner, boot type and a custom offering's CPU and memory. A restore
+  as a new VM reads it when CloudStack no longer has the VM. A backup does not
+  fail when it cannot be read; the job's log says so.
 - A zone is backed up once a cluster links to it (`clusters[].cloudstack`);
   removing a server is refused while a cluster does.
 - Changing `url` needs both keys in the same request, so stored keys are never
@@ -307,8 +326,11 @@ Top level — configuration, the app and its history store:
 
 `virtual_infrastructure/` — virtual infrastructure the VMs live in:
 
-- `virtual_infrastructure/cloudstack.py` — read-only, signed CloudStack API client; lists
-  VMs, KVM hosts and zones.
+- `virtual_infrastructure/cloudstack.py` — signed CloudStack API client; lists
+  VMs, KVM hosts, storage pools and zones, and waits out the job of a call
+  that changes state.
+- `virtual_infrastructure/restore.py` — the CloudStack side of a restore:
+  import a disk as a volume, replace a stopped VM's disks, deploy a new VM.
 - `virtual_infrastructure/inventory.py` — `VirtualInfrastructureCache`: what each server
   last reported. `Inventory`: the VMs seen on each cluster, and the config as backed up.
 - `protection.py` — pure: a cluster's rules plus the VMs seen on it give each VM's status,
@@ -334,8 +356,10 @@ Top level — configuration, the app and its history store:
 - `jobs/manager.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
   output pub/sub (progress classification), failure/recovery/retention
   orchestration. Mixes in `jobs/metrics.py` (sampling, summaries, chain sizes,
-  `vm_state`), `jobs/space.py` (free-space guard) and `jobs/rbd.py` (the Ceph
-  RBD backup, verify and restore phases); `jobs/errors.py` holds
+  `vm_state`), `jobs/space.py` (free-space guard), `jobs/rbd.py` (the Ceph
+  RBD backup, verify and restore phases) and `jobs/cloudstack.py` (a restore's
+  hand-over to CloudStack, the VM description saved with a backup);
+  `jobs/errors.py` holds
   `JobConflict`/`JobError`, re-exported from `jobs/manager.py`.
 - `jobs/scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
   recurring backups + per-request date triggers for one-off (future) backups,
@@ -1371,9 +1395,10 @@ distinct `command` events on the stream; suppressed by
   checkpoint token, e.g. `virtnbdbackup.2`), `target_cluster` (default: the VM's
   own cluster; restores onto another cluster), `target_hypervisor` (default:
   current owner via discovery, else the cluster's first), `mode`
-  (`files_only` | `define`, default `define` = `-c -D`, not started), `redefine`
-  (default false → isolated `{name}-restored`), `disks` (files-only: target devs
-  to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
+  (`files_only` | `define`, default `define` = `-c -D`, not started; a
+  CloudStack zone takes `volumes` | `replace` | `new_vm`, below), `redefine`
+  (default false → isolated `{name}-restored`), `disks` (not for `define` or
+  `new_vm`: target devs to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
   subset runs it once per disk as sequential phases in the one job. Also restores
   orphans (explicit `target_cluster` or `target_hypervisor` required). A
   `define` restore of a backup with raw disks (`raw: true`, by the VM
@@ -1381,6 +1406,26 @@ distinct `command` events on the stream; suppressed by
   virtnbdrestore copies them but leaves the defined copy on the source VM's raw
   disk files. Restore them `files_only`. A Ceph RBD chain is restored with
   `rbd import-diff` (§6).
+- **Restore into a CloudStack zone.** No domain is defined in a zone:
+  `define` is refused there (400), and the modes below are refused for a KVM
+  cluster. The disks are restored as for `files_only`, then handed to
+  CloudStack, with the key of the zone's server:
+
+  | `mode` | After the disks are written |
+  |---|---|
+  | `volumes` | each disk is imported as a volume (`importVolume`), named `<vm>-restored-<YYYYmmdd-HHMMSS>-<dev>`, owned by the VM's account or project |
+  | `replace` | the volumes are attached to the VM in place of its own, by device (`vda` is device 0, `vdb` 1, …). The VM must be `Stopped`, at submit (400) and again before the swap. Its own volumes stay, detached. A swap that fails puts them back |
+  | `new_vm` | a VM named `<vm>-restored-<YYYYmmdd-HHMMSS>` is deployed like the original (zone, offering, template, networks, security groups, owner, boot type), not started, and gets the volumes in place of the unwritten disks it was deployed with. Its IP addresses are new |
+
+  `disks` selects devs for `volumes` and `replace`; `new_vm` takes every disk.
+  Checked before any disk is written: the VM in CloudStack (or, for `new_vm`,
+  the description saved with the chain), and that each target pool is an `Up`
+  storage pool of the zone. A file is moved from `<pool>/<uuid>` to the pool's
+  own directory under a new UUID name (`ln`, so no existing file is written
+  over), as CloudStack lists only that directory. CloudStack imports no volume
+  under 1 GiB and deploys a VM only while its template exists. A hand-over
+  that fails leaves the restored disks and the volumes imported so far, named
+  in the job's error; nc-backup starts, stops and deletes no VM.
 - **Catalog** (filesystem-derived, works without the DB): list chains, per-chain
   detail (`virtnbdrestore -o dump`), delete a whole chain (always requires
   `?force=true`; 409 if a job runs). Both listings expose a chain's
@@ -1793,7 +1838,12 @@ behaviour.
   and an incremental with virtnbdbackup; stopped in CloudStack, the VM has no
   domain and a backup is refused; after a start the next incremental continues
   the chain; one more, with the VM paused, is verified and restored as files
-  into the VM's own pool, equal to its disk.
+  into the VM's own pool, equal to its disk. Each VM is also restored into
+  CloudStack in every mode: as a volume, as a new VM that starts, and in place
+  of the stopped VM's disk. The lab's VMs have 1 GiB root disks for that.
+  `cloudstack-env` prints two key pairs: those of the `nc-backup` role, which
+  the tests give nc-backup, and the admin's, with which a test stops, starts
+  and removes VMs.
 - `.github/workflows/lab.yml` runs the `qcow`, `ceph` and `cloudstack` parts in
   separate jobs, each with its `tests/lab`.
 
