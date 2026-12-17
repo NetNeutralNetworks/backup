@@ -22,7 +22,13 @@ from .labenv import LAB, LAB_SSH_DIR, LAB_TLS_DIR
 
 from nc_backup.api import create_api_app
 from nc_backup.ceph import rbd
-from nc_backup.config import AppConfig, CloudStackServer, qemu_ssh_dir, qemu_tls_dir
+from nc_backup.config import (
+    AppConfig,
+    CloudStackServer,
+    Hypervisor,
+    qemu_ssh_dir,
+    qemu_tls_dir,
+)
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs.manager import JobManager
 from nc_backup.virtual_infrastructure import cloudstack
@@ -233,6 +239,23 @@ def test_a_zone_is_a_cluster_of_its_hosts_and_vms(tmp_path, cloud, cs_host):
     for name, _ in VMS.values():
         assert seen[name]["status"] == "protected"
         assert seen[name]["settings"]["schedule"] == "0 3 * * *"
+
+    # The pools CloudStack lists for the host are the libvirt pools it holds.
+    for kind in ("file", "rbd"):
+        url = f"/api/v1/clusters/zone/hypervisors/{vm.host}/pools?kind={kind}"
+        listed = client.get(url).json()["pools"]
+        held = discovery.list_pools(
+            Hypervisor(**cs_host),
+            timeout=30,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
+            kind=kind,
+        )
+        assert held and {(p["name"], p["type"], p["active"]) for p in listed} == {
+            (p.name, p.type, p.active) for p in held
+        }
+        if kind == "rbd":
+            assert {p["path"] for p in listed} == {p.path for p in held}
 
     cloud_vms = {v.id for v in vms.values()}
     plain = client.get("/api/v1/clusters/kvm/inventory").json()

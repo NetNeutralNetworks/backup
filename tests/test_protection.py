@@ -17,7 +17,11 @@ from nc_backup.jobs.manager import JobManager
 from nc_backup.jobs.scheduler import BackupScheduler
 from nc_backup.protection import Candidate
 from nc_backup.virtual_infrastructure import cloudstack
-from nc_backup.virtual_infrastructure.cloudstack import CloudStackHost, CloudStackVm
+from nc_backup.virtual_infrastructure.cloudstack import (
+    CloudStackHost,
+    CloudStackPool,
+    CloudStackVm,
+)
 
 VM1 = "a1a1a1a1-1111-4111-8111-111111111111"
 VM2 = "a2a2a2a2-2222-4222-8222-222222222222"
@@ -276,13 +280,14 @@ def cloud(monkeypatch):
         ],
         "zones": ["z1", "z2"],
         "system": [],
+        "pools": [],
         "error": None,
     }
 
     async def read(server, *, timeout):
         if state["error"]:
             raise cloudstack.CloudStackError(state["error"])
-        keys = ("vms", "hosts", "zones", "system")
+        keys = ("vms", "hosts", "zones", "system", "pools")
         return cloudstack.Inventory(**{k: state[k] for k in keys})
 
     monkeypatch.setattr(cloudstack, "read", read)
@@ -449,6 +454,60 @@ def test_a_kvm_cluster_protects_every_domain_when_asked(client, monkeypatch):
     found["errors"] = []
     view = client.get("/api/v1/clusters/office/inventory?refresh=true").json()
     assert {v["name"] for v in view["vms"]} == {"crm"}
+
+
+def test_a_zone_hosts_pools_come_from_cloudstack(client, cloud, monkeypatch):
+    """Those of its zone, of its CloudStack cluster and its own, as CloudStack
+    last listed them: the host is not asked."""
+
+    def pool(n, name, kind, scope, **kw):
+        kw = {"zone": "z1", "state": "Up", "path": f"/{name}", **kw}
+        return CloudStackPool(
+            id=f"00000000-0000-4000-8000-{n:012d}",
+            name=name,
+            type=kind,
+            scope=scope,
+            total_bytes=100,
+            used_bytes=40,
+            **kw,
+        )
+
+    cloud["hosts"][0] = CloudStackHost(
+        name="kvm1", ip="10.0.0.1", zone="z1", cluster="c1", state="Up"
+    )
+    cloud["pools"] = [
+        pool(1, "ceph", "RBD", "ZONE"),
+        pool(2, "nfs", "NetworkFilesystem", "CLUSTER", cluster="c1"),
+        pool(3, "nfs-c2", "NetworkFilesystem", "CLUSTER", cluster="c2"),
+        pool(4, "local", "Filesystem", "HOST", address="10.0.0.1"),
+        pool(5, "local-9", "Filesystem", "HOST", address="10.0.0.9"),
+        pool(6, "ceph-z2", "RBD", "ZONE", zone="z2"),
+        pool(7, "shared", "SharedMountPoint", "ZONE", state="Maintenance"),
+        pool(8, "odd", "Linstor", "ZONE"),
+    ]
+
+    def never(*a, **k):
+        raise AssertionError("the host is not asked")
+
+    monkeypatch.setattr(discovery, "list_pools", never)
+    _setup_zone(client)
+    base = "/api/v1/clusters/zone-1/hypervisors/kvm1/pools"
+    listed = client.get(f"{base}?kind=file").json()["pools"]
+    assert [(p["title"], p["type"], p["active"]) for p in listed] == [
+        ("nfs", "netfs", True),
+        ("local", "dir", True),
+        ("shared", "dir", False),
+    ]
+    assert listed[0]["name"] == "00000000-0000-4000-8000-000000000002"
+    assert (listed[0]["capacity_bytes"], listed[0]["available_bytes"]) == (100, 60)
+    (ceph,) = client.get(f"{base}?kind=rbd").json()["pools"]
+    assert (ceph["title"], ceph["type"], ceph["path"]) == ("ceph", "rbd", "ceph")
+
+    # As after a restart with CloudStack away: refused, the host still not asked.
+    cloud["error"] = "connection refused"
+    client.app.state.virtual_infrastructure._entries.clear()
+    reply = client.get(f"{base}?kind=rbd")
+    assert reply.status_code == 502 and "connection refused" in reply.json()["detail"]
 
 
 def _office(client, monkeypatch, found, **extra):

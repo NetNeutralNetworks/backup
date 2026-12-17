@@ -30,7 +30,7 @@ from ..config import (
     qemu_tls_dir,
 )
 from ..hypervisor import discovery, hostkeys
-from ..virtual_infrastructure.inventory import zone_hosts
+from ..virtual_infrastructure.inventory import host_pools, zone_hosts
 from .common import (
     VmUuid,
     all_vm_uuids,
@@ -600,10 +600,28 @@ async def list_hypervisor_pools(
     `kind=file`: the dir/fs/netfs pools, for a chain of qcow2/file disks.
     `kind=rbd`: the Ceph RBD pools, for a Ceph RBD chain; `path` is the Ceph
     pool. These are the valid `pool` choices for a restore onto this host.
+
+    A KVM cluster's host is asked for its libvirt pools. A zone's host gets the
+    pools CloudStack last listed for it (zone, cluster and host scope): `name`
+    is the pool's id, which is the libvirt pool's name, `title` its CloudStack
+    name and `path` as CloudStack has it.
     """
     state = request.app.state
     c = reached_cluster_or_404(state, cluster)
     _, hv = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
+    if (zone := c.cloudstack) is not None:
+        servers = state.config.virtual_infrastructure
+        server = next((s for s in servers if s.name == zone.server), None)
+        snap = await state.virtual_infrastructure.get(server) if server else None
+        if snap is None or snap.as_of is None:
+            why = snap.error if snap else "unknown server"
+            raise HTTPException(
+                HTTPStatus.BAD_GATEWAY,
+                f"CloudStack server '{zone.server}' is not read: {why}",
+            )
+        return {
+            "pools": [asdict(p) for p in host_pools(snap, zone.zone, hv.name, kind)]
+        }
     pools = await state.jobs.list_pools(hv, kind)
     return {"pools": [asdict(p) for p in pools]}
 

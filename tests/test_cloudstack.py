@@ -91,9 +91,10 @@ def _vm(vm_id, name, **kw):
     return {"id": vm_id, "name": name, **kw}
 
 
-def _transport(pages, seen, hosts=(), zones=(), system=(), routers=None):
+def _transport(pages, seen, hosts=(), zones=(), system=(), routers=None, pools=()):
     """Serves `listVirtualMachines` pages, `pages[(project, page)]`, and one
-    page of hosts, of zones, of system VMs and of routers by project."""
+    page of hosts, of zones, of system VMs, of routers by project and of
+    storage pools."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         q = {k: v[0] for k, v in parse_qs(urlsplit(str(request.url)).query).items()}
@@ -103,6 +104,9 @@ def _transport(pages, seen, hosts=(), zones=(), system=(), routers=None):
             body = {"listhostsresponse": {"host": list(hosts) if first else []}}
         elif q["command"] == "listZones":
             body = {"listzonesresponse": {"zone": list(zones) if first else []}}
+        elif q["command"] == "listStoragePools":
+            items = list(pools) if first else []
+            body = {"liststoragepoolsresponse": {"storagepool": items}}
         elif q["command"] == "listSystemVms":
             items = list(system) if first else []
             body = {"listsystemvmsresponse": {"systemvm": items}}
@@ -147,10 +151,32 @@ def test_read_pages_projects_and_matches_by_uuid(monkeypatch):
     ]
     system = [{"id": VM4.upper(), "name": "v-1-VM"}]
     routers = {None: [{"id": VM5, "name": "r-7-VM"}], "-1": [{"id": "junk"}]}
-    transport = _transport(pages, seen, hosts, [{"name": "z1"}], system, routers)
+    pools = [
+        {
+            "id": VM1,
+            "name": "ceph",
+            "type": "RBD",
+            "path": "rbd",
+            "scope": "CLUSTER",
+            "clusterid": "c1",
+            "state": "Up",
+            "zonename": "z1",
+            "hypervisor": "KVM",
+            "ipaddress": "192.0.2.1",
+            "disksizetotal": 100,
+            "disksizeused": "junk",
+        },
+        {"id": VM2, "name": "vmfs", "hypervisor": "VMware"},
+        {"id": "junk", "name": "bad"},
+    ]
+    transport = _transport(pages, seen, hosts, [{"name": "z1"}], system, routers, pools)
     _use(monkeypatch, transport)
     found = asyncio.run(cloudstack.read(_server(), timeout=5))
     assert found.system == [VM4, VM5]
+    (pool,) = found.pools
+    assert (pool.id, pool.name, pool.type, pool.path) == (VM1, "ceph", "RBD", "rbd")
+    assert (pool.scope, pool.cluster, pool.zone) == ("CLUSTER", "c1", "z1")
+    assert (pool.total_bytes, pool.used_bytes, pool.address) == (100, 0, "192.0.2.1")
     vms = found.vms
     assert [(v.id, v.name) for v in vms] == [(VM1, "app"), (VM3, "proj"), (VM2, "web")]
     web = vms[2]

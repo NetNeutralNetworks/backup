@@ -147,6 +147,7 @@ class CloudStackHost(BaseModel):
     name: str
     ip: str | None = None
     zone: str | None = None
+    cluster: str | None = None  # its CloudStack cluster's id
     state: str | None = None  # Up, Down, Disconnected, ...
     resource_state: str | None = None  # Enabled, Maintenance, ...
 
@@ -164,8 +165,56 @@ def _host(item: dict) -> CloudStackHost | None:
         name=item["name"],
         ip=text("ipaddress"),
         zone=text("zonename"),
+        cluster=text("clusterid"),
         state=text("state"),
         resource_state=text("resourcestate"),
+    )
+
+
+class CloudStackPool(BaseModel):
+    """A primary storage pool. Its hosts hold it as the libvirt pool `id`."""
+
+    id: str
+    name: str
+    type: str | None = None  # RBD, NetworkFilesystem, Filesystem, ...
+    path: str | None = None  # the Ceph pool, export or directory
+    scope: str | None = None  # ZONE, CLUSTER or HOST
+    state: str | None = None  # Up, Maintenance, ...
+    zone: str | None = None
+    cluster: str | None = None  # a CLUSTER pool's cluster id
+    address: str | None = None  # a HOST pool's host
+    total_bytes: int = 0
+    used_bytes: int = 0
+
+
+def _pool(item: dict) -> CloudStackPool | None:
+    """One `listStoragePools` entry, or None when it is not a KVM host's."""
+    pool_id = _id(item)
+    if pool_id is None or not isinstance(item.get("name"), str):
+        return None
+    if item.get("hypervisor") not in (None, "KVM"):
+        return None
+
+    def text(key: str) -> str | None:
+        value = item.get(key)
+        return value if isinstance(value, str) and value else None
+
+    def size(key: str) -> int:
+        value = item.get(key)
+        return value if type(value) is int and value > 0 else 0
+
+    return CloudStackPool(
+        id=pool_id,
+        name=item["name"],
+        type=text("type"),
+        path=text("path"),
+        scope=text("scope"),
+        state=text("state"),
+        zone=text("zonename"),
+        cluster=text("clusterid"),
+        address=text("ipaddress"),
+        total_bytes=size("disksizetotal"),
+        used_bytes=size("disksizeused"),
     )
 
 
@@ -202,11 +251,12 @@ class Inventory(BaseModel):
     hosts: list[CloudStackHost] = []
     zones: list[str] = []
     system: list[str] = []  # ids of its system VMs and virtual routers
+    pools: list[CloudStackPool] = []
 
 
 async def read(server: CloudStackServer, *, timeout: float) -> Inventory:
-    """Its zones, KVM hosts and every VM the key can see: user VMs, project
-    VMs included, and the ids of system VMs and virtual routers."""
+    """Its zones, KVM hosts, storage pools and every VM the key can see: user
+    VMs, project VMs included, and the ids of system VMs and virtual routers."""
     async with _client(server, timeout) as client:
         items = await _list(client, server, "listVirtualMachines", "virtualmachine")
         # Project VMs are listed only when asked for (-1: every project).
@@ -217,6 +267,7 @@ async def read(server: CloudStackServer, *, timeout: float) -> Inventory:
         system += await _list(client, server, "listRouters", "router")
         system += await _list(client, server, "listRouters", "router", projectid="-1")
         hosts = await _list(client, server, "listHosts", "host", type="Routing")
+        pools = await _list(client, server, "listStoragePools", "storagepool")
         zones = await _list(client, server, "listZones", "zone")
     vms = {vm.id: vm for vm in map(_vm, items) if vm is not None}
     return Inventory(
@@ -224,4 +275,5 @@ async def read(server: CloudStackServer, *, timeout: float) -> Inventory:
         hosts=sorted(filter(None, map(_host, hosts)), key=lambda h: h.name),
         zones=sorted({z["name"] for z in zones if isinstance(z.get("name"), str)}),
         system=sorted(set(filter(None, map(_id, system)))),
+        pools=sorted(filter(None, map(_pool, pools)), key=lambda p: (p.name, p.id)),
     )
