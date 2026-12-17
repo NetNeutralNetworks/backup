@@ -37,6 +37,25 @@ link_known_hosts() {
 }
 link_known_hosts
 
+# Let libvirt's qemu+ssh transport reuse one connection per host.
+#
+# It runs the ssh client for every virsh call, a login each time. With this
+# config a call takes a session on the connection the last one opened, which
+# closes after 60 idle seconds. nc-backup's own ssh commands name another
+# ControlPath, so they never use a connection opened here.
+# (An operator-provided ~/.ssh/config is left untouched.)
+share_ssh_connections() {
+    local config mark
+    config="${HOME:-/root}/.ssh/config"
+    mark="# written by nc-backup"
+    if [ ! -e "$config" ] || [ "$(head -n1 "$config")" = "$mark" ]; then
+        printf '%s\nHost *\n    ControlMaster auto\n    ControlPath ~/.ssh/mux-%%C\n    ControlPersist 60\n' \
+            "$mark" > "$config"
+        chmod 600 "$config"
+    fi
+}
+share_ssh_connections
+
 # The server never generates certificates — it only consumes them. When
 # NC_BACKUP_INIT_CERTS is set (1/true), generate them via the client CLI before
 # serving; both commands are idempotent and never overwrite existing certs.

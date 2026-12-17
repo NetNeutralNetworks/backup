@@ -340,14 +340,20 @@ class RbdJobsMixin:
                 "nbctl hostkeys scan)"
             )
 
-    def _on_host(self, hv: Hypervisor, argv: list[str]) -> list[str]:
-        prefix = remote.ssh_prefix(hv, qemu_ssh_dir())
+    def _on_host(
+        self, hv: Hypervisor, argv: list[str], *, shared: bool = True
+    ) -> list[str]:
+        prefix = remote.ssh_prefix(hv, qemu_ssh_dir(), shared=shared)
         if prefix is None:
             raise JobError(f"no ssh key to run commands on hypervisor '{hv.name}'")
         return remote.command(prefix, argv)
 
-    def _rbd_argv(self, hv: Hypervisor, image: rbd.Image, args: list[str]) -> list[str]:
-        return self._on_host(hv, rbd.host_argv(image, args))
+    def _rbd_argv(
+        self, hv: Hypervisor, image: rbd.Image, args: list[str], *, stream: bool = False
+    ) -> list[str]:
+        """`rbd <args>` on the hypervisor; a `stream` of image data gets an
+        ssh connection of its own."""
+        return self._on_host(hv, rbd.host_argv(image, args), shared=not stream)
 
     def _host_file(
         self, hv: Hypervisor, op: str, path: str, record: Record, **io: Any
@@ -795,7 +801,9 @@ class RbdJobsMixin:
 
         async def export(dev: str, image: rbd.Image) -> tuple[int, bool]:
             final = chain / rbd.data_file(dev, job.level, run.ident)
-            argv = self._rbd_argv(run.hv, image, rbd.export_diff(image, snap, parent))
+            argv = self._rbd_argv(
+                run.hv, image, rbd.export_diff(image, snap, parent), stream=True
+            )
             partial = _partial(final, partials)
             async with gate:
                 if stop.is_set():  # another export failed while this one waited
@@ -1206,7 +1214,9 @@ class RbdJobsMixin:
                 created.append(image)
             for dev, (image, files) in plan.disks.items():
                 for path in files:
-                    argv = self._rbd_argv(hv, image, rbd.import_diff(image))
+                    argv = self._rbd_argv(
+                        hv, image, rbd.import_diff(image), stream=True
+                    )
                     self._rbd_say(
                         job,
                         log_file,

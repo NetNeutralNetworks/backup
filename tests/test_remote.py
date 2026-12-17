@@ -31,6 +31,32 @@ def test_ssh_prefix_pins_key_and_known_hosts(tmp_path):
     assert prefix[-2:] == ["--", "root@h1.example.com"]
 
 
+def test_ssh_prefix_shares_a_connection_but_not_for_a_stream(tmp_path, monkeypatch):
+    state = tmp_path / "s"
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(state))
+    monkeypatch.setattr(remote, "_MUX_ROOM", 1000)  # tmp paths are long
+    ssh = _ssh_dir(tmp_path)
+    prefix = remote.ssh_prefix(_hv(), ssh)
+    assert "ControlMaster=auto" in prefix and "ControlPersist=60" in prefix
+    assert f"ControlPath={state / 'ssh-mux'}/%C" in prefix
+    assert (state / "ssh-mux").stat().st_mode & 0o777 == 0o700
+    assert prefix[-2:] == ["--", "root@h1.example.com"]
+    stream = remote.ssh_prefix(_hv(), ssh, shared=False)
+    assert "ControlPath=none" in stream and "ControlMaster=auto" not in stream
+
+
+def test_ssh_prefix_does_not_share_without_room_for_a_socket(tmp_path, monkeypatch):
+    ssh = _ssh_dir(tmp_path)
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(tmp_path / ("d" * 60)))
+    assert "ControlPath=none" in remote.ssh_prefix(_hv(), ssh)
+    assert not (tmp_path / ("d" * 60)).exists()
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    monkeypatch.setattr(remote, "_MUX_ROOM", 1000)
+    monkeypatch.setenv("NC_BACKUP_STATE_DIR", str(blocked))
+    assert "ControlPath=none" in remote.ssh_prefix(_hv(), ssh)
+
+
 def test_ssh_prefix_tls_host_uses_port_22(tmp_path):
     prefix = remote.ssh_prefix(
         _hv("qemu+tls://{fqdn}:16514/system"), _ssh_dir(tmp_path)

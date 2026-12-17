@@ -834,6 +834,18 @@ Trust is **review-then-confirm**:
 - `hypervisor/remote.py`'s ssh calls (`rbd`, `qemu-img`, VM state files) pass
   the managed file as `UserKnownHostsFile` with `StrictHostKeyChecking=yes` and
   `BatchMode=yes`; `/etc/ssh/ssh_known_hosts` is read as well.
+- **One ssh connection per host** serves those calls (`ControlMaster`, socket
+  in `<state dir>/ssh-mux`, mode `0700`): a call takes a session on it instead
+  of logging in, and it closes after 60 idle seconds. An `rbd export-diff` or
+  `import-diff` stream logs in for itself, so image data shares no connection.
+  When the host allows no further session (sshd `MaxSessions`, 10 by default),
+  ssh logs in for that call. No other ssh of the service uses that directory,
+  so a shared connection is one checked against the managed `known_hosts`.
+- **libvirt's ssh** (`virsh` over `qemu+ssh://`) shares a connection per host
+  through the service user's `~/.ssh/config`, which the Docker entrypoint
+  writes unless the operator has one (first line `# written by nc-backup`):
+  `ControlMaster auto`, `ControlPath ~/.ssh/mux-%C`, `ControlPersist 60` for
+  `Host *`. A package install needs the same file for the same effect.
 - A Ceph RBD backup or restore is refused before its first command when the
   managed `known_hosts` has no key for the hypervisor's ssh host
   (`untrusted_login`), naming the host.
