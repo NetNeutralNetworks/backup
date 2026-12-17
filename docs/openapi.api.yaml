@@ -2878,6 +2878,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/schedules/oneoff/batch:
+    post:
+      tags:
+      - schedules
+      summary: Create Oneoff Batch
+      description: 'Back up several VMs, now or at `run_at`: one pending one-off each, which
+
+        the scheduler fires. An unknown VM refuses the whole request (404). A VM
+
+        that is busy or can''t start when its turn comes shows as a skipped or
+
+        failed job.'
+      operationId: create_oneoff_batch_api_v1_schedules_oneoff_batch_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OneoffBatchRequest'
+        required: true
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OneoffBatch'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/schedules/oneoff/{oneoff_id}:
     delete:
       tags:
@@ -5860,6 +5892,43 @@ components:
       - created_at
       - job_id
       title: Oneoff
+    OneoffBatch:
+      properties:
+        oneoffs:
+          items:
+            $ref: '#/components/schemas/Oneoff'
+          type: array
+          title: Oneoffs
+      type: object
+      required:
+      - oneoffs
+      title: OneoffBatch
+    OneoffBatchRequest:
+      properties:
+        uuids:
+          items:
+            type: string
+            format: uuid
+          type: array
+          maxItems: 500
+          minItems: 1
+          title: Uuids
+          description: The VMs to back up, each once.
+        run_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Run At
+          description: ISO 8601 time to run at; omitted or in the past runs now.
+        level:
+          anyOf:
+          - $ref: '#/components/schemas/BackupLevel'
+          - type: 'null'
+          description: Backup level override; defaults to each VM's type.
+      type: object
+      required:
+      - uuids
+      title: OneoffBatchRequest
     OneoffOutcome:
       properties:
         mode:

@@ -362,7 +362,7 @@ Top level — configuration, the app and its history store:
   `jobs/errors.py` holds
   `JobConflict`/`JobError`, re-exported from `jobs/manager.py`.
 - `jobs/scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
-  recurring backups + per-request date triggers for one-off (future) backups,
+  recurring backups + per-request date triggers for one-off backups,
   re-registered from the durable store on start/reload so they survive a restart.
 - `jobs/notifications.py` — pluggable failure alerts (JSM).
 
@@ -1063,6 +1063,10 @@ least-privilege `metrics` identity). Nothing is stored.
   and verify mutually exclusive for a VM. Scheduler records a **`skipped`** job
   for a busy VM; manual API calls get **409** with the running job's id.
 - Concurrency across VMs is bounded by `system.max_workers` (default CPU count).
+- **Scheduled submits:** the scheduler starts at most 8 backups at a time,
+  cron runs and one-offs alike, as each start locates its VM on the cluster's
+  hosts. The rest of a shared cron minute or of a batch wait their turn; a
+  one-off stays `pending`, and cancellable, while it waits.
 - **Per-hypervisor cap:** at most `system.max_concurrent_backups_per_hypervisor` backups
   (default **2**) run at once on any one hypervisor; a per-hypervisor
   `max_concurrent_backups` overrides it. Excess backups **queue** (stay `queued`,
@@ -1398,6 +1402,13 @@ distinct `command` events on the stream; suppressed by
   busy. Subject to the free-space guard, the per-VM `threshold` (may end
   `skipped`), and a post-backup verify phase (§6). A future `run_at` schedules it
   instead (§ scheduling).
+- **Several VMs at once:** `POST /schedules/oneoff/batch {uuids, level?,
+  run_at?}` (1–500 VMs, each once). Every VM becomes a pending one-off, due
+  now when `run_at` is omitted or past, and the scheduler fires them: the call
+  does not wait for a backup to start. An unknown VM refuses the whole request
+  (404). A VM that is busy when its turn comes is recorded `skipped`, one that
+  can't start as a failed job. The web UI's VMs page sends this for the VMs
+  selected there, `nbctl backup` for more than one uuid.
 - **Verify (on demand):** `POST /vms/{uuid}/verify {rotation?, chain?}` — a
   standalone `kind="verify"` job running `virtnbdrestore -o verify` on the chosen
   (default newest) chain, under the per-VM lock. Works for orphans too. 202. An
@@ -1596,6 +1607,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
 | `GET /schedules` | recurring cron schedules (with next-run times) + pending/recent one-off backups |
 | `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |
+| `POST /schedules/oneoff/batch` | a pending one-off for each of several VMs (`{uuids, run_at?, level?}`; all or none); needs `backup.run` |
 | `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
@@ -1653,7 +1665,8 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
   requires an explicit `--servers` list.
 
 - `backup <uuid> --follow` triggers then streams the job in one command;
-  `verify` supports `--follow` the same way.
+  `verify` supports `--follow` the same way. `backup <uuid> <uuid>…` queues
+  one backup per VM (`POST /schedules/oneoff/batch`) and takes no `--follow`.
 - A VM's `threshold` in `vms add/update` bodies accepts human sizes (`"1MB"`);
   the client converts it to bytes before the (bytes-only) API. `hostkeys
   confirm/reject` accept fingerprints, `--host`, or `--all`.

@@ -9,11 +9,15 @@ Two trigger kinds, both calling `JobManager.submit_backup` on the event loop:
   the source of truth, so these are re-registered on start and after every
   reload and survive a restart; a claim guard prevents a double-fire.
 
+A submit locates its VM on the cluster's hosts, so at most `_MAX_SUBMITS` run
+at once: the rest of a shared cron minute or a batch of one-offs wait their turn.
+
 `rotation` stays on croniter (folder math); this owns only *when to fire*.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import datetime
 import logging
@@ -31,6 +35,7 @@ from .manager import Job, JobConflict, JobManager
 logger = logging.getLogger(__name__)
 
 _ONEOFF_PREFIX = "oneoff:"  # APScheduler job-id namespace for one-off triggers
+_MAX_SUBMITS = 8
 
 
 class BackupScheduler:
@@ -45,6 +50,7 @@ class BackupScheduler:
         self._config = config_getter  # the config as it is backed up
         self._stopped = stopped  # whether CloudStack reports a VM stopped
         self._scheduler = AsyncIOScheduler(timezone="UTC")
+        self._gate = asyncio.Semaphore(_MAX_SUBMITS)
 
     @property
     def running(self) -> bool:
@@ -80,7 +86,7 @@ class BackupScheduler:
                     coalesce=True,
                     misfire_grace_time=grace,
                 )
-        for row in self._jobs.list_oneoff(status="pending"):
+        for row in self._jobs.list_oneoff(status="pending", limit=1000):
             self._register_oneoff(row["id"], row["run_at"])
 
     # -- one-off (future) backups ------------------------------------------
@@ -119,6 +125,12 @@ class BackupScheduler:
             self._scheduler.remove_job(f"{_ONEOFF_PREFIX}{oneoff_id}")
 
     async def _fire_oneoff(self, oneoff_id: str) -> None:
+        # Waits its turn while still pending, so it can be cancelled and
+        # survives a restart.
+        async with self._gate:
+            await self._run_oneoff(oneoff_id)
+
+    async def _run_oneoff(self, oneoff_id: str) -> None:
         # Claim atomically: a re-registered/duplicate trigger can't double-fire.
         if not self._jobs.claim_oneoff(oneoff_id):
             return
@@ -153,9 +165,10 @@ class BackupScheduler:
         vm = next((v for v in cluster.vms if v.uuid == uuid), None) if cluster else None
         if cluster is None or vm is None:
             return
-        await self._submit(
-            cluster, vm, None, "scheduler", f"scheduled backup for {uuid}"
-        )
+        async with self._gate:
+            await self._submit(
+                cluster, vm, None, "scheduler", f"scheduled backup for {uuid}"
+            )
 
     async def _submit(
         self,

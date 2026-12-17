@@ -126,3 +126,47 @@ def test_oneoff_invalid_run_at_is_400(tmp_path):
 def test_cancel_unknown_oneoff_is_404(tmp_path):
     client = TestClient(_app(tmp_path))
     assert client.delete("/api/v1/schedules/oneoff/nope").status_code == 404
+
+
+_U2 = "a2a2a2a2-2222-2222-2222-222222222222"
+
+
+def test_batch_makes_a_pending_oneoff_per_vm(tmp_path):
+    client = TestClient(_app(tmp_path))
+    r = client.post(
+        "/api/v1/schedules/oneoff/batch", json={"uuids": [_U1, _U2], "level": "full"}
+    )
+    assert r.status_code == 202
+    oneoffs = r.json()["oneoffs"]
+    assert [o["uuid"] for o in oneoffs] == [_U1, _U2]
+    assert {o["status"] for o in oneoffs} == {"pending"}
+    assert {o["level"] for o in oneoffs} == {"full"}
+    listed = client.get("/api/v1/schedules").json()["oneoff"]
+    assert {o["id"] for o in listed} == {o["id"] for o in oneoffs}
+    actions = [r["action"] for r in client.get("/api/v1/audit").json()["audit"]]
+    assert actions.count("schedule.oneoff.create") == 2
+
+
+def test_batch_keeps_a_future_run_at(tmp_path):
+    client = TestClient(_app(tmp_path))
+    body = client.post(
+        "/api/v1/schedules/oneoff/batch", json={"uuids": [_U1], "run_at": _FUTURE}
+    ).json()
+    assert body["oneoffs"][0]["run_at"] == _FUTURE
+
+
+def test_batch_with_an_unknown_vm_schedules_nothing(tmp_path):
+    client = TestClient(_app(tmp_path))
+    r = client.post(
+        "/api/v1/schedules/oneoff/batch",
+        json={"uuids": [_U1, "99999999-9999-9999-9999-999999999999"]},
+    )
+    assert r.status_code == 404
+    assert client.get("/api/v1/schedules").json()["oneoff"] == []
+
+
+def test_batch_refuses_bad_lists(tmp_path):
+    client = TestClient(_app(tmp_path))
+    for uuids in ([], [_U1, _U1], ["nope"]):
+        r = client.post("/api/v1/schedules/oneoff/batch", json={"uuids": uuids})
+        assert r.status_code == 422, uuids

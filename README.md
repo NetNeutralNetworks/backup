@@ -235,6 +235,7 @@ nbctl domains cluster-a           # discover libvirt domains to add
 nbctl vms add cluster-a --json '{"uuid": "...", "schedule": "0 1 * * *"}'
 
 nbctl backup <uuid> [--level full|inc|diff|copy|auto]   # manual run
+nbctl backup <uuid> <uuid> …      # one queued backup per VM
 nbctl jobs                        # history (newest first)
 nbctl stream <job-id>             # live output (SSE)
 nbctl cancel <job-id>

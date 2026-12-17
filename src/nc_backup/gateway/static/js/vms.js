@@ -439,15 +439,20 @@ export function srvHead(allScope) {
   return allScope ? "<th>Server</th>" : "";
 }
 
+const VM_PAGE = 100;  // rows drawn at once
+const vmKey = (vm) => `${vm.server || ""}|${vm.uuid}`;
+
 /* The VMs table. Identical in both scopes bar the Server column; `simple`
- * drops the columns only an operator editing schedules needs. */
-function vmsTableHtml(vms, simple, allScope) {
+ * drops the columns only an operator editing schedules needs. `picked` holds
+ * the keys of the selected VMs. */
+function vmsTableHtml(vms, simple, allScope, picked) {
   const cols = allScope ? `<col style="width:130px">` : "";
   return `<table class="fixed-cols">
-    <colgroup>${cols}<col>${simple ? "" : `<col style="width:150px">`}<col style="width:80px"><col style="width:150px">${simple ? "" : `<col style="width:110px">`}<col style="width:180px">${simple ? "" : `<col style="width:150px">`}<col style="width:220px"></colgroup>
-    <thead><tr>${srvHead(allScope)}<th>VM</th>${simple ? "" : "<th>Cluster</th>"}<th>Type</th><th>Schedule</th>${simple ? "" : "<th>State</th>"}<th>Last backup</th>${simple ? "" : "<th>Next backup</th>"}<th></th></tr></thead>
+    <colgroup><col style="width:28px">${cols}<col>${simple ? "" : `<col style="width:150px">`}<col style="width:80px"><col style="width:150px">${simple ? "" : `<col style="width:110px">`}<col style="width:180px">${simple ? "" : `<col style="width:150px">`}<col style="width:220px"></colgroup>
+    <thead><tr><th><input type="checkbox" id="vm-all" title="select all found"></th>${srvHead(allScope)}<th>VM</th>${simple ? "" : "<th>Cluster</th>"}<th>Type</th><th>Schedule</th>${simple ? "" : "<th>State</th>"}<th>Last backup</th>${simple ? "" : "<th>Next backup</th>"}<th></th></tr></thead>
     <tbody>${vms.map((vm) => `
       <tr class="clickable" onclick="openVm('${escJs(vm.server || "")}','${escJs(vm.uuid)}')">
+        <td onclick="event.stopPropagation()"><input type="checkbox" data-pick="${esc(vmKey(vm))}"${picked.has(vmKey(vm)) ? " checked" : ""}></td>
         ${srvCell(vm.server)}
         <td>${simple ? esc(vm.name || vm.uuid) : vmCell(vm.name, vm.uuid)}</td>
         ${simple ? "" : `<td class="small">${esc(vm.cluster || "—")}</td>`}
@@ -494,10 +499,15 @@ window.openVm = (server, uuid) => {
   location.hash = `#/vms/${encodeURIComponent(uuid)}`;
 };
 
+/* The VMs page: searched, drawn a page at a time, and with a selection that
+ * holds across pages and searches, to back up several VMs in one go. */
 export async function renderVms() {
   const allScope = isAllScope();
   const { vms, orphans, asOf, clusters } = await loadVms();
   const simple = vmView === "simple";
+  const picked = new Set();
+  let found = vms;
+  let page = 0;
   main.innerHTML = `
     <div class="toolbar"><h1>VMs</h1><span class="spacer"></span>
       ${segmentedHtml("vm-view", simple)}
@@ -505,15 +515,80 @@ export async function renderVms() {
         ${clusters.length ? "" : `disabled title="add a cluster first"`}>Add VM…</button>
     </div>
     ${scopeContextHtml(asOf)}
-    <div class="panel table-wrap">
-      ${vms.length ? vmsTableHtml(vms, simple, allScope) : `<div class="empty">no VMs configured</div>`}
+    <div class="toolbar">
+      <input type="text" id="vm-q" placeholder="Search name, UUID or cluster" autocomplete="off">
+      <span class="spacer"></span>
+      <span class="muted small" id="vm-count"></span>
+      <button class="slim" id="vm-prev">Previous</button>
+      <button class="slim" id="vm-next">Next</button>
     </div>
+    <div class="toolbar" id="vm-bulk" data-perm="backup.run" hidden>
+      <b id="vm-bulk-n"></b>
+      <button class="slim primary" data-bulk="backup">Back up…</button>
+      <span class="spacer"></span>
+      <button class="slim" data-bulk="clear">Clear selection</button>
+    </div>
+    <div class="panel table-wrap" id="vm-table"></div>
     ${orphansPanelHtml(orphans, allScope)}`;
+  const table = $("#vm-table");
+
+  const drawBulk = () => {
+    const all = $("#vm-all", table);
+    if (all) all.checked = found.length > 0 && found.every((vm) => picked.has(vmKey(vm)));
+    const bulk = $("#vm-bulk");
+    if (!bulk) return;  // removed: the caller may not run backups
+    bulk.hidden = !picked.size;
+    $("#vm-bulk-n", bulk).textContent = `${picked.size} selected`;
+  };
+  const draw = () => {
+    const q = $("#vm-q").value.trim().toLowerCase();
+    found = q
+      ? vms.filter((vm) => `${vm.name || ""} ${vm.uuid} ${vm.cluster || ""}`.toLowerCase().includes(q))
+      : vms;
+    page = Math.max(0, Math.min(page, Math.ceil(found.length / VM_PAGE) - 1));
+    const first = page * VM_PAGE;
+    const rows = found.slice(first, first + VM_PAGE);
+    table.innerHTML = rows.length
+      ? vmsTableHtml(rows, simple, allScope, picked)
+      : `<div class="empty">${vms.length ? "no VMs match" : "no VMs configured"}</div>`;
+    $("#vm-count").textContent = found.length > VM_PAGE
+      ? `${first + 1}–${first + rows.length} of ${found.length}` : `${found.length} VMs`;
+    $("#vm-prev").hidden = $("#vm-next").hidden = found.length <= VM_PAGE;
+    $("#vm-prev").disabled = page === 0;
+    $("#vm-next").disabled = first + VM_PAGE >= found.length;
+    wireBackupButtons(table);
+    wireVmEditButtons(vms, table);
+    wireVmRemoveButtons(vms, table);
+    drawBulk();
+  };
+
+  $("#vm-q").addEventListener("input", () => { page = 0; draw(); });
+  $("#vm-prev").addEventListener("click", () => { page -= 1; draw(); });
+  $("#vm-next").addEventListener("click", () => { page += 1; draw(); });
+  table.addEventListener("change", (e) => {
+    const set = (key) => (e.target.checked ? picked.add(key) : picked.delete(key));
+    if (e.target.id === "vm-all") {
+      found.forEach((vm) => set(vmKey(vm)));
+      draw();
+    } else if (e.target.dataset.pick) {
+      set(e.target.dataset.pick);
+      drawBulk();
+    }
+  });
+  $("#vm-bulk").addEventListener("click", (e) => {
+    const k = e.target.dataset.bulk;
+    if (k === "clear") { picked.clear(); draw(); }
+    if (k === "backup") {
+      scheduleDialog({
+        targets: vms.filter((vm) => picked.has(vmKey(vm)))
+          .map((vm) => ({ server: vm.server || currentServer, uuid: vm.uuid })),
+        onDone: () => { picked.clear(); draw(); },
+      });
+    }
+  });
   $("#vm-add")?.addEventListener("click", () =>
     vmAddDialog(clusters[0].name, { clusters }));
-  wireBackupButtons();
-  wireVmEditButtons(vms);
-  wireVmRemoveButtons(vms);
+  draw();
   wireOrphanButtons(orphans);
   wireViewToggle("#vm-view", vmView, "nc-vm-view", (v) => { setVmView(v); renderVms(); });
 }
