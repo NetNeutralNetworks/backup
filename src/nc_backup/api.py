@@ -21,6 +21,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import __version__
 from .auth.rbac import Permission
@@ -45,6 +46,7 @@ from .metrics.store import MetricsBus, MetricsStore
 from .repository.cache import DiscoveryCache, HostSampler, RepositoryCache
 from .repository.mount import MountConflict, MountError, MountManager, MountNotFound
 from .routers import ALL_ROUTERS
+from .util import GZIP_OPTIONS
 from .virtual_infrastructure.inventory import Inventory, VirtualInfrastructureCache
 
 logger = logging.getLogger(__name__)
@@ -257,6 +259,7 @@ def create_api_app(
         lifespan=lifespan,
         dependencies=[Depends(resolve_identity)],
     )
+    app.add_middleware(GZipMiddleware, **GZIP_OPTIONS)
 
     def _openapi() -> dict[str, Any]:
         schema = FastAPI.openapi(app)

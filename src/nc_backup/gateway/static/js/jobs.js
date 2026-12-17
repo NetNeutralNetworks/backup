@@ -1,6 +1,6 @@
 /* ---------------- jobs ---------------- */
 
-import { availableServers, currentServer, liveCharts, liveListeners, vmNames } from "./state.js";
+import { availableServers, currentServer, liveListeners, vmNames } from "./state.js";
 import {
   $,
   api,
@@ -33,7 +33,7 @@ import {
 } from "./core.js";
 import { C_BLUE, C_GOLD, C_GREEN, C_TERRA, ncChart, ratePoints } from "./charts.js";
 import { describeCron, logView, openModal, parseCron, serverOptionsHtml, wireForm } from "./components.js";
-import { openFleetStream, upsertJobEvent } from "./live.js";
+import { addLiveChart, openFleetStream, upsertJobEvent } from "./live.js";
 import { renderMountJob } from "./vms.js";
 import { onCleanup } from "./main.js";
 
@@ -564,7 +564,7 @@ function loadJobCharts(job) {
       : `<div class="empty">${isLive ? "run in progress…" : "no summary for this run"}</div>`;
   }
   refreshTiles();
-  if (isLive) liveCharts.push({ draw: refreshTiles, live: true, kind: "summary" });
+  if (isLive) addLiveChart({ draw: refreshTiles, live: true, kind: "summary" });
 
   const opts = { noRange: true, domain, live: isLive, kind: "resource" };
   // A backup job's inline verify runs as a separate subprocess whose /proc

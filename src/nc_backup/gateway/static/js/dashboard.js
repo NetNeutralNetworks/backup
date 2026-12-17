@@ -1,6 +1,6 @@
 /* ---------------- dashboard ---------------- */
 
-import { currentServer, liveCharts, vmNames } from "./state.js";
+import { currentServer, vmNames } from "./state.js";
 import {
   $,
   cachedApi,
@@ -21,7 +21,7 @@ import {
   vmCell,
 } from "./core.js";
 import { backupBars, fleetBackupBarsLoader, fleetSuccessLoader, fmtSecs, ncChart, successBucket, svgGauge } from "./charts.js";
-import { connectFleetMetricsStream, openFleetStream, upsertJobEvent } from "./live.js";
+import { addLiveChart, connectFleetMetricsStream, openFleetStream, upsertJobEvent } from "./live.js";
 import { srvCell, srvHead } from "./vms.js";
 import { jobsTable } from "./jobs.js";
 import { onCleanup } from "./main.js";
@@ -137,7 +137,7 @@ export async function renderDashboard() {
     onCleanup(connectFleetMetricsStream());
   } else {
     loadDashboardStats();
-    liveCharts.push({ draw: loadDashboardStats, live: true, kind: "host" });
+    addLiveChart({ draw: loadDashboardStats, live: true, kind: "host" });
   }
 
   // Next scheduled runs: recurring next_run + pending one-off run_at, soonest 10.

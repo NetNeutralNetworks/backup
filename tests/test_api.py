@@ -442,6 +442,12 @@ def test_validate_config_on_read_only_app_is_400():
     assert resp.status_code == 400
 
 
+def test_large_responses_are_compressed(tmp_path):
+    client, _ = _app_with_secret(tmp_path)
+    assert client.get("/openapi.json").headers["content-encoding"] == "gzip"
+    assert "content-encoding" not in client.get("/health").headers  # small
+
+
 # ---- POST /config/secret (audited admin reveal) -----------------------------
 
 
@@ -456,6 +462,7 @@ def test_reveal_secret_returns_value_and_audits(tmp_path):
         "value": "SUPER-SECRET",
     }
     assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["content-encoding"] == "identity"  # never compressed
     # One audit row per reveal: the path, never the value.
     rows = client.get("/api/v1/audit").json()["audit"]
     row = next(r for r in rows if r["action"] == "config.secret.reveal")

@@ -11,7 +11,21 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
+
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
+
+# GZipMiddleware's settings in both services: JSON, text and the UI's files are
+# compressed. Event streams are not (Starlette's own list), nor are downloads,
+# which would lose their length.
+GZIP_OPTIONS: dict[str, Any] = {
+    "minimum_size": 1024,
+    "compresslevel": 6,
+    "exclude_content_types": (
+        *DEFAULT_EXCLUDED_CONTENT_TYPES,
+        "application/octet-stream",
+    ),
+}
 
 # Concurrent hypervisor probes per sweep (discovery, hostkey scans).
 MAX_PROBES = 8
