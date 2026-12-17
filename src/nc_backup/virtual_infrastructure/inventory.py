@@ -69,12 +69,18 @@ class VirtualInfrastructureCache:
     async def get(
         self, server: VirtualInfrastructure, *, refresh: bool = False
     ) -> Snapshot:
+        def current() -> Snapshot | None:
+            cached = self._entries.get(server.name)
+            return cached if cached is not None and cached.current(server) else None
+
+        # Not behind the lock: a read under way does not hold up the last one.
+        if not refresh and (snap := current()) is not None:
+            return snap
         lock = self._locks.setdefault(server.name, asyncio.Lock())
         async with lock:
-            cached = self._entries.get(server.name)
-            if cached is not None and cached.current(server) and not refresh:
-                return cached
-            snap = await self._read(server, cached)
+            if not refresh and (snap := current()) is not None:
+                return snap
+            snap = await self._read(server, self._entries.get(server.name))
             self._entries[server.name] = snap
             return snap
 
@@ -216,22 +222,6 @@ class Inventory:
             seen = self._load().get(cluster.name)
         return seen if seen is not None and seen.source == _source(cluster) else None
 
-    def stale(self, cluster: Cluster) -> bool:
-        """Whether a view of the cluster should read it first: never read, or
-        not read in the background and last read an interval ago."""
-        seen = self.seen(cluster)
-        if seen is None or seen.as_of is None:
-            return True
-        if cluster.cloudstack is not None or protection.needs_discovery(cluster):
-            return False
-        interval = self._config().config.system.inventory_refresh_seconds
-        try:
-            read = datetime.datetime.fromisoformat(seen.as_of)
-            age = datetime.datetime.now(datetime.UTC) - read
-        except ValueError, TypeError:  # not a time this service wrote
-            return True
-        return age.total_seconds() > interval
-
     def stopped(self, cluster: Cluster, uuid: str) -> bool:
         """Whether CloudStack last reported the VM stopped."""
         seen = self.seen(cluster) if cluster.cloudstack is not None else None
@@ -274,16 +264,17 @@ class Inventory:
 
     # -- reading ------------------------------------------------------------
 
-    async def refresh(self, only: str | None = None) -> None:
-        """Read CloudStack and the clusters whose VM list decides what is
-        backed up; `only` reads that one cluster whether it needs it or not."""
+    async def refresh(self, only: str | None = None, *, missing: bool = False) -> None:
+        """Read CloudStack and every cluster's hypervisors; `only` reads that
+        one cluster. `missing` reads only what was never read and takes the
+        rest from the last read: enough after a config change."""
         async with self._refreshing:
             cfg = self._config()
             clusters = [c for c in cfg.clusters if only in (None, c.name)]
             servers = {s.name: s for s in cfg.virtual_infrastructure}
             wanted = {c.cloudstack.server for c in clusters if c.cloudstack}
             snaps = {
-                name: await self._infrastructure.get(servers[name], refresh=True)
+                name: await self._infrastructure.get(servers[name], refresh=not missing)
                 for name in sorted(wanted)
                 if name in servers
             }
@@ -293,10 +284,10 @@ class Inventory:
                 old = self.seen(cluster)
                 if cluster.cloudstack is not None:
                     new = self._zone(cluster, snaps.get(cluster.cloudstack.server), old)
-                elif only or protection.needs_discovery(cluster):
-                    new = await asyncio.to_thread(self._domains, cluster, old)
-                else:
+                elif missing and old is not None:
                     continue
+                else:
+                    new = await asyncio.to_thread(self._domains, cluster, old)
                 with self._lock:
                     self._load()[cluster.name] = new
                 changed = (
@@ -427,12 +418,16 @@ class Inventory:
 
     async def _run(self) -> None:
         assert self._wake is not None
+        poked = False
         while True:
             try:
-                await self.refresh()
+                await self.refresh(missing=poked)
             except Exception:  # a failed read must never take the loop down
                 logger.exception("inventory refresh failed")
             interval = self._config().config.system.inventory_refresh_seconds
-            with contextlib.suppress(TimeoutError):
+            try:
                 await asyncio.wait_for(self._wake.wait(), interval)
+                poked = True
+            except TimeoutError:
+                poked = False
             self._wake.clear()

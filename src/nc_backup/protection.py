@@ -143,11 +143,3 @@ def resolve(cluster: Cluster, seen: Iterable[Candidate]) -> list[Resolved]:
             )
         )
     return out
-
-
-def needs_discovery(cluster: Cluster) -> bool:
-    """Whether the cluster's VM list decides what is backed up."""
-    protection = cluster.protection
-    return protection.mode == ProtectionMode.ALL or any(
-        r.match.vms is None for r in protection.rules
-    )

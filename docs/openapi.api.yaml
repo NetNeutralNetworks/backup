@@ -680,9 +680,7 @@ paths:
 
         Served from the last read. `?refresh=true` reads CloudStack or the
 
-        cluster''s hypervisors first, as does a cluster never read, or one whose
-
-        VMs no rule needs and that was last read `inventory_refresh_seconds` ago.'
+        cluster''s hypervisors first, as does a cluster never read.'
       operationId: cluster_inventory_api_v1_clusters__cluster__inventory_get
       parameters:
       - name: cluster

@@ -397,14 +397,13 @@ async def cluster_inventory(
     comes from. A CloudStack zone's hosts are listed too.
 
     Served from the last read. `?refresh=true` reads CloudStack or the
-    cluster's hypervisors first, as does a cluster never read, or one whose
-    VMs no rule needs and that was last read `inventory_refresh_seconds` ago.
+    cluster's hypervisors first, as does a cluster never read.
     """
     state = request.app.state
     _, c = cluster_or_404(state, cluster)
     inventory = state.inventory
-    if refresh or inventory.stale(c):
-        await inventory.refresh(only=cluster)
+    if refresh or inventory.seen(c) is None:
+        await inventory.refresh(only=cluster, missing=not refresh)
         _, c = cluster_or_404(state, cluster)
     seen = inventory.seen(c)
     store = state.metrics()

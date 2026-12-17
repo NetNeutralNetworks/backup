@@ -17,6 +17,7 @@ from nc_backup.api import create_api_app
 from nc_backup.config import AppConfig, CloudStackServer, redacted_dict
 from nc_backup.virtual_infrastructure import cloudstack
 from nc_backup.virtual_infrastructure.cloudstack import CloudStackError, CloudStackVm
+from nc_backup.virtual_infrastructure.inventory import VirtualInfrastructureCache
 
 URL = "https://cloud.example/client/api"
 VM1 = "a1a1a1a1-1111-4111-8111-111111111111"
@@ -181,6 +182,31 @@ def test_api_errors_are_raised_without_the_key(monkeypatch):
     _use(monkeypatch, httpx.MockTransport(lambda r: httpx.Response(200, text="<html>")))
     with pytest.raises(CloudStackError, match="not a JSON reply"):
         asyncio.run(cloudstack.read(_server(), timeout=5))
+
+
+def test_the_last_read_is_served_while_another_is_under_way(monkeypatch):
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+        reads = 0
+
+        async def read(server, *, timeout):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                started.set()
+                await release.wait()
+            return cloudstack.Inventory(vms=[], hosts=[], zones=[f"z{reads}"])
+
+        monkeypatch.setattr(cloudstack, "read", read)
+        cache = VirtualInfrastructureCache(AppConfig)
+        assert (await cache.get(_server())).zones == ["z1"]
+        slow = asyncio.create_task(cache.get(_server(), refresh=True))
+        await started.wait()
+        assert (await asyncio.wait_for(cache.get(_server()), 1)).zones == ["z1"]
+        release.set()
+        assert (await slow).zones == ["z2"]
+
+    asyncio.run(scenario())
 
 
 # ---- API --------------------------------------------------------------------
