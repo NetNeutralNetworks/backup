@@ -42,6 +42,28 @@ FROM ubuntu:26.04 AS downloader
 ARG VIRTNBDBACKUP_VERSION=2.55
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb
 
+# TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/326 is
+# open: with both set (the Makefile does), the .deb is built from that commit
+# of a fork instead. Revert this once the pull request is merged or declined.
+ARG VIRTNBDBACKUP_REPO=
+ARG VIRTNBDBACKUP_REF=
+RUN [ -z "${VIRTNBDBACKUP_REPO}${VIRTNBDBACKUP_REF}" ] || { \
+        # a full commit hash: a branch or tag could move
+        echo "$VIRTNBDBACKUP_REF" | grep -Eqx '[0-9a-f]{40}' \
+        && echo "$VIRTNBDBACKUP_REPO" | grep -Eqx '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends ca-certificates curl \
+            build-essential debhelper dh-python fakeroot python3-all python3-setuptools python3-stdeb \
+            python3-libnbd python3-libvirt python3-lxml python3-paramiko python3-colorlog \
+        && curl -fsSL "https://github.com/${VIRTNBDBACKUP_REPO}/archive/${VIRTNBDBACKUP_REF}.tar.gz" \
+            | tar -xz -C /tmp \
+        && cd "/tmp/virtnbdbackup-${VIRTNBDBACKUP_REF}" \
+        # its setup.py names no maintainer, which dpkg requires; its test
+        # discovery imports the runtime dependencies, which are not here
+        && DEB_BUILD_OPTIONS=nocheck python3 setup.py --command-packages=stdeb.command \
+            sdist_dsc --maintainer "nc-backup image build <root@localhost>" bdist_deb \
+        && cp deb_dist/virtnbdbackup_*_all.deb /downloads/virtnbdbackup.deb; }
+
 
 ########################################################################
 # Runtime

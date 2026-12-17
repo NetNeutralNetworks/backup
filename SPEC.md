@@ -1729,6 +1729,10 @@ behaviour.
 
 - Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.55
   `.deb` + `libvirt-clients` + `qemu-utils`; entrypoint runs `both` / `api` / `gateway`.
+  TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/326 is
+  open: `make up` / `make update` build that `.deb` from the pull request's
+  commit in our fork (2.55 with a `virtnbdmap` that reads incremental backups
+  in place). Revert once the pull request is merged or declined.
 - Or install the package (`pip install .`) and run `serve-api` / `serve-gateway`.
 - `scripts/Makefile` builds a lab on a throwaway machine or CI runner, each
   part by its own target (`make -C scripts help`):

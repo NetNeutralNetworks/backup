@@ -34,6 +34,12 @@ COMPOSE = docker compose $(if $(HAS_API),--profile api) $(if $(HAS_GATEWAY),--pr
 # Builds the image both services share (building it twice in parallel collides);
 # the shell runs there: the API container, else the gateway's.
 MAIN_SERVICE = $(if $(HAS_API),nc-backup-api,nc-backup-gateway)
+# TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/326 is
+# open: the image gets virtnbdbackup 2.55 with that pull request's virtnbdmap
+# (incremental backups read in place, not replayed), built from this commit of
+# our fork. Revert this once the pull request is merged or declined.
+VIRTNBDBACKUP_FORK = --build-arg VIRTNBDBACKUP_REPO=NetNeutralNetworks/virtnbdbackup \
+  --build-arg VIRTNBDBACKUP_REF=f946dea5959acdd76f57a66a3188754c04ab0b2a
 SERVICE ?=
 
 # ---------------------------------------------------------------- helpers
@@ -106,7 +112,7 @@ install: _env ## First install on a new host: Docker, nbd, ../volumes, configs, 
 
 .PHONY: up
 up: _env _configs ## Build and start, then wait until healthy
-	$(COMPOSE) build $(MAIN_SERVICE)
+	$(COMPOSE) build $(VIRTNBDBACKUP_FORK) $(MAIN_SERVICE)
 	$(COMPOSE) up -d --wait
 	@$(MAKE) --no-print-directory _enroll ps
 
@@ -139,7 +145,7 @@ update: _env _configs ## git pull, build, restart when no job runs (FORCE=1 skip
 	@git diff --quiet && git diff --cached --quiet || \
 	  { echo "Uncommitted changes in the tree: commit or stash them first."; exit 1; }
 	git pull --ff-only
-	$(COMPOSE) build --pull $(MAIN_SERVICE)
+	$(COMPOSE) build --pull $(VIRTNBDBACKUP_FORK) $(MAIN_SERVICE)
 	@$(MAKE) --no-print-directory _idle
 	$(COMPOSE) up -d --wait
 	@$(MAKE) --no-print-directory _enroll ps
