@@ -10,10 +10,12 @@ served at ``/ui/schema`` for the SPA's typed forms.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import ipaddress
 import logging
 import math
 import pathlib
+import re
 import secrets
 import ssl
 import sys
@@ -27,6 +29,7 @@ import httpx2 as httpx
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import (
@@ -47,6 +50,7 @@ from ..config import AuthMode, CoreConfig, GatewayConfig, server_bundle, state_d
 from ..auth.passwords import hash_password, verify_password
 from ..auth.rbac import Permission, role_grants
 from ..auth.security import ASSERTION_HEADER, ASSERTION_TTL, mint_assertion
+from ..util import GZIP_OPTIONS
 from .broker import EventBroker
 from .cache import FleetCache
 from .fleet import SharedResults, make_fleet_routes
@@ -59,6 +63,47 @@ from .responses import admin_required, cross_origin_refused, unauthorized
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
+# A relative `src`/`href` of the UI's page: one of its own files.
+_OWN_FILE = re.compile(r'\b(src|href)="(?![a-z]+:|[/#])([^"]+)"')
+_IMPORT = re.compile(r'(?:from|import) "\./([\w-]+\.js)"')
+
+
+class _KeptFiles(StaticFiles):
+    """The UI's files under `/static/<stamp>/`. The stamp changes with the
+    files, so a browser may keep what it got under one."""
+
+    def file_response(self, *args: object, **kwargs: object) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["cache-control"] = "public, max-age=31536000, immutable"
+        return response
+
+
+def _modules() -> list[str]:
+    """`main.js` and every module it loads, directly or not."""
+    found: list[str] = []
+    todo = ["main.js"]
+    while todo:
+        name = todo.pop()
+        if name not in found:
+            found.append(name)
+            text = (STATIC_DIR / "js" / name).read_text(encoding="utf-8")
+            todo += _IMPORT.findall(text)
+    return found
+
+
+def index(request: Request) -> Response:
+    """The UI's page, pointing at its files under the current stamp (their
+    names, sizes and change times) and preloading its modules."""
+    stats = [(p, p.stat()) for p in sorted(STATIC_DIR.rglob("*")) if p.is_file()]
+    seen = [(str(p), stat.st_size, stat.st_mtime_ns) for p, stat in stats]
+    base = f"/static/{hashlib.sha256(repr(seen).encode()).hexdigest()[:16]}/"
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    preload = "".join(
+        f'<link rel="modulepreload" href="{base}js/{name}">' for name in _modules()
+    )
+    html = _OWN_FILE.sub(rf'\1="{base}\2"', html)
+    return HTMLResponse(html.replace("</head>", f"{preload}</head>", 1))
+
 
 # A valid hash to verify against when a login names an unknown user, so the
 # response time doesn't reveal whether the username exists.
@@ -187,8 +232,9 @@ _SECURITY_HEADERS: dict[str, str] = {
     "referrer-policy": "no-referrer",
     "cross-origin-opener-policy": "same-origin",
     "permissions-policy": "geolocation=(), camera=(), microphone=(), payment=()",
-    # Force revalidation instead of stale caches: static files answer 304 via
-    # StaticFiles' ETag/Last-Modified (ESM imports can't carry ?v= busters),
+    # Force revalidation instead of stale caches: the UI's page and a static
+    # file asked for outside `/static/<stamp>/` answer 304 via StaticFiles'
+    # ETag/Last-Modified,
     # and API responses are dynamic. Skipped when a response sets its own.
     "cache-control": "no-cache",
 }
@@ -954,6 +1000,8 @@ def create_app(
         Route("/s/{server}/docs", api_docs, methods=["GET"]),
         Route("/s/{server}/openapi.json", proxy_openapi, methods=["GET"]),
         Route("/s/{server}/api/{path:path}", proxy, methods=methods),
+        Route("/", index, methods=["GET"]),
+        Mount("/static/{stamp}", _KeptFiles(directory=STATIC_DIR)),
         Mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static"),
     ]
     # SessionMiddleware needs itsdangerous. A random secret means sessions drop
@@ -976,6 +1024,7 @@ def create_app(
             same_site="lax",
             https_only=True,
         ),
+        Middleware(GZipMiddleware, **GZIP_OPTIONS),
     ]
     app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.clients = clients  # exposed for tests / introspection

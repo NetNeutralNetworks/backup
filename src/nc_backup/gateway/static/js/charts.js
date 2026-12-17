@@ -1,6 +1,6 @@
 /* Chart series colors — the single source for every hardcoded series color. */
 
-import { liveCharts } from "./state.js";
+import { addLiveChart } from "./live.js";
 import { esc, fleet, serverLabel, sinceQ, vmShort } from "./core.js";
 export const C_BLUE = "#4a90d9", C_TERRA = "#e2725b", C_GREEN = "#5cb85c", C_GOLD = "#c9a227";
 const C_RED = "#e05a4e";  // matches --err (dark)
@@ -469,7 +469,7 @@ export function ncChart(parent, loader, opts = {}) {
     if (opts.onInit) opts.onInit(rec.inst, rec);
   }
   if (sel) sel.addEventListener("change", () => draw(true));
-  liveCharts.push({ draw: () => draw(false), live: !!opts.live, kind: opts.kind });
+  addLiveChart({ draw: () => draw(false), live: !!opts.live, kind: opts.kind });
   draw();
   return draw;
 }

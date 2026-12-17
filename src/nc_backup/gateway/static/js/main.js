@@ -33,7 +33,6 @@ import {
 import { disposeCharts, registerEchartsThemes, rethemeCharts } from "./charts.js";
 import {
   connectEvents,
-  connectMetricsStream,
   disconnectEvents,
   disconnectMetricsStream,
 } from "./live.js";
@@ -103,6 +102,7 @@ function renderNav() {
 export async function route() {
   for (const fn of viewCleanups.splice(0)) { try { fn(); } catch { /* ignore */ } }
   liveCharts.length = 0;  // drop the previous page's chart handles
+  disconnectMetricsStream();  // a page with a live chart opens it again
   disposeCharts(true);    // tear down ECharts instances before wiping #main
   const [view = "dashboard", arg, arg2] = location.hash.replace(/^#\//, "").split("/");
   document.querySelectorAll(".nav-item").forEach((n) =>
@@ -338,7 +338,6 @@ async function boot() {
   renderFooterVersion();
   installActivityKeepalive();
   connectEvents();
-  connectMetricsStream();
   route();
 }
 

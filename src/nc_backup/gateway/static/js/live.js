@@ -33,7 +33,9 @@ function setConn(ok) {
  * blind poll. Events carry a type (host / host_detail / resource); a chart
  * registered with a matching `kind` redraws on just that type, an unkinded
  * live chart on any. A burst coalesces into one redraw. While the stream is
- * down (metrics disabled, old server), a slow fallback timer takes over. */
+ * down (metrics disabled, old server), a slow fallback timer takes over.
+ * The stream is open only while the page has a live chart (`addLiveChart`):
+ * a browser allows few connections per origin and each stream holds one. */
 let metricsSource = null;
 let metricsStreamUp = false;
 const pendingRedraws = new Set();
@@ -53,7 +55,18 @@ export function scheduleLiveRedraw(kind) {
   }, 250);
 }
 
-export function connectMetricsStream() {
+/* Register a chart for redraws; a live one opens the metrics stream. */
+export function addLiveChart(chart) {
+  liveCharts.push(chart);
+  if (chart.live && !metricsSource) connectMetricsStream();
+}
+
+/* Point an open stream at the server now active. */
+export function rebindMetricsStream() {
+  if (metricsSource) connectMetricsStream();
+}
+
+function connectMetricsStream() {
   disconnectMetricsStream();
   const source = new EventSource(`${serverBase()}/api/v1/metrics/stream`);
   metricsSource = source;

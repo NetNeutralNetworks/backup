@@ -220,6 +220,8 @@ def reveal_config_secret(
             raise HTTPException(404, f"secret field '{body.path}' is not set")
     audit(state, ident, "config.secret.reveal", target=body.path)
     response.headers["Cache-Control"] = "no-store"
+    # Never compressed: the body holds a secret next to text the request chose.
+    response.headers["Content-Encoding"] = "identity"
     return {"path": body.path, "value": node}
 
 

@@ -30,8 +30,11 @@ lives in its own module (`dashboard.js`, `vms.js`, `jobs.js`, …) over shared
 plumbing (`core.js` helpers/API, `charts.js` ECharts infra, `components.js`
 dialogs/cron editor, `live.js` SSE). Shared mutable state lives in `state.js`:
 imported bindings are read-only, so cross-module writes go through its
-setters. Caching is `Cache-Control: no-cache` + the StaticFiles ETag — every
-load revalidates (304s when unchanged), so there are no `?v=` cache busters.
+setters. The gateway serves `index.html` with its files under
+`/static/<stamp>/` and a `modulepreload` link per module. The stamp is taken
+from the files' names, sizes and change times on every load of the page, and a
+file under it is `immutable`: a browser fetches each once per change. The page
+itself is `Cache-Control: no-cache` and revalidates by ETag.
 The vendored ECharts stays a classic script; modules use the `echarts` global.
 
 ## Run

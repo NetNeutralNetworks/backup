@@ -10,7 +10,7 @@ import {
   setCurrentServer,
   vmNames,
 } from "./state.js";
-import { connectEvents, connectMetricsStream } from "./live.js";
+import { connectEvents, rebindMetricsStream } from "./live.js";
 import { renderLogin } from "./main.js";
 
 export const $ = (sel, root = document) => root.querySelector(sel);
@@ -196,20 +196,24 @@ export function debounce(fn, ms) {
 
 /* Short-TTL GET memo: callers hitting the same endpoint+window in one redraw tick
  * share a single in-flight request. Caches the promise, so synchronous callers in
- * a tick get the same one. Idempotent reads only, never mutations. */
+ * a tick get the same one; a failed read is not kept. Idempotent reads only,
+ * never mutations. `.clear()` forgets everything. */
 function memoized(fetcher, defaultTtl) {
   const cache = new Map();  // path -> {at, promise}
-  return (path, ttl = defaultTtl) => {
+  const get = (path, ttl = defaultTtl) => {
     const now = Date.now();
     const hit = cache.get(path);
     if (hit && now - hit.at < ttl) return hit.promise;
     const promise = fetcher(path);
     cache.set(path, { at: now, promise });
+    promise.catch(() => { if (cache.get(path)?.promise === promise) cache.delete(path); });
     if (cache.size > 128) {  // opportunistic eviction of stale entries
       for (const [k, v] of cache) if (now - v.at >= ttl) cache.delete(k);
     }
     return promise;
   };
+  get.clear = () => cache.clear();
+  return get;
 }
 export const cachedApi = memoized((path) => api(path), 1500);
 /* Same memo for gateway /fleet/* GETs, so a redraw burst across all-scope
@@ -313,7 +317,7 @@ export function toast(message, kind = "info") {
  * any single backend. Mutations carry a JSON body (same handling as api()) —
  * the gateway checks Origin + content type server-side. */
 export async function fleet(path, options = {}) {
-  return handleResponse(await fetch(`/fleet${path}`, withJsonBody(options)));
+  return handleResponse(await send(`/fleet${path}`, options));
 }
 
 /* JSON-encode a non-string body and set the matching Content-Type. */
@@ -331,7 +335,7 @@ function withJsonBody(options) {
  * admin-only and the mutations are same-origin checked server-side — the browser
  * sets Origin on these automatically. Bodies are JSON, as apiOn does. */
 export async function gateway(path, options = {}) {
-  return handleResponse(await fetch(`/gateway${path}`, withJsonBody(options)));
+  return handleResponse(await send(`/gateway${path}`, options));
 }
 
 /* Make `id` the active server without changing the view scope — for drilling into
@@ -350,7 +354,7 @@ export function focusServer(id) {
 export function refreshServerBindings() {
   updateAuditNav();
   connectEvents();
-  connectMetricsStream();
+  rebindMetricsStream();
 }
 
 export async function api(path, options = {}) {
@@ -361,7 +365,21 @@ export async function api(path, options = {}) {
  * backend the user picked in all-scope. Same body/401/error handling. */
 export async function apiOn(serverId, path, options = {}) {
   const url = `/s/${encodeURIComponent(serverId)}/api/v1${path}`;
-  return handleResponse(await fetch(url, withJsonBody(options)));
+  return handleResponse(await send(url, options));
+}
+
+/* Every page with VMs reads the inventory and it changes rarely: one read
+ * serves 30 s of them, per server. */
+const inventory = memoized((server) => apiOn(server, "/inventory"), 30000);
+
+/* The fetch behind every call. One that changes something drops the cached
+ * inventory once it is answered, so the next read sees the change. */
+async function send(url, options) {
+  try {
+    return await fetch(url, withJsonBody(options));
+  } finally {
+    if ((options.method || "GET") !== "GET") inventory.clear();
+  }
 }
 
 /* Shared response handling for every gateway fetch: 401 → login screen; error
@@ -414,7 +432,7 @@ export function flattenClusterVms(clusters) {
 /* The clusters as they are backed up: every protected VM, picked by hand or by
  * a rule, with its effective settings, and the hosts each is reached on. */
 export async function fetchAllVms() {
-  const clusters = (await api("/inventory")).clusters || [];
+  const clusters = (await inventory(currentServer)).clusters || [];
   const vms = flattenClusterVms(clusters);
   indexVmNames(vms);
   return { clusters, vms };

@@ -8,6 +8,7 @@ it was handed (proving the `/s/{id}` prefix is stripped).
 from __future__ import annotations
 
 import pathlib
+import re
 import time
 
 import httpx2 as httpx
@@ -397,6 +398,53 @@ def test_local_timeout_zero_disables_expiry(monkeypatch):
         assert _login(client).status_code == 200
         clock["now"] += 100 * 3600  # days later
         assert client.get("/auth/me").status_code == 200
+
+
+def test_responses_are_compressed_but_not_streams_or_downloads(app):
+    bodies = {
+        "application/json": b'{"vms": [%s]}' % b", ".join([b'"vm"'] * 500),
+        "text/event-stream": b"data: %s\n\n" % (b"x" * 4000),
+        "application/octet-stream": b"\0" * 4000,
+    }
+
+    def make(base_url):
+        def handler(request):
+            kind = request.url.params["kind"]
+            return httpx.Response(
+                200, stream=_ByteStream(bodies[kind]), headers={"content-type": kind}
+            )
+
+        return httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        )
+
+    for server_id, client in list(app.state.clients.items()):
+        app.state.clients[server_id] = make(client.base_url)
+    with TestClient(app, base_url="https://testserver") as tc:
+        _login(tc)
+        assert tc.get("/js/main.js").headers["content-encoding"] == "gzip"
+        for kind, body in bodies.items():
+            r = tc.get("/s/a/api/v1/x", params={"kind": kind})
+            assert r.content == body
+            encoded = r.headers.get("content-encoding")
+            assert encoded == ("gzip" if kind == "application/json" else None), kind
+
+
+def test_the_page_points_at_cacheable_files(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        page = client.get("/")
+        assert page.headers["cache-control"] == "no-cache"
+        base = re.search(r'src="(/static/[0-9a-f]{16}/)js/main\.js"', page.text)[1]
+        assert f'href="{base}style.css"' in page.text
+        assert f'<link rel="modulepreload" href="{base}js/core.js">' in page.text
+        assert "docs.js" not in page.text  # the API docs' module, not the UI's
+        assert 'href="data:image' in page.text  # not one of its files: untouched
+        module = client.get(f"{base}js/core.js")
+        assert module.status_code == 200
+        assert "immutable" in module.headers["cache-control"]
+        assert client.get(f"{base}../app.py").status_code == 404
+        # The same file by its plain path revalidates, as before.
+        assert client.get("/js/core.js").headers["cache-control"] == "no-cache"
 
 
 def test_security_headers_present_on_every_response(app):
