@@ -90,7 +90,7 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
             "qemu-monitor-command",
             QCOW_TWO,
             "--hmp",
-            'qemu-io -d virtio-disk1 "write -P 0x5a 1M 64k"',
+            'qemu-io -d /machine/peripheral/virtio-disk1/virtio-backend "write -P 0x5a 1M 64k"',
         )
         (inc,) = await _backups(jm, cfg, None)
         verify = await jm.submit_verify(cfg.clusters[0], cfg.clusters[0].vms[0])
@@ -103,7 +103,8 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
 
     try:
         written, full, inc, verify, restore = asyncio.run(scenario())
-        assert written.returncode == 0, written.stderr
+        # The monitor reports a refused write on stdout, with exit status 0.
+        assert (written.returncode, written.stdout.strip()) == (0, ""), written
         _succeeded(full, inc, verify, restore)
         chain = full.output_dir
         assert (full.level, inc.level, inc.output_dir) == ("full", "inc", chain)
@@ -113,6 +114,7 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
             "vdb.full.data",
             "vdb.inc.virtnbdbackup.1.data",
         } <= files
+        assert (chain / "vdb.inc.virtnbdbackup.1.data").stat().st_size > 64 * 1024
 
         (copy,) = set(virsh("list", "--all", "--name").stdout.split()) - domains_before
         assert copy.startswith("qcow-twodisk-restored-")
