@@ -289,8 +289,7 @@ class Job:
     # kept so metrics finalize can dump+stat the chain without re-resolving.
     output_dir: pathlib.Path | None = None
     # The compression this backup was submitted with — recorded into the chain's
-    # marker when it starts a new chain (full/copy), so a compression toggle
-    # can force a fresh chain.
+    # marker when it starts a new chain (full/copy).
     compress: bool = False
     compress_level: int | None = None
     # Whether this backup also covers raw (non-qcow2) disks; recorded into the
@@ -1341,17 +1340,10 @@ class JobManager(
             or last_broken
             or raw
         )
-        # Toggling compression on↔off makes a virtnbd chain unmappable (an inc of
-        # a different compression state than its base), so start a fresh one; an
-        # RBD chain takes plain and compressed files alike. A missing
-        # marker is "unknown" → leave it be; it self-heals when the chain next
-        # rotates. Level-only changes are mappability-neutral, so compare on/off only.
-        if latest is not None and not new_full:
-            prev = catalog.chain_is_compressed(latest)
-            if catalog.chain_engine(latest) != engine:
-                new_full = True
-            elif engine == "virtnbd" and prev is not None and prev != vm.compress:
-                new_full = True
+        # Compression may change within a chain: every data file says by itself
+        # how it is stored. The engine may not.
+        if latest is not None and catalog.chain_engine(latest) != engine:
+            new_full = True
         if latest is None or new_full:
             output = period / chain_dir_name(now)
             level = (
@@ -2137,8 +2129,7 @@ class JobManager(
                     # A clean backup clears the VM's successive-failure streak.
                     await self._reset_failure_streak(job.uuid)
                     # A new chain's base (full/copy) records the compression it
-                    # was written with, so a later compression toggle forces a
-                    # fresh chain.
+                    # was written with.
                     # inc/diff continue an existing chain and must not overwrite.
                     # An RBD chain is marked when its folder is created.
                     if (

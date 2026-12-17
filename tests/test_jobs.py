@@ -286,7 +286,7 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
     assert output.name == "20240716_100000"
 
 
-def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
+def test_resolve_chain_continues_when_compression_is_switched(tmp_path):
     from nc_backup.repository import catalog
 
     jm = _mgr(tmp_path)
@@ -314,67 +314,7 @@ def test_resolve_chain_new_full_when_compression_toggled(tmp_path):
         last_broken=False,
         backup_dir=tmp_path / "b",
     )
-    assert level == "full"  # toggled → fresh chain
-    assert output.name == "20240716_110000"
-
-
-def test_resolve_chain_continues_when_compression_unchanged(tmp_path):
-    from nc_backup.repository import catalog
-
-    jm = _mgr(tmp_path)
-    chain = (
-        tmp_path
-        / "b"
-        / "11111111-1111-1111-1111-111111111111"
-        / "20240701_000000"
-        / "20240701_000000"
-    )
-    chain.mkdir(parents=True)
-    catalog.write_chain_meta(chain, compress=True, compress_level=8)
-    vm = Vm(
-        uuid="11111111-1111-1111-1111-111111111111",
-        type="auto",
-        rotation="0 0 1 * *",
-        compress=True,
-        compress_level=12,
-    )
-    output, level = jm._resolve_chain(
-        vm,
-        None,
-        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
-        last_broken=False,
-        backup_dir=tmp_path / "b",
-    )
-    assert level == "inc"  # only the level changed → same chain
-    assert output == chain
-
-
-def test_resolve_chain_continues_unmarked_chain_on_toggle(tmp_path):
-    # A pre-feature chain has no marker → compression state is unknown → we must
-    # not force a full (avoids a churn of fulls after upgrade).
-    jm = _mgr(tmp_path)
-    chain = (
-        tmp_path
-        / "b"
-        / "11111111-1111-1111-1111-111111111111"
-        / "20240701_000000"
-        / "20240701_000000"
-    )
-    chain.mkdir(parents=True)
-    vm = Vm(
-        uuid="11111111-1111-1111-1111-111111111111",
-        type="auto",
-        rotation="0 0 1 * *",
-        compress=True,
-    )
-    output, level = jm._resolve_chain(
-        vm,
-        None,
-        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
-        last_broken=False,
-        backup_dir=tmp_path / "b",
-    )
-    assert level == "inc"
+    assert level == "inc"  # each data file says how it is stored
     assert output == chain
 
 
@@ -933,8 +873,7 @@ def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
 
 
 def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
-    """A successful base backup records the chain's compression in its marker,
-    so mounts can be denied and a later toggle forces a fresh chain."""
+    """A successful base backup records its compression in the chain's marker."""
     monkeypatch.setattr(discovery, "locate", fake_locate)
     ok = tmp_path / "ok"  # stands in for both virtnbdbackup and the verify pass
     ok.write_text("#!/bin/bash\necho done\nexit 0\n")
@@ -972,7 +911,7 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
     job = asyncio.run(scenario())
     assert job.status == "succeeded", job.error
     assert job.summary()["engine"] == "virtnbd"
-    assert catalog.chain_is_compressed(job.output_dir) is True
+    assert catalog.read_chain_meta(job.output_dir)["compress"] is True
     assert catalog.read_chain_meta(job.output_dir)["compress_level"] == 5
 
 

@@ -153,7 +153,7 @@ export async function vmEditDialog(vm) {
       <button class="primary" data-go>Save</button>
     </div>`);
   const form = wireSettingsForm(backdrop, "e", ctx, {
-    own, inherited, from, level: "this VM", originalCompress: row?.settings?.compress,
+    own, inherited, from, level: "this VM",
   });
   $("#e-revert-all", backdrop).addEventListener("click", form.revertAll);
   // Ceph RBD backups take no raw option. Looked up after the dialog opens
