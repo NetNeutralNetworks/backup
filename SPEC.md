@@ -189,10 +189,17 @@ virtual_infrastructure:
 - The CloudStack name is `name`, as the CloudStack UI lists it; `displayname`
   is kept too. Discovered domains carry the CloudStack VM of their UUID, and
   a VM added from them takes its CloudStack name.
-- Each read lists the server's VMs, system VMs, virtual routers, KVM hosts and
-  zones (`listVirtualMachines`, `listSystemVms`, `listRouters`,
-  `listHosts type=Routing`, `listZones`). A failed read keeps what was last
-  read, reports the error, and is retried after 60 s.
+- Each read lists the server's VMs, system VMs, virtual routers, KVM hosts,
+  storage pools and zones (`listVirtualMachines`, `listSystemVms`,
+  `listRouters`, `listHosts type=Routing`, `listStoragePools`, `listZones`). A
+  failed read keeps what was last read, reports the error, and is retried
+  after 60 s.
+- **A zone host's storage pools** are CloudStack's, from the last read: the
+  host is not asked. A pool reaches a host by its scope: the zone's, those of
+  the host's CloudStack cluster, and the host's own local storage (matched by
+  the host's IP address). CloudStack's pool id is the name of the libvirt pool
+  on the host, which is what a restore is given. A restore still checks the
+  pool on the host when it starts.
 - A zone is backed up once a cluster links to it (`clusters[].cloudstack`);
   removing a server is refused while a cluster does.
 - Changing `url` needs both keys in the same request, so stored keys are never
@@ -1518,7 +1525,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET/PUT /clusters/{cluster}/protection` | the cluster's `protection` (PUT replaces it whole: a setting left out is inherited, one written `null` is set) |
 | `GET /clusters/{cluster}/inventory?refresh=` | every VM picked by hand or seen on the cluster: `status` (`protected`/`excluded`/`unprotected`), deciding `rule`, `listed`, effective `settings`, per-setting `sources` (`default`/`rule`/`vm`; absent = built in) and last backup; plus a zone's `hosts` with the hypervisor entry or the `error` each gets |
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
-| `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools?kind=file\|rbd` | libvirt storage pools on a host — the valid restore `pool` choices: `file` (default) lists dir/fs/netfs pools, `rbd` the Ceph RBD pools |
+| `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools?kind=file\|rbd` | storage pools on a host — the valid restore `pool` choices: `file` (default) lists dir/fs/netfs pools, `rbd` the Ceph RBD pools. A KVM cluster's host is asked for its libvirt pools; a zone's host gets the pools CloudStack lists for it, each with its CloudStack name as `title` |
 | `GET /clusters/{cluster}/domains/{uuid}/engine` | which engine would back up a domain, configured or not, and why it would be refused |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | CRUD of the VMs picked by hand (POST accepts one or a batch, all-or-nothing); an entry holds only the settings the VM sets itself |
 | `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`, with the `cloudstack` VM of its UUID; a KVM cluster leaves out the domains CloudStack runs, unless picked by hand in it) |

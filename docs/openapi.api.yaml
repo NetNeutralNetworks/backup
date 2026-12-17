@@ -630,7 +630,16 @@ paths:
 
         `kind=rbd`: the Ceph RBD pools, for a Ceph RBD chain; `path` is the Ceph
 
-        pool. These are the valid `pool` choices for a restore onto this host.'
+        pool. These are the valid `pool` choices for a restore onto this host.
+
+
+        A KVM cluster''s host is asked for its libvirt pools. A zone''s host gets the
+
+        pools CloudStack last listed for it (zone, cluster and host scope): `name`
+
+        is the pool''s id, which is the libvirt pool''s name, `title` its CloudStack
+
+        name and `path` as CloudStack has it.'
       operationId: list_hypervisor_pools_api_v1_clusters__cluster__hypervisors__hypervisor__pools_get
       parameters:
       - name: cluster
@@ -6956,6 +6965,11 @@ components:
         available_bytes:
           type: integer
           title: Available Bytes
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Title
       type: object
       required:
       - name

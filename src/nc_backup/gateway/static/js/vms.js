@@ -1300,16 +1300,20 @@ function restoreDialog(uuid, chains, opts = {}) {
     let html;
     try {
       // Pools live on a specific host. For the "auto (current owner)" case,
-      // resolve the owning hypervisor via discovery (falling back to the
-      // cluster's first host), so we can query that host's pools directly.
+      // resolve the owning hypervisor (falling back to the cluster's first
+      // host), so we can query that host's pools directly. CloudStack names a
+      // zone VM's host; any other is found by discovery.
       let host = target;
       if (!host) {
+        const base = `/clusters/${encodeURIComponent(clusterName)}`;
+        const zone = clusters.find((c) => c.name === clusterName)?.cloudstack;
         try {
-          host = (await api(`/vms/${encodeURIComponent(uuid)}/location`)).hypervisor;
-        } catch {
-          const hvs = hypervisorsOf(clusterName);
-          host = hvs.length ? hvs[0].name : "";
-        }
+          host = zone
+            ? (await api(`${base}/inventory`)).vms.find((v) => v.uuid === uuid)?.hypervisor
+            : (await api(`/vms/${encodeURIComponent(uuid)}/location`)).hypervisor;
+        } catch { /* the first host */ }
+        const hvs = hypervisorsOf(clusterName);
+        if (!hvs.some((hv) => hv.name === host)) host = hvs.length ? hvs[0].name : "";
       }
       if (!host) {
         html = note("no hypervisor to query");
@@ -1324,7 +1328,7 @@ function restoreDialog(uuid, chains, opts = {}) {
           : original;
         html = pools.some((p) => p.active)
           ? first + pools.map((p) => {
-            const label = `${esc(p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
+            const label = `${esc(p.title || p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
               + (p.active ? "" : " (inactive)");
             return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
           }).join("")

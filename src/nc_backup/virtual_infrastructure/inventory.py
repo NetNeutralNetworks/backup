@@ -50,6 +50,7 @@ class Snapshot:
     hosts: list[cloudstack.CloudStackHost] = field(default_factory=list)
     zones: list[str] = field(default_factory=list)
     system: list[str] = field(default_factory=list)
+    pools: list[cloudstack.CloudStackPool] = field(default_factory=list)
     as_of: str | None = None  # last successful read
     error: str | None = None  # why the last read failed
     config: VirtualInfrastructure | None = None  # what it was read with
@@ -120,9 +121,54 @@ class VirtualInfrastructureCache:
             hosts=found.hosts,
             zones=found.zones,
             system=found.system,
+            pools=found.pools,
             as_of=utcnow_iso(),
             config=server,
         )
+
+
+# CloudStack's pool types of each kind, as the type of their libvirt pool.
+_POOL_TYPES = {
+    "rbd": {"RBD": "rbd"},
+    "file": {
+        "NetworkFilesystem": "netfs",
+        "Filesystem": "dir",
+        "SharedMountPoint": "dir",
+    },
+}
+
+
+def host_pools(
+    snap: Snapshot, zone: str, host: str, kind: str
+) -> list[discovery.StoragePool]:
+    """The storage pools of `kind` CloudStack gives a zone's host: its zone's,
+    its cluster's and its own. `path` is as CloudStack lists it."""
+    on = next((h for h in snap.hosts if h.zone == zone and h.name == host), None)
+
+    def reaches(pool: cloudstack.CloudStackPool) -> bool:
+        if on is None or pool.zone != zone:
+            return False
+        if pool.scope == "ZONE":
+            return True
+        if pool.scope == "CLUSTER":
+            return pool.cluster is not None and pool.cluster == on.cluster
+        return (
+            pool.scope == "HOST" and pool.address is not None and pool.address == on.ip
+        )
+
+    return [
+        discovery.StoragePool(
+            name=pool.id,
+            type=_POOL_TYPES[kind][pool.type],
+            path=pool.path.lstrip("/") if kind == "rbd" else pool.path,
+            active=pool.state == "Up",
+            capacity_bytes=pool.total_bytes,
+            available_bytes=max(pool.total_bytes - pool.used_bytes, 0),
+            title=pool.name,
+        )
+        for pool in snap.pools
+        if pool.type in _POOL_TYPES[kind] and pool.path and reaches(pool)
+    ]
 
 
 @dataclass(frozen=True)

@@ -519,6 +519,7 @@ class StoragePool:
     active: bool
     capacity_bytes: int
     available_bytes: int
+    title: str | None = None  # a CloudStack pool's name there
 
 
 class PoolNotFound(Exception):
