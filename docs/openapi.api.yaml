@@ -3161,6 +3161,69 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/vms:
+    get:
+      tags:
+      - clusters
+      summary: List Protected Vms
+      description: 'The protected VMs by name, a page at a time, each with its effective
+
+        settings, its last-seen state and backup, and its next scheduled run.
+
+        Nothing is read from a hypervisor, but for a cluster never looked at.
+
+        `q` keeps the VMs whose name, UUID or cluster contains it; `cluster`
+
+        those of one cluster.'
+      operationId: list_protected_vms_api_v1_vms_get
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 200
+          default: ''
+          title: Q
+      - name: cluster
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            maxLength: 200
+          - type: 'null'
+          title: Cluster
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 500
+          minimum: 1
+          default: 100
+          title: Limit
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+          title: Offset
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VmPage'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/vms/{uuid}/backups:
     delete:
       tags:
@@ -7728,6 +7791,21 @@ components:
       required:
       - vms
       title: VmMetricsList
+    VmPage:
+      properties:
+        total:
+          type: integer
+          title: Total
+        vms:
+          items:
+            $ref: '#/components/schemas/VmRow'
+          type: array
+          title: Vms
+      type: object
+      required:
+      - total
+      - vms
+      title: VmPage
     VmRepoPoint:
       properties:
         ts:
@@ -7775,6 +7853,114 @@ components:
       required:
       - samples
       title: VmRepoSamples
+    VmRow:
+      properties:
+        type:
+          $ref: '#/components/schemas/BackupType'
+          default: auto
+        compress:
+          type: boolean
+          title: Compress
+          default: false
+        compress_level:
+          anyOf:
+          - type: integer
+            maximum: 16.0
+            minimum: 1.0
+          - type: 'null'
+          title: Compress Level
+        raw:
+          type: boolean
+          title: Raw
+          default: false
+        verify:
+          type: boolean
+          title: Verify
+          default: true
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Schedule
+        rotation:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Rotation
+        retention:
+          anyOf:
+          - $ref: '#/components/schemas/RetentionPolicy'
+          - type: 'null'
+        threshold:
+          anyOf:
+          - type: integer
+            minimum: 0.0
+          - type: 'null'
+          title: Threshold
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+        uuid:
+          type: string
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        disks:
+          items:
+            type: string
+          type: array
+          title: Disks
+        cluster:
+          type: string
+          title: Cluster
+        state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: State
+        hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Hypervisor
+        last_backup_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup At
+        last_backup_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Status
+        last_backup_ok_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Ok At
+        next_run:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Next Run
+      additionalProperties: false
+      type: object
+      required:
+      - uuid
+      - cluster
+      - state
+      - hypervisor
+      - last_backup_at
+      - last_backup_status
+      - last_backup_ok_at
+      - next_run
+      title: VmRow
+      description: 'A protected VM: its effective settings and what was last seen of it.'
     VmStateRow:
       properties:
         uuid:

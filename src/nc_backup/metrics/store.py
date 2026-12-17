@@ -26,7 +26,7 @@ import logging
 import pathlib
 import statistics
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from ..store import open_db, trim_to_size, upsert_sql
@@ -599,13 +599,19 @@ class MetricsStore:
         self._upsert_vm_cols(row, _LAST_MOUNT_COLS)
 
     def vm_state(
-        self, cluster: str | None = None, uuid: str | None = None
+        self,
+        cluster: str | None = None,
+        uuid: str | None = None,
+        uuids: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         clauses, params = [], []
         for col, val in (("cluster", cluster), ("uuid", uuid)):
             if val is not None:
                 clauses.append(f"{col} = ?")
                 params.append(val)
+        if uuids is not None:
+            clauses.append(f"uuid IN ({', '.join('?' * len(uuids))})")
+            params += uuids
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._conn.execute(

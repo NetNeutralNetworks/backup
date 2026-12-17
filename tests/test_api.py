@@ -661,6 +661,52 @@ def test_vm_update_and_delete(tmp_path):
     )
 
 
+def test_vms_are_listed_by_name_a_page_at_a_time(tmp_path):
+    client, _ = _crud_client(tmp_path)
+    for cluster, names in (("c1", "delta Bravo"), ("c2", "alpha charlie")):
+        client.post("/api/v1/clusters", json={"name": cluster})
+        for name in names.split():
+            n = "abcd".index(name[0].lower()) + 1
+            uuid = f"a{n}a{n}a{n}a{n}-{n}{n}{n}{n}-1111-1111-111111111111"
+            body = {"uuid": uuid, "name": name, "schedule": "0 1 * * *"}
+            assert (
+                client.post(f"/api/v1/clusters/{cluster}/vms", json=body).status_code
+                == 201
+            )
+    client.app.state.metrics().upsert_discovery(
+        [
+            {
+                "uuid": "a1a1a1a1-1111-1111-1111-111111111111",
+                "cluster": "c2",
+                "name": "alpha",
+                "hypervisor": "kvm01",
+                "state": "running",
+                "discovered_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]
+    )
+
+    def names(query):
+        page = client.get(f"/api/v1/vms{query}").json()
+        return page["total"], [vm["name"] for vm in page["vms"]]
+
+    assert names("") == (4, ["alpha", "Bravo", "charlie", "delta"])
+    assert names("?limit=2&offset=1") == (4, ["Bravo", "charlie"])
+    assert names("?offset=9") == (4, [])
+    assert names("?q=RAV") == (1, ["Bravo"])
+    assert names("?q=a4a4") == (1, ["delta"])  # by UUID
+    assert names("?q=c2") == (2, ["alpha", "charlie"])  # by cluster
+    assert names("?cluster=c1&q=a") == (2, ["Bravo", "delta"])
+
+    first = client.get("/api/v1/vms?limit=1").json()["vms"][0]
+    assert first["cluster"] == "c2" and first["schedule"] == "0 1 * * *"
+    assert first["state"] == "running" and first["hypervisor"] == "kvm01"
+    assert first["last_backup_at"] is None and "next_run" in first
+
+    for bad in ("?limit=0", "?limit=501", "?offset=-1", f"?q={'x' * 201}"):
+        assert client.get(f"/api/v1/vms{bad}").status_code == 422
+
+
 def test_bulk_vm_add_all_or_nothing(tmp_path):
     client, _ = _crud_client(tmp_path)
     client.post("/api/v1/clusters", json={"name": "c1"})

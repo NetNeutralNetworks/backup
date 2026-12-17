@@ -13,9 +13,9 @@ import logging
 from collections import Counter
 from dataclasses import asdict
 from http import HTTPStatus
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ValidationError
 
 from ..auth.rbac import Permission
@@ -181,6 +181,23 @@ class InventoryVm(BaseModel):
     last_backup_status: str | None
 
 
+class VmRow(Vm):
+    """A protected VM: its effective settings and what was last seen of it."""
+
+    cluster: str
+    state: str | None
+    hypervisor: str | None
+    last_backup_at: str | None
+    last_backup_status: str | None
+    last_backup_ok_at: str | None  # last succeeded/skipped backup
+    next_run: str | None
+
+
+class VmPage(BaseModel):
+    total: int  # VMs that match, on every page
+    vms: list[VmRow]
+
+
 class InventoryHost(BaseModel):
     """A CloudStack host and the hypervisor entry it is reached with."""
 
@@ -241,6 +258,69 @@ def list_inventory(request: Request) -> dict[str, Any]:
     reached on (a CloudStack zone's hosts filled in) and every protected VM,
     picked by hand or by a rule, with its effective settings."""
     return {"clusters": [dump(c) for c in effective(request.app.state).clusters]}
+
+
+_SEEN = (
+    "state",
+    "hypervisor",
+    "last_backup_at",
+    "last_backup_status",
+    "last_backup_ok_at",
+)
+
+
+@router.get("/vms", response_model=VmPage)
+async def list_protected_vms(
+    request: Request,
+    q: Annotated[str, Query(max_length=200)] = "",
+    cluster: Annotated[str | None, Query(max_length=200)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    """The protected VMs by name, a page at a time, each with its effective
+    settings, its last-seen state and backup, and its next scheduled run.
+    Nothing is read from a hypervisor, but for a cluster never looked at.
+    `q` keeps the VMs whose name, UUID or cluster contains it; `cluster`
+    those of one cluster."""
+    state = request.app.state
+    needle = q.strip().casefold()
+    found = sorted(
+        (
+            (c.name, vm)
+            for c in effective(state).clusters
+            if cluster in (None, c.name)
+            for vm in c.vms
+            if needle in f"{vm.name or ''} {vm.uuid} {c.name}".casefold()
+        ),
+        key=lambda f: ((f[1].name or f[1].uuid).casefold(), f[1].uuid),
+    )
+    page = found[offset : offset + limit]
+    store = state.metrics()
+
+    def last_seen() -> dict[str, dict[str, Any]]:
+        rows = store.vm_state(uuids=[vm.uuid for _, vm in page]) if store else []
+        return {r["uuid"]: r for r in rows}
+
+    seen = last_seen()
+    # A cluster never looked at is read once, when its VMs are first listed.
+    cold = {name for name, vm in page if vm.uuid not in seen} if store else ()
+    for name in cold:
+        await state.discovery_cache.get(name)
+    if cold:
+        seen = last_seen()
+    next_runs = state.scheduler.next_runs() if state.scheduler is not None else {}
+    return {
+        "total": len(found),
+        "vms": [
+            {
+                **dump(vm),
+                "cluster": name,
+                **{k: seen.get(vm.uuid, {}).get(k) for k in _SEEN},
+                "next_run": next_runs.get(vm.uuid),
+            }
+            for name, vm in page
+        ],
+    }
 
 
 @router.post(
