@@ -1339,14 +1339,27 @@ step_cloudstack_qcow() {
 # sets libvirtd_opts='-l', which Ubuntu's libvirtd unit does not read: without
 # LIBVIRTD_ARGS=--listen nothing listens on the TLS port.
 step_cloudstack_tls() {
-  local tmp reply
+  local tmp reply host
   # shellcheck disable=SC2016
-  cs_ssh 'test -r /etc/pki/libvirt-vnc/server-cert.pem || exit 1
+  reply="$(cs_ssh 'test -r /etc/pki/libvirt-vnc/server-cert.pem || exit 1
     [ -e /etc/pki/qemu ] || ln -s libvirt-vnc /etc/pki/qemu
     if ! grep -qx "LIBVIRTD_ARGS=\"--listen\"" /etc/default/libvirtd; then
       echo "LIBVIRTD_ARGS=\"--listen\"" >>/etc/default/libvirtd
       systemctl restart libvirtd
-    fi' || die "the KVM host has no CloudStack certificate (make cloudstack-zone), or libvirtd failed."
+      echo restarted
+    fi')" || die "the KVM host has no CloudStack certificate (make cloudstack-zone), or libvirtd failed."
+  if [ -n "$reply" ]; then
+    # The agent restarts with libvirtd. Until it is back, CloudStack calls a VM
+    # it stops by force Stopped while the host still runs it.
+    cs_login
+    host="$(cs_id command=listHosts type=Routing)"
+    log "Waiting for the agent to reconnect…"
+    for _ in $(seq 1 30); do
+      [ "$(cs_call command=listHosts "id=${host}" | json 'd["listhostsresponse"]["host"][0]["state"]')" = Up ] || break
+      sleep 2
+    done
+    cs_wait_state listHosts "$host" Up
+  fi
   install -d -m 700 "$QEMU_TLS_DIR"
   if ! openssl x509 -checkend 86400 -noout -in "${QEMU_TLS_DIR}/clientcert.pem" >/dev/null 2>&1; then
     log "Issuing nc-backup's client certificate from CloudStack's CA…"
