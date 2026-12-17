@@ -207,6 +207,7 @@ _NBD_PROBE_TIMEOUT = 2.0
 _CANCEL_GRACE_SECONDS = 60.0
 # Finished jobs kept in the live registry for cheap detail/stream replay;
 # older ones are evicted (their record + log live on in the store / on disk).
+_MAX_PLANNING = 8  # backups finding their VM at once
 _FINISHED_JOBS_KEPT = 100
 # Per-subscriber buffer bounds. A stalled SSE reader gets the oldest events
 # dropped instead of growing its queue without limit.
@@ -234,13 +235,37 @@ def stored_commands(row: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+class _Skipped(Exception):
+    """A backup that is left out, with the reason."""
+
+
+@dataclass
+class _Plan:
+    """What `_run` needs to run a backup, from `_plan_backup`."""
+
+    argv: list[str]
+    mkdirs: list[pathlib.Path]
+    recover_preflight: bool = False
+    nbd_host: str | None = None
+    primary: "Callable[[TextIO | None], Awaitable[tuple[int, bool]]] | None" = None
+
+
 @dataclass
 class Job:
     id: str
     uuid: str
     cluster: str
     kind: str  # "backup" | "restore" | "verify"
+    # A backup's level once it is planned; until then the one asked for, or
+    # the VM's type.
     level: str
+    # The level a backup was asked for; None = by the VM's type.
+    requested_level: str | None = None
+    # Whether a backup found its VM and picked its chain (`_plan_backup`): one
+    # that ends before has touched neither the hypervisor nor the chain.
+    planned: bool = False
+    # Whether the VM's previous job left its chain suspect (`_last_job_broken`).
+    last_broken: bool = False
     # "virtnbd" | "rbd": what backs up the VM, or wrote the chain a restore or
     # verify reads. None for a job that ended before that was known.
     engine: str | None = None
@@ -393,6 +418,8 @@ class JobManager(
         self._bus = bus
         workers = config_getter().config.system.max_workers or (os.cpu_count() or 4)
         self._sem = asyncio.Semaphore(workers)
+        # Backups planned at once: each logs in to its cluster's hosts.
+        self._planning = asyncio.Semaphore(_MAX_PLANNING)
         # Per-hypervisor concurrent-backup cap. One semaphore per hypervisor
         # name, created lazily at that hv's effective limit and fixed for the
         # process lifetime (like max_workers — a limit change needs a restart).
@@ -579,7 +606,9 @@ class JobManager(
         """Write the job's current state to the store, off the event loop. The row
         is snapshotted inside the single writer thread, so however concurrent
         persists interleave, a stale snapshot can never overwrite a newer one."""
-        await self.persist_row(job.summary)
+        await self.persist_row(
+            lambda: job.summary() | {"requested_level": job.requested_level}
+        )
 
     async def persist_row(self, snapshot: Callable[[], dict[str, Any]]) -> None:
         """Persist an arbitrary history row (e.g. a mount) via the same single
@@ -661,16 +690,75 @@ class JobManager(
         level: str | None,
         *,
         requested_by: str | None = None,
+        skip_reason: Callable[[Exception], str | None] | None = None,
+        resumed: dict[str, Any] | None = None,
     ) -> Job:
+        """Queue a backup and return at once. The job itself finds its VM,
+        lists its disks and picks its chain (`_plan_backup`): what keeps it
+        from starting makes it a failed job, or a skipped one when
+        `skip_reason` has a reason for that error. `resumed` is the row of a
+        backup a previous process left queued, taken up under its id."""
         if vm.uuid in self._active:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
-        cfg = self._config()
-        # Reserve the uuid before the (awaited) discovery so a concurrent submit
-        # for the same VM is rejected rather than racing.
-        self._active[vm.uuid] = "pending"
-        probes: list[list[str]] = []
-        allocated_port: int | None = None
+        # The VM's backups go to its repository (else the default).
+        repo = self._config().repository_for(vm)
+        job = Job(
+            id=resumed["id"] if resumed else uuidlib.uuid4().hex[:12],
+            uuid=vm.uuid,
+            name=vm.name,
+            cluster=cluster.name,
+            kind="backup",
+            level=level or str(vm.type),
+            requested_level=level,
+            requested_by=requested_by,
+            repository=repo.name if repo else None,
+            repository_dir=repo.dir if repo else None,
+            compress=vm.compress,
+            compress_level=vm.compress_level,
+            raw=vm.raw,
+            verify=vm.verify,
+        )
+        if resumed:
+            job.created_at = resumed["created_at"]
+        # Taken before the first await, so a second submit for the VM is refused.
+        self._jobs[job.id] = job
+        self._active[vm.uuid] = job.id
         try:
+            # Read before this job is recorded as more than queued, so it
+            # tells of the previous one. Off the loop: it's a SQLite read.
+            job.last_broken = await asyncio.to_thread(
+                self._last_job_broken, vm.uuid, job.id
+            )
+            await self._persist_job(job)
+        except BaseException:
+            # Even a cancellation must release the VM, or it wedges as "busy".
+            self._active.pop(vm.uuid, None)
+            self._jobs.pop(job.id, None)
+            raise
+        self._emit_event("job.queued", job)
+        plan = functools.partial(
+            self._plan_backup, job, cluster, vm, level, skip_reason
+        )
+        job.run_task = asyncio.create_task(self._run(job, [], [], "backup", plan=plan))
+        return job
+
+    async def _plan_backup(
+        self,
+        job: Job,
+        cluster: Cluster,
+        vm: Vm,
+        level: str | None,
+        skip_reason: Callable[[Exception], str | None] | None,
+    ) -> _Plan:
+        """Find the VM, list its disks, pick the chain and the level and
+        estimate the size; fills in the job. What stops it raises JobError, or
+        _Skipped when `skip_reason` has a reason."""
+        cfg = self._config()
+        repo_dir = job.repository_dir
+        probes: list[list[str]] = []
+        try:
+            if repo_dir is None:
+                raise ValueError("no backup repository is configured")
             location = await asyncio.to_thread(
                 discovery.locate,
                 cluster.hypervisors,
@@ -704,15 +792,9 @@ class JobManager(
                 if dev not in exclude_disks
             }
             now = datetime.datetime.now(datetime.UTC)
-            # Was the VM's last run broken? Read before this job is recorded,
-            # so it reflects the *previous* job. Drives both pre-flight
-            # recovery and the new-chain decision. Off the loop: it's a
-            # SQLite read, and _resolve_chain scans the chain folders.
-            preflight = await asyncio.to_thread(self._last_job_broken, vm.uuid)
-            # The VM's backups go to its repository (else the default).
-            repo = cfg.repository_for(vm)
-            if repo is None:
-                raise ValueError("no backup repository is configured")
+            # Was the VM's last run broken? Drives both pre-flight recovery
+            # and the new-chain decision.
+            preflight = job.last_broken
             spec: BackupSpec | None = None
             run: RbdRun | None = None
             baseline_checkpoints: list[str] = []
@@ -725,7 +807,7 @@ class JobManager(
                     images,
                     now,
                     preflight,
-                    repo.dir,
+                    repo_dir,
                     probes.append,
                 )
             else:
@@ -739,7 +821,7 @@ class JobManager(
                     )
                 # Pick the chain folder + effective level (new full vs continue).
                 output_dir, eff_level = await asyncio.to_thread(
-                    self._resolve_chain, vm, level, now, preflight, repo.dir, raw=raw
+                    self._resolve_chain, vm, level, now, preflight, repo_dir, raw=raw
                 )
                 # For a continuing inc/diff, snapshot the chain's existing
                 # checkpoints so a cancel can tell which checkpoint *this* run
@@ -750,15 +832,15 @@ class JobManager(
                     baseline_checkpoints = self._chain_checkpoints(
                         output_dir, location.name
                     )
-                allocated_port = self._alloc_port()
+                job.nbd_port = self._alloc_port()
                 spec = self._build_spec(
                     location.hypervisor,
                     vm,
                     location.name,
                     output_dir,
                     eff_level,
-                    allocated_port,
-                    repo.dir,
+                    job.nbd_port,
+                    repo_dir,
                     exclude_disks,
                 )
                 # Estimate now (not at start) so this job's reservation is counted
@@ -766,88 +848,64 @@ class JobManager(
                 reserved = await self._estimate_backup_size(
                     spec, eff_level, location.hypervisor, vm, exclude_disks, probes
                 )
-        except BaseException:
-            # BaseException on purpose: even a cancellation must release the
-            # uuid reservation (and any allocated nbd port) before propagating,
-            # or the VM wedges as "busy" / the port leaks for the process life.
-            self._active.pop(vm.uuid, None)
-            if allocated_port is not None:
-                self._used_ports.discard(allocated_port)
-            raise
-        job = Job(
-            id=uuidlib.uuid4().hex[:12],
-            uuid=vm.uuid,
-            name=vm.name,
-            cluster=cluster.name,
-            kind="backup",
-            level=eff_level,
-            engine="rbd" if run is not None else "virtnbd",
-            hypervisor=location.hypervisor.name,
-            requested_by=requested_by,
-            repository=repo.name,
-            repository_dir=repo.dir,
-            nbd_port=allocated_port,
-            reserved_bytes=reserved,
-            output_dir=output_dir,
-            compress=vm.compress,
-            compress_level=vm.compress_level,
-            raw=vm.raw,
-            verify=vm.verify,
-            rbd=run,
-        )
+        except Exception as exc:
+            reason = skip_reason(exc) if skip_reason is not None else None
+            if reason is not None:
+                raise _Skipped(reason) from exc
+            raise JobError(f"failed to start: {exc}") from exc
+        finally:
+            for argv in probes:
+                self._add_command(job, "discovery", argv)
+        job.level = eff_level
+        job.engine = "rbd" if run is not None else "virtnbd"
+        job.hypervisor = location.hypervisor.name
+        job.reserved_bytes = reserved
+        job.output_dir = output_dir
+        job.rbd = run
         job.baseline_checkpoints = baseline_checkpoints
-        self._jobs[job.id] = job
-        self._active[vm.uuid] = job.id
-        self._reservations[job.id] = (repo.name, reserved)
-        for argv in probes:
-            self._add_command(job, "discovery", argv)
+        self._reservations[job.id] = (job.repository, reserved)
+        job.planned = True
         await self._persist_job(job)
-        self._emit_event("job.queued", job)
+        self._emit_event("job.planned", job)
         if spec is None:
             # The RBD phase thaws and cleans up after an interrupted run itself.
-            work = self._run(
-                job,
-                [],
-                [output_dir],
-                "backup",
-                primary=functools.partial(self._rbd_backup, job),
+            return _Plan(
+                [], [output_dir], primary=functools.partial(self._rbd_backup, job)
             )
-        else:
-            work = self._run(
-                job,
-                build_backup_argv(spec),
-                [spec.output_dir, spec.checkpoint_dir],
-                "backup",
-                recover_preflight=preflight,
-                nbd_host=spec.nbd_ip,
-            )
-        job.run_task = asyncio.create_task(work)
-        return job
-
-    async def record_failed_submission(
-        self,
-        cluster: Cluster,
-        vm: Vm,
-        error: Exception,
-        *,
-        requested_by: str | None = None,
-    ) -> Job:
-        """Record a backup that could not even start as a `failed` job.
-
-        Used for *scheduled* runs whose submission fails (e.g. the VM isn't
-        defined on any configured hypervisor): without a job record the
-        failure would be invisible outside the service log — no history entry
-        and no failure alert. Manual API submissions surface the same error as
-        an HTTP response instead and don't go through here.
-        """
-        return await self._record_unstarted(
-            cluster,
-            vm,
-            status="failed",
-            error=f"failed to start: {error}",
-            requested_by=requested_by,
-            notify=True,
+        return _Plan(
+            build_backup_argv(spec),
+            [spec.output_dir, spec.checkpoint_dir],
+            recover_preflight=preflight,
+            nbd_host=spec.nbd_ip,
         )
+
+    async def resume_queued(self, config: Callable[[], AppConfig]) -> None:
+        """Take up the backups a previous process left queued. One whose VM
+        `config` no longer holds ends as interrupted."""
+        store = await asyncio.to_thread(self._job_store)
+        if store is None:
+            return
+        for row in await asyncio.to_thread(store.queued_backups):
+            clusters = config().clusters
+            cluster = next((c for c in clusters if c.name == row["cluster"]), None)
+            vms = cluster.vms if cluster else []
+            vm = next((v for v in vms if v.uuid == row["uuid"]), None)
+            try:
+                if cluster is None or vm is None:
+                    raise ValueError("the VM is no longer configured")
+                await self.submit_backup(
+                    cluster,
+                    vm,
+                    row["requested_level"],
+                    requested_by=row["requested_by"],
+                    resumed=row,
+                )
+            except Exception as exc:
+                logger.warning("queued backup %s not resumed: %s", row["id"], exc)
+                ended = {"status": "interrupted", "ended_at": _now()}
+                await asyncio.to_thread(
+                    store.upsert, row | ended | {"error": f"not resumed: {exc}"}
+                )
 
     async def record_skipped_backup(
         self,
@@ -864,21 +922,6 @@ class JobManager(
         invisible in history. Unlike a failure it sends no alert — nothing went
         wrong. Manual API submissions get a 409 instead and don't come here.
         """
-        return await self._record_unstarted(
-            cluster, vm, status="skipped", error=reason, requested_by=requested_by
-        )
-
-    async def _record_unstarted(
-        self,
-        cluster: Cluster,
-        vm: Vm,
-        *,
-        status: str,
-        error: str,
-        requested_by: str | None,
-        notify: bool = False,
-    ) -> Job:
-        """A terminal job row for a backup that never ran (failed/skipped)."""
         job = Job(
             id=uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
@@ -886,19 +929,17 @@ class JobManager(
             cluster=cluster.name,
             kind="backup",
             level=str(vm.type),
-            status=status,
+            status="skipped",
             requested_by=requested_by,
             ended_at=_now(),  # never started; created_at/ended_at bound it
-            error=error,
+            error=reason,
         )
         self._jobs[job.id] = job
         try:
             await self._persist_job(job)
         except Exception:  # pragma: no cover - defensive
-            logger.exception("job %s: could not persist %s backup", job.id, status)
+            logger.exception("job %s: could not persist skipped backup", job.id)
         self._emit_event("job.finished", job)
-        if notify:
-            await self._notify_failure(job)
         job.done.set()
         self._evict_finished()
         return job
@@ -1285,8 +1326,9 @@ class JobManager(
         repo = cfg.repositories.repository_by_name(top["repository"])
         return repo, top["rotation"], top["chain"]
 
-    def _last_job_broken(self, uuid: str) -> bool:
-        """True if the VM's most recent job didn't complete cleanly (chain suspect).
+    def _last_job_broken(self, uuid: str, but: str | None = None) -> bool:
+        """True if the VM's most recent job, job `but` aside, didn't complete
+        cleanly (chain suspect).
 
         A run that took its own work back (`chain_intact`: a cancel that
         reverted its leaf checkpoint, an RBD run that removed its snapshots)
@@ -1296,7 +1338,7 @@ class JobManager(
         store = self._job_store()
         if store is None:
             return False
-        recent = store.query(uuid=uuid, limit=1)
+        recent = [r for r in store.query(uuid=uuid, limit=2) if r["id"] != but]
         if not recent:
             return False
         last = recent[0]
@@ -1904,12 +1946,13 @@ class JobManager(
         nbd_host: str | None = None,
         primary: "Callable[[TextIO | None], Awaitable[tuple[int, bool]]] | None" = None,
         finish: "Callable[[TextIO | None], Awaitable[None]] | None" = None,
+        plan: "Callable[[], Awaitable[_Plan]] | None" = None,
     ) -> None:
         """Run a job to its terminal state. Its main phase is the subprocess
         `argv`, or `primary` (given the log file, returning (rc, timed_out))
         when the phase is more than one command. `finish` runs once every
-        phase succeeded; the job fails when it raises."""
-        job.stepwise = primary is not None
+        phase succeeded; the job fails when it raises. A backup comes with
+        `plan` instead, which yields those once it has found its VM."""
         log_file = None
         sampler: _ResourceSampler | None = None
         try:
@@ -1926,6 +1969,15 @@ class JobManager(
                     raise JobError(
                         f"cannot write job log under {log_path.parent}: {exc}"
                     ) from exc
+            if plan is not None:
+                async with self._planning:
+                    planned = await plan()
+                argv, mkdirs, primary = planned.argv, planned.mkdirs, planned.primary
+                recover_preflight, nbd_host = (
+                    planned.recover_preflight,
+                    planned.nbd_host,
+                )
+            job.stepwise = primary is not None
             # Only a dir we create this run is safe to delete on failure/cancel;
             # continuing an existing chain must never remove its earlier backups.
             output_target = mkdirs[0] if mkdirs else None
@@ -2065,6 +2117,9 @@ class JobManager(
             if job.status != "cancelling":
                 raise
             job.status = "cancelled"
+        except _Skipped as skipped:
+            job.status = "skipped"
+            job.error = str(skipped)
         except Exception as exc:
             # Any unexpected error → a `failed` job carrying the reason, never a
             # task that dies silently and leaves the job stuck at `queued`.
@@ -2092,7 +2147,13 @@ class JobManager(
                     # A SIGKILL-escalated cancel owns hypervisor recovery; wait for it
                     # so the per-VM lock isn't released while that is still in flight.
                     await job.kill_task
-                if job.status == "cancelled":
+                if plan is not None and not job.planned:
+                    # It touched neither the hypervisor nor the chain, which is
+                    # as the previous job left it.
+                    job.chain_intact = not job.last_broken
+                    if job.status == "failed":
+                        await self._notify_failure(job)
+                elif job.status == "cancelled":
                     if job.recovered:
                         # A SIGKILL-escalated cancel already ran full hypervisor
                         # recovery (chain abandoned) — next backup is a full.

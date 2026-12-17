@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import fake_locate, json_log, json_record
 
-from nc_backup.config import AppConfig, Vm
+from nc_backup.config import AppConfig, Vm, state_dir
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs.engine import parse_log_record
 from nc_backup.jobs.errors import JobError
@@ -207,10 +207,10 @@ def test_backup_with_raw_disks_refuses_incrementals(tmp_path, monkeypatch):
         return job
 
     for level in ("inc", "diff"):
-        with pytest.raises(ValueError, match="full or copy only"):
-            asyncio.run(submit(level, raw=True))
-    asyncio.run(submit("inc", raw=False))
-    asyncio.run(submit("inc", raw=True, disks=["vdb"]))
+        job = asyncio.run(submit(level, raw=True))
+        assert job.status == "failed" and "full or copy only" in job.error
+    for vm in ({"raw": False}, {"raw": True, "disks": ["vdb"]}):
+        assert "full or copy only" not in (asyncio.run(submit("inc", **vm)).error or "")
 
 
 def test_resolve_chain_new_full_when_last_broken(tmp_path, monkeypatch):
@@ -378,7 +378,7 @@ def _cluster_cfg(tmp_path):
 
 
 def test_submit_backup_releases_nbd_port_on_failure(tmp_path, monkeypatch):
-    """A submission that fails after the nbd port is allocated (here, size
+    """A backup that fails after its nbd port is allocated (here, size
     estimation) must release the port and the uuid reservation — otherwise the
     port leaks for the process lifetime and the VM wedges as busy."""
     monkeypatch.setattr(discovery, "locate", fake_locate)
@@ -392,12 +392,129 @@ def test_submit_backup_releases_nbd_port_on_failure(tmp_path, monkeypatch):
 
     async def scenario():
         cluster = cfg.clusters[0]
-        with pytest.raises(RuntimeError):
-            await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return job
 
-    asyncio.run(scenario())
+    job = asyncio.run(scenario())
+    assert (job.status, job.error) == ("failed", "failed to start: estimation failed")
     assert jm._used_ports == set()  # allocated port released
     assert jm._active == {}  # uuid reservation freed
+
+
+def test_submit_returns_before_the_vm_is_found(tmp_path, monkeypatch):
+    """A submit only queues. The job looks its VM up itself, a few at a time;
+    one still waiting for its turn can be cancelled, and one that can't start
+    fails without counting against the chain."""
+    import threading
+
+    from nc_backup.jobs import manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "_MAX_PLANNING", 2)
+    release, lock = threading.Event(), threading.Lock()
+    looking = {"now": 0, "peak": 0}
+
+    def slow_locate(hypervisors, uuid, *a, **k):
+        with lock:
+            looking["now"] += 1
+            looking["peak"] = max(looking["peak"], looking["now"])
+        release.wait(10)
+        with lock:
+            looking["now"] -= 1
+        raise discovery.DomainNotFound(uuid)
+
+    monkeypatch.setattr(discovery, "locate", slow_locate)
+    uuids = [f"a1a1a1a1-1111-1111-1111-{i:012d}" for i in range(5)]
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "d", "dir": str(tmp_path / "b")}]},
+        clusters=[
+            {
+                "name": "c1",
+                "hypervisors": [{"name": "h", "fqdn": "h"}],
+                "vms": [{"uuid": uuid} for uuid in uuids],
+            }
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        cluster = cfg.clusters[0]
+        jobs = [await jm.submit_backup(cluster, vm, None) for vm in cluster.vms]
+        assert [(j.status, j.level, j.planned) for j in jobs] == [
+            ("queued", "auto", False)
+        ] * 5
+        for _ in range(200):
+            if looking["now"] == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert await jm.cancel(jobs[-1].id)
+        release.set()
+        for job in jobs:
+            await asyncio.wait_for(job.done.wait(), timeout=15)
+        return jm, jobs
+
+    jm, jobs = asyncio.run(scenario())
+    assert looking["peak"] == 2
+    assert [j.status for j in jobs] == ["failed"] * 4 + ["cancelled"]
+    assert jobs[0].error.startswith("failed to start: ")
+    assert all(j.chain_intact for j in jobs)
+    assert not jm._last_job_broken(uuids[0]) and jm._active == {}
+
+
+def test_queued_backups_are_taken_up_after_a_restart(tmp_path, monkeypatch):
+    """A backup a previous process left queued runs under its id, at the level
+    it was asked for. A queued restore, and a backup whose VM is gone, end as
+    interrupted."""
+    from nc_backup.store import JobStore
+
+    monkeypatch.setattr(discovery, "locate", fake_locate)
+    cfg = _cluster_cfg(tmp_path)
+    uuid = cfg.clusters[0].vms[0].uuid
+    store = JobStore(state_dir() / "history.db")
+    for job_id, vm, kind, level in (
+        ("backup000001", uuid, "backup", "full"),
+        ("backup000002", "99999999-9999-9999-9999-999999999999", "backup", None),
+        ("restore00001", uuid, "restore", None),
+    ):
+        store.upsert(
+            {
+                "id": job_id,
+                "uuid": vm,
+                "cluster": "c1",
+                "kind": kind,
+                "level": level or "auto",
+                "requested_level": level,
+                "status": "queued",
+                "created_at": "2026-12-01T00:00:00+00:00",
+                "requested_by": "alice",
+                "commands": "[]",
+            }
+        )
+    seen = {}
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+
+        async def plan(job, cluster, vm, level, skip_reason):
+            seen.update(id=job.id, level=level, by=job.requested_by)
+            raise JobError("stop here")
+
+        monkeypatch.setattr(jm, "_plan_backup", plan)
+        await jm.resume_queued(lambda: cfg)
+        (job,) = jm._jobs.values()
+        await asyncio.wait_for(job.done.wait(), timeout=15)
+        return jm, job
+
+    jm, job = asyncio.run(scenario())
+    assert seen == {"id": "backup000001", "level": "full", "by": "alice"}
+    assert job.created_at == "2026-12-01T00:00:00+00:00"
+    rows = {row["id"]: row for row in jm.history()}
+    assert rows["backup000001"]["status"] == "failed"
+    assert rows["backup000002"]["status"] == "interrupted"
+    assert (
+        rows["backup000002"]["error"] == "not resumed: the VM is no longer configured"
+    )
+    assert rows["restore00001"]["status"] == "interrupted"
 
 
 # ---- NBD port selection -----------------------------------------------------
@@ -700,7 +817,7 @@ def test_global_events_lifecycle(tmp_path, monkeypatch):
         return seen
 
     seen = asyncio.run(scenario())
-    assert seen == ["job.queued", "job.started", "job.finished"]
+    assert seen == ["job.queued", "job.planned", "job.started", "job.finished"]
 
 
 def test_check_free_space_refuses_when_reservations_breach_floor(tmp_path, monkeypatch):

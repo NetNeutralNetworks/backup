@@ -42,7 +42,7 @@ def test_fire_submits_backup(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg)
     seen = {}
 
-    async def fake_submit(cluster, vm, level, *, requested_by=None):
+    async def fake_submit(cluster, vm, level, *, requested_by=None, **_):
         seen["uuid"] = vm.uuid
         seen["requested_by"] = requested_by
 
@@ -57,7 +57,7 @@ def test_fire_skips_busy_vm_records_skipped(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     jm = JobManager(lambda: cfg)
 
-    async def busy(cluster, vm, level, *, requested_by=None):
+    async def busy(cluster, vm, level, *, requested_by=None, **_):
         raise JobConflict(vm.uuid, "running-job")
 
     monkeypatch.setattr(jm, "submit_backup", busy)
@@ -80,8 +80,7 @@ def test_fire_unknown_vm_is_noop(tmp_path):
 
 
 def test_fire_discovery_failure_records_failed_job_and_alerts(tmp_path, monkeypatch):
-    """A scheduled run that can't start leaves a failed job + a failure alert
-    (a manual submission surfaces the same error as an HTTP response instead)."""
+    """A scheduled run that can't start leaves a failed job + a failure alert."""
     import nc_backup.hypervisor.discovery as discovery
 
     class FakeNotifier:
@@ -108,7 +107,12 @@ def test_fire_discovery_failure_records_failed_job_and_alerts(tmp_path, monkeypa
     jm = JobManager(lambda: cfg, notifier=notifier)
     sched = BackupScheduler(jm, lambda: cfg)
 
-    asyncio.run(sched._fire("c1", "a1a1a1a1-1111-1111-1111-111111111111"))
+    async def fire():
+        await sched._fire("c1", "a1a1a1a1-1111-1111-1111-111111111111")
+        (job,) = jm._jobs.values()
+        await job.done.wait()
+
+    asyncio.run(fire())
 
     (record,) = jm.history()
     assert record["status"] == "failed"
@@ -179,7 +183,7 @@ def test_fire_oneoff_submits_and_marks_fired(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg)
     seen = {}
 
-    async def fake_submit(cluster, vm, level, *, requested_by=None):
+    async def fake_submit(cluster, vm, level, *, requested_by=None, **_):
         seen["uuid"] = vm.uuid
         seen["requested_by"] = requested_by
         return _FakeJob()
@@ -211,7 +215,7 @@ def test_fire_oneoff_claim_prevents_double_fire(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg)
     calls = []
 
-    async def fake_submit(cluster, vm, level, *, requested_by=None):
+    async def fake_submit(cluster, vm, level, *, requested_by=None, **_):
         calls.append(vm.uuid)
         return _FakeJob()
 
@@ -266,51 +270,3 @@ def test_unschedule_oneoff_removes_trigger(tmp_path):
     sched.unschedule_oneoff("off1")
     assert "oneoff:off1" not in {j.id for j in sched._scheduler.get_jobs()}
     sched.unschedule_oneoff("off1")  # idempotent — no error when already gone
-
-
-def test_submits_are_bounded(tmp_path, monkeypatch):
-    """Many one-offs due at once: only so many submits run side by side, and
-    one still waiting can be cancelled."""
-    from nc_backup.jobs import scheduler as scheduler_mod
-
-    monkeypatch.setattr(scheduler_mod, "_MAX_SUBMITS", 2)
-    cfg = _cfg_with_state(tmp_path)
-    jm = JobManager(lambda: cfg)
-    running, peak, fired = 0, 0, []
-
-    async def fake_submit(cluster, vm, level, *, requested_by=None):
-        nonlocal running, peak
-        running += 1
-        peak = max(peak, running)
-        await asyncio.sleep(0.01)
-        running -= 1
-        fired.append(vm.uuid)
-        return _FakeJob()
-
-    monkeypatch.setattr(jm, "submit_backup", fake_submit)
-    ids = [f"off{i}" for i in range(6)]
-    jm.add_oneoff(
-        *(
-            {
-                "id": oneoff_id,
-                "uuid": _U1,
-                "cluster": "c1",
-                "run_at": "2026-07-30T00:00:00+00:00",
-                "status": "pending",
-                "created_at": "2026-07-30T00:00:00+00:00",
-            }
-            for oneoff_id in ids
-        )
-    )
-    sched = BackupScheduler(jm, lambda: cfg)
-
-    async def fire_all():
-        tasks = [asyncio.ensure_future(sched._fire_oneoff(i)) for i in ids]
-        await asyncio.sleep(0)  # the first two hold the gate, the rest wait
-        assert jm.cancel_oneoff("off5")  # still pending while it waits
-        await asyncio.gather(*tasks)
-
-    asyncio.run(fire_all())
-    assert peak == 2
-    assert len(fired) == 5
-    assert jm.get_oneoff("off5")["status"] == "cancelled"

@@ -9,15 +9,13 @@ Two trigger kinds, both calling `JobManager.submit_backup` on the event loop:
   the source of truth, so these are re-registered on start and after every
   reload and survive a restart; a claim guard prevents a double-fire.
 
-A submit locates its VM on the cluster's hosts, so at most `_MAX_SUBMITS` run
-at once: the rest of a shared cron minute or a batch of one-offs wait their turn.
+A submit only queues the job, which finds its VM itself (`JobManager`).
 
 `rotation` stays on croniter (folder math); this owns only *when to fire*.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import datetime
 import logging
@@ -35,7 +33,6 @@ from .manager import Job, JobConflict, JobManager
 logger = logging.getLogger(__name__)
 
 _ONEOFF_PREFIX = "oneoff:"  # APScheduler job-id namespace for one-off triggers
-_MAX_SUBMITS = 8
 
 
 class BackupScheduler:
@@ -50,7 +47,6 @@ class BackupScheduler:
         self._config = config_getter  # the config as it is backed up
         self._stopped = stopped  # whether CloudStack reports a VM stopped
         self._scheduler = AsyncIOScheduler(timezone="UTC")
-        self._gate = asyncio.Semaphore(_MAX_SUBMITS)
 
     @property
     def running(self) -> bool:
@@ -125,12 +121,6 @@ class BackupScheduler:
             self._scheduler.remove_job(f"{_ONEOFF_PREFIX}{oneoff_id}")
 
     async def _fire_oneoff(self, oneoff_id: str) -> None:
-        # Waits its turn while still pending, so it can be cancelled and
-        # survives a restart.
-        async with self._gate:
-            await self._run_oneoff(oneoff_id)
-
-    async def _run_oneoff(self, oneoff_id: str) -> None:
         # Claim atomically: a re-registered/duplicate trigger can't double-fire.
         if not self._jobs.claim_oneoff(oneoff_id):
             return
@@ -165,10 +155,9 @@ class BackupScheduler:
         vm = next((v for v in cluster.vms if v.uuid == uuid), None) if cluster else None
         if cluster is None or vm is None:
             return
-        async with self._gate:
-            await self._submit(
-                cluster, vm, None, "scheduler", f"scheduled backup for {uuid}"
-            )
+        await self._submit(
+            cluster, vm, None, "scheduler", f"scheduled backup for {uuid}"
+        )
 
     async def _submit(
         self,
@@ -178,16 +167,23 @@ class BackupScheduler:
         requested_by: str,
         what: str,
     ) -> tuple[str, Job | None]:
-        """Submit a scheduled backup; record a skipped/failed job on refusal.
+        """Queue a scheduled backup. A VM that is busy gets a skipped job. A
+        backup that then can't start fails its job, so it shows in history and
+        alerts, or skips it when the VM is stopped and the cluster leaves
+        stopped VMs out. Returns ("fired", job) or ("skipped", None)."""
 
-        A scheduled run that can't even start (e.g. the VM isn't defined on any
-        configured hypervisor) must not fail invisibly: it becomes a failed job
-        so it shows in history and triggers the alert. Returns ("fired", job),
-        ("skipped", None) or ("missed", None).
-        """
+        def skip_reason(exc: Exception) -> str | None:
+            stopped = (
+                isinstance(exc, DomainNotFound)
+                and cluster.protection.skip_stopped
+                and self._stopped is not None
+                and self._stopped(cluster, vm.uuid)
+            )
+            return "skipped: the VM is stopped" if stopped else None
+
         try:
             job = await self._jobs.submit_backup(
-                cluster, vm, level, requested_by=requested_by
+                cluster, vm, level, requested_by=requested_by, skip_reason=skip_reason
             )
             return "fired", job
         except JobConflict:
@@ -199,25 +195,6 @@ class BackupScheduler:
                 what,
             )
             return "skipped", None
-        except Exception as exc:
-            if (
-                isinstance(exc, DomainNotFound)
-                and cluster.protection.skip_stopped
-                and self._stopped is not None
-                and self._stopped(cluster, vm.uuid)
-            ):
-                await self._record_skipped(
-                    cluster, vm, "skipped: the VM is stopped", requested_by, what
-                )
-                return "skipped", None
-            logger.exception("%s failed to start", what)
-            try:
-                await self._jobs.record_failed_submission(
-                    cluster, vm, exc, requested_by=requested_by
-                )
-            except Exception:  # pragma: no cover - defensive
-                logger.exception("could not record failed %s", what)
-            return "missed", None
 
     async def _record_skipped(
         self, cluster: Cluster, vm: Vm, reason: str, requested_by: str, what: str
