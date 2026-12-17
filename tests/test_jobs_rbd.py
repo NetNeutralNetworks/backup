@@ -715,6 +715,25 @@ def test_unconfirmed_host_key_is_refused_before_any_command(tmp_path, monkeypatc
     assert lab.calls() == [] and jm._active == {}
 
 
+def test_a_data_stream_gets_its_own_ssh_connection(tmp_path, monkeypatch):
+    """Short commands share a connection per host; an export or import does
+    not, so image data never queues behind them."""
+    from nc_backup.config import qemu_ssh_dir
+    from nc_backup.hypervisor import remote
+
+    monkeypatch.setattr(remote, "_MUX_ROOM", 1000)  # tmp paths are long
+    qemu_ssh_dir().mkdir(parents=True, exist_ok=True)
+    (qemu_ssh_dir() / "id_ed25519").write_text("k")
+    jm, cfg = _manager(tmp_path)
+    hv = cfg.clusters[0].hypervisors[0]
+    hv.fqdn, hv.uri = "h1.example.com", "qemu+ssh://root@{fqdn}/system"
+    image = rbd.Image("libvirt", "guest-vda")
+    assert "ControlMaster=auto" in jm._rbd_argv(hv, image, rbd.info(image))
+    for args in (rbd.export_diff(image, "ncbackup-c-0"), rbd.import_diff(image)):
+        argv = jm._rbd_argv(hv, image, args, stream=True)
+        assert "ControlPath=none" in argv and "ControlMaster=auto" not in argv
+
+
 def test_differential_adds_to_the_anchor_and_leaves_it(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda", "vdb")
     jm, cfg = _manager(tmp_path)
