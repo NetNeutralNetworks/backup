@@ -47,30 +47,93 @@ and configuration.
 
 ### Cluster / hypervisor / VM
 
+A cluster is the unit that holds hosts, protection rules and VMs. A **KVM
+cluster** lists its hypervisors by hand. A **CloudStack zone** is a cluster
+with a `cloudstack` link: its hypervisors and VMs are read from CloudStack and
+`hypervisors` stays empty.
+
 ```yaml
 clusters:
   - name: <cluster>
-    hypervisors:
+    hypervisors:                         # a KVM cluster's hosts
       - name: <hv-name>                 # unique within the cluster
         fqdn: <host>                     # optional; substituted into {fqdn}
         uri: "qemu+ssh://root@{fqdn}/system"   # libvirt connection template
         nbd_ip: <ip>                     # optional; backup data network: --nbd-ip and ssh commands, else fqdn / URI host
         nbd_tls: false                   # optional; append --tls
         max_concurrent_backups: <n>      # optional; overrides system default
-    vms:
+    cloudstack:                          # instead of hypervisors: a CloudStack zone
+      server: <virtual_infrastructure name>
+      zone: <zone name in CloudStack>    # a zone belongs to one cluster
+      uri: "qemu+ssh://root@{fqdn}/system"   # for every host of the zone
+      address: name | ip                 # what CloudStack reports for a host that becomes its {fqdn}
+      nbd_tls: false
+      max_concurrent_backups: <n>        # optional, per host
+      hosts:                             # optional: how single hosts differ
+        <host name>: { fqdn, nbd_ip, max_concurrent_backups }
+    protection:                          # which VMs are backed up, and how
+      mode: selected | all               # all: every VM seen on the cluster, new ones included
+      exclude: [<uuid>, …]               # never backed up
+      skip_stopped: false                # CloudStack: skip a scheduled run of a stopped VM
+      settings: { <backup settings> }    # the cluster's default
+      rules:
+        - name: <rule>                   # unique within the cluster
+          match:                         # exactly one of:
+            vms: [<uuid>, …]             #   VMs picked by hand (a uuid in one rule only)
+            project: <CloudStack project>
+            account: <CloudStack account>   # VMs outside any project
+            name: "<glob>"               #   on the VM name: * ? [seq]
+          exclude: false                 # true: these VMs are not backed up
+          settings: { <backup settings> }
+    vms:                                 # VMs picked by hand
       - uuid: <domain-uuid>              # PRIMARY KEY, unique across all clusters
-        name: <last-known-name>          # informational; refreshed from libvirt
-        type: auto | copy                # default backup level
-        compress: false
-        raw: false                       # also back up raw (non-qcow2) disks: full/copy only
-        verify: true                     # post-backup verify phase (default on)
+        name: <last-known-name>          # informational
         disks: []                        # target dev names; empty = all
-        schedule: "<5-field cron>"       # omit → not auto-scheduled (manual only)
-        rotation: "0 0 1 * *"            # rotation-period cron (auto only; default
-                                         # monthly). MUST be unset for `copy` VMs.
-        retention: { count: N, unit: … } # optional per-VM override
-        threshold: <bytes>               # optional; --threshold (min inc/diff change)
+        <backup settings>                # the ones this VM sets itself
+
+# backup settings, with the value that applies when no level sets one
+type: auto | copy                # auto
+compress: false
+compress_level: <1-16>           # with compress only
+raw: false                       # also back up raw (non-qcow2) disks: full/copy only
+verify: true                     # post-backup verify phase
+schedule: "<5-field cron>"       # unset: manual only
+rotation: "0 0 1 * *"            # rotation-period cron (auto only). MUST be unset for `copy`.
+retention: { count: N, unit: … } # unset: the server's `backup.retention`
+threshold: <bytes>               # --threshold (min inc/diff change)
+repository: <name>               # unset: the default repository
 ```
+
+- **Which VMs are backed up.** The most specific statement about a VM wins:
+  `protection.exclude`, then an entry in `vms`, then the first matching rule
+  (picked VMs, then project, account, name glob), then `mode`. A VM in `vms` is
+  backed up even when an exclude rule matches it.
+- **Settings are inherited.** A VM's effective settings are the built-in
+  defaults, overridden by `protection.settings`, then by its rule's `settings`
+  (the most specific matching rule that is not an exclude rule), then by its
+  own entry. A setting a level writes, `null` included, is set there; one it
+  leaves out is inherited. Saved config keeps only the settings each level
+  sets. Across levels, `rotation` is dropped for a `copy` VM and
+  `compress_level` when `compress` is off.
+- **Config as written and as backed up.** The API edits the config as written
+  (`/clusters…`). Jobs, schedules, the catalog and `GET /inventory` use it as
+  backed up: every protected VM with its effective settings, and a zone's hosts
+  as hypervisors. A VM picked by hand in one cluster is never also backed up by
+  another cluster's rule.
+- **The VMs seen on a cluster** are read by `Inventory` every
+  `system.inventory_refresh_seconds` (default 300): CloudStack for a zone, the
+  hypervisors' libvirt domains for a KVM cluster whose `mode` is `all` or that
+  has a project, account or name rule. A KVM cluster with neither is read only
+  for a view of it. The last reads are kept in `inventory.json` in the state
+  dir, so schedules resume after a restart; a failed read keeps the VMs last
+  seen, and a KVM host that could not be read keeps its VMs.
+- **A zone's hosts.** Every KVM host CloudStack lists for the zone
+  (`listHosts type=Routing`) is reached with the zone's `uri`, at its CloudStack
+  name or IP address. A host whose name is not safe to hand to ssh is listed
+  with the reason and never contacted. The SSH host keys of hosts newly seen
+  are collected for confirmation; nothing is trusted (§SSH host-key trust).
+- **`skip_stopped`.** A stopped CloudStack VM has no libvirt domain. Its
+  scheduled run fails, or with `skip_stopped` is recorded `skipped`.
 
 - `threshold` (bytes, optional): the minimum amount of *changed* data required
   to run an incremental/differential (virtnbdbackup `--threshold`). When less
@@ -118,10 +181,11 @@ virtual_infrastructure:
 - The CloudStack name is `name`, as the CloudStack UI lists it; `displayname`
   is kept too. Discovered domains carry the CloudStack VM of their UUID, and
   a VM added from them takes its CloudStack name.
-- The VMs each server reported are held in memory and read only on demand (a
-  first read, a refresh, or after its settings change); a failed read keeps the
-  last VMs, reports the error, and is retried after 60 s. Display-only: backups
-  never route on it.
+- Each read lists the server's VMs, KVM hosts and zones
+  (`listVirtualMachines`, `listHosts type=Routing`, `listZones`). A failed read
+  keeps what was last read, reports the error, and is retried after 60 s.
+- A zone is backed up once a cluster links to it (`clusters[].cloudstack`);
+  removing a server is refused while a cluster does.
 - Changing `url` needs both keys in the same request, so stored keys are never
   sent to a server they were not issued for.
 
@@ -227,9 +291,12 @@ Top level — configuration, the app and its history store:
 
 `virtual_infrastructure/` — virtual infrastructure the VMs live in:
 
-- `virtual_infrastructure/cloudstack.py` — read-only, signed CloudStack API client; lists VMs.
-- `virtual_infrastructure/inventory.py` — `VirtualInfrastructureCache`: the VMs each
-  last reported.
+- `virtual_infrastructure/cloudstack.py` — read-only, signed CloudStack API client; lists
+  VMs, KVM hosts and zones.
+- `virtual_infrastructure/inventory.py` — `VirtualInfrastructureCache`: what each server
+  last reported. `Inventory`: the VMs seen on each cluster, and the config as backed up.
+- `protection.py` — pure: a cluster's rules plus the VMs seen on it give each VM's status,
+  deciding rule and effective settings.
 
 `ceph/` — Ceph RBD commands, file format and mapper:
 
@@ -321,6 +388,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
     system:   { max_workers,
                 max_concurrent_backups_per_hypervisor,
                 nbd_port_first, nbd_port_last, repository_refresh_seconds,
+                inventory_refresh_seconds,
                 hypervisor_status_ttl_seconds,
                 metrics_enabled, metrics_sample_seconds,
                 metrics_fine_retention_days, metrics_retention_days, job_retention_days,
@@ -334,8 +402,12 @@ backup_server:          # the API service (runs when `serve-api` starts)
   repositories: { repositories:[{name, dir, max_concurrent}], default_repository }
   clusters: [ { name, hypervisors:[{name, fqdn, uri, nbd_ip, nbd_tls,
                                      max_concurrent_backups}],
-                vms:[{uuid, name, type, compress, compress_level, raw, disks,
-                      schedule, rotation, retention, threshold}] } ]
+                cloudstack: { server, zone, uri, address, nbd_tls,
+                              max_concurrent_backups, hosts },
+                protection: { mode, exclude, skip_stopped, settings,
+                              rules:[{name, match, exclude, settings}] },
+                vms:[{uuid, name, disks, type, compress, compress_level, raw, verify,
+                      schedule, rotation, retention, threshold, repository}] } ]
   virtual_infrastructure: [ { type: cloudstack, name, url, api_key, secret_key, ca_cert } ]
 
 # ---- gateway file: /etc/ncubed/nc-backup/gateway/config.yaml -------------------
@@ -408,6 +480,7 @@ backup_server:
       max_workers: 4                            # max simultaneous backups (default: CPU count)
       max_concurrent_backups_per_hypervisor: 2  # per-hv cap; excess backups queue
       repository_refresh_seconds: 900           # background repository-snapshot interval
+      inventory_refresh_seconds: 300            # how often the clusters' VMs and a zone's hosts are read (min 30)
       metrics_enabled: true                     # record trends (repository/resource/summary)
       metrics_sample_seconds: 3                 # one cadence for all metrics (per-job /proc + host CPU/mem)
       metrics_fine_retention_days: 183          # fine resource series (≈6 months)
@@ -461,6 +534,33 @@ backup_server:
           rotation: "0 0 1 * *"                 # rotation-period cron; MUST be unset for copy
           retention: { count: 12, unit: rotations }   # optional per-VM override
           # threshold: 1048576                  # optional; min changed bytes for an inc/diff
+      protection:                               # optional: which VMs are backed up, and how
+        mode: selected                          # selected: VMs in `vms` or matched by a rule | all: every VM seen
+        settings: { schedule: "0 2 * * *" }     # the cluster's default; what a rule or VM leaves out is inherited
+        rules:
+          - name: databases
+            match: { name: "db-*" }             # or vms: [<uuid>, …], project: <name>, account: <name>
+            settings: { schedule: "0 */6 * * *", retention: { count: 30, unit: days } }
+    - name: zone-1                              # a CloudStack zone: hosts and VMs are read from CloudStack
+      cloudstack:
+        server: cloudstack                      # a `virtual_infrastructure` name
+        zone: zone-1                            # the zone's name in CloudStack
+        uri: "qemu+ssh://root@{fqdn}/system"    # for every host of the zone
+        address: name                           # name | ip: what CloudStack reports that becomes {fqdn}
+      protection:
+        mode: all
+        skip_stopped: true                      # a stopped VM's scheduled run is skipped, not failed
+        settings: { schedule: "0 1 * * *" }
+        rules:
+          - name: scratch
+            match: { project: scratch }
+            exclude: true                       # not backed up
+  virtual_infrastructure:
+    - type: cloudstack
+      name: cloudstack
+      url: https://cloud.example.com/client/api
+      api_key: "<key>"                          # of an account with the Read-Only Admin role
+      secret_key: "<secret>"
 
 # ---- gateway file (gateway.config.example.yaml) -----------------------------
 tls:                                            # same shared server cert as the API
@@ -697,8 +797,10 @@ Trust is **review-then-confirm**:
 - A Ceph RBD backup or restore is refused before its first command when the
   managed `known_hosts` has no key for the hypervisor's ssh host
   (`untrusted_login`), naming the host.
-- Scans run when a hypervisor is added or changed, from `nbctl hostkeys scan`,
-  and from a cluster's **Scan host keys** button on the web UI's clusters page.
+- Scans run when a hypervisor is added or changed,
+  when a CloudStack zone reports a new host, from `nbctl hostkeys scan`, and
+  from a cluster's **Scan host keys** button on the web UI's Virtual
+  infrastructure page.
 
 ### SSH authentication for the data path
 
@@ -840,6 +942,7 @@ without a failure. There is no lockout.
 | `GET /fleet/jobs` | jobs across all servers, keyset-paginated (`servers`,`kind`,`status`,`limit`,`cursor`); needs `all.read` |
 | `GET /fleet/vms` | per-VM protection state across all servers; needs `all.read` |
 | `GET /fleet/clusters` | cluster inventory across all servers, **live fan-out** (shared ~10s, invalidated on writes through the proxy); needs `all.read` |
+| `GET /fleet/inventory` | the clusters as they are backed up across all servers (each backend's `GET /inventory`), **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/repositories` | repository list + usage across all servers, **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/orphans` | orphaned backups across all servers, **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/schedules` | recurring + one-off schedules across all servers (snapshot-mirrored; a server's job events trigger an immediate re-pull); needs `all.read` |
@@ -887,7 +990,7 @@ call per server, fail-soft per server). Identical fan-outs are **shared**:
 concurrent requests collapse to one upstream sweep and the result is reused for
 ~10s (`since`/`until` are time-bucketed in the share key), so N open viewers
 cost one sweep per window, not N. The cross-server Clusters, Repositories and
-Orphans inventories (`/fleet/{clusters,repositories,orphans}`) use the same shared fan-out —
+Orphans inventories (`/fleet/{clusters,inventory,repositories,orphans}`) use the same shared fan-out —
 config-derived state is never mirrored, and the proxy invalidates the shared
 results after any mutating backend call so a post-edit read is never stale.
 Charts are seeded from that, then kept live
@@ -1222,6 +1325,10 @@ distinct `command` events on the stream; suppressed by
 - Deleting a VM or cluster persists the config change first, then trims the
   affected VMs' backups to the newest functional chain and writes `meta.json`
   (name/cluster/raw/deleted_at). **409** while any affected VM has a running job.
+  Deleting a VM's entry trims nothing while a rule or its cluster's `mode` still
+  backs the VM up.
+- A VM that stops being backed up otherwise (excluded, its rule removed, gone
+  from CloudStack) keeps all its backups; they are listed as orphans.
 - Orphans are **listable** (`GET /orphans`), **restorable** (require an explicit
   `target_cluster` or `target_hypervisor`; `meta.json` supplies name + raw), and **prunable**
   (`DELETE /vms/{uuid}/backups?force=true`). Retention never touches them.
@@ -1313,8 +1420,10 @@ distinct `command` events on the stream; suppressed by
   calling `submit_backup`, with `misfire_grace_time` + coalescing (a window
   missed during downtime runs once on restart). Rescheduled on config change. A
   scheduled run for a VM that's already backing up records a `skipped` job (no
-  alert); one that can't even start for another reason records a `failed` job +
-  fires the alert.
+  alert), as does one for a stopped CloudStack VM under `skip_stopped`; one that
+  can't even start for another reason records a `failed` job + fires the alert.
+  The schedules follow the config as backed up: they are rebuilt when an
+  inventory read changes which VMs are protected or their settings.
   `schedule`/`rotation` are cron-validated at config time and reject expressions
   that set both day-of-month and day-of-week (APScheduler ANDs; cron ORs).
 
@@ -1397,14 +1506,18 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET/PATCH/PUT /config`, `GET/PATCH/PUT /config/{section}` | read/merge-patch/replace whole or one section (redacted); writes are `config.admin` |
 | `POST /config/secret` | reveal one declared secret field (`config.admin`, audited, `no-store`) |
 | `POST /config/validate` | dry-run a merge-patch body (`config.admin`): validates, writes and audits nothing, returns `{ok, errors[]}` — the fleet write preflights here |
-| `GET/POST /clusters`, `GET/PUT/DELETE /clusters/{cluster}` | cluster CRUD |
+| `GET/POST /clusters`, `GET/PUT/PATCH/DELETE /clusters/{cluster}` | cluster CRUD on the config as written (PATCH merge-patches; deleting orphans every VM the cluster backs up) |
+| `GET /inventory` | the clusters as they are backed up: each with the hypervisors it is reached on and every protected VM with its effective settings |
+| `GET/PUT /clusters/{cluster}/protection` | the cluster's `protection` (PUT replaces it whole: a setting left out is inherited, one written `null` is set) |
+| `GET /clusters/{cluster}/inventory?refresh=` | every VM picked by hand or seen on the cluster: `status` (`protected`/`excluded`/`unprotected`), deciding `rule`, `listed`, effective `settings`, per-setting `sources` (`default`/`rule`/`vm`; absent = built in) and last backup; plus a zone's `hosts` with the hypervisor entry or the `error` each gets |
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
 | `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools?kind=file\|rbd` | libvirt storage pools on a host — the valid restore `pool` choices: `file` (default) lists dir/fs/netfs pools, `rbd` the Ceph RBD pools |
 | `GET /clusters/{cluster}/domains/{uuid}/engine` | which engine would back up a domain, configured or not, and why it would be refused |
-| `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | VM CRUD (POST accepts one or a batch, all-or-nothing) |
+| `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | CRUD of the VMs picked by hand (POST accepts one or a batch, all-or-nothing); an entry holds only the settings the VM sets itself |
 | `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`, with the `cloudstack` VM of its UUID) |
 | `GET/POST /virtual-infrastructure`, `GET/PATCH/DELETE /virtual-infrastructure/{name}` | virtual infrastructure CRUD (keys redacted; PATCH merges, a new `url` needs both keys) |
-| `GET /virtual-infrastructure/{name}/vms?refresh=` | its VMs, each with the `cluster`/`hypervisor` running its domain and `configured` |
+| `GET /virtual-infrastructure/{name}/zones?refresh=` | its zones, each with its KVM host and VM counts and the `cluster` that backs it up |
+| `GET /virtual-infrastructure/{name}/vms?refresh=` | its VMs, each with the `cluster`/`hypervisor` running its domain and `configured` (backed up) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
 | `GET /schedules` | recurring cron schedules (with next-run times) + pending/recent one-off backups |
 | `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |

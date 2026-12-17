@@ -24,7 +24,13 @@ from pydantic import BaseModel, Field
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..jobs.engine import BackupLevel
-from .common import VmUuidField, audit, strip_commands_unless_exposed, vm_or_404
+from .common import (
+    VmUuidField,
+    audit,
+    effective,
+    strip_commands_unless_exposed,
+    vm_or_404,
+)
 from .jobs import JobRecord
 
 router = APIRouter(
@@ -111,7 +117,7 @@ def list_schedules(request: Request) -> dict[str, Any]:
             "type": vm.type.value,
             "next_run": next_runs.get(vm.uuid),
         }
-        for cluster in state.config.clusters
+        for cluster in effective(state).clusters
         for vm in cluster.vms
         if vm.schedule
     ]

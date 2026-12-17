@@ -126,3 +126,30 @@ backup_server:
           schedule: "* * 2,15 * *"
           rotation: "0 0 1 * *"
           retention: { count: 12, unit: rotations }   # optional per-VM override
+      protection:                               # optional: which VMs are backed up, and how
+        mode: selected                          # selected: VMs in `vms` or matched by a rule | all: every VM seen
+        settings: { schedule: "0 2 * * *" }     # the cluster's default; what a rule or VM leaves out is inherited
+        rules:
+          - name: databases
+            match: { name: "db-*" }             # or vms: [<uuid>, …], project: <name>, account: <name>
+            settings: { schedule: "0 */6 * * *", retention: { count: 30, unit: days } }
+    - name: zone-1                              # a CloudStack zone: hosts and VMs are read from CloudStack
+      cloudstack:
+        server: cloudstack                      # a `virtual_infrastructure` name
+        zone: zone-1                            # the zone's name in CloudStack
+        uri: "qemu+ssh://root@{fqdn}/system"    # for every host of the zone
+        address: name                           # name | ip: what CloudStack reports that becomes {fqdn}
+      protection:
+        mode: all
+        skip_stopped: true                      # a stopped VM's scheduled run is skipped, not failed
+        settings: { schedule: "0 1 * * *" }
+        rules:
+          - name: scratch
+            match: { project: scratch }
+            exclude: true                       # not backed up
+  virtual_infrastructure:
+    - type: cloudstack
+      name: cloudstack
+      url: https://cloud.example.com/client/api
+      api_key: "<key>"                          # of an account with the Read-Only Admin role
+      secret_key: "<secret>"

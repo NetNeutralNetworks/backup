@@ -210,7 +210,7 @@ paths:
       tags:
       - clusters
       summary: List Clusters
-      description: List all clusters.
+      description: List all clusters, as configured.
       operationId: list_clusters_api_v1_clusters_get
       responses:
         '200':
@@ -314,6 +314,42 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Cluster-Input'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cluster-Output'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    patch:
+      tags:
+      - clusters
+      summary: Patch Cluster
+      description: 'Merge-patch a cluster; omitted keys keep their value. Lists, such as
+
+        `protection.rules`, are replaced whole.'
+      operationId: patch_cluster_api_v1_clusters__cluster__patch
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              title: Body
       responses:
         '200':
           description: Successful Response
@@ -630,6 +666,112 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/inventory:
+    get:
+      tags:
+      - clusters
+      summary: Cluster Inventory
+      description: 'Every VM picked by hand or seen on the cluster: whether it is backed
+
+        up, which rule decided that, and its effective settings with where each
+
+        comes from. A CloudStack zone''s hosts are listed too.
+
+
+        Served from the last read. `?refresh=true` reads CloudStack or the
+
+        cluster''s hypervisors first, as does a cluster never read, or one whose
+
+        VMs no rule needs and that was last read `inventory_refresh_seconds` ago.'
+      operationId: cluster_inventory_api_v1_clusters__cluster__inventory_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      - name: refresh
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Refresh
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterInventory'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/protection:
+    get:
+      tags:
+      - clusters
+      summary: Get Protection
+      description: 'Which of the cluster''s VMs are backed up, and how: its rules.'
+      operationId: get_protection_api_v1_clusters__cluster__protection_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Protection-Output'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    put:
+      tags:
+      - clusters
+      summary: Put Protection
+      description: 'Replace the cluster''s rules. A setting left out of `settings` is
+
+        inherited; one written as null is set to nothing.'
+      operationId: put_protection_api_v1_clusters__cluster__protection_put
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Protection-Input'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Protection-Output'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/clusters/{cluster}/status:
     get:
       tags:
@@ -740,11 +882,13 @@ paths:
       tags:
       - clusters
       summary: Delete Vm
-      description: 'Delete a VM from config; its backups are trimmed to the newest chain
+      description: 'Delete a VM from config. Unless a rule still backs it up, its backups
 
-        and left on disk as an orphan. 404 if unknown; 409 while a job is running
+        are trimmed to the newest chain and left on disk as an orphan. 404 if
 
-        (same accepted check-then-act race as chain deletion).'
+        unknown; 409 while a job is running (same accepted check-then-act race as
+
+        chain deletion).'
       operationId: delete_vm_api_v1_clusters__cluster__vms__uuid__delete
       parameters:
       - name: cluster
@@ -1232,6 +1376,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/inventory:
+    get:
+      tags:
+      - clusters
+      summary: List Inventory
+      description: 'The clusters as they are backed up: each with the hypervisors it is
+
+        reached on (a CloudStack zone''s hosts filled in) and every protected VM,
+
+        picked by hand or by a rule, with its effective settings.'
+      operationId: list_inventory_api_v1_inventory_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InventoryList'
   /api/v1/jobs:
     get:
       tags:
@@ -2862,7 +3024,9 @@ paths:
       tags:
       - virtual infrastructure
       summary: Delete Server
-      description: Remove a virtual infrastructure; its VMs stay configured.
+      description: 'Remove a virtual infrastructure; 409 while a cluster takes a zone from
+
+        it. VMs picked by hand in other clusters stay backed up.'
       operationId: delete_server_api_v1_virtual_infrastructure__name__delete
       parameters:
       - name: name
@@ -2887,7 +3051,7 @@ paths:
       summary: List Server Vms
       description: 'Its VMs, each matched by UUID to a libvirt domain and a
 
-        configured VM. Served from the last read; `?refresh=true` reads the server
+        backed-up VM. Served from the last read; `?refresh=true` reads the server
 
         and the clusters'' hypervisors again.'
       operationId: list_server_vms_api_v1_virtual_infrastructure__name__vms_get
@@ -2912,6 +3076,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VirtualInfrastructureVmList'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/virtual-infrastructure/{name}/zones:
+    get:
+      tags:
+      - virtual infrastructure
+      summary: List Server Zones
+      description: 'Its zones, each with the cluster that backs it up, if any. Served from
+
+        the last read; `?refresh=true` reads the server again.'
+      operationId: list_server_zones_api_v1_virtual_infrastructure__name__zones_get
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: refresh
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Refresh
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VirtualInfrastructureZoneList'
         '422':
           description: Validation Error
           content:
@@ -3331,6 +3531,33 @@ components:
       - target
       - detail
       title: AuditRow
+    BackedUpCluster:
+      properties:
+        name:
+          type: string
+          title: Name
+        cloudstack:
+          anyOf:
+          - $ref: '#/components/schemas/CloudStackZone'
+          - type: 'null'
+        hypervisors:
+          items:
+            $ref: '#/components/schemas/Hypervisor'
+          type: array
+          title: Hypervisors
+        vms:
+          items:
+            $ref: '#/components/schemas/Vm-Output'
+          type: array
+          title: Vms
+      type: object
+      required:
+      - name
+      - cloudstack
+      - hypervisors
+      - vms
+      title: BackedUpCluster
+      description: 'A cluster as it is backed up: see `GET /inventory`.'
     BackupConfig:
       properties:
         retention:
@@ -3470,6 +3697,63 @@ components:
       required:
       - samples
       title: BackupSamples
+    BackupSettings:
+      properties:
+        type:
+          $ref: '#/components/schemas/BackupType'
+          default: auto
+        compress:
+          type: boolean
+          title: Compress
+          default: false
+        compress_level:
+          anyOf:
+          - type: integer
+            maximum: 16.0
+            minimum: 1.0
+          - type: 'null'
+          title: Compress Level
+        raw:
+          type: boolean
+          title: Raw
+          default: false
+        verify:
+          type: boolean
+          title: Verify
+          default: true
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Schedule
+        rotation:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Rotation
+        retention:
+          anyOf:
+          - $ref: '#/components/schemas/RetentionPolicy'
+          - type: 'null'
+        threshold:
+          anyOf:
+          - type: integer
+            minimum: 0.0
+          - type: 'null'
+          title: Threshold
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+      additionalProperties: false
+      type: object
+      title: BackupSettings
+      description: 'How a VM is backed up. A level (cluster default, rule, VM) sets some of
+
+        these; a field it leaves out is inherited from the level above, and reads
+
+        here as the built-in default.'
     BackupSummaryRow:
       properties:
         job_id:
@@ -4048,16 +4332,66 @@ components:
       - secret_key
       title: CloudStackServer
       description: A CloudStack management server, read with a read-only API key.
+    CloudStackZone:
+      properties:
+        server:
+          type: string
+          title: Server
+        zone:
+          type: string
+          minLength: 1
+          title: Zone
+        uri:
+          type: string
+          title: Uri
+          default: qemu+ssh://root@{fqdn}/system
+        address:
+          type: string
+          enum:
+          - name
+          - ip
+          title: Address
+          default: name
+        nbd_tls:
+          type: boolean
+          title: Nbd Tls
+          default: false
+        max_concurrent_backups:
+          anyOf:
+          - type: integer
+            minimum: 1.0
+          - type: 'null'
+          title: Max Concurrent Backups
+        hosts:
+          additionalProperties:
+            $ref: '#/components/schemas/HostOverride'
+          type: object
+          title: Hosts
+      additionalProperties: false
+      type: object
+      required:
+      - server
+      - zone
+      title: CloudStackZone
+      description: 'The CloudStack zone a cluster takes its hosts and VMs from, and how
+
+        those hosts are reached.'
     Cluster-Input:
       properties:
         name:
           type: string
           title: Name
+        cloudstack:
+          anyOf:
+          - $ref: '#/components/schemas/CloudStackZone'
+          - type: 'null'
         hypervisors:
           items:
             $ref: '#/components/schemas/Hypervisor'
           type: array
           title: Hypervisors
+        protection:
+          $ref: '#/components/schemas/Protection-Input'
         vms:
           items:
             $ref: '#/components/schemas/Vm-Input'
@@ -4073,11 +4407,17 @@ components:
         name:
           type: string
           title: Name
+        cloudstack:
+          anyOf:
+          - $ref: '#/components/schemas/CloudStackZone'
+          - type: 'null'
         hypervisors:
           items:
             $ref: '#/components/schemas/Hypervisor'
           type: array
           title: Hypervisors
+        protection:
+          $ref: '#/components/schemas/Protection-Output'
         vms:
           items:
             $ref: '#/components/schemas/Vm-Output'
@@ -4088,6 +4428,35 @@ components:
       required:
       - name
       title: Cluster
+    ClusterInventory:
+      properties:
+        vms:
+          items:
+            $ref: '#/components/schemas/InventoryVm'
+          type: array
+          title: Vms
+        hosts:
+          items:
+            $ref: '#/components/schemas/InventoryHost'
+          type: array
+          title: Hosts
+        as_of:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: As Of
+        errors:
+          items:
+            type: string
+          type: array
+          title: Errors
+      type: object
+      required:
+      - vms
+      - hosts
+      - as_of
+      - errors
+      title: ClusterInventory
     ClusterList:
       properties:
         clusters:
@@ -4509,6 +4878,28 @@ components:
       required:
       - samples
       title: HostNetSamples
+    HostOverride:
+      properties:
+        fqdn:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fqdn
+        nbd_ip:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Nbd Ip
+        max_concurrent_backups:
+          anyOf:
+          - type: integer
+            minimum: 1.0
+          - type: 'null'
+          title: Max Concurrent Backups
+      additionalProperties: false
+      type: object
+      title: HostOverride
+      description: How one CloudStack host differs from its zone's connection settings.
     HostSampleRow:
       properties:
         ts:
@@ -4767,6 +5158,133 @@ components:
       required:
       - status
       title: HypervisorReachability
+    InventoryHost:
+      properties:
+        name:
+          type: string
+          title: Name
+        ip:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Ip
+        state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: State
+        resource_state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Resource State
+        hypervisor:
+          anyOf:
+          - $ref: '#/components/schemas/Hypervisor'
+          - type: 'null'
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+      type: object
+      required:
+      - name
+      - ip
+      - state
+      - resource_state
+      - hypervisor
+      - error
+      title: InventoryHost
+      description: A CloudStack host and the hypervisor entry it is reached with.
+    InventoryList:
+      properties:
+        clusters:
+          items:
+            $ref: '#/components/schemas/BackedUpCluster'
+          type: array
+          title: Clusters
+      type: object
+      required:
+      - clusters
+      title: InventoryList
+    InventoryVm:
+      properties:
+        uuid:
+          type: string
+          title: Uuid
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: State
+        hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Hypervisor
+        account:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Account
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Project
+        status:
+          type: string
+          title: Status
+        rule:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Rule
+        listed:
+          type: boolean
+          title: Listed
+        settings:
+          anyOf:
+          - $ref: '#/components/schemas/Vm-Output'
+          - type: 'null'
+        sources:
+          additionalProperties:
+            type: string
+          type: object
+          title: Sources
+        last_backup_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup At
+        last_backup_status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Last Backup Status
+      type: object
+      required:
+      - uuid
+      - name
+      - state
+      - hypervisor
+      - account
+      - project
+      - status
+      - rule
+      - listed
+      - settings
+      - sources
+      - last_backup_at
+      - last_backup_status
+      title: InventoryVm
+      description: A VM picked by hand or seen on the cluster, and whether it is backed up.
     JiraServiceManagementConfig:
       properties:
         type:
@@ -5512,6 +6030,117 @@ components:
       required:
       - pools
       title: PoolList
+    Protection-Input:
+      properties:
+        mode:
+          $ref: '#/components/schemas/ProtectionMode'
+          default: selected
+        exclude:
+          items:
+            type: string
+            format: uuid
+          type: array
+          title: Exclude
+        skip_stopped:
+          type: boolean
+          title: Skip Stopped
+          default: false
+        settings:
+          $ref: '#/components/schemas/BackupSettings'
+        rules:
+          items:
+            $ref: '#/components/schemas/ProtectionRule-Input'
+          type: array
+          title: Rules
+      additionalProperties: false
+      type: object
+      title: Protection
+      description: 'Which of a cluster''s VMs are backed up, and how.
+
+
+        The most specific statement about a VM wins: `exclude`, then `Cluster.vms`,
+
+        then the first matching rule (picked by hand, project, account, name), then
+
+        `mode`. Settings come from `settings`, then the rule, then the VM.'
+    Protection-Output:
+      properties:
+        mode:
+          $ref: '#/components/schemas/ProtectionMode'
+          default: selected
+        exclude:
+          items:
+            type: string
+          type: array
+          title: Exclude
+        skip_stopped:
+          type: boolean
+          title: Skip Stopped
+          default: false
+        settings:
+          $ref: '#/components/schemas/BackupSettings'
+        rules:
+          items:
+            $ref: '#/components/schemas/ProtectionRule-Output'
+          type: array
+          title: Rules
+      additionalProperties: false
+      type: object
+      title: Protection
+      description: 'Which of a cluster''s VMs are backed up, and how.
+
+
+        The most specific statement about a VM wins: `exclude`, then `Cluster.vms`,
+
+        then the first matching rule (picked by hand, project, account, name), then
+
+        `mode`. Settings come from `settings`, then the rule, then the VM.'
+    ProtectionMode:
+      type: string
+      enum:
+      - selected
+      - all
+      title: ProtectionMode
+    ProtectionRule-Input:
+      properties:
+        name:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$
+          title: Name
+        match:
+          $ref: '#/components/schemas/RuleMatch-Input'
+        exclude:
+          type: boolean
+          title: Exclude
+          default: false
+        settings:
+          $ref: '#/components/schemas/BackupSettings'
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      - match
+      title: ProtectionRule
+    ProtectionRule-Output:
+      properties:
+        name:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$
+          title: Name
+        match:
+          $ref: '#/components/schemas/RuleMatch-Output'
+        exclude:
+          type: boolean
+          title: Exclude
+          default: false
+        settings:
+          $ref: '#/components/schemas/BackupSettings'
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      - match
+      title: ProtectionRule
     QueueWait:
       properties:
         avg_seconds:
@@ -6021,6 +6650,69 @@ components:
       - weeks
       - months
       title: RetentionUnit
+    RuleMatch-Input:
+      properties:
+        vms:
+          anyOf:
+          - items:
+              type: string
+              format: uuid
+            type: array
+          - type: 'null'
+          title: Vms
+        project:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+          title: Project
+        account:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+          title: Account
+        name:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+          title: Name
+      additionalProperties: false
+      type: object
+      title: RuleMatch
+      description: 'Which VMs a rule covers: exactly one of these.'
+    RuleMatch-Output:
+      properties:
+        vms:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Vms
+        project:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+          title: Project
+        account:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+          title: Account
+        name:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+          title: Name
+      additionalProperties: false
+      type: object
+      title: RuleMatch
+      description: 'Which VMs a rule covers: exactly one of these.'
     RunnerConfig:
       properties:
         backup_command:
@@ -6390,6 +7082,11 @@ components:
           minimum: 0.0
           title: Hypervisor Status Ttl Seconds
           default: 900
+        inventory_refresh_seconds:
+          type: integer
+          minimum: 30.0
+          title: Inventory Refresh Seconds
+          default: 300
         metrics_enabled:
           type: boolean
           title: Metrics Enabled
@@ -6671,8 +7368,101 @@ components:
       - as_of
       - errors
       title: VirtualInfrastructureVmList
+    VirtualInfrastructureZone:
+      properties:
+        name:
+          type: string
+          title: Name
+        hosts:
+          type: integer
+          title: Hosts
+        vms:
+          type: integer
+          title: Vms
+        cluster:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cluster
+      type: object
+      required:
+      - name
+      - hosts
+      - vms
+      - cluster
+      title: VirtualInfrastructureZone
+    VirtualInfrastructureZoneList:
+      properties:
+        zones:
+          items:
+            $ref: '#/components/schemas/VirtualInfrastructureZone'
+          type: array
+          title: Zones
+        as_of:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: As Of
+        errors:
+          items:
+            type: string
+          type: array
+          title: Errors
+      type: object
+      required:
+      - zones
+      - as_of
+      - errors
+      title: VirtualInfrastructureZoneList
     Vm-Input:
       properties:
+        type:
+          $ref: '#/components/schemas/BackupType'
+          default: auto
+        compress:
+          type: boolean
+          title: Compress
+          default: false
+        compress_level:
+          anyOf:
+          - type: integer
+            maximum: 16.0
+            minimum: 1.0
+          - type: 'null'
+          title: Compress Level
+        raw:
+          type: boolean
+          title: Raw
+          default: false
+        verify:
+          type: boolean
+          title: Verify
+          default: true
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Schedule
+        rotation:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Rotation
+        retention:
+          anyOf:
+          - $ref: '#/components/schemas/RetentionPolicy'
+          - type: 'null'
+        threshold:
+          anyOf:
+          - type: integer
+            minimum: 0.0
+          - type: 'null'
+          title: Threshold
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
         uuid:
           type: string
           format: uuid
@@ -6682,6 +7472,19 @@ components:
           - type: string
           - type: 'null'
           title: Name
+        disks:
+          items:
+            type: string
+          type: array
+          title: Disks
+      additionalProperties: false
+      type: object
+      required:
+      - uuid
+      title: Vm
+      description: 'A VM picked by hand: always backed up, with the settings it sets.'
+    Vm-Output:
+      properties:
         type:
           $ref: '#/components/schemas/BackupType'
           default: auto
@@ -6704,11 +7507,6 @@ components:
           type: boolean
           title: Verify
           default: true
-        disks:
-          items:
-            type: string
-          type: array
-          title: Disks
         schedule:
           anyOf:
           - type: string
@@ -6734,13 +7532,6 @@ components:
           - type: string
           - type: 'null'
           title: Repository
-      additionalProperties: false
-      type: object
-      required:
-      - uuid
-      title: Vm
-    Vm-Output:
-      properties:
         uuid:
           type: string
           title: Uuid
@@ -6749,63 +7540,17 @@ components:
           - type: string
           - type: 'null'
           title: Name
-        type:
-          $ref: '#/components/schemas/BackupType'
-          default: auto
-        compress:
-          type: boolean
-          title: Compress
-          default: false
-        compress_level:
-          anyOf:
-          - type: integer
-            maximum: 16.0
-            minimum: 1.0
-          - type: 'null'
-          title: Compress Level
-        raw:
-          type: boolean
-          title: Raw
-          default: false
-        verify:
-          type: boolean
-          title: Verify
-          default: true
         disks:
           items:
             type: string
           type: array
           title: Disks
-        schedule:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Schedule
-        rotation:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Rotation
-        retention:
-          anyOf:
-          - $ref: '#/components/schemas/RetentionPolicy'
-          - type: 'null'
-        threshold:
-          anyOf:
-          - type: integer
-            minimum: 0.0
-          - type: 'null'
-          title: Threshold
-        repository:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Repository
       additionalProperties: false
       type: object
       required:
       - uuid
       title: Vm
+      description: 'A VM picked by hand: always backed up, with the settings it sets.'
     VmList:
       properties:
         vms:

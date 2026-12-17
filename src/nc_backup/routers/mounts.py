@@ -32,6 +32,7 @@ from .common import (
     VmUuidField,
     VmUuidFilter,
     audit,
+    effective,
     find_vm,
     resolve_chain_repo,
     sse_events,
@@ -102,7 +103,7 @@ class LsResult(BaseModel):
 
 
 def _vm_or_404(request: Request, uuid: str) -> None:
-    if find_vm(request.app.state.config, uuid) is None:
+    if find_vm(effective(request.app.state), uuid) is None:
         raise MountNotFound(f"unknown VM '{uuid}'")
 
 

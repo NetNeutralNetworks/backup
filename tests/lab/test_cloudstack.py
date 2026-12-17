@@ -74,7 +74,8 @@ def cloud():
         api_key=env["CLOUDSTACK_API_KEY"],
         secret_key=env["CLOUDSTACK_SECRET_KEY"],
     )
-    vms = {v.name: v for v in asyncio.run(cloudstack.list_vms(server, timeout=30))}
+    found = asyncio.run(cloudstack.read(server, timeout=30))
+    vms = {v.name: v for v in found.vms}
     hosts = {v.host for v in vms.values()}
     assert len(hosts) == 1, hosts
     (host,) = asyncio.run(_cs(server, "listHosts", name=hosts.pop()))["host"]
@@ -186,6 +187,49 @@ def test_vms_are_matched_by_uuid_and_named(tmp_path, cloud, cs_host, storage):
         "name": name,
         "display_name": display,
     }
+
+
+def test_a_zone_is_a_cluster_of_its_hosts_and_vms(tmp_path, cloud, cs_host):
+    """The lab's zone as a cluster: its KVM host is read from CloudStack and
+    reached at the address CloudStack reports, every VM is backed up by the
+    cluster's default, and a VM's domain is found on that host."""
+    server, vms, ip = cloud
+    vm = vms[VMS["local"][0]]
+    zone = {
+        "server": "lab",
+        "zone": vm.zone,
+        "uri": "qemu+tls://root@{fqdn}/system",
+        "address": "ip",
+        "nbd_tls": True,
+    }
+    default = {"mode": "all", "settings": {"schedule": "0 3 * * *"}}
+    cfg = AppConfig(
+        clusters=[{"name": "zone", "cloudstack": zone, "protection": default}],
+        virtual_infrastructure=[server],
+    )
+    client = TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml"))
+
+    zones = client.get("/api/v1/virtual-infrastructure/lab/zones?refresh=true").json()
+    assert zones["errors"] == []
+    (listed,) = [z for z in zones["zones"] if z["name"] == vm.zone]
+    assert (listed["cluster"], listed["hosts"]) == ("zone", 1)
+
+    view = client.get("/api/v1/clusters/zone/inventory").json()
+    assert view["errors"] == []
+    (host,) = view["hosts"]
+    assert (host["name"], host["error"]) == (vm.host, None)
+    assert host["hypervisor"]["fqdn"] == ip
+    seen = {v["name"]: v for v in view["vms"]}
+    for name, _ in VMS.values():
+        assert seen[name]["status"] == "protected"
+        assert seen[name]["settings"]["schedule"] == "0 3 * * *"
+
+    (backed,) = client.get("/api/v1/inventory").json()["clusters"]
+    assert [h["name"] for h in backed["hypervisors"]] == [vm.host]
+    assert vm.id in {v["uuid"] for v in backed["vms"]}
+    where = client.get(f"/api/v1/vms/{vm.id}/location").json()
+    assert (where["cluster"], where["hypervisor"]) == ("zone", vm.host)
+    assert where["state"] == "running"
 
 
 def test_backup_and_restore_on_ceph(tmp_path, cloud, cs_host):

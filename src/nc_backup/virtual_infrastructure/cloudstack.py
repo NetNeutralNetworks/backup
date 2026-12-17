@@ -138,34 +138,80 @@ def _vm(item: dict) -> CloudStackVm | None:
     )
 
 
+class CloudStackHost(BaseModel):
+    name: str
+    ip: str | None = None
+    zone: str | None = None
+    state: str | None = None  # Up, Down, Disconnected, ...
+    resource_state: str | None = None  # Enabled, Maintenance, ...
+
+
+def _host(item: dict) -> CloudStackHost | None:
+    """One `listHosts` entry, or None when it is not a KVM host."""
+    if not isinstance(item.get("name"), str) or item.get("hypervisor") != "KVM":
+        return None
+
+    def text(key: str) -> str | None:
+        value = item.get(key)
+        return value if isinstance(value, str) and value else None
+
+    return CloudStackHost(
+        name=item["name"],
+        ip=text("ipaddress"),
+        zone=text("zonename"),
+        state=text("state"),
+        resource_state=text("resourcestate"),
+    )
+
+
 async def _list(
-    client: httpx.AsyncClient, server: CloudStackServer, **params: str
+    client: httpx.AsyncClient,
+    server: CloudStackServer,
+    command: str,
+    key: str,
+    **params: str,
 ) -> list[dict]:
+    """Every page of a list command; `key` is where its reply holds the items."""
     items: list[dict] = []
     for page in range(1, _MAX_PAGES + 1):
         inner = await _call(
             client,
             server,
-            "listVirtualMachines",
+            command,
             listall="true",
             page=str(page),
             pagesize=str(_PAGE_SIZE),
             **params,
         )
-        batch = inner.get("virtualmachine") or []
+        batch = inner.get(key) or []
         if not isinstance(batch, list):
-            raise CloudStackError("listVirtualMachines: malformed reply")
+            raise CloudStackError(f"{command}: malformed reply")
         items += [i for i in batch if isinstance(i, dict)]
         if len(batch) < _PAGE_SIZE:
             return items
-    raise CloudStackError("listVirtualMachines: too many pages")
+    raise CloudStackError(f"{command}: too many pages")
 
 
-async def list_vms(server: CloudStackServer, *, timeout: float) -> list[CloudStackVm]:
-    """Every user VM the key can see, project VMs included."""
+class Inventory(BaseModel):
+    vms: list[CloudStackVm] = []
+    hosts: list[CloudStackHost] = []
+    zones: list[str] = []
+
+
+async def read(server: CloudStackServer, *, timeout: float) -> Inventory:
+    """Its zones, KVM hosts and every user VM the key can see, project VMs
+    included."""
     async with _client(server, timeout) as client:
-        items = await _list(client, server)
+        items = await _list(client, server, "listVirtualMachines", "virtualmachine")
         # Project VMs are listed only when asked for (-1: every project).
-        items += await _list(client, server, projectid="-1")
+        items += await _list(
+            client, server, "listVirtualMachines", "virtualmachine", projectid="-1"
+        )
+        hosts = await _list(client, server, "listHosts", "host", type="Routing")
+        zones = await _list(client, server, "listZones", "zone")
     vms = {vm.id: vm for vm in map(_vm, items) if vm is not None}
-    return sorted(vms.values(), key=lambda v: (v.name.lower(), v.id))
+    return Inventory(
+        vms=sorted(vms.values(), key=lambda v: (v.name.lower(), v.id)),
+        hosts=sorted(filter(None, map(_host, hosts)), key=lambda h: h.name),
+        zones=sorted({z["name"] for z in zones if isinstance(z.get("name"), str)}),
+    )

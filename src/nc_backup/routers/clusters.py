@@ -15,13 +15,22 @@ from dataclasses import asdict
 from http import HTTPStatus
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from pydantic import BaseModel, ValidationError
 
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm, resolve_identity
-from ..config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir
+from ..config import (
+    CloudStackZone,
+    Cluster,
+    Hypervisor,
+    Protection,
+    Vm,
+    qemu_ssh_dir,
+    qemu_tls_dir,
+)
 from ..hypervisor import discovery, hostkeys
+from ..virtual_infrastructure.inventory import zone_hosts
 from .common import (
     VmUuid,
     all_vm_uuids,
@@ -31,8 +40,12 @@ from .common import (
     disk_engine,
     domain_engine,
     dump,
+    effective,
+    find_vm,
     index_by,
+    merge_patch,
     orphan_vm_backups,
+    reached_cluster_or_404,
     replace_cluster,
     require_backupable,
     require_body_matches,
@@ -57,6 +70,19 @@ _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
 # name the envelope fields so the OpenAPI schema carries real shapes.
 class ClusterList(BaseModel):
     clusters: list[Cluster]
+
+
+class BackedUpCluster(BaseModel):
+    """A cluster as it is backed up: see `GET /inventory`."""
+
+    name: str
+    cloudstack: CloudStackZone | None
+    hypervisors: list[Hypervisor]
+    vms: list[Vm]
+
+
+class InventoryList(BaseModel):
+    clusters: list[BackedUpCluster]
 
 
 class HypervisorList(BaseModel):
@@ -137,6 +163,42 @@ class ClusterStatus(BaseModel):
     hypervisors: dict[str, HypervisorReachability]
 
 
+class InventoryVm(BaseModel):
+    """A VM picked by hand or seen on the cluster, and whether it is backed up."""
+
+    uuid: str
+    name: str | None
+    state: str | None
+    hypervisor: str | None  # the host it was seen on
+    account: str | None  # CloudStack
+    project: str | None  # CloudStack
+    status: str  # protected | excluded | unprotected
+    rule: str | None  # the rule that decided the status or the settings
+    listed: bool  # picked by hand: in the cluster's `vms`
+    settings: Vm | None  # effective, when protected
+    sources: dict[str, str]  # setting -> default | rule | vm; absent: built in
+    last_backup_at: str | None
+    last_backup_status: str | None
+
+
+class InventoryHost(BaseModel):
+    """A CloudStack host and the hypervisor entry it is reached with."""
+
+    name: str
+    ip: str | None
+    state: str | None
+    resource_state: str | None
+    hypervisor: Hypervisor | None
+    error: str | None  # why it can't be reached as CloudStack names it
+
+
+class ClusterInventory(BaseModel):
+    vms: list[InventoryVm]
+    hosts: list[InventoryHost]  # of a CloudStack zone
+    as_of: str | None
+    errors: list[str]
+
+
 def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
     """Scan a just-added/changed hypervisor's SSH host keys (best-effort).
 
@@ -169,8 +231,16 @@ def _scan_hostkeys(state: Any, hv: Hypervisor) -> dict[str, Any] | None:
 
 @router.get("/clusters", response_model=ClusterList)
 def list_clusters(request: Request) -> dict[str, Any]:
-    """List all clusters."""
+    """List all clusters, as configured."""
     return {"clusters": [dump(c) for c in request.app.state.config.clusters]}
+
+
+@router.get("/inventory", response_model=InventoryList)
+def list_inventory(request: Request) -> dict[str, Any]:
+    """The clusters as they are backed up: each with the hypervisors it is
+    reached on (a CloudStack zone's hosts filled in) and every protected VM,
+    picked by hand or by a rule, with its effective settings."""
+    return {"clusters": [dump(c) for c in effective(request.app.state).clusters]}
 
 
 @router.post(
@@ -208,7 +278,8 @@ def delete_cluster(
     and left on disk as orphans. 409 while any of its VMs has a job."""
     state = request.app.state
     with state.config_lock:
-        idx, c = cluster_or_404(state, cluster)
+        idx, _ = cluster_or_404(state, cluster)
+        c = reached_cluster_or_404(state, cluster)  # with the VMs its rules pick
         busy = [v.uuid for v in c.vms if state.jobs.is_active(v.uuid)]
         if busy:
             raise HTTPException(
@@ -264,6 +335,107 @@ def put_cluster(
     return dump(body)
 
 
+@router.patch("/clusters/{cluster}", response_model=Cluster, dependencies=_INVENTORY)
+def patch_cluster(
+    request: Request,
+    cluster: str,
+    body: dict[str, Any] = Body(...),
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
+    """Merge-patch a cluster; omitted keys keep their value. Lists, such as
+    `protection.rules`, are replaced whole."""
+    if "name" in body:
+        require_body_matches(body["name"], cluster, "cluster name")
+    state = request.app.state
+    with state.config_lock:
+        idx, old = cluster_or_404(state, cluster)
+        try:
+            new = Cluster.model_validate(merge_patch(dump(old), body))
+        except ValidationError as exc:
+            raise HTTPException(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                exc.errors(
+                    include_input=False, include_url=False, include_context=False
+                ),
+            )
+        replace_cluster(state, idx, new)
+    audit(state, ident, "inventory.cluster.update", target=cluster)
+    return dump(new)
+
+
+@router.get("/clusters/{cluster}/protection", response_model=Protection)
+def get_protection(request: Request, cluster: str) -> Any:
+    """Which of the cluster's VMs are backed up, and how: its rules."""
+    return dump(cluster_or_404(request.app.state, cluster)[1].protection)
+
+
+@router.put(
+    "/clusters/{cluster}/protection", response_model=Protection, dependencies=_INVENTORY
+)
+def put_protection(
+    request: Request,
+    cluster: str,
+    body: Protection,
+    ident: CallerIdentity = Depends(resolve_identity),
+) -> Any:
+    """Replace the cluster's rules. A setting left out of `settings` is
+    inherited; one written as null is set to nothing."""
+    state = request.app.state
+    with state.config_lock:
+        idx, c = cluster_or_404(state, cluster)
+        replace_cluster(state, idx, c.model_copy(update={"protection": body}))
+    audit(state, ident, "inventory.protection.update", target=cluster)
+    return dump(body)
+
+
+@router.get("/clusters/{cluster}/inventory", response_model=ClusterInventory)
+async def cluster_inventory(
+    request: Request, cluster: str, refresh: bool = False
+) -> Any:
+    """Every VM picked by hand or seen on the cluster: whether it is backed
+    up, which rule decided that, and its effective settings with where each
+    comes from. A CloudStack zone's hosts are listed too.
+
+    Served from the last read. `?refresh=true` reads CloudStack or the
+    cluster's hypervisors first, as does a cluster never read, or one whose
+    VMs no rule needs and that was last read `inventory_refresh_seconds` ago.
+    """
+    state = request.app.state
+    _, c = cluster_or_404(state, cluster)
+    inventory = state.inventory
+    if refresh or inventory.stale(c):
+        await inventory.refresh(only=cluster)
+        _, c = cluster_or_404(state, cluster)
+    seen = inventory.seen(c)
+    store = state.metrics()
+    last = {r["uuid"]: r for r in store.vm_state(cluster)} if store else {}
+    vms = [
+        {
+            **asdict(item.candidate),
+            "status": item.status,
+            "rule": item.rule,
+            "listed": item.listed,
+            "settings": dump(item.vm) if item.vm else None,
+            "sources": item.sources,
+            "last_backup_at": last.get(item.candidate.uuid, {}).get("last_backup_at"),
+            "last_backup_status": last.get(item.candidate.uuid, {}).get(
+                "last_backup_status"
+            ),
+        }
+        for item in inventory.resolved(c)
+    ]
+    hosts = [
+        {**h.host.model_dump(), "hypervisor": h.hypervisor, "error": h.error}
+        for h in zone_hosts(c, seen)
+    ]
+    return {
+        "vms": sorted(vms, key=lambda v: ((v["name"] or "").lower(), v["uuid"])),
+        "hosts": hosts,
+        "as_of": seen.as_of if seen else None,
+        "errors": list(seen.errors) if seen else [],
+    }
+
+
 @router.get("/clusters/{cluster}/discover", response_model=DiscoverList)
 async def list_cluster_discovered_vms(
     request: Request, cluster: str, refresh: bool = False
@@ -289,7 +461,7 @@ async def list_cluster_discovered_vms(
         for s in infra
         for vm in s.vms
     }
-    configured = all_vm_uuids(state.config.clusters)
+    configured = all_vm_uuids(effective(state).clusters)
     fields = tuple(DiscoveredDomain.model_fields)
     return {
         "domains": [
@@ -427,7 +599,7 @@ async def list_hypervisor_pools(
     pool. These are the valid `pool` choices for a restore onto this host.
     """
     state = request.app.state
-    _, c = cluster_or_404(state, cluster)
+    c = reached_cluster_or_404(state, cluster)
     _, hv = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
     pools = await state.jobs.list_pools(hv, kind)
     return {"pools": [asdict(p) for p in pools]}
@@ -473,7 +645,7 @@ def add_vm(
     if not batch:
         raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, "empty VM list")
     state = request.app.state
-    require_backupable(state, cluster_or_404(state, cluster)[1], batch)
+    require_backupable(state, reached_cluster_or_404(state, cluster), batch)
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
         existing = all_vm_uuids(state.config.clusters)
@@ -506,17 +678,23 @@ def delete_vm(
     uuid: VmUuid,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
-    """Delete a VM from config; its backups are trimmed to the newest chain
-    and left on disk as an orphan. 404 if unknown; 409 while a job is running
-    (same accepted check-then-act race as chain deletion)."""
+    """Delete a VM from config. Unless a rule still backs it up, its backups
+    are trimmed to the newest chain and left on disk as an orphan. 404 if
+    unknown; 409 while a job is running (same accepted check-then-act race as
+    chain deletion)."""
     state = request.app.state
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
         j, vm = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
         require_idle(state, uuid)
-        vms = [v for k, v in enumerate(c.vms) if k != j]
-        replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
+        c, vm = find_vm(effective(state), uuid) or (c, vm)  # as it was backed up
+        vms = [v for k, v in enumerate(state.config.clusters[idx].vms) if k != j]
+        replace_cluster(
+            state, idx, state.config.clusters[idx].model_copy(update={"vms": vms})
+        )
     audit(state, ident, "inventory.vm.delete", target=f"{cluster}/{uuid}")
+    if find_vm(effective(state), uuid) is not None:
+        return  # a rule still backs it up
     logger.info("VM %s deleted from cluster %s; orphaning its backups", uuid, cluster)
     # Disk phase outside the lock (can be slow; see delete_cluster).
     error = orphan_vm_backups(state, c, vm)
@@ -546,7 +724,7 @@ def put_vm(
     """Replace a VM (body uuid must match the URL)."""
     require_body_matches(body.uuid, uuid, "VM uuid")
     state = request.app.state
-    require_backupable(state, cluster_or_404(state, cluster)[1], [body])
+    require_backupable(state, reached_cluster_or_404(state, cluster), [body])
     with state.config_lock:
         idx, c = cluster_or_404(state, cluster)
         j, _ = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
@@ -592,6 +770,6 @@ def get_domain_engine(request: Request, cluster: str, uuid: VmUuid) -> Any:
     """Which engine would back up a domain on this cluster, configured or
     not, and why it would not be backed up (e.g. Ceph RBD and file disks)."""
     state = request.app.state
-    _, c = cluster_or_404(state, cluster)
+    c = reached_cluster_or_404(state, cluster)
     engine, problem = domain_engine(state, c, uuid)
     return {"engine": engine, "problem": problem}

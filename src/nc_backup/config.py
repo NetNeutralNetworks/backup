@@ -16,7 +16,8 @@ import re
 import secrets
 import tempfile
 import uuid as uuidlib
-from typing import Annotated, Any, ClassVar, Literal, get_args
+from collections.abc import Iterator
+from typing import Annotated, Any, ClassVar, Literal, Self, get_args
 from urllib.parse import urlsplit
 
 import yaml
@@ -26,7 +27,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    GetJsonSchemaHandler,
     PlainSerializer,
+    SerializerFunctionWrapHandler,
+    model_serializer,
     model_validator,
 )
 
@@ -266,9 +270,11 @@ DomainUUID = Annotated[
 ]
 
 
-class Vm(_Model):
-    uuid: DomainUUID  # libvirt domain UUID — the stable identity
-    name: str | None = None  # last-known display name (informational)
+class BackupSettings(_Model):
+    """How a VM is backed up. A level (cluster default, rule, VM) sets some of
+    these; a field it leaves out is inherited from the level above, and reads
+    here as the built-in default."""
+
     type: BackupType = BackupType.AUTO
     compress: bool = False
     # lz4 level (virtnbdbackup --compress=<level>); None = the default 2. Rejected
@@ -277,25 +283,20 @@ class Vm(_Model):
     raw: bool = False  # also back up raw disks (virtnbdbackup --raw): full/copy only
     # Run the post-backup verify phase. False still leaves on-demand verify.
     verify: bool = True
-    disks: list[str] = Field(
-        default_factory=list
-    )  # target dev names to back up; empty = all
     schedule: CronExpr | None = None  # cron; no schedule → not auto-backed-up
     # When a chained (`auto`) VM starts a new period folder. Must be unset for a
     # `copy` (each is a standalone full in its own folder); defaults to monthly.
     rotation: CronExpr | None = None
-    retention: RetentionPolicy | None = (
-        None  # overrides top-level retention for this VM
-    )
+    retention: RetentionPolicy | None = None  # None: the top-level retention
     # Changed bytes required to run an inc/diff (virtnbdbackup --threshold); below
     # it the run is skipped. A full is never skipped. None = always back up.
     threshold: int | None = Field(default=None, ge=0)
-    # Where this VM's NEW backups go; None uses the default repository. AppConfig
-    # enforces that it names a real one. Old backups elsewhere stay first-class.
+    # Where NEW backups go; None uses the default repository. AppConfig enforces
+    # that it names a real one. Old backups elsewhere stay first-class.
     repository: str | None = None
 
     @model_validator(mode="after")
-    def _validate_crons(self) -> Vm:
+    def _validate_settings(self) -> Self:
         # Cross-field rules only; the cron strings themselves are CronExpr-validated.
         if self.compress_level is not None and not self.compress:
             raise ValueError("compress_level: only valid when compress is true")
@@ -306,7 +307,120 @@ class Vm(_Model):
                     "standalone full in its own folder); leave it unset"
                 )
         elif self.rotation is None:
-            self.rotation = "0 0 1 * *"  # monthly default for chained VMs
+            inherited = "rotation" not in self.model_fields_set
+            self.rotation = DEFAULT_ROTATION
+            if inherited:  # the default is not a setting of this level
+                self.model_fields_set.discard("rotation")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _dump_what_is_set(self, handler: SerializerFunctionWrapHandler) -> Any:
+        """Leave inherited settings out, so a saved config still inherits them."""
+        data = handler(self)
+        own = {k: v for k, v in data.items() if k not in SETTING_FIELDS}
+        return own | {k: data[k] for k in data if k in self.model_fields_set}
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: Any, handler: GetJsonSchemaHandler
+    ) -> dict[str, Any]:
+        """Describe the fields; the serializer above would hide them all."""
+        schema = handler(_without_serializer(core_schema))
+        model = handler.resolve_ref_schema(schema)
+        required = [k for k in model.get("required", []) if k not in SETTING_FIELDS]
+        model.pop("required", None)
+        if required:
+            model["required"] = required
+        return schema
+
+
+def _without_serializer(core_schema: Any) -> Any:
+    if not isinstance(core_schema, dict):
+        return core_schema
+    out = {k: v for k, v in core_schema.items() if k != "serialization"}
+    if "schema" in out:
+        out["schema"] = _without_serializer(out["schema"])
+    return out
+
+
+DEFAULT_ROTATION = "0 0 1 * *"  # monthly, for chained VMs
+SETTING_FIELDS = frozenset(BackupSettings.model_fields)
+
+
+class Vm(BackupSettings):
+    """A VM picked by hand: always backed up, with the settings it sets."""
+
+    uuid: DomainUUID  # libvirt domain UUID — the stable identity
+    name: str | None = None  # last-known display name (informational)
+    disks: list[str] = Field(
+        default_factory=list
+    )  # target dev names to back up; empty = all
+
+
+class ProtectionMode(enum.StrEnum):
+    SELECTED = "selected"  # only VMs picked by hand or by a rule
+    ALL = "all"  # every VM of the cluster, ones created later too
+
+
+class RuleMatch(_Model):
+    """Which VMs a rule covers: exactly one of these."""
+
+    vms: list[DomainUUID] | None = None  # picked by hand
+    project: str | None = Field(default=None, min_length=1)  # CloudStack project
+    account: str | None = Field(default=None, min_length=1)  # CloudStack account
+    name: str | None = Field(default=None, min_length=1)  # glob on the VM name
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> RuleMatch:
+        if len(self.model_dump(exclude_none=True)) != 1:
+            raise ValueError("set exactly one of vms, project, account, name")
+        return self
+
+    @property
+    def kind(self) -> str:
+        return next(iter(self.model_dump(exclude_none=True)))
+
+
+_RULE_NAME = r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$"
+
+
+class ProtectionRule(_Model):
+    name: str = Field(pattern=_RULE_NAME)
+    match: RuleMatch
+    exclude: bool = False  # true: these VMs are not backed up
+    settings: BackupSettings = Field(default_factory=BackupSettings)
+
+    @model_validator(mode="after")
+    def _no_settings_when_excluded(self) -> ProtectionRule:
+        if self.exclude and self.settings.model_fields_set:
+            raise ValueError("settings: an exclude rule backs nothing up")
+        return self
+
+
+class Protection(_Model):
+    """Which of a cluster's VMs are backed up, and how.
+
+    The most specific statement about a VM wins: `exclude`, then `Cluster.vms`,
+    then the first matching rule (picked by hand, project, account, name), then
+    `mode`. Settings come from `settings`, then the rule, then the VM.
+    """
+
+    mode: ProtectionMode = ProtectionMode.SELECTED
+    exclude: list[DomainUUID] = Field(default_factory=list)  # never backed up
+    # A scheduled run of a VM that CloudStack reports stopped is recorded as
+    # skipped instead of failed.
+    skip_stopped: bool = False
+    settings: BackupSettings = Field(default_factory=BackupSettings)
+    rules: list[ProtectionRule] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_rules(self) -> Protection:
+        names = [r.name for r in self.rules]
+        if len(names) != len(set(names)):
+            raise ValueError("duplicate rule name")
+        picked = [u for r in self.rules for u in r.match.vms or []]
+        if len(picked) != len(set(picked)):
+            raise ValueError("a VM is picked by more than one rule")
         return self
 
 
@@ -366,13 +480,68 @@ class Hypervisor(_Model):
         return self
 
 
+class HostOverride(_Model):
+    """How one CloudStack host differs from its zone's connection settings."""
+
+    fqdn: str | None = None  # reached here instead of its CloudStack name/address
+    nbd_ip: IpAddress | None = None
+    max_concurrent_backups: int | None = Field(default=None, ge=1)
+
+
+class CloudStackZone(_Model):
+    """The CloudStack zone a cluster takes its hosts and VMs from, and how
+    those hosts are reached."""
+
+    server: str  # a `virtual_infrastructure` name
+    zone: str = Field(min_length=1)  # the zone's name in CloudStack
+    uri: str = "qemu+ssh://root@{fqdn}/system"  # as Hypervisor.uri
+    # What CloudStack reports for a host that becomes its `{fqdn}`.
+    address: Literal["name", "ip"] = "name"
+    nbd_tls: bool = False
+    max_concurrent_backups: int | None = Field(default=None, ge=1)
+    hosts: dict[str, HostOverride] = Field(default_factory=dict)  # by host name
+
+    @model_validator(mode="after")
+    def _validate_template(self) -> CloudStackZone:
+        self.hypervisor("host", "192.0.2.1")
+        for name, override in self.hosts.items():
+            self.hypervisor(name, override.fqdn or "192.0.2.1")
+        return self
+
+    def hypervisor(self, name: str, ip: str | None) -> Hypervisor:
+        """The hypervisor entry for one of the zone's hosts. Raises ValueError
+        for a host that can't be reached safely as CloudStack names it."""
+        override = self.hosts.get(name, HostOverride())
+        fqdn = override.fqdn or (ip if self.address == "ip" else name)
+        if not fqdn:
+            raise ValueError(f"host '{name}': CloudStack reports no {self.address}")
+        return Hypervisor(
+            name=name,
+            fqdn=fqdn,
+            uri=self.uri,
+            nbd_ip=override.nbd_ip,
+            nbd_tls=self.nbd_tls,
+            max_concurrent_backups=override.max_concurrent_backups
+            or self.max_concurrent_backups,
+        )
+
+
 class Cluster(_Model):
     name: str
+    # Set: hosts and VMs are read from this CloudStack zone, and `hypervisors`
+    # stays empty. Unset: a KVM cluster, its hypervisors added by hand.
+    cloudstack: CloudStackZone | None = None
     hypervisors: list[Hypervisor] = Field(default_factory=list)
+    protection: Protection = Field(default_factory=Protection)
     vms: list[Vm] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _unique_children(self) -> Cluster:
+        if self.cloudstack is not None and self.hypervisors:
+            raise ValueError(
+                f"cluster '{self.name}': hypervisors come from CloudStack; "
+                "leave `hypervisors` empty"
+            )
         hv_names = [h.name for h in self.hypervisors]
         if len(hv_names) != len(set(hv_names)):
             raise ValueError(f"duplicate hypervisor name in cluster '{self.name}'")
@@ -380,6 +549,14 @@ class Cluster(_Model):
         if len(uuids) != len(set(uuids)):
             raise ValueError(f"duplicate VM uuid in cluster '{self.name}'")
         return self
+
+    def settings_levels(self) -> Iterator[tuple[str, BackupSettings]]:
+        """Every level of this cluster that sets backup settings, labelled."""
+        yield "protection.settings", self.protection.settings
+        for rule in self.protection.rules:
+            yield f"rule '{rule.name}'", rule.settings
+        for vm in self.vms:
+            yield f"VM '{vm.uuid}'", vm
 
 
 class CloudStackServer(_Model):
@@ -552,6 +729,10 @@ class SystemConfig(_Model):
     # How long a cluster's on-demand reachability probe is cached (there is no
     # background probing). 0 probes on every view.
     hypervisor_status_ttl_seconds: int = Field(default=900, ge=0)
+    # How often CloudStack, and the hypervisors of a cluster whose protection
+    # needs its VM list (`mode: all`, or a rule by project, account or name), are
+    # read in the background, so new hosts and VMs are picked up.
+    inventory_refresh_seconds: int = Field(default=300, ge=30)
     # Metrics (trends) — all derived/disposable, never source of truth.
     metrics_enabled: bool = True  # master off-switch for recording
     # One sampling cadence for all metrics: a running job's /proc counters and the
@@ -730,13 +911,23 @@ class AppConfig(_Model):
         uuids = [v.uuid for c in self.clusters for v in c.vms]
         if len(uuids) != len(set(uuids)):
             raise ValueError("duplicate VM uuid across clusters")
+        zones = [
+            (c.cloudstack.server, c.cloudstack.zone)
+            for c in self.clusters
+            if c.cloudstack is not None
+        ]
+        if len(zones) != len(set(zones)):
+            raise ValueError("a CloudStack zone is used by more than one cluster")
+        for server, _ in zones:
+            if server not in servers:
+                raise ValueError(f"unknown virtual infrastructure '{server}'")
         # Only this validator sees both `repositories.repositories` and `clusters`.
         repo_names = {r.name for r in self.repositories.repositories}
         for c in self.clusters:
-            for v in c.vms:
-                if v.repository is not None and v.repository not in repo_names:
+            for where, level in c.settings_levels():
+                if level.repository is not None and level.repository not in repo_names:
                     raise ValueError(
-                        f"VM '{v.uuid}': unknown repository '{v.repository}'"
+                        f"{where}: unknown repository '{level.repository}'"
                     )
         return self
 

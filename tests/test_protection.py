@@ -1,0 +1,508 @@
+"""Protection rules: config, resolution, and what the API and scheduler run on."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+import nc_backup.hypervisor.discovery as discovery
+from nc_backup import protection
+from nc_backup.api import create_api_app
+from nc_backup.config import AppConfig, Cluster, Vm
+from nc_backup.jobs.manager import JobManager
+from nc_backup.jobs.scheduler import BackupScheduler
+from nc_backup.protection import Candidate
+from nc_backup.virtual_infrastructure import cloudstack
+from nc_backup.virtual_infrastructure.cloudstack import CloudStackHost, CloudStackVm
+
+VM1 = "a1a1a1a1-1111-4111-8111-111111111111"
+VM2 = "a2a2a2a2-2222-4222-8222-222222222222"
+VM3 = "a3a3a3a3-3333-4333-8333-333333333333"
+VM4 = "a4a4a4a4-4444-4444-8444-444444444444"
+SERVER = {
+    "name": "cs",
+    "url": "https://cloud.example/client/api",
+    "api_key": "AK",
+    "secret_key": "SK",
+}
+
+
+# ---- config -----------------------------------------------------------------
+
+
+def test_settings_left_out_stay_inherited_through_a_save():
+    vm = Vm(uuid=VM1, schedule="0 2 * * *")
+    assert vm.type == "auto" and vm.verify and vm.rotation == "0 0 1 * *"
+    assert vm.model_dump(mode="json") == {
+        "uuid": VM1,
+        "name": None,
+        "disks": [],
+        "schedule": "0 2 * * *",
+    }
+    again = Vm.model_validate(vm.model_dump(mode="json"))
+    assert again.model_fields_set == {"uuid", "name", "disks", "schedule"}
+    # Written out, a null is a setting: no schedule, whatever the rule says.
+    assert Vm(uuid=VM1, schedule=None).model_dump(mode="json")["schedule"] is None
+
+
+@pytest.mark.parametrize(
+    "cluster",
+    [
+        {"protection": {"rules": [{"name": "r", "match": {}}]}},
+        {"protection": {"rules": [{"name": "r", "match": {"name": "a", "vms": []}}]}},
+        {
+            "protection": {
+                "rules": [
+                    {"name": "r", "match": {"name": "a"}},
+                    {"name": "r", "match": {"name": "b"}},
+                ]
+            }
+        },
+        {
+            "protection": {
+                "rules": [
+                    {"name": "a", "match": {"vms": [VM1]}},
+                    {"name": "b", "match": {"vms": [VM1]}},
+                ]
+            }
+        },
+        {
+            "protection": {
+                "rules": [
+                    {
+                        "name": "r",
+                        "match": {"name": "a"},
+                        "exclude": True,
+                        "settings": {"verify": False},
+                    }
+                ]
+            }
+        },
+        {"protection": {"settings": {"compress_level": 4}}},
+        {
+            "cloudstack": {"server": "cs", "zone": "z"},
+            "hypervisors": [{"name": "h", "fqdn": "h"}],
+        },
+        {"cloudstack": {"server": "cs", "zone": "z", "uri": "qemu+ext://x/"}},
+        {"cloudstack": {"server": "cs", "zone": "z", "hosts": {"-oProxy": {}}}},
+    ],
+)
+def test_cluster_is_refused(cluster):
+    with pytest.raises(ValidationError):
+        Cluster.model_validate({"name": "c", **cluster})
+
+
+def test_zone_and_repository_references_are_checked():
+    zone = {"name": "a", "cloudstack": {"server": "cs", "zone": "z"}}
+    with pytest.raises(ValidationError, match="unknown virtual infrastructure"):
+        AppConfig(clusters=[zone])
+    with pytest.raises(ValidationError, match="more than one cluster"):
+        AppConfig(
+            virtual_infrastructure=[SERVER], clusters=[zone, {**zone, "name": "b"}]
+        )
+    rule = {"name": "r", "match": {"name": "*"}, "settings": {"repository": "gone"}}
+    with pytest.raises(ValidationError, match="rule 'r': unknown repository 'gone'"):
+        AppConfig(clusters=[{"name": "c", "protection": {"rules": [rule]}}])
+
+
+def test_zone_hosts_become_hypervisors():
+    zone = Cluster.model_validate(
+        {
+            "name": "z",
+            "cloudstack": {
+                "server": "cs",
+                "zone": "z",
+                "uri": "qemu+tls://root@{fqdn}/system",
+                "address": "ip",
+                "nbd_tls": True,
+                "max_concurrent_backups": 3,
+                "hosts": {"kvm2": {"fqdn": "kvm2.backup", "nbd_ip": "10.9.0.2"}},
+            },
+        }
+    ).cloudstack
+    hv = zone.hypervisor("kvm1", "10.0.0.1")
+    assert (hv.fqdn, hv.nbd_ip, hv.nbd_tls) == ("10.0.0.1", None, True)
+    assert hv.max_concurrent_backups == 3
+    hv = zone.hypervisor("kvm2", "10.0.0.2")
+    assert (hv.fqdn, hv.nbd_ip) == ("kvm2.backup", "10.9.0.2")
+    with pytest.raises(ValueError):
+        zone.hypervisor("kvm3", None)  # CloudStack reports no address
+    with pytest.raises(ValueError):
+        zone.hypervisor("kvm3", "-oProxyCommand=x")
+
+
+# ---- resolution -------------------------------------------------------------
+
+
+def _cluster(**protection_) -> Cluster:
+    return Cluster.model_validate(
+        {
+            "name": "c",
+            "protection": protection_,
+            "vms": [{"uuid": VM1, "name": "listed", "retention": None}],
+        }
+    )
+
+
+def _by_uuid(cluster, seen):
+    return {r.candidate.uuid: r for r in protection.resolve(cluster, seen)}
+
+
+SEEN = [
+    Candidate(VM1, "db-1", account="acme"),
+    Candidate(VM2, "db-2", account="acme"),
+    Candidate(VM3, "ci-1", project="ci"),
+    Candidate(VM4, "tmpl-x", account="acme"),
+]
+
+
+def test_only_picked_vms_are_protected_by_default():
+    got = _by_uuid(_cluster(), SEEN)
+    assert {u: r.status for u, r in got.items()} == {
+        VM1: "protected",
+        VM2: "unprotected",
+        VM3: "unprotected",
+        VM4: "unprotected",
+    }
+    assert got[VM1].listed and got[VM1].vm.name == "listed"
+
+
+def test_the_most_specific_statement_wins():
+    cluster = _cluster(
+        mode="all",
+        exclude=[VM2],
+        rules=[
+            {"name": "templates", "match": {"name": "tmpl-*"}, "exclude": True},
+            {"name": "acme", "match": {"account": "acme"}},
+            {"name": "ci", "match": {"project": "ci"}, "exclude": True},
+            {"name": "picked", "match": {"vms": [VM4]}},
+        ],
+    )
+    got = _by_uuid(cluster, [*SEEN, Candidate("b" * 8 + VM1[8:], "other")])
+    assert {r.candidate.name: (r.status, r.rule) for r in got.values()} == {
+        "db-1": ("protected", "acme"),  # picked by hand, settings from its rule
+        "db-2": ("excluded", None),
+        "ci-1": ("excluded", "ci"),
+        "tmpl-x": ("protected", "picked"),  # by hand beats account and name
+        "other": ("protected", None),  # mode all
+    }
+
+
+def test_a_vm_picked_by_hand_is_not_excluded_by_a_rule():
+    cluster = _cluster(
+        rules=[
+            {"name": "no", "match": {"account": "acme"}, "exclude": True},
+            {"name": "db", "match": {"name": "db-*"}},
+        ]
+    )
+    got = _by_uuid(cluster, SEEN)
+    assert (got[VM1].status, got[VM1].rule) == ("protected", "db")
+    assert got[VM2].status == "excluded"
+
+
+def test_settings_come_from_default_then_rule_then_vm():
+    cluster = Cluster.model_validate(
+        {
+            "name": "c",
+            "protection": {
+                "mode": "all",
+                "settings": {
+                    "schedule": "0 2 * * *",
+                    "compress": True,
+                    "compress_level": 9,
+                    "retention": {"count": 3, "unit": "rotations"},
+                },
+                "rules": [
+                    {
+                        "name": "db",
+                        "match": {"name": "db-*"},
+                        "settings": {"schedule": "0 * * * *", "compress": False},
+                    }
+                ],
+            },
+            "vms": [{"uuid": VM1, "schedule": None, "type": "copy", "disks": ["vda"]}],
+        }
+    )
+    got = _by_uuid(cluster, SEEN)
+    vm = got[VM2].vm  # by rule
+    assert (vm.schedule, vm.compress, vm.compress_level) == ("0 * * * *", False, None)
+    assert vm.retention.count == 3 and vm.rotation == "0 0 1 * *" and vm.name == "db-2"
+    assert got[VM2].sources == {
+        "schedule": "rule",
+        "compress": "rule",
+        "retention": "default",
+    }
+    vm = got[VM1].vm  # the VM's own settings on top
+    assert (vm.schedule, vm.type, vm.rotation, vm.disks) == (
+        None,
+        "copy",
+        None,
+        ["vda"],
+    )
+    assert got[VM1].sources["schedule"] == "vm" and got[VM1].sources["type"] == "vm"
+    vm = got[VM3].vm  # the default alone
+    assert (vm.schedule, vm.compress_level) == ("0 2 * * *", 9)
+    # Every setting is there when the result is dumped.
+    assert set(Vm.model_fields) == set(vm.model_dump(mode="json"))
+
+
+def test_a_vm_a_rule_picks_by_uuid_needs_no_discovery():
+    cluster = _cluster(rules=[{"name": "r", "match": {"vms": [VM2]}}])
+    assert not protection.needs_discovery(cluster)
+    assert _by_uuid(cluster, [])[VM2].status == "protected"
+    assert protection.needs_discovery(_cluster(mode="all"))
+    assert protection.needs_discovery(
+        _cluster(rules=[{"name": "r", "match": {"name": "x"}}])
+    )
+
+
+# ---- API and scheduler ------------------------------------------------------
+
+
+@pytest.fixture
+def cloud(monkeypatch):
+    state = {
+        "vms": [
+            CloudStackVm(id=VM1, name="db-1", zone="z1", host="kvm1", account="acme"),
+            CloudStackVm(
+                id=VM2, name="web", zone="z1", state="Stopped", project="shop"
+            ),
+            CloudStackVm(id=VM3, name="elsewhere", zone="z2", account="acme"),
+        ],
+        "hosts": [
+            CloudStackHost(name="kvm1", ip="10.0.0.1", zone="z1", state="Up"),
+            CloudStackHost(name="-bad", ip="10.0.0.2", zone="z1"),
+            CloudStackHost(name="kvm9", ip="10.0.0.9", zone="z2"),
+        ],
+        "zones": ["z1", "z2"],
+        "error": None,
+    }
+
+    async def read(server, *, timeout):
+        if state["error"]:
+            raise cloudstack.CloudStackError(state["error"])
+        return cloudstack.Inventory(**{k: state[k] for k in ("vms", "hosts", "zones")})
+
+    monkeypatch.setattr(cloudstack, "read", read)
+    return state
+
+
+@pytest.fixture
+def client(tmp_path):
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "default", "dir": str(tmp_path / "b")}]}
+    )
+    with TestClient(create_api_app(cfg, config_path=tmp_path / "config.yaml")) as c:
+        yield c
+
+
+ZONE = {
+    "name": "zone-1",
+    "cloudstack": {
+        "server": "cs",
+        "zone": "z1",
+        "uri": "qemu+tls://root@{fqdn}/system",
+    },
+    "protection": {"mode": "all", "settings": {"schedule": "0 2 * * *"}},
+}
+
+
+def _setup_zone(client):
+    assert client.post("/api/v1/virtual-infrastructure", json=SERVER).status_code == 201
+    assert client.post("/api/v1/clusters", json=ZONE).status_code == 201
+    return client.get("/api/v1/clusters/zone-1/inventory").json()
+
+
+def test_a_zone_cluster_takes_hosts_and_vms_from_cloudstack(client, cloud):
+    zones = (
+        client.post("/api/v1/virtual-infrastructure", json=SERVER)
+        and client.get("/api/v1/virtual-infrastructure/cs/zones").json()["zones"]
+    )
+    assert zones == [
+        {"name": "z1", "hosts": 2, "vms": 2, "cluster": None},
+        {"name": "z2", "hosts": 1, "vms": 1, "cluster": None},
+    ]
+    assert client.post("/api/v1/clusters", json=ZONE).status_code == 201
+    view = client.get("/api/v1/clusters/zone-1/inventory").json()
+    assert {v["name"]: v["status"] for v in view["vms"]} == {
+        "db-1": "protected",
+        "web": "protected",
+    }
+    web = next(v for v in view["vms"] if v["name"] == "web")
+    assert (web["project"], web["state"]) == ("shop", "Stopped")
+    assert web["settings"]["schedule"] == "0 2 * * *"
+    assert web["sources"] == {"schedule": "default"}
+    hosts = {h["name"]: h for h in view["hosts"]}
+    assert hosts["kvm1"]["hypervisor"]["uri"] == "qemu+tls://root@{fqdn}/system"
+    assert hosts["-bad"]["hypervisor"] is None and "invalid" in hosts["-bad"]["error"]
+    assert view["errors"] == [] and view["as_of"]
+
+    # As configured, the cluster holds neither; as backed up, it holds both.
+    stored = client.get("/api/v1/clusters/zone-1").json()
+    assert stored["hypervisors"] == [] and stored["vms"] == []
+    backed = client.get("/api/v1/inventory").json()["clusters"][0]
+    assert [h["name"] for h in backed["hypervisors"]] == ["kvm1"]
+    assert {v["uuid"] for v in backed["vms"]} == {VM1, VM2}
+    assert backed["vms"][0]["verify"] is True  # in full
+    zones = client.get("/api/v1/virtual-infrastructure/cs/zones").json()["zones"]
+    assert zones[0]["cluster"] == "zone-1"
+
+    # Schedules and the VM's own routes follow.
+    recurring = client.get("/api/v1/schedules").json()["recurring"]
+    assert {r["uuid"] for r in recurring} == {VM1, VM2}
+    r = client.delete("/api/v1/virtual-infrastructure/cs")
+    assert r.status_code == 409 and "zone-1" in r.json()["detail"]
+
+
+def test_rules_and_vm_settings_are_edited_in_place(client, cloud):
+    _setup_zone(client)
+    patch = {
+        "protection": {
+            "exclude": [VM1],
+            "rules": [
+                {
+                    "name": "shop",
+                    "match": {"project": "shop"},
+                    "settings": {"schedule": "0 * * * *"},
+                }
+            ],
+        }
+    }
+    r = client.patch("/api/v1/clusters/zone-1", json=patch)
+    assert r.status_code == 200 and r.json()["protection"]["mode"] == "all"
+    view = {
+        v["name"]: v
+        for v in client.get("/api/v1/clusters/zone-1/inventory").json()["vms"]
+    }
+    assert view["db-1"]["status"] == "excluded" and view["db-1"]["settings"] is None
+    assert view["web"]["rule"] == "shop"
+    assert view["web"]["sources"]["schedule"] == "rule"
+    assert [r["uuid"] for r in client.get("/api/v1/schedules").json()["recurring"]] == [
+        VM2
+    ]
+    # The rules alone: a setting left out is inherited, a null is a setting.
+    rules = client.get("/api/v1/clusters/zone-1/protection").json()
+    assert rules["settings"] == {"schedule": "0 2 * * *"}
+    rules["settings"] = {"schedule": None, "verify": False}
+    r = client.put("/api/v1/clusters/zone-1/protection", json=rules)
+    assert r.status_code == 200 and r.json()["settings"] == rules["settings"]
+    rules["settings"] = {"schedule": "0 2 * * *"}
+    client.put("/api/v1/clusters/zone-1/protection", json=rules)
+    bad = {"protection": {"rules": [{"name": "x", "match": {}}]}}
+    assert client.patch("/api/v1/clusters/zone-1", json=bad).status_code == 422
+    assert (
+        client.patch("/api/v1/clusters/zone-1", json={"name": "z"}).status_code == 400
+    )
+
+    # A setting on the VM itself, then back to what it inherits.
+    own = {"uuid": VM2, "verify": False}
+    assert client.post("/api/v1/clusters/zone-1/vms", json=own).status_code == 201
+    web = client.get("/api/v1/inventory").json()["clusters"][0]["vms"][0]
+    assert (web["verify"], web["schedule"], web["name"]) == (False, "0 * * * *", "web")
+    assert client.get("/api/v1/clusters/zone-1/vms").json()["vms"] == [
+        {"uuid": VM2, "name": None, "disks": [], "verify": False}
+    ]
+    assert client.delete(f"/api/v1/clusters/zone-1/vms/{VM2}").status_code == 204
+    web = client.get("/api/v1/inventory").json()["clusters"][0]["vms"][0]
+    assert web["verify"] is True  # still backed up, by its rule
+
+
+def test_a_failed_read_keeps_what_was_seen(client, cloud, tmp_path):
+    _setup_zone(client)
+    cloud["error"] = "listHosts: down"
+    view = client.get("/api/v1/clusters/zone-1/inventory?refresh=true").json()
+    assert view["errors"] == ["listHosts: down"]
+    assert len(view["vms"]) == 2 and len(view["hosts"]) == 2
+    # And a restart, with CloudStack still down, starts from the same.
+    cfg = client.app.state.config
+    with TestClient(create_api_app(cfg, config_path=tmp_path / "config.yaml")) as c:
+        backed = c.get("/api/v1/inventory").json()["clusters"][0]
+        assert len(backed["vms"]) == 2 and len(backed["hypervisors"]) == 1
+
+
+def test_a_kvm_cluster_protects_every_domain_when_asked(client, monkeypatch):
+    found = {
+        "domains": [discovery.DomainInfo("hv1", VM1, "wiki", "running")],
+        "errors": [],
+    }
+    monkeypatch.setattr(
+        discovery, "list_domains", lambda *a, **k: (found["domains"], found["errors"])
+    )
+    cluster = {"name": "office", "hypervisors": [{"name": "hv1", "fqdn": "h"}]}
+    assert client.post("/api/v1/clusters", json=cluster).status_code == 201
+    view = client.get("/api/v1/clusters/office/inventory").json()
+    assert [(v["name"], v["status"]) for v in view["vms"]] == [("wiki", "unprotected")]
+    assert client.get("/api/v1/inventory").json()["clusters"][0]["vms"] == []
+
+    client.patch("/api/v1/clusters/office", json={"protection": {"mode": "all"}})
+    backed = client.get("/api/v1/inventory").json()["clusters"][0]
+    assert [v["name"] for v in backed["vms"]] == ["wiki"]
+
+    # A new domain is picked up; one on a host that can't be read is kept.
+    found["domains"] = [discovery.DomainInfo("hv1", VM2, "crm", "running")]
+    found["errors"] = ["hv2: unreachable"]
+    view = client.get("/api/v1/clusters/office/inventory?refresh=true").json()
+    assert {v["name"] for v in view["vms"]} == {"wiki", "crm"}
+    assert view["errors"] == ["hv2: unreachable"]
+    found["errors"] = []
+    view = client.get("/api/v1/clusters/office/inventory?refresh=true").json()
+    assert {v["name"] for v in view["vms"]} == {"crm"}
+
+
+def test_a_cluster_no_rule_reads_is_read_again_for_a_view_after_an_interval(
+    client, monkeypatch
+):
+    reads = []
+
+    def list_domains(*a, **k):
+        reads.append(1)
+        return [discovery.DomainInfo("hv1", VM1, "wiki", "running")], []
+
+    monkeypatch.setattr(discovery, "list_domains", list_domains)
+    cluster = {"name": "office", "hypervisors": [{"name": "hv1", "fqdn": "h"}]}
+    assert client.post("/api/v1/clusters", json=cluster).status_code == 201
+    client.get("/api/v1/clusters/office/inventory")
+    client.get("/api/v1/clusters/office/inventory")
+    assert len(reads) == 1
+
+    inventory = client.app.state.inventory
+    seen = inventory._seen["office"]
+    inventory._seen["office"] = dataclasses.replace(
+        seen, as_of="2020-01-01T00:00:00+00:00"
+    )
+    client.get("/api/v1/clusters/office/inventory")
+    assert len(reads) == 2
+
+
+def test_a_stopped_vm_is_skipped_only_when_asked(tmp_path, monkeypatch):
+    def cfg(skip):
+        return AppConfig(
+            virtual_infrastructure=[SERVER],
+            clusters=[
+                {
+                    "name": "z",
+                    "cloudstack": {"server": "cs", "zone": "z1"},
+                    "protection": {"skip_stopped": skip},
+                    "vms": [{"uuid": VM1, "schedule": "0 2 * * *"}],
+                }
+            ],
+        )
+
+    async def gone(cluster, vm, level, *, requested_by=None):
+        raise discovery.DomainNotFound(vm.uuid)
+
+    for skip, stopped, status in (
+        (True, True, "skipped"),
+        (True, False, "failed"),
+        (False, True, "failed"),
+    ):
+        config = cfg(skip)
+        jobs = JobManager(lambda: config)
+        monkeypatch.setattr(jobs, "submit_backup", gone)
+        sched = BackupScheduler(jobs, lambda: config, stopped=lambda c, u: stopped)
+        asyncio.run(sched._fire("z", VM1))
+        assert [j.status for j in jobs._jobs.values()] == [status]

@@ -402,7 +402,7 @@ export function repoCapacity(repos) {
   return { ...stor, pct, soonestFull };
 }
 
-/* Flatten a /clusters payload into VM rows tagged with their cluster name. */
+/* Flatten a clusters payload into VM rows tagged with their cluster name. */
 export function flattenClusterVms(clusters) {
   const vms = [];
   for (const cluster of clusters || []) {
@@ -411,8 +411,10 @@ export function flattenClusterVms(clusters) {
   return vms;
 }
 
+/* The clusters as they are backed up: every protected VM, picked by hand or by
+ * a rule, with its effective settings, and the hosts each is reached on. */
 export async function fetchAllVms() {
-  const clusters = (await api("/clusters")).clusters || [];
+  const clusters = (await api("/inventory")).clusters || [];
   const vms = flattenClusterVms(clusters);
   indexVmNames(vms);
   return { clusters, vms };

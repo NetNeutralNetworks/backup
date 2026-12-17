@@ -45,7 +45,7 @@ from .metrics.store import MetricsBus, MetricsStore
 from .repository.cache import DiscoveryCache, HostSampler, RepositoryCache
 from .repository.mount import MountConflict, MountError, MountManager, MountNotFound
 from .routers import ALL_ROUTERS
-from .virtual_infrastructure.inventory import VirtualInfrastructureCache
+from .virtual_infrastructure.inventory import Inventory, VirtualInfrastructureCache
 
 logger = logging.getLogger(__name__)
 
@@ -205,11 +205,17 @@ def create_api_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Start the cron scheduler on the running loop (always enabled).
-        scheduler = BackupScheduler(app.state.jobs, lambda: app.state.config)
+        scheduler = BackupScheduler(
+            app.state.jobs,
+            app.state.inventory.effective,
+            stopped=app.state.inventory.stopped,
+        )
         scheduler.start()
         app.state.scheduler = scheduler
-        # Background-refresh the Repositories view off the request path. VM
-        # discovery stays on-demand — nothing probes hypervisors in the background.
+        # Keep CloudStack's hosts and VMs, and the clusters protected by rule,
+        # current; schedules follow what is found.
+        app.state.inventory.start(scheduler.reload)
+        # Background-refresh the Repositories view off the request path.
         app.state.repository_cache.start()
         # Sample the backup server's own CPU/memory over time (local /proc only).
         if app.state.config.config.system.metrics_enabled:
@@ -232,6 +238,7 @@ def create_api_app(
             yield
         finally:
             prune_task.cancel()
+            await app.state.inventory.stop()
             await app.state.mounts.stop()
             await app.state.host_sampler.stop()
             await app.state.repository_cache.stop()
@@ -289,22 +296,26 @@ def create_api_app(
     app.state.metrics = get_metrics
     # Live-sample fan-out for the SSE /metrics/stream endpoint.
     app.state.metrics_bus = MetricsBus()
+    app.state.virtual_infrastructure = VirtualInfrastructureCache(
+        lambda: app.state.config
+    )
+    # `state.config` is the config as written; jobs, schedules and the caches
+    # run on what it resolves to (CloudStack hosts, VMs protected by rule).
+    app.state.inventory = Inventory(
+        lambda: app.state.config, app.state.virtual_infrastructure
+    )
+    effective = app.state.inventory.effective
     app.state.jobs = JobManager(
-        lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus
+        effective, metrics=get_metrics, bus=app.state.metrics_bus
     )
     app.state.scheduler = None  # set by lifespan when enabled
     app.state.repository_cache = RepositoryCache(
-        lambda: app.state.config,
+        effective,
         app.state.jobs,
         metrics=get_metrics,
         bus=app.state.metrics_bus,
     )
-    app.state.discovery_cache = DiscoveryCache(
-        lambda: app.state.config, metrics=get_metrics
-    )
-    app.state.virtual_infrastructure = VirtualInfrastructureCache(
-        lambda: app.state.config
-    )
+    app.state.discovery_cache = DiscoveryCache(effective, metrics=get_metrics)
     app.state.host_sampler = HostSampler(
         lambda: app.state.config, metrics=get_metrics, bus=app.state.metrics_bus
     )

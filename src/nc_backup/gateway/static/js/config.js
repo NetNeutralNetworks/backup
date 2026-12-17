@@ -282,7 +282,7 @@ export function wireSchemaForm(root) {
 
 export async function renderConfig(root = main, opts = {}) {
   const [config, , perms] = await Promise.all([api("/config"), configSchema(), callerPerms()]);
-  // clusters/hypervisors/VMs are managed on the dedicated Clusters page, and
+  // clusters/hypervisors/VMs are managed on the Virtual infrastructure page, and
   // repositories on the dedicated Repositories page — not as raw JSON here.
   // `enabled` is the service-level flag owned by serve-api (not part of the
   // AppConfig schema the UI edits), so it gets no tab. Config writes are

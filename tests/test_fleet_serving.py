@@ -495,6 +495,10 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
     def backend_a(request):
         if request.url.path.endswith("/clusters"):
             return httpx.Response(200, json={"clusters": [{"name": "c1", "vms": []}]})
+        if request.url.path.endswith("/inventory"):
+            return httpx.Response(
+                200, json={"clusters": [{"name": "c1", "vms": [{"uuid": "u1"}]}]}
+            )
         if request.url.path.endswith("/orphans"):
             return httpx.Response(
                 200, json={"orphans": [{"uuid": "u9", "name": "old-vm", "chains": 2}]}
@@ -525,6 +529,10 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
         assert [r["server_id"] for r in body["servers"]] == ["a", "b"]
         assert body["servers"][0]["clusters"][0]["name"] == "c1"
         assert "error" in body["servers"][1]
+        # The clusters as they are backed up: the VMs their rules pick too.
+        backed = c.get("/fleet/inventory").json()
+        assert backed["servers"][0]["clusters"][0]["vms"] == [{"uuid": "u1"}]
+        assert "error" in backed["servers"][1]
         repos = c.get("/fleet/repositories").json()
         assert repos["servers"][0]["repositories"][0]["name"] == "primary"
         assert "error" in repos["servers"][1]
