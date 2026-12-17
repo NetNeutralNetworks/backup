@@ -39,7 +39,7 @@ MAIN_SERVICE = $(if $(HAS_API),nc-backup-api,nc-backup-gateway)
 # (incremental backups read in place, not replayed), built from this commit of
 # our fork. Revert this once the pull request is merged or declined.
 VIRTNBDBACKUP_FORK = --build-arg VIRTNBDBACKUP_REPO=NetNeutralNetworks/virtnbdbackup \
-  --build-arg VIRTNBDBACKUP_REF=f946dea5959acdd76f57a66a3188754c04ab0b2a
+  --build-arg VIRTNBDBACKUP_REF=75ecd855f95bc650aa766836b9bf5be6e4b44459
 SERVICE ?=
 
 # ---------------------------------------------------------------- helpers
