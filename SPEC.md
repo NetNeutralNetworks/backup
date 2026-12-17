@@ -122,11 +122,12 @@ repository: <name>               # unset: the default repository
   another cluster's rule.
 - **The VMs seen on a cluster** are read by `Inventory` every
   `system.inventory_refresh_seconds` (default 300): CloudStack for a zone, the
-  hypervisors' libvirt domains for a KVM cluster whose `mode` is `all` or that
-  has a project, account or name rule. A KVM cluster with neither is read only
-  for a view of it. The last reads are kept in `inventory.json` in the state
-  dir, so schedules resume after a restart; a failed read keeps the VMs last
-  seen, and a KVM host that could not be read keeps its VMs.
+  hypervisors' libvirt domains for a KVM cluster. A config change reads only
+  what was never read. Views are served from the last read, also while a read
+  is under way; only a view of a cluster never read, or `?refresh=true`, reads
+  first. The last reads are kept in `inventory.json` in the state dir, so
+  schedules resume after a restart; a failed read keeps the VMs last seen, and
+  a KVM host that could not be read keeps its VMs.
 - **A zone's hosts.** Every KVM host CloudStack lists for the zone
   (`listHosts type=Routing`) is reached with the zone's `uri`, at its CloudStack
   name or IP address. A host whose name is not safe to hand to ssh is listed

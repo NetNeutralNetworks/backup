@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
+import functools
 
 import pytest
 from fastapi.testclient import TestClient
@@ -252,12 +252,7 @@ def test_settings_come_from_default_then_rule_then_vm():
 
 def test_a_vm_a_rule_picks_by_uuid_needs_no_discovery():
     cluster = _cluster(rules=[{"name": "r", "match": {"vms": [VM2]}}])
-    assert not protection.needs_discovery(cluster)
     assert _by_uuid(cluster, [])[VM2].status == "protected"
-    assert protection.needs_discovery(_cluster(mode="all"))
-    assert protection.needs_discovery(
-        _cluster(rules=[{"name": "r", "match": {"name": "x"}}])
-    )
 
 
 # ---- API and scheduler ------------------------------------------------------
@@ -453,29 +448,50 @@ def test_a_kvm_cluster_protects_every_domain_when_asked(client, monkeypatch):
     assert {v["name"] for v in view["vms"]} == {"crm"}
 
 
-def test_a_cluster_no_rule_reads_is_read_again_for_a_view_after_an_interval(
-    client, monkeypatch
-):
-    reads = []
+def test_views_serve_the_last_read(client, cloud, monkeypatch):
+    """A view reads only a cluster never read. The background reads every
+    cluster; after a config change, only what was never read."""
+    reads = {"kvm": 0, "cloudstack": 0}
 
     def list_domains(*a, **k):
-        reads.append(1)
+        reads["kvm"] += 1
         return [discovery.DomainInfo("hv1", VM1, "wiki", "running")], []
 
+    cloud_read = cloudstack.read
+
+    async def read(server, *, timeout):
+        reads["cloudstack"] += 1
+        return await cloud_read(server, timeout=timeout)
+
     monkeypatch.setattr(discovery, "list_domains", list_domains)
+    monkeypatch.setattr(cloudstack, "read", read)
+    client.post("/api/v1/virtual-infrastructure", json=SERVER)
     cluster = {"name": "office", "hypervisors": [{"name": "hv1", "fqdn": "h"}]}
-    assert client.post("/api/v1/clusters", json=cluster).status_code == 201
-    client.get("/api/v1/clusters/office/inventory")
-    client.get("/api/v1/clusters/office/inventory")
-    assert len(reads) == 1
+    for body in (ZONE, cluster):
+        assert client.post("/api/v1/clusters", json=body).status_code == 201
+    for _ in range(2):
+        client.get("/api/v1/clusters/office/inventory")
+        client.get("/api/v1/clusters/zone-1/inventory")
+        client.get("/api/v1/virtual-infrastructure/cs/zones")
+    assert reads == {"kvm": 1, "cloudstack": 1}
 
     inventory = client.app.state.inventory
-    seen = inventory._seen["office"]
-    inventory._seen["office"] = dataclasses.replace(
-        seen, as_of="2020-01-01T00:00:00+00:00"
-    )
-    client.get("/api/v1/clusters/office/inventory")
-    assert len(reads) == 2
+    client.portal.call(functools.partial(inventory.refresh, missing=True))
+    assert reads == {"kvm": 1, "cloudstack": 1}
+    client.portal.call(inventory.refresh)
+    assert reads == {"kvm": 2, "cloudstack": 2}
+
+
+def test_a_failed_first_read_is_not_repeated_by_every_view(client, cloud):
+    cloud["error"] = "connection refused"
+    client.post("/api/v1/virtual-infrastructure", json=SERVER)
+    assert client.post("/api/v1/clusters", json=ZONE).status_code == 201
+    view = client.get("/api/v1/clusters/zone-1/inventory").json()
+    assert view["as_of"] is None and "connection refused" in view["errors"][0]
+    cloud["error"] = None  # a later view serves the failure, it does not read
+    assert client.get("/api/v1/clusters/zone-1/inventory").json()["as_of"] is None
+    view = client.get("/api/v1/clusters/zone-1/inventory?refresh=true").json()
+    assert view["as_of"] and len(view["vms"]) == 2
 
 
 def test_a_stopped_vm_is_skipped_only_when_asked(tmp_path, monkeypatch):
