@@ -18,6 +18,7 @@ import logging
 import os
 import pathlib
 import socket
+import sqlite3
 import ssl
 import tempfile
 from typing import Any
@@ -25,6 +26,7 @@ from typing import Any
 import uvicorn
 from pydantic import ValidationError
 
+from . import config_store
 from .api import create_api_app
 from .auth.security import ClientCertProtocol, server_cert_names
 from .config import (
@@ -318,8 +320,14 @@ def serve_api(
 ) -> None:
     """Run the backup control-plane API (a separate process from the gateway)."""
     path = pathlib.Path(config_path)
-    service = _load_service(path, load_api_config)
-    config = service.backup_server
+    _require_config_dir(path)
+    try:
+        config = config_store.at_start(
+            path, lambda: _load_service(path, load_api_config).backup_server
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logger.error("could not restore '%s' from the database: %s", path, exc)
+        raise SystemExit(1)
     _require_tls_present(mtls=True)
 
     app = create_api_app(

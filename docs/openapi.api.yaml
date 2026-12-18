@@ -7069,6 +7069,11 @@ components:
           - type: string
           - type: 'null'
           title: Config File
+        config_version:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Config Version
         backup_dir:
           anyOf:
           - type: string
@@ -7087,6 +7092,7 @@ components:
       - service
       - version
       - config_file
+      - config_version
       - backup_dir
       - scheduler
       - notifications

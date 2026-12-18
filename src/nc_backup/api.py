@@ -159,6 +159,7 @@ class ServiceStatus(BaseModel):
     service: str
     version: str
     config_file: str | None
+    config_version: int | None  # changes stored so far; None: not stored
     backup_dir: str | None
     scheduler: SchedulerStatus
     notifications: NotificationsStatus
@@ -401,6 +402,9 @@ def create_api_app(
             "version": __version__,
             "config_file": str(app.state.config_path)
             if app.state.config_path
+            else None,
+            "config_version": stored["version"]
+            if (store := app.state.jobs.store) and (stored := store.config())
             else None,
             "backup_dir": (
                 str(d.dir) if (d := config.repositories.default_repo()) else None
