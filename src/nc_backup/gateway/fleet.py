@@ -37,6 +37,7 @@ _MAX_LIMIT = 1000
 _DEFAULT_LIMIT = 100
 _SSE_KEEPALIVE = 15.0  # seconds between heartbeats when no event flows
 _SSE_HEADERS = {"cache-control": "no-cache", "x-accel-buffering": "no"}
+_MAX_VM_ROWS = 5000  # as far as `GET /fleet/vms/page` pages: a server's own limit
 _FANOUT_CONCURRENCY = 12  # cap simultaneous upstream reads in a fan-out
 _FANOUT_TTL = 10.0  # seconds a fan-out result is shared across viewers
 _FANOUT_KEY_BUCKET = 10  # seconds; since/until quantized in the cache key
@@ -349,6 +350,50 @@ def make_fleet_routes(
             {"vms": cache.vm_states(servers=scope), "as_of": _as_of(scope)}
         )
 
+    async def fleet_vm_page(request: Request) -> Response:
+        """The protected VMs across servers by name, a page at a time: each
+        server's `GET /vms` rows up to the page's end, merged. A live fan-out,
+        shared as the others are. `errors` names the servers that gave none."""
+        scope, err = await _gate(request, Permission.ALL_READ)
+        if err is not None:
+            return err
+        q = request.query_params
+        try:
+            offset = max(0, int(q.get("offset", 0)))
+            limit = max(1, min(int(q.get("limit", 100)), _MAX_LIMIT))
+        except ValueError:
+            return JSONResponse(
+                {"detail": "offset and limit are numbers"},
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        end = offset + limit
+        if end > _MAX_VM_ROWS:
+            return JSONResponse(
+                {"detail": f"only the first {_MAX_VM_ROWS} VMs are paged: search"},
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        params = {"q": q.get("q", "")[:200], "limit": end}
+        results, errors = await _shared_fanout(request, scope, "/vms", params)
+        rows = [
+            {**vm, "server_id": sid}
+            for sid, page in results.items()
+            for vm in page.get("vms") or []
+        ]
+        rows.sort(
+            key=lambda v: (
+                (v.get("name") or v["uuid"]).casefold(),
+                v["uuid"],
+                v["server_id"],
+            )
+        )
+        return JSONResponse(
+            {
+                "total": sum(page.get("total") or 0 for page in results.values()),
+                "vms": rows[offset:end],
+                "errors": errors,
+            }
+        )
+
     def _per_server_fanout_payload(
         scope: list[str] | None,
         results: dict[str, dict],
@@ -371,7 +416,7 @@ def make_fleet_routes(
         return out
 
     def _live_fanout(
-        path: str, key: str | None = None
+        path: str, key: str | None = None, params: dict | None = None
     ) -> Callable[[Request], Awaitable[Response]]:
         """Handler for a live shared fan-out of `GET /api/v1/{path}`, whose
         reply holds its rows under `key` (default: the path): not
@@ -384,7 +429,9 @@ def make_fleet_routes(
             scope, err = await _gate(request, Permission.ALL_READ)
             if err is not None:
                 return err
-            results, errors = await _shared_fanout(request, scope, f"/{path}", {})
+            results, errors = await _shared_fanout(
+                request, scope, f"/{path}", params or {}
+            )
             return JSONResponse(
                 {"servers": _per_server_fanout_payload(scope, results, errors, key)}
             )
@@ -392,7 +439,8 @@ def make_fleet_routes(
         return handler
 
     fleet_clusters = _live_fanout("clusters")
-    fleet_inventory = _live_fanout("inventory", "clusters")
+    # The VMs are paged: /fleet/vms/page.
+    fleet_inventory = _live_fanout("inventory", "clusters", {"vms": "false"})
     fleet_repositories = _live_fanout("repositories")
     fleet_orphans = _live_fanout("orphans")
     fleet_mounts = _live_fanout("mounts")
@@ -743,6 +791,7 @@ def make_fleet_routes(
         Route("/fleet/servers", fleet_servers, methods=["GET"]),
         Route("/fleet/jobs/stream", fleet_jobs_stream, methods=["GET"]),
         Route("/fleet/jobs", fleet_jobs, methods=["GET"]),
+        Route("/fleet/vms/page", fleet_vm_page, methods=["GET"]),
         Route("/fleet/vms", fleet_vms, methods=["GET"]),
         Route("/fleet/clusters", fleet_clusters, methods=["GET"]),
         Route("/fleet/inventory", fleet_inventory, methods=["GET"]),

@@ -691,7 +691,9 @@ paths:
 
         Served from the last read. `?refresh=true` reads CloudStack or the
 
-        cluster''s hypervisors first, as does a cluster never read.'
+        cluster''s hypervisors first, as does a cluster never read. `?uuid=` keeps
+
+        the one VM.'
       operationId: cluster_inventory_api_v1_clusters__cluster__inventory_get
       parameters:
       - name: cluster
@@ -707,6 +709,17 @@ paths:
           type: boolean
           default: false
           title: Refresh
+      - name: uuid
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          description: Filter to a single VM by its canonical UUID.
+          title: Uuid
+        description: Filter to a single VM by its canonical UUID.
       responses:
         '200':
           description: Successful Response
@@ -1394,8 +1407,18 @@ paths:
 
         reached on (a CloudStack zone''s hosts filled in) and every protected VM,
 
-        picked by hand or by a rule, with its effective settings.'
+        picked by hand or by a rule, with its effective settings. `?vms=false`
+
+        leaves the VMs out and only counts them.'
       operationId: list_inventory_api_v1_inventory_get
+      parameters:
+      - name: vms
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: true
+          title: Vms
       responses:
         '200':
           description: Successful Response
@@ -1403,6 +1426,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/InventoryList'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/jobs:
     get:
       tags:
@@ -3174,7 +3203,7 @@ paths:
 
         `q` keeps the VMs whose name, UUID or cluster contains it; `cluster`
 
-        those of one cluster.'
+        those of one cluster; `uuid` the one VM.'
       operationId: list_protected_vms_api_v1_vms_get
       parameters:
       - name: q
@@ -3194,12 +3223,23 @@ paths:
             maxLength: 200
           - type: 'null'
           title: Cluster
+      - name: uuid
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          description: Filter to a single VM by its canonical UUID.
+          title: Uuid
+        description: Filter to a single VM by its canonical UUID.
       - name: limit
         in: query
         required: false
         schema:
           type: integer
-          maximum: 500
+          maximum: 5000
           minimum: 1
           default: 100
           title: Limit
@@ -3218,6 +3258,39 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmPage'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/vms/names:
+    get:
+      tags:
+      - clusters
+      summary: Vm Names
+      description: 'The names of the VMs asked for (at most 200): as protected, else as
+
+        last backed up, for one that is gone from the config.'
+      operationId: vm_names_api_v1_vms_names_get
+      parameters:
+      - name: uuid
+        in: query
+        required: true
+        schema:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 200
+          title: Uuid
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VmNames'
         '422':
           description: Validation Error
           content:
@@ -3672,12 +3745,16 @@ components:
             $ref: '#/components/schemas/Vm-Output'
           type: array
           title: Vms
+        protected:
+          type: integer
+          title: Protected
       type: object
       required:
       - name
       - cloudstack
       - hypervisors
       - vms
+      - protected
       title: BackedUpCluster
       description: 'A cluster as it is backed up: see `GET /inventory`.'
     BackupConfig:
@@ -7802,6 +7879,17 @@ components:
       required:
       - vms
       title: VmMetricsList
+    VmNames:
+      properties:
+        names:
+          additionalProperties:
+            type: string
+          type: object
+          title: Names
+      type: object
+      required:
+      - names
+      title: VmNames
     VmPage:
       properties:
         total:

@@ -48,7 +48,7 @@ async function loadGroup(id, refresh) {
   const on = id || currentServer;
   try {
     const [infra, stored, backed, pending] = await Promise.all([
-      apiOn(on, PATH), apiOn(on, "/clusters"), apiOn(on, "/inventory"), pendingKeys(on),
+      apiOn(on, PATH), apiOn(on, "/clusters"), apiOn(on, "/inventory?vms=false"), pendingKeys(on),
     ]);
     const servers = await Promise.all(infra.virtual_infrastructure.map(async (s) => ({
       ...s,
@@ -94,7 +94,7 @@ function sidebarHtml(groups, sel) {
       <button class="slim" data-perm="inventory.write"${tag} data-add="${add}">Add…</button></div>`;
     const cluster = (c, label, icon, sub) => `<a class="vi-item${sub}${active("c", c.name)}"${tag} data-open="c" data-name="${esc(c.name)}">
       <span class="vi-name">${icon} ${esc(label)}</span>
-      <span class="muted small">${plural(c.backed?.hypervisors.length || 0, "host")} · ${c.backed?.vms.length || 0} protected</span></a>`;
+      <span class="muted small">${plural(c.backed?.hypervisors.length || 0, "host")} · ${c.backed?.protected || 0} protected</span></a>`;
     const byName = Object.fromEntries(g.clusters.map((c) => [c.name, c]));
     const zone = (s, z) => (byName[z.cluster]
       ? cluster(byName[z.cluster], z.cluster === z.name ? z.name : `${z.name} (${z.cluster})`, "◦", " vi-sub")

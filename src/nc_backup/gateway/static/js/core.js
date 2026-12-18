@@ -368,17 +368,23 @@ export async function apiOn(serverId, path, options = {}) {
   return handleResponse(await send(url, options));
 }
 
-/* Every page with VMs reads the inventory and it changes rarely: one read
- * serves 30 s of them, per server. */
-const inventory = memoized((server) => apiOn(server, "/inventory"), 30000);
+/* The clusters as they are backed up, without their VMs. They change rarely:
+ * one read serves 30 s, per server. */
+const backed = memoized((server) => apiOn(server, "/inventory?vms=false"), 30000);
+
+/* [{name, cloudstack, hypervisors, protected}]: what a restore or a VM's
+ * connection needs of each cluster. */
+export async function backedClusters(server = currentServer) {
+  return (await backed(server)).clusters || [];
+}
 
 /* The fetch behind every call. One that changes something drops the cached
- * inventory once it is answered, so the next read sees the change. */
+ * clusters once it is answered, so the next read sees the change. */
 async function send(url, options) {
   try {
     return await fetch(url, withJsonBody(options));
   } finally {
-    if ((options.method || "GET") !== "GET") inventory.clear();
+    if ((options.method || "GET") !== "GET") backed.clear();
   }
 }
 
@@ -420,45 +426,43 @@ export function repoCapacity(repos) {
   return { ...stor, pct, soonestFull };
 }
 
-/* Flatten a clusters payload into VM rows tagged with their cluster name. */
-export function flattenClusterVms(clusters) {
-  const vms = [];
-  for (const cluster of clusters || []) {
-    for (const vm of cluster.vms || []) vms.push({ cluster: cluster.name, ...vm });
-  }
-  return vms;
-}
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const NAME_TTL = 60000;
+const NAME_BATCH = 100;  // per request: keeps the URL short
+const nameAsked = new Map();  // uuid -> when its name was last learnt or asked for
 
-/* The clusters as they are backed up: every protected VM, picked by hand or by
- * a rule, with its effective settings, and the hosts each is reached on. */
-export async function fetchAllVms() {
-  const clusters = (await inventory(currentServer)).clusters || [];
-  const vms = flattenClusterVms(clusters);
-  indexVmNames(vms);
-  return { clusters, vms };
-}
-
+/* Keep the names of VMs a page has just read. */
 export function indexVmNames(vms) {
-  for (const vm of vms || []) if (vm.name) vmNames[vm.uuid] = vm.name;
-}
-/* Seed vmNames from the fleet cache (uuid→name across all servers) so
- * cross-server views resolve names instead of raw UUIDs. Best-effort. */
-export async function loadFleetVmNames() {
-  try {
-    const data = await fleet("/vms");
-    for (const v of data.vms || []) if (v.uuid && v.name) vmNames[v.uuid] = v.name;
-  } catch { /* names are best-effort */ }
+  for (const vm of vms || []) {
+    if (!vm.name) continue;
+    vmNames[vm.uuid] = vm.name;
+    nameAsked.set(vm.uuid, Date.now());
+  }
 }
 
-export async function loadVmNames() {
-  try { await fetchAllVms(); } catch { /* keep last-known names on error */ }
-  // Also seed from the repository read-model, which unions configured VMs and
-  // orphans across every repository, so historical jobs and orphaned backups
-  // resolve a name. A null orphan name never overwrites a config name.
-  try {
-    const buckets = (await api("/repositories?vms=true")).repositories || [];
-    for (const b of buckets || []) indexVmNames(b.vms || []);
-  } catch { /* keep last-known names on error */ }
+/* Learn the names of the VMs these rows are about, into `vmNames`: a row's
+ * own, else asked of the server the row names (or the active one), of a VM
+ * once a minute. Best-effort: a row stays labelled by its UUID. */
+export async function nameVms(rows) {
+  indexVmNames(rows);
+  const now = Date.now();
+  const ask = new Map();  // server -> uuids
+  for (const row of rows || []) {
+    const { uuid } = row;
+    if (!UUID.test(uuid || "") || now - (nameAsked.get(uuid) || 0) < NAME_TTL) continue;
+    nameAsked.set(uuid, now);
+    const server = row.server_id || currentServer;
+    ask.set(server, [...(ask.get(server) || []), uuid]);
+  }
+  const batches = [...ask].flatMap(([server, uuids]) =>
+    Array.from({ length: Math.ceil(uuids.length / NAME_BATCH) }, (_, i) =>
+      [server, uuids.slice(i * NAME_BATCH, (i + 1) * NAME_BATCH)]));
+  await Promise.all(batches.map(async ([server, uuids]) => {
+    const q = new URLSearchParams(uuids.map((u) => ["uuid", u]));
+    try {
+      Object.assign(vmNames, (await apiOn(server, `/vms/names?${q}`)).names);
+    } catch { /* keep the last-known names */ }
+  }));
 }
 
 /* The VM identity cell used in every table: name over uuid, or just the uuid
