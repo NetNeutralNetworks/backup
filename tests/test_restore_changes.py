@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from conftest import FakeCloudStack, fake_locate, restore_refusal
 from nc_backup.api import create_api_app
 from nc_backup.config import AppConfig, Hypervisor
-from nc_backup.hypervisor import discovery, nics
+from nc_backup.hypervisor import console, discovery, nics
 from nc_backup.jobs.changes import Changes, NicChoice, check
 from nc_backup.jobs.manager import JobManager
 from nc_backup.routers import clusters as clusters_router
@@ -352,6 +352,34 @@ def test_a_defined_vm_gets_its_name_and_nics(tmp_path, monkeypatch, host):
     assert second.find("source").attrib == {"network": "lab"}
     assert second.find("mac").get("address") == MAC2  # libvirt's, left alone
     assert any("NICs connected as chosen" in line for line in job.lines)
+
+
+VNC = "<graphics type='vnc' port='-1' listen='{0}'><listen type='address' address='{0}'/></graphics>"
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0", "127.0.0.1", "::"])
+def test_a_console_any_host_can_bind_stays(address):
+    xml = XML.replace("<devices>", f"<devices>{VNC.format(address)}")
+    assert console.on_host_default(xml) is None
+    assert console.on_host_default(XML) is None
+
+
+def test_a_copys_console_leaves_the_address_of_one_host(tmp_path, monkeypatch, host):
+    """As CloudStack defines a VM: its console on the host's own address."""
+    cfg = _kvm(tmp_path, monkeypatch)
+    xml = XML.replace("<devices>", f"<devices>{VNC.format('10.1.2.3')}")
+    chain = tmp_path / "b" / UUID / "rot" / "chain"
+    (chain / "vmconfig.virtnbdbackup.0.xml").write_text(xml)
+    (host / "domain.xml").write_text(xml)
+    job = _restore(cfg, pool="a")
+    assert (job.status, job.error) == ("succeeded", None)
+    (graphics,) = ET.fromstring((host / "defined.xml").read_text()).iter("graphics")
+    assert graphics.attrib == {"type": "vnc", "port": "-1"} and not list(graphics)
+    assert any("console on the host's default address" in line for line in job.lines)
+    # The original, defined again, is as it was saved.
+    (host / "defined.xml").unlink()
+    job = _restore(cfg, pool="a", redefine=True)
+    assert job.status == "succeeded" and not (host / "defined.xml").exists()
 
 
 def test_nics_and_names_a_host_does_not_take(tmp_path, monkeypatch, host):

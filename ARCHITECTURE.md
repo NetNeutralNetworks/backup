@@ -209,6 +209,8 @@ Top level — configuration, the app and its history store:
   managed host keys); the one place that builds an ssh command line.
 - `hypervisor/nics.py` — a domain's NICs: read from a definition, re-pointed in one for
   a restore, and the networks and bridges a host can connect them to.
+- `hypervisor/console.py` — a domain's console, taken off an address that is one host's
+  own when a copy is defined.
 - `hypervisor/vmstate.py` — what a VM needs besides its disks (firmware, NVRAM, kernel,
   initrd, TPM state): where it lives on the hypervisor, the script that reads
   and writes it there, and its names in a chain. Pure.

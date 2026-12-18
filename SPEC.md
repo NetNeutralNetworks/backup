@@ -1302,8 +1302,12 @@ longer has the chain's newest snapshot.
   `<name>-restored-<YYYYmmdd_HHMMSS>`, or with `redefine` as `<name>`, which
   libvirt refuses while a VM of that name exists. A failed or cancelled
   restore removes the images it created, and only those (`rbd rm` is refused for a name without `-restored-`). A `pool`
-  the VM's Ceph client can't use fails the job before any image is created,
-  and so does a chain whose disks do not end at the same backup. The saved boot files are
+  the VM's Ceph client can't use is written as the libvirt pool itself
+  reaches Ceph (the monitors, cephx user and secret uuid of its `<source>`),
+  and the VM defined gets its disk there the same way: a host of another
+  cluster need not know the VM's client. A pool neither can use fails the
+  job before any image is created, and so does a chain whose disks do not
+  end at the same backup. The saved boot files are
   put back before the VM is defined, and the TPM state under the new VM's uuid
   after it, laid out as libvirt does (the emulator's user gets it at start) —
   only below `/var/lib/libvirt/`, and never over an existing file.
@@ -1511,6 +1515,11 @@ distinct `command` events on the stream; suppressed by
   lies in its network. On a KVM cluster the NICs of a file chain are set
   after virtnbdrestore defined the VM (`virsh dumpxml --inactive`, `virsh
   define`); an RBD chain's definition is written with them.
+- **A copy's console.** A VM defined under a new name whose console
+  (`<graphics>`) listens on an address that is one host's own, as
+  CloudStack's VMs do, listens on libvirt's default instead: another host
+  can't bind it. Addresses any host has (`0.0.0.0`, `::`, loopback) stay,
+  and so does everything with `redefine`.
 - **A new VM in another zone.** `new_vm` into another zone of the same
   CloudStack server takes `nics` with a network for each NIC, as the
   original networks are the other zone's. The template must be available
