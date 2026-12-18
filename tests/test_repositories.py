@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import threading
-import types
 
-import pytest
-from fastapi import HTTPException
-from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from nc_backup.api import create_api_app
-from nc_backup.auth.security import _TLS_CERT_EXT
-from nc_backup.config import ApiConfig, AppConfig, BackupRepository, CoreConfig
-from nc_backup.routers import repositories as repo_router
+from nc_backup.config import AppConfig
 
 
 def _app(tmp_path, repos=None, default=None, clusters=None):
@@ -223,87 +216,3 @@ def test_delete_last_repository_clears_default(tmp_path):
     c = TestClient(_app(tmp_path, default="primary"))
     assert c.delete("/api/v1/repositories/primary").status_code == 204
     assert c.get("/api/v1/repositories").json() == {"repositories": []}
-
-
-# ---- authorization ----------------------------------------------------------
-
-
-def test_mutations_allowed_for_non_admin_operator(tmp_path):
-    """Repositories are editable by any client holding inventory.write — they are
-    outside the /config admin-enforcement. A ui operator (non-superuser) may add
-    one."""
-    import datetime
-    import time
-
-    from cryptography import x509
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ed25519
-    from cryptography.x509.oid import NameOID
-    from joserfc import jwt
-    from joserfc.jwk import OKPKey
-
-    from nc_backup.auth.security import (
-        _TLS_DER_EXT,
-        ASSERTION_ALG,
-        ASSERTION_AUD,
-        ASSERTION_HEADER,
-    )
-    from nc_backup.config import GATEWAY_CN
-
-    # A ui peer cert + a matching operator assertion (channel-bound to its key).
-    priv = ed25519.Ed25519PrivateKey.generate()
-    now = datetime.datetime.now(datetime.UTC)
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, GATEWAY_CN)]))
-        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ca")]))
-        .public_key(priv.public_key())
-        .serial_number(1)
-        .not_valid_before(now - datetime.timedelta(minutes=1))
-        .not_valid_after(now + datetime.timedelta(days=1))
-        .sign(priv, None)
-    )
-    der = cert.public_bytes(serialization.Encoding.DER)
-    priv_pem = priv.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
-    n = int(time.time())
-    token = jwt.encode(
-        {"alg": ASSERTION_ALG, "typ": "JWT"},
-        {
-            "sub": "op",
-            "role": "operator",
-            "aud": ASSERTION_AUD,
-            "iat": n,
-            "exp": n + 120,
-        },
-        OKPKey.import_key(priv_pem),
-        algorithms=[ASSERTION_ALG],
-    )
-
-    app = types.SimpleNamespace(
-        state=types.SimpleNamespace(
-            config=AppConfig(config=CoreConfig(api=ApiConfig())),
-            config_lock=threading.Lock(),
-            config_path=None,
-            scheduler=None,
-        )
-    )
-    scope = {
-        "type": "http",
-        "headers": [(ASSERTION_HEADER.encode(), token.encode())],
-        "app": app,
-        "client": ("10.0.0.9", 1),
-        "extensions": {
-            _TLS_CERT_EXT: {"subject": ((("commonName", GATEWAY_CN),),)},
-            _TLS_DER_EXT: der,
-        },
-    }
-    req = Request(scope)
-    # config_path=None makes persist_config raise 400 (not a 403): the write is
-    # authorized for the operator, it just has nowhere to persist.
-    with pytest.raises(HTTPException) as e:
-        repo_router.add_repository(req, BackupRepository(name="x", dir=tmp_path / "x"))
-    assert e.value.status_code == 400

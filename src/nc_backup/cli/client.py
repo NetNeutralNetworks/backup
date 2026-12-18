@@ -96,6 +96,11 @@ def _transport(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     return _base_url(args), {"verify": _ssl_context(args)}
 
 
+def _seg(value: str) -> str:
+    """One path segment: `/`, `..` or `?` in an argument never reach another route."""
+    return quote(value, safe="")
+
+
 def _api_request(
     args: argparse.Namespace, method: str, path: str, **kwargs: Any
 ) -> httpx.Response:
@@ -749,7 +754,9 @@ def _crud(args: argparse.Namespace) -> int:
     `path_template` is formatted with the parsed args (e.g. {cluster}, {uuid});
     POST/PUT read a body from --json/--file/stdin.
     """
-    path = args.path_template.format(**vars(args))
+    path = args.path_template.format(
+        **{k: _seg(v) if isinstance(v, str) else v for k, v in vars(args).items()}
+    )
     if args.method in ("POST", "PUT"):
         try:
             kwargs = {"json": _normalize_sizes(_load_body(args))}
@@ -856,7 +863,7 @@ def _cmd_backups_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_backups_get(args: argparse.Namespace) -> int:
-    path = f"/api/v1/vms/{args.uuid}/backups/{args.rotation}/{args.chain}"
+    path = f"/api/v1/vms/{_seg(args.uuid)}/backups/{_seg(args.rotation)}/{_seg(args.chain)}"
     params = (
         {"repository": args.repository} if getattr(args, "repository", None) else {}
     )
@@ -864,7 +871,7 @@ def _cmd_backups_get(args: argparse.Namespace) -> int:
 
 
 def _cmd_backups_rm(args: argparse.Namespace) -> int:
-    path = f"/api/v1/vms/{args.uuid}/backups/{args.rotation}/{args.chain}"
+    path = f"/api/v1/vms/{_seg(args.uuid)}/backups/{_seg(args.rotation)}/{_seg(args.chain)}"
     params = {"force": "true"} if args.force else {}
     if getattr(args, "repository", None):
         params["repository"] = args.repository
@@ -882,12 +889,14 @@ def _cmd_orphans_prune(args: argparse.Namespace) -> int:
         params["repository"] = args.repository
     return _emit(
         args,
-        _api_request(args, "DELETE", f"/api/v1/vms/{args.uuid}/backups", params=params),
+        _api_request(
+            args, "DELETE", f"/api/v1/vms/{_seg(args.uuid)}/backups", params=params
+        ),
     )
 
 
 def _mount_path(args: argparse.Namespace, suffix: str = "") -> str:
-    return f"/api/v1/mounts/{quote(args.id, safe='')}{suffix}"
+    return f"/api/v1/mounts/{_seg(args.id)}{suffix}"
 
 
 def _cmd_mounts_list(args: argparse.Namespace) -> int:
@@ -1001,7 +1010,7 @@ def _restore_where(
     where the VM is."""
     cluster, host = args.target_cluster, args.target
     if not cluster or (on_host and not host):
-        loc = _api_request(args, "GET", f"/api/v1/vms/{args.uuid[0]}/location")
+        loc = _api_request(args, "GET", f"/api/v1/vms/{_seg(args.uuid[0])}/location")
         if loc.is_success:
             info = loc.json()
             cluster, host = (
@@ -1023,8 +1032,8 @@ def _restore_list(args: argparse.Namespace, what: str) -> int:
             print("Error: --list source takes --rotation and --chain.", file=sys.stderr)
             return 2
         path = (
-            f"/api/v1/vms/{args.uuid[0]}/backups/{quote(args.rotation, safe='')}"
-            f"/{quote(args.chain, safe='')}/source"
+            f"/api/v1/vms/{_seg(args.uuid[0])}/backups/{_seg(args.rotation)}"
+            f"/{_seg(args.chain)}/source"
         )
         params = {
             "until": args.until,
@@ -1041,14 +1050,14 @@ def _restore_list(args: argparse.Namespace, what: str) -> int:
             file=sys.stderr,
         )
         return 2
-    base = f"/api/v1/clusters/{quote(cluster, safe='')}"
+    base = f"/api/v1/clusters/{_seg(cluster)}"
     path, params = {
-        "pools": (f"/hypervisors/{quote(host or '', safe='')}/pools", None),
+        "pools": (f"/hypervisors/{_seg(host or '')}/pools", None),
         "rbd-pools": (
-            f"/hypervisors/{quote(host or '', safe='')}/pools",
+            f"/hypervisors/{_seg(host or '')}/pools",
             {"kind": "rbd"},
         ),
-        "bridges": (f"/hypervisors/{quote(host or '', safe='')}/networks", None),
+        "bridges": (f"/hypervisors/{_seg(host or '')}/networks", None),
         "networks": ("/cloudstack/networks", owner),
         "domains": ("/cloudstack/domains", None),
         "owners": ("/cloudstack/owners", owner),
@@ -1102,7 +1111,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
                 args, "POST", "/api/v1/restores/batch", json={"restores": restores}
             ),
         )
-    path = f"/api/v1/vms/{args.uuid[0]}/restore"
+    path = f"/api/v1/vms/{_seg(args.uuid[0])}/restore"
     if args.check:
         response = _api_request(args, "POST", f"{path}/check", json=body)
         refused = response.is_success and not response.json().get("ok")
@@ -1120,7 +1129,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         if v is not None
     }
-    response = _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/verify", json=body)
+    response = _api_request(
+        args, "POST", f"/api/v1/vms/{_seg(args.uuid)}/verify", json=body
+    )
     if getattr(args, "follow", False) and response.is_success:
         job_id = response.json()["id"]
         print(f"== verify {job_id} started; following live output ==")
@@ -1129,7 +1140,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_storage(args: argparse.Namespace) -> int:
-    path = f"/api/v1/vms/{args.uuid}/storage" if args.uuid else "/api/v1/repositories"
+    path = (
+        f"/api/v1/vms/{_seg(args.uuid)}/storage"
+        if args.uuid
+        else "/api/v1/repositories"
+    )
     if not args.uuid:
         args.unwrap = "repositories"
     return _emit(args, _api_request(args, "GET", path))
@@ -1150,11 +1165,11 @@ def _cmd_jobs_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_jobs_get(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "GET", f"/api/v1/jobs/{args.id}"))
+    return _emit(args, _api_request(args, "GET", f"/api/v1/jobs/{_seg(args.id)}"))
 
 
 def _cmd_jobs_log(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "GET", f"/api/v1/jobs/{args.id}/log"))
+    return _emit(args, _api_request(args, "GET", f"/api/v1/jobs/{_seg(args.id)}/log"))
 
 
 def _cmd_events(args: argparse.Namespace) -> int:
@@ -1180,7 +1195,7 @@ def _cmd_jobs_cancel(args: argparse.Namespace) -> int:
     """Cancel each job, queued or running; non-zero if any could not be."""
     rc = 0
     for job_id in args.ids:
-        path = f"/api/v1/jobs/{quote(job_id, safe='')}/cancel"
+        path = f"/api/v1/jobs/{_seg(job_id)}/cancel"
         rc |= _emit(args, _api_request(args, "POST", path))
     return rc
 
@@ -1261,7 +1276,9 @@ def _stream_sse(
 
 
 def _cmd_jobs_stream(args: argparse.Namespace) -> int:
-    return _stream_sse(args, f"/api/v1/jobs/{args.id}/stream", reflect_status=True)
+    return _stream_sse(
+        args, f"/api/v1/jobs/{_seg(args.id)}/stream", reflect_status=True
+    )
 
 
 def build_parser(prog: str | None = None) -> argparse.ArgumentParser:

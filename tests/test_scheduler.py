@@ -73,11 +73,20 @@ def test_fire_skips_busy_vm_records_skipped(tmp_path, monkeypatch):
     assert len(recorded) == 1 and recorded[0].status == "skipped"
 
 
-def test_fire_unknown_vm_is_noop(tmp_path):
+def test_fire_unknown_vm_is_noop(tmp_path, monkeypatch):
+    """A cron fire for a VM or cluster no longer in the config starts nothing."""
     cfg = _cfg(tmp_path)
-    sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)
+    jm = JobManager(lambda: cfg)
+    submitted = []
+
+    async def submit(*args, **kwargs):
+        submitted.append(args)
+
+    monkeypatch.setattr(jm, "submit_backup", submit)
+    sched = BackupScheduler(jm, lambda: cfg)
     asyncio.run(sched._fire("c1", "does-not-exist"))
     asyncio.run(sched._fire("no-cluster", "a1a1a1a1-1111-1111-1111-111111111111"))
+    assert submitted == [] and jm._jobs == {}
 
 
 def test_fire_discovery_failure_records_failed_job_and_alerts(tmp_path, monkeypatch):

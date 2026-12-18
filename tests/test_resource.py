@@ -2,6 +2,7 @@
 
 import io
 import os
+import socket
 
 from nc_backup.metrics import resource
 from nc_backup.repository import storage
@@ -16,9 +17,19 @@ def test_read_proc_io_self_and_vanished():
     assert resource.read_proc_io(2**30) is None
 
 
-def test_socket_totals_never_raises():
-    rx, tx = resource.socket_totals(os.getpid())
-    assert isinstance(rx, int) and isinstance(tx, int) and rx >= 0 and tx >= 0
+def test_socket_totals_count_a_connections_bytes():
+    """inet_diag sees what this process sent and received over loopback TCP."""
+    n = 256 * 1024
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        with socket.create_connection(server.getsockname()) as a:
+            b, _ = server.accept()
+            with b:
+                a.sendall(b"x" * n)
+                got = 0
+                while got < n:
+                    got += len(b.recv(65536))
+                rx, tx = resource.socket_totals(os.getpid())
+    assert rx >= n and tx >= n
     assert resource.socket_totals(2**30) == (0, 0)
 
 

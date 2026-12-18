@@ -100,3 +100,10 @@ def test_alert_swallows_http_errors(monkeypatch):
     _patch_httpx(monkeypatch, calls, status=500)
     notifier = Notifier(_enabled_config)
     assert asyncio.run(notifier.alert("boom")) is False  # rejected, not raised
+
+    async def unreachable(self, url, **_):
+        raise notifications.httpx.ConnectError("no route to host")
+
+    # A failure to send never escapes into the backup that raised the alert.
+    monkeypatch.setattr(_FakeClient, "post", unreachable)
+    assert asyncio.run(notifier.alert("boom")) is False
