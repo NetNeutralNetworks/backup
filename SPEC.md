@@ -1103,11 +1103,14 @@ least-privilege `metrics` identity). Nothing is stored.
 - **Per-hypervisor cap:** at most `system.max_concurrent_backups_per_hypervisor` backups
   (default **2**) run at once on any one hypervisor; a per-hypervisor
   `max_concurrent_backups` overrides it. Excess backups **queue** (stay `queued`,
-  not skipped). Implemented as a per-hypervisor `asyncio.Semaphore` acquired
+  not skipped). Implemented as a per-hypervisor gate acquired
   *before* the global `max_workers` slot, so a backup waiting for a busy
   hypervisor doesn't hold a worker slot and starve other hypervisors. Applies to
-  backups only (verify is local; restore is unaffected). The limit is fixed at
-  first use per hypervisor (a change needs a restart, like `max_workers`).
+  backups only (verify is local; restore is unaffected).
+- **Limits are read live:** `max_workers`, the per-hypervisor cap and a
+  repository's `max_concurrent` are read from the config whenever a job asks
+  for a slot or gives one back. A raised limit lets waiting jobs in at once; a
+  lowered one holds as running jobs finish. No job is stopped for it.
 - **NBD port:** each running backup/restore gets one TCP port from
   `system.nbd_port_first`..`nbd_port_last` (default **20000-20099**), freed on
   completion. The port is opened by qemu *on the hypervisor*, so immediately

@@ -68,6 +68,7 @@ from .errors import JobConflict, JobError
 from .metrics import JobMetricsMixin, _ResourceSampler
 from .notifications import Notifier
 from .rbd import RbdJobsMixin, RbdRestore, RbdRun, rbd_disks
+from .slots import Slots
 from .space import JobSpaceMixin
 
 logger = logging.getLogger(__name__)
@@ -416,17 +417,15 @@ class JobManager(
         self._metrics = metrics if metrics is not None else (lambda: None)
         # Live-sample fan-out (SSE /metrics/stream); publishes are loop-side.
         self._bus = bus
-        workers = config_getter().config.system.max_workers or (os.cpu_count() or 4)
-        self._sem = asyncio.Semaphore(workers)
+        # The gates read their limits from the config as it is now.
+        self._sem = Slots(
+            lambda: self._config().config.system.max_workers or os.cpu_count() or 4
+        )
         # Backups planned at once: each logs in to its cluster's hosts.
         self._planning = asyncio.Semaphore(_MAX_PLANNING)
-        # Per-hypervisor concurrent-backup cap. One semaphore per hypervisor
-        # name, created lazily at that hv's effective limit and fixed for the
-        # process lifetime (like max_workers — a limit change needs a restart).
-        self._hv_sems: dict[str, asyncio.Semaphore] = {}
-        # Per-repository concurrent-backup cap. One semaphore per repository name
-        # at its configured max_concurrent (default 4), fixed for the process.
-        self._repo_sems: dict[str, asyncio.Semaphore] = {}
+        # Concurrent backups per hypervisor and per repository, by name.
+        self._hv_sems: dict[str, Slots] = {}
+        self._repo_sems: dict[str, Slots] = {}
         # Durable history — created lazily on first use (once a backup dir exists),
         # so merely constructing the app never touches the filesystem.
         self._store: JobStore | None = None
@@ -2557,37 +2556,44 @@ class JobManager(
                     return hv.max_concurrent_backups
         return cfg.config.system.max_concurrent_backups_per_hypervisor
 
+    def _max_per_repository(self, name: str) -> int:
+        repo = self._config().repositories.repository_by_name(name)
+        return repo.max_concurrent if repo is not None else 4
+
     def _hv_gate(self, job: Job) -> "contextlib.AbstractAsyncContextManager[Any]":
         """Per-hypervisor concurrent-backup gate (a no-op for non-backups).
 
-        Acquired *outside* the global worker semaphore so a backup queued on a
-        full hypervisor waits without holding a worker slot (which would starve
-        other hypervisors). The semaphore is created once per hv name at its
-        effective limit; excess backups queue (status stays `queued`).
+        Acquired *outside* the global worker gate so a backup queued on a full
+        hypervisor waits without holding a worker slot (which would starve
+        other hypervisors). Excess backups queue (status stays `queued`).
         """
         if job.kind != "backup" or job.hypervisor is None:
             return contextlib.nullcontext()
-        sem = self._hv_sems.get(job.hypervisor)
-        if sem is None:
-            sem = asyncio.Semaphore(self._max_per_hypervisor(job.hypervisor))
-            self._hv_sems[job.hypervisor] = sem
-        return sem
+        return self._hv_sems.setdefault(
+            job.hypervisor,
+            Slots(functools.partial(self._max_per_hypervisor, job.hypervisor)),
+        )
 
     def _repo_gate(self, job: Job) -> "contextlib.AbstractAsyncContextManager[Any]":
         """Per-repository concurrent-backup gate (a no-op for non-backups).
 
         Caps simultaneous backups WRITING to one repository at its
         `max_concurrent` (default 4); excess queue. Acquired before the global
-        worker semaphore (same rationale as `_hv_gate`) so a backup waiting on a
-        busy repository never holds a worker slot. Created once per repository
-        name at its configured limit (fixed for the process; a limit change
-        needs a restart).
+        worker gate (same rationale as `_hv_gate`).
         """
         if job.kind != "backup" or job.repository is None:
             return contextlib.nullcontext()
-        sem = self._repo_sems.get(job.repository)
-        if sem is None:
-            repo = self._config().repositories.repository_by_name(job.repository)
-            sem = asyncio.Semaphore(repo.max_concurrent if repo is not None else 4)
-            self._repo_sems[job.repository] = sem
-        return sem
+        return self._repo_sems.setdefault(
+            job.repository,
+            Slots(functools.partial(self._max_per_repository, job.repository)),
+        )
+
+    def limits_changed(self) -> None:
+        """Let waiting jobs in under limits that were raised. From any thread."""
+
+        def wake() -> None:
+            for gate in (self._sem, *self._hv_sems.values(), *self._repo_sems.values()):
+                gate.wake()
+
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(wake)

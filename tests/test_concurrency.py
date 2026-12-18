@@ -120,6 +120,38 @@ def test_third_backup_on_same_hypervisor_queues(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_a_raised_limit_lets_a_queued_backup_in_without_a_restart(
+    tmp_path, monkeypatch
+):
+    uuids = [f"a{n}a{n}a{n}a{n}-1111-1111-1111-111111111111" for n in (1, 2)]
+    monkeypatch.setattr(discovery, "locate", _locate_by_map({u: "hvA" for u in uuids}))
+    cfg = [
+        _cfg(
+            tmp_path,
+            [{"name": "hvA", "fqdn": "a.example.com"}],
+            [{"uuid": u, "type": "copy"} for u in uuids],
+            per_hv=1,
+        )
+    ]
+
+    async def scenario():
+        jm = JobManager(lambda: cfg[0])
+        cluster = cfg[0].clusters[0]
+        jobs = [await jm.submit_backup(cluster, vm, "copy") for vm in cluster.vms]
+        assert await _wait_until(
+            lambda: sorted(j.status for j in jobs) == ["queued", "running"]
+        ), [j.status for j in jobs]
+
+        data = cfg[0].model_dump(mode="json")
+        data["config"]["system"]["max_concurrent_backups_per_hypervisor"] = 2
+        cfg[0] = AppConfig.model_validate(data)
+        jm.limits_changed()
+        assert await _wait_until(lambda: all(j.status == "running" for j in jobs))
+        await _cancel_all(jm, jobs)
+
+    asyncio.run(scenario())
+
+
 def test_backups_on_different_hypervisors_run_concurrently(tmp_path, monkeypatch):
     """A cap of 1 per hypervisor still lets two hypervisors run a backup each at
     the same time (the cap is per-hypervisor, not global)."""
