@@ -102,7 +102,9 @@ RUN --mount=type=bind,from=downloader,source=/downloads,target=/downloads apt-ge
 
 COPY --from=builder /opt/venv /opt/venv
 COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-ENV PATH="/opt/venv/bin:$PATH" \
+# The venv last: nbdkit's embedded Python takes its prefix from the first
+# python3 on PATH, and needs the system's (python3-lz4 for virtnbdmap).
+ENV PATH="$PATH:/opt/venv/bin" \
     PYTHONUNBUFFERED=1
 
 # libnbd, virtnbdbackup's NBD client, reads its TLS certificates (as root) only
