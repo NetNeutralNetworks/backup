@@ -1777,7 +1777,7 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
 `jobs list/get/log/stream/cancel`, `events`,
 `audit` (`--actor`, `--action`, `--category`, `--since`, `--limit`),
 `backups list/get/rm`, `mounts list/open/get/ls/download/stream/close`,
-`restore` (`--until`, `--disk` repeatable, `--mode`, …), `cleanup`,
+`restore` (see below), `cleanup`,
 `orphans list/prune`, `storage`,
 `gateway servers add/list/rm`, `gateway config drift/set`.
 
@@ -1790,6 +1790,18 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
 - `backup <uuid> --follow` triggers then streams the job in one command;
   `verify` supports `--follow` the same way. `backup <uuid> <uuid>…` queues
   one backup per VM (`POST /schedules/oneoff/batch`) and takes no `--follow`.
+- `restore <uuid>` takes the chain (`--rotation`, `--chain`, `--repository`,
+  `--until`), the target (`--target-cluster`, `--target`, `--mode`,
+  `--redefine`) and what the restore changes: `--pool`, `--disk-pool DEV=POOL`
+  and `--disk DEV` (repeatable), `--name`, `--domain` with `--account` or
+  `--project`, `--offering`, and
+  `--nic N[=bridge:NAME|network:NAME][,ip=ADDR][,keep-mac]` (repeatable; N
+  counts from 1, a NIC not named is left out). `--check` asks
+  `POST …/restore/check` and exits 1 when the restore is refused.
+  `--list pools|rbd-pools|bridges|networks|domains|owners|offerings|source`
+  prints what the target offers, or what the restore point holds, and exits.
+  `restore <uuid> <uuid>…` queues one restore per VM with the same options
+  (`POST /restores/batch`) and takes no `--name`, `--check` or `--list`.
 - A VM's `threshold` in `vms add/update` bodies accepts human sizes (`"1MB"`);
   the client converts it to bytes before the (bytes-only) API. `hostkeys
   confirm/reject` accept fingerprints, `--host`, or `--all`.

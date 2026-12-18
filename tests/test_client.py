@@ -323,7 +323,7 @@ def test_parser_wires_backups_restore_storage():
     assert (
         a.func is client._cmd_restore and a.pool == "default" and a.mode == "files_only"
     )
-    assert a.disks == ["vda", "vdb"]
+    assert (a.uuid, a.disks) == (["u-1"], ["vda", "vdb"])
 
     v = parser.parse_args(["verify", "u-1", "--rotation", "r", "--chain", "c", "-f"])
     assert v.func is client._cmd_verify
@@ -335,9 +335,17 @@ def test_parser_wires_backups_restore_storage():
 
 def _restore_args(**kw):
     base = dict(
-        uuid="u-1",
+        uuid=["u-1"],
         pool=None,
-        list_pools=False,
+        disk_pools=None,
+        list=None,
+        name=None,
+        nics=None,
+        domain=None,
+        account=None,
+        project=None,
+        offering=None,
+        check=False,
         target=None,
         target_cluster=None,
         rotation=None,
@@ -360,7 +368,7 @@ def test_restore_list_pools_hits_endpoint(monkeypatch):
 
     monkeypatch.setattr(client, "_api_request", fake_req)
     rc = client._cmd_restore(
-        _restore_args(list_pools=True, target_cluster="c1", target="hv1")
+        _restore_args(list="pools", target_cluster="c1", target="hv1")
     )
     assert rc == 0
     assert captured["method"] == "GET"
@@ -379,12 +387,119 @@ def test_restore_list_pools_resolves_owner(monkeypatch):
         return httpx.Response(200, json=[])
 
     monkeypatch.setattr(client, "_api_request", fake_req)
-    rc = client._cmd_restore(_restore_args(list_pools=True))
+    rc = client._cmd_restore(_restore_args(list="pools"))
     assert rc == 0
     assert calls == [
         "/api/v1/vms/u-1/location",
         "/api/v1/clusters/c1/hypervisors/hvX/pools",
     ]
+
+
+def _restore_cli(monkeypatch, *argv, answer=None):
+    """Run `nbctl restore …` against a recorded API; the calls it made."""
+    calls = []
+
+    def fake_req(args, method, path, **kw):
+        calls.append((method, path, kw.get("json") or kw.get("params")))
+        return httpx.Response(200, json=answer or {})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    args = client.build_parser().parse_args(["restore", *argv])
+    return args.func(args), calls
+
+
+def test_restore_sends_what_the_new_vm_differs_in(monkeypatch):
+    rc, calls = _restore_cli(
+        monkeypatch,
+        "u-1",
+        *("--name", "web-copy", "--pool", "a", "--disk-pool", "vdb=fast"),
+        *("--nic", "2=network:lab,ip=10.0.0.5", "--nic", "1,keep-mac"),
+        *("--mode", "new_vm", "--domain", "d-1", "--account", "acme"),
+        *("--offering", "o-1"),
+    )
+    assert rc == 0
+    assert calls == [
+        (
+            "POST",
+            "/api/v1/vms/u-1/restore",
+            {
+                "mode": "new_vm",
+                "redefine": False,
+                "pool": "a",
+                "pools": {"vdb": "fast"},
+                "name": "web-copy",
+                "owner": {"domain": "d-1", "account": "acme"},
+                "offering": "o-1",
+                "nics": [
+                    {"nic": 1, "network": "lab", "ip": "10.0.0.5"},
+                    {"nic": 0, "keep_mac": True},
+                ],
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("nic", ["0=bridge:br0", "x", "1=br0", "1,mac", "1=bridge:"])
+def test_restore_refuses_a_malformed_nic(nic, capsys):
+    with pytest.raises(SystemExit):
+        client.build_parser().parse_args(["restore", "u-1", "--nic", nic])
+    assert "--nic" in capsys.readouterr().err
+
+
+def test_restore_check_starts_nothing_and_fails_when_refused(monkeypatch, capsys):
+    refused = {"ok": False, "error": "no such pool", "hypervisor": None}
+    rc, calls = _restore_cli(monkeypatch, "u-1", "--check", answer=refused)
+    assert rc == 1 and [path for _, path, _ in calls] == [
+        "/api/v1/vms/u-1/restore/check"
+    ]
+    rc, _ = _restore_cli(monkeypatch, "u-1", "--check", answer={"ok": True})
+    assert rc == 0
+
+
+def test_restore_of_several_vms_is_one_batch(monkeypatch, capsys):
+    rc, calls = _restore_cli(monkeypatch, "u-1", "u-2", "--mode", "files_only")
+    body = {"mode": "files_only", "redefine": False}
+    assert rc == 0 and calls == [
+        (
+            "POST",
+            "/api/v1/restores/batch",
+            {"restores": [{"uuid": "u-1", **body}, {"uuid": "u-2", **body}]},
+        )
+    ]
+    for one in (["--name", "x"], ["--check"], ["--list", "pools"]):
+        rc, calls = _restore_cli(monkeypatch, "u-1", "u-2", *one)
+        assert rc == 2 and calls == []
+
+
+def test_restore_lists_what_a_target_offers(monkeypatch, capsys):
+    where = ("--target-cluster", "c1", "--target", "hv1")
+    for what, path, params in (
+        ("rbd-pools", "/hypervisors/hv1/pools", {"kind": "rbd"}),
+        ("bridges", "/hypervisors/hv1/networks", None),
+        ("domains", "/cloudstack/domains", None),
+        ("offerings", "/cloudstack/offerings", None),
+    ):
+        rc, calls = _restore_cli(monkeypatch, "u-1", "--list", what, *where)
+        assert rc == 0 and calls == [("GET", f"/api/v1/clusters/c1{path}", params)]
+    rc, calls = _restore_cli(
+        monkeypatch,
+        "u-1",
+        "--list",
+        "networks",
+        "--target-cluster",
+        "z",
+        "--project",
+        "p-1",
+    )
+    assert calls == [
+        ("GET", "/api/v1/clusters/z/cloudstack/networks", {"project": "p-1"})
+    ]
+    rc, calls = _restore_cli(
+        monkeypatch, "u-1", "--list", "source", "--rotation", "r", "--chain", "c"
+    )
+    assert calls == [("GET", "/api/v1/vms/u-1/backups/r/c/source", None)]
+    rc, calls = _restore_cli(monkeypatch, "u-1", "--list", "source")
+    assert rc == 2 and calls == []
 
 
 def test_audit_sends_only_set_filters(monkeypatch):

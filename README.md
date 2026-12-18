@@ -243,10 +243,16 @@ nbctl cancel <job-id>
 nbctl repositories                # configured backup repositories
 nbctl backups list <uuid>         # browse chains (across repositories)
 nbctl backups get <uuid> <rotation> <chain> [--repository <name>]
-nbctl restore <uuid> --list-pools    # eligible libvirt storage pools on the target
+nbctl restore <uuid> --list pools    # eligible libvirt storage pools on the target
 nbctl restore <uuid> --pool <pool>   # restore into <pool>/<uuid> [--repository <src>]
 nbctl restore <uuid>                 # Ceph RBD backup: new images in the original pool
-nbctl restore <uuid> --list-pools --rbd   # libvirt rbd pools a Ceph RBD backup can restore into
+nbctl restore <uuid> --list rbd-pools     # libvirt rbd pools a Ceph RBD backup can restore into
+nbctl restore <uuid> --list bridges       # bridges and libvirt networks on the target
+nbctl restore <uuid> --name web-copy --disk-pool vdb=fast \
+      --nic 1=bridge:br0,keep-mac --nic 2=network:lab   # a NIC not named is left out
+nbctl restore <uuid> --mode new_vm --project <id> --nic 1=network:<id>,ip=10.0.0.5
+nbctl restore <uuid> … --check       # the server's check; nothing starts
+nbctl restore <uuid> <uuid> …        # one queued restore per VM, the same options for each
 nbctl storage                     # per-repository volume + per-VM usage
 nbctl cleanup [--delete]          # retention dry-run / apply
 nbctl orphans list                # backups whose VM left the config
