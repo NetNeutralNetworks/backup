@@ -288,7 +288,11 @@ def _load_service(config_path: pathlib.Path, loader: Any) -> Any:
     try:
         return loader(config_path, initialize=True)
     except ValidationError as exc:
-        logger.error("Invalid configuration in '%s':\n%s", config_path, exc)
+        logger.error(
+            "Invalid configuration in '%s': %s",
+            config_path,
+            exc.errors(include_input=False, include_context=False, include_url=False),
+        )
         raise SystemExit(1)
 
 

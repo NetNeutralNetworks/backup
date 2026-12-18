@@ -832,7 +832,7 @@ def test_restore_with_a_differential_uses_the_state_saved_with_it(
         # One disk lost its differential: the disks no longer end together.
         (full.output_dir / f"vdb.diff.ncbackup.{diff.rbd.ident}.data").unlink()
         refusal = await restore_refusal(jm.submit_restore(cluster, cluster.vms[0]))
-        assert "do not end at the same backup" in refusal
+        assert "choose an earlier restore point" in refusal and "ncbackup.0" in refusal
         return ok
 
     ok = asyncio.run(scenario())
@@ -1610,3 +1610,55 @@ def test_restore_into_a_zone_hands_the_images_to_cloudstack(tmp_path, monkeypatc
         "CloudStack: importVolume: refused",
     )
     assert len(lab.images()) == 4 and not any("rbd rm" in c for c in lab.calls())
+
+
+def test_publish_failure_rolls_back_all_disks(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        before = _files(full.output_dir)
+        snapshots = lab.snaps()
+        rename = type(tmp_path).rename
+
+        def fail_second_disk(path, target):
+            if path.name == "vdb.inc.ncbackup.1.data.partial":
+                raise OSError("publish failed")
+            return rename(path, target)
+
+        monkeypatch.setattr(type(tmp_path), "rename", fail_second_disk)
+        inc = await _backup(jm, cfg)
+        assert inc.status == "failed" and inc.chain_intact
+        assert _files(full.output_dir) == before
+        assert lab.snaps() == snapshots
+
+    asyncio.run(scenario())
+
+
+def test_incomplete_increment_is_never_offered_or_verified(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        await _backup(jm, cfg)
+        inc = await _backup(jm, cfg)
+        (inc.output_dir / "vdb.inc.ncbackup.1.data").unlink()
+        chain = catalog.list_chains(tmp_path / "b", UUID)[0]
+        assert chain["points"] == 1 and chain["restore_points"] == ["ncbackup.0"]
+        assert set(chain["restore_point_times"]) == {"ncbackup.0"}
+        refusal = await restore_refusal(jm.submit_restore(cluster, cluster.vms[0]))
+        assert (
+            "incomplete backup — choose an earlier restore point such as 'ncbackup.0'"
+            in refusal
+        )
+        restore = await jm.submit_restore(cluster, cluster.vms[0], until="ncbackup.0")
+        await restore.done.wait()
+        assert restore.status == "succeeded", restore.error
+        verify = await jm.submit_verify(cluster, cluster.vms[0])
+        await verify.done.wait()
+        assert verify.status == "failed"
+        assert "incomplete" in verify.error
+
+    asyncio.run(scenario())

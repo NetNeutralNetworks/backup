@@ -12,7 +12,7 @@ from typing import Any, TextIO
 from .engine import (
     with_nbd_port,
 )
-from .errors import JobError
+from .errors import JobConflict, JobError, VmReservation
 from .job import Job
 from .slots import Slots
 
@@ -30,6 +30,25 @@ class JobGatesMixin:
     def is_active(self, uuid: str) -> bool:
         """Whether a job (backup or restore) is currently running for the VM."""
         return uuid in self._active
+
+    def _claim_vm(self, uuid: str, owner: str | VmReservation) -> None:
+        with self._active_lock:
+            if self.is_active(uuid):
+                raise JobConflict(uuid, self._active.get(uuid, VmReservation.PENDING))
+            self._active[uuid] = owner
+
+    def _release_vm(self, uuid: str) -> str | None:
+        with self._active_lock:
+            owner = self._active.pop(uuid, None)
+            return owner if isinstance(owner, str) else None
+
+    @contextlib.contextmanager
+    def catalog_write(self, uuid: str):
+        self._claim_vm(uuid, VmReservation.CATALOG)
+        try:
+            yield
+        finally:
+            self._release_vm(uuid)
 
     def _nbd_port_range(self) -> range:
         system = self._config().config.system
@@ -84,9 +103,14 @@ class JobGatesMixin:
             # Claim before awaiting the probe: two allocators running
             # concurrently must never settle on the same candidate.
             self._used_ports.add(port)
-            if await self._nbd_port_free(host, port):
-                return port
-            self._used_ports.discard(port)
+            reserved = False
+            try:
+                reserved = await self._nbd_port_free(host, port)
+                if reserved:
+                    return port
+            finally:
+                if not reserved:
+                    self._used_ports.discard(port)
         raise JobError(
             f"no free NBD port in {ports.start}-{ports.stop - 1}: every port is "
             f"either held by a running job or already listening on {host} (look for "

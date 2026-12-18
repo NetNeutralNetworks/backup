@@ -7,14 +7,26 @@ re-exported from `nc_backup.jobs.manager`, which stays the import path callers u
 
 from __future__ import annotations
 
+from enum import Enum
+
+
+class VmReservation(Enum):
+    """Values reported as running_job while the VM has no job ID."""
+
+    PENDING = "pending"
+    CATALOG = None
+
 
 class JobConflict(Exception):
-    """A job is already running for this VM."""
+    """The VM is reserved for a job or catalog maintenance."""
 
-    def __init__(self, uuid: str, job_id: str) -> None:
-        super().__init__(f"a job is already running for VM '{uuid}'")
+    def __init__(self, uuid: str, job_id: str | VmReservation) -> None:
+        if job_id is VmReservation.CATALOG:
+            super().__init__(f"catalog maintenance in progress for VM '{uuid}'")
+        else:
+            super().__init__(f"a job is already running for VM '{uuid}'")
+        self.job_id = job_id.value if isinstance(job_id, VmReservation) else job_id
         self.uuid = uuid
-        self.job_id = job_id
 
 
 class JobError(Exception):

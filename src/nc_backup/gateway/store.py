@@ -17,7 +17,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from ..store import open_db, upsert_sql
+from ..store import open_db, prepare_private_db, upsert_sql
 from ..util import utcnow_iso as _now
 
 _SCHEMA = """
@@ -71,6 +71,7 @@ class GatewayStore:
     def __init__(self, path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(path)
         self._lock = threading.Lock()
+        prepare_private_db(self.path)
         self._conn = open_db(
             self.path,
             schema=_SCHEMA,

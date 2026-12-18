@@ -31,6 +31,7 @@ from pydantic import AfterValidator, BaseModel, PlainSerializer, ValidationError
 from starlette.datastructures import State
 
 from .. import config_store
+from ..jobs.errors import JobConflict
 from ..repository import catalog
 from ..hypervisor import discovery
 from ..config import (
@@ -372,10 +373,13 @@ def vm_or_404(state: State, uuid: str) -> tuple[Cluster, Vm]:
     return found
 
 
-def require_idle(state: State, uuid: str) -> None:
-    """409 while a job holds this VM, so a delete can't race a running backup."""
-    if state.jobs.is_active(uuid):
-        raise HTTPException(HTTPStatus.CONFLICT, f"a job is running for VM '{uuid}'")
+@contextlib.contextmanager
+def catalog_write(state: State, uuid: str):
+    try:
+        with state.jobs.catalog_write(uuid):
+            yield
+    except JobConflict as exc:
+        raise HTTPException(HTTPStatus.CONFLICT, str(exc)) from exc
 
 
 def cluster_or_404(state: State, name: str) -> tuple[int, Cluster]:

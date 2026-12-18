@@ -377,15 +377,16 @@ def _check_kind(kind: str | None) -> None:
 @router.get("/metrics/backups", response_model=BackupSamples)
 async def backup_metrics(
     request: Request,
+    response: Response,
     uuid: VmUuidFilter = None,
     kind: str | None = None,
     since: str | None = None,
     until: str | None = None,
     limit: int = Query(20, ge=1, le=500, description="Max rows (newest first)."),
 ) -> dict[str, Any]:
-    """Backup-performance summaries. Without `uuid`: the newest `limit` across
-    all VMs (backup-performance table; `until` unused). With `?uuid=`: that
-    VM's full series over time (backup-speed trend; `limit` unused)."""
+    """Return the newest `limit` summaries across VMs, or the full series
+    for one `uuid`. Across VMs, `until` accepts an inclusive timestamp or
+    the last row's `ts|job_id` to continue on the next page."""
     store = _store(request)
     _check_kind(kind)
     if uuid:
@@ -394,8 +395,11 @@ async def backup_metrics(
         )
     else:
         samples = await asyncio.to_thread(
-            lambda: store.recent_summaries(limit, kind=kind, since=since)
+            lambda: store.recent_summaries(limit, kind=kind, since=since, until=until)
         )
+        if len(samples) == limit:
+            last = samples[-1]
+            response.headers["X-Next-Cursor"] = f"{last['ts']}|{last['job_id']}"
     return {"samples": samples}
 
 

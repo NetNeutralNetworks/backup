@@ -614,3 +614,73 @@ def test_sse_events_publish_to_broker(tmp_path):
     assert jq.get_nowait() == ("s1", job)
     assert aq.get_nowait() == ("s1", row)
     cache.close()
+
+
+def test_summary_paging_across_equal_timestamps(tmp_path):
+    from nc_backup.api import create_api_app
+    from nc_backup.config import AppConfig
+
+    app = create_api_app(AppConfig())
+    store = app.state.metrics()
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            base_url="https://testserver", transport=httpx.ASGITransport(app=app)
+        ) as client:
+            cache, ing = _ingest(tmp_path, client)
+            for i in range(502):
+                store.record_summary(
+                    dict(
+                        job_id=str(i),
+                        ts="2026-01-01T00:00:00+00:00",
+                        kind="backup",
+                        uuid="a1a1a1a1-1111-1111-1111-111111111111",
+                    )
+                )
+                if i == 0:
+                    await ing._reconcile_backups("s1")
+            await ing._reconcile_backups("s1")
+            assert len(cache.backup_summaries(limit=1000)) == 502
+            cache.close()
+
+    asyncio.run(scenario())
+
+
+def test_metrics_failure_does_not_block_audit_or_schedules(tmp_path, monkeypatch):
+    seen = []
+    cache, ing = _ingest(tmp_path, _backend([], [], {}, {}, [], seen=seen))
+
+    async def scenario():
+        pruned = asyncio.Event()
+
+        async def disabled(server_id):
+            raise RuntimeError("metrics disabled")
+
+        async def prune():
+            pruned.set()
+
+        monkeypatch.setattr(ing, "_reconcile_backups", disabled)
+        monkeypatch.setattr(ing, "_prune", prune)
+        task = asyncio.create_task(ing._reconcile_loop("s1"))
+        try:
+            await asyncio.wait_for(pruned.wait(), 3)
+            assert "metrics disabled" in ing.status()["s1"]["reconcile_error"]
+            assert cache.get_cursor("s1", "schedules")
+            assert any(req.url.path.endswith("/audit") for req in seen)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            cache.close()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_backend_full_summary_page_advances_watermark(tmp_path):
+    samples = [dict(job_id=str(i), uuid="vm", ts="2026-03-01") for i in range(500)]
+    seen = []
+    cache, ing = _ingest(tmp_path, _backend([], samples, {}, {}, [], seen=seen))
+    asyncio.run(ing._reconcile_backups("s1"))
+    assert cache.get_cursor("s1", "backup_summary") == "2026-03-01"
+    assert len(seen) == 1
+    assert len(cache.backup_summaries(limit=500)) == 500
+    cache.close()

@@ -313,20 +313,6 @@ def test_mount_stays_visible_during_teardown(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_concurrent_close_is_idempotent(tmp_path, monkeypatch):
-    """Two racing close() calls both succeed — the second finds the mount in
-    history (moved under the same lock as the pop) instead of 404-ing."""
-    mgr, mid = _ready_mount(tmp_path, monkeypatch)
-
-    async def scenario():
-        results = await asyncio.gather(
-            mgr.close(mid), mgr.close(mid), return_exceptions=True
-        )
-        assert all(not isinstance(r, Exception) for r in results), results
-
-    asyncio.run(scenario())
-
-
 # ---- mapper output -----------------------------------------------------------
 
 
@@ -588,5 +574,183 @@ def test_teardown_is_idempotent(tmp_path, monkeypatch):
     asyncio.run(mgr._teardown(session))
     assert ["umount", "-l", str(mp)] in calls
     assert not session.mount_root.exists()
-    # Second teardown (already gone) must not raise.
+    # A new owner may already be using the same device.
+    calls.clear()
     asyncio.run(mgr._teardown(session))
+    assert not calls
+
+
+def test_device_held_until_concurrent_closes_complete(tmp_path, monkeypatch):
+    _chain(tmp_path, "vda")
+    manager = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
+
+    async def scenario():
+        entered, finish = asyncio.Event(), asyncio.Event()
+        teardown = manager._teardown
+        calls = []
+
+        async def slow(session):
+            calls.append(session.id)
+            entered.set()
+            await finish.wait()
+            await teardown(session)
+
+        async def ready(*a):
+            pass
+
+        monkeypatch.setattr(manager, "_teardown", slow)
+        monkeypatch.setattr(manager, "_map_and_mount", ready)
+        first = await manager.open(tmp_path, "u1", "r", "c")
+        await manager._sessions[first["id"]].open_task
+        close = asyncio.create_task(manager.close(first["id"]))
+        await entered.wait()
+        other = asyncio.create_task(manager.close(first["id"]))
+        try:
+            with pytest.raises(MountConflict):
+                await manager.open(tmp_path, "u1", "r", "c")
+        finally:
+            finish.set()
+            await asyncio.gather(close, other)
+        assert calls == [first["id"]]
+        assert manager._alloc_device() == 8
+
+    asyncio.run(scenario())
+
+
+def test_stop_joins_pending_mount(tmp_path, monkeypatch):
+    _chain(tmp_path, "vda")
+    manager = make_manager(tmp_path)
+
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def mapping(*a):
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(manager, "_map_and_mount", mapping)
+        first = await manager.open(tmp_path, "u1", "r", "c")
+        session = manager._sessions[first["id"]]
+        await entered.wait()
+        await manager.stop()
+        assert session.open_task.done() and session.released
+        assert session.status == "closed"
+
+    asyncio.run(scenario())
+
+
+def test_stuck_mapper_keeps_device_until_successful_retry(tmp_path, monkeypatch):
+    manager = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
+    session = make_session(tmp_path)
+    manager._sessions[session.id] = session
+
+    async def blocked():
+        await asyncio.Event().wait()
+
+    session.proc = SimpleNamespace(pid=12345678, returncode=None, wait=blocked)
+    signals = []
+    monkeypatch.setattr(mount.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+    monkeypatch.setattr(mount, "_KILL_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
+
+    async def scenario():
+        with pytest.raises(MountError, match="SIGKILL"):
+            await asyncio.wait_for(manager.close(session.id), 1)
+        assert signals == [
+            (session.proc.pid, mount.signal.SIGTERM),
+            (session.proc.pid, mount.signal.SIGKILL),
+        ]
+        with pytest.raises(MountConflict):
+            manager._alloc_device()
+        session.proc.returncode = -9
+        await manager.close(session.id)
+        assert manager._alloc_device() == 8
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_mount_command_stops_its_process(tmp_path):
+    import sys
+
+    pidfile = tmp_path / "pid"
+
+    async def scenario():
+        task = asyncio.create_task(
+            mount._run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(10)",
+                    str(pidfile),
+                ]
+            )
+        )
+        async with asyncio.timeout(3):
+            while not pidfile.exists() or not pidfile.read_text():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(ProcessLookupError):
+            mount.os.kill(int(pidfile.read_text()), 0)
+
+    asyncio.run(scenario())
+
+
+def test_failed_mount_helper_holds_device_until_exit(tmp_path, monkeypatch):
+    _chain(tmp_path, "vda")
+    manager = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
+    helper = SimpleNamespace(returncode=None)
+
+    async def stuck(*args):
+        raise mount._StuckCommand("mount", helper)
+
+    monkeypatch.setattr(manager, "_map_and_mount", stuck)
+
+    async def scenario():
+        row = await manager.open(tmp_path, "u1", "r", "c")
+        session = manager._sessions[row["id"]]
+        await session.open_task
+        assert session.status == "failed"
+        with pytest.raises(MountConflict):
+            manager._alloc_device()
+        helper.returncode = -9
+        await manager.close(session.id)
+        assert manager._alloc_device() == 8
+
+    asyncio.run(scenario())
+
+
+def test_slow_read_only_mount_can_retry_without_journal_replay(tmp_path, monkeypatch):
+    manager = make_manager(tmp_path)
+    session = make_session(tmp_path)
+    data = _chain(tmp_path, "vda") / "vda.full.data"
+    options = []
+
+    async def launch(command, *args, **kwargs):
+        if command != "mount":
+            return SimpleNamespace(stdout=None)
+        options.append(args[1])
+
+        async def communicate():
+            if args[1] == "ro":
+                # Advance the loop clock past a minute while the helper is active.
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                monkeypatch.setattr(loop, "time", lambda: clock() + 61)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            return b"", None
+
+        return SimpleNamespace(returncode=int(args[1] == "ro"), communicate=communicate)
+
+    async def partitions(session):
+        return [("/dev/nbd8p1", "ext4")]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(mount.pathlib.Path, "exists", lambda self: True)
+    monkeypatch.setattr(manager, "_await_ready", lambda session: asyncio.sleep(0))
+    monkeypatch.setattr(manager, "_scan_partitions_settled", partitions)
+    asyncio.run(manager._map_and_mount(session, tmp_path, [data]))
+    assert options == ["ro", "ro,norecovery"]
+    assert session.filesystems[0].device == "/dev/nbd8p1"

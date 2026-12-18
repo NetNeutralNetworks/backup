@@ -141,8 +141,11 @@ class _ResourceSampler:
         self.duration = time.monotonic() - self._t0
         if self._task is not None:
             self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._task
+            except Exception:
+                logger.exception("job %s: sampling failed", self._job.id)
             self._task = None
         # A backup's verify is sampled apart and streams nothing.
         streamed = self._job.streamed_bytes if self._kind != "verify" else 0

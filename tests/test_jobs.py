@@ -1225,3 +1225,238 @@ def test_ansi_escapes_stripped_from_output():
     assert ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
     assert ANSI_RE.sub("", "plain line") == "plain line"  # untouched
     assert ANSI_RE.sub("", "\x1b[A") == ""  # escape-only frame
+
+
+def test_shutdown_preserves_queued_backup(tmp_path, monkeypatch):
+    cfg = _cluster_cfg(tmp_path)
+    cluster = cfg.clusters[0]
+    jm = JobManager(lambda: cfg)
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def plan(*args):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(jm, "_plan_backup", plan)
+        job = await jm.submit_backup(cluster, cluster.vms[0], "full")
+        await started.wait()
+        await jm.shutdown()
+        assert [row["id"] for row in jm.store.queued_backups()] == [job.id]
+        assert not jm.is_active(job.uuid)
+        assert not jm._used_ports and not jm._reservations
+
+    asyncio.run(scenario())
+
+
+def test_verify_releases_vm_when_persistence_fails(tmp_path, monkeypatch):
+    cfg = _cluster_cfg(tmp_path)
+    cluster = cfg.clusters[0]
+    vm = cluster.vms[0]
+    chain = tmp_path / "b" / vm.uuid / "r" / "c"
+    chain.mkdir(parents=True)
+    (chain / "vda.full.data").touch()
+    jm = JobManager(lambda: cfg)
+
+    async def fail(job):
+        raise OSError("history full")
+
+    monkeypatch.setattr(jm, "_persist_job", fail)
+    with pytest.raises(OSError, match="history full"):
+        asyncio.run(jm.submit_verify(cluster, vm))
+    assert not jm.is_active(vm.uuid) and not jm._jobs
+
+
+def test_catalog_write_excludes_submits_and_releases_after_error(tmp_path):
+    from nc_backup.jobs.errors import JobConflict
+
+    cfg = _cluster_cfg(tmp_path)
+    cluster = cfg.clusters[0]
+    vm = cluster.vms[0]
+    jm = JobManager(lambda: cfg)
+    with pytest.raises(JobConflict), jm.catalog_write(vm.uuid):
+        asyncio.run(jm.submit_backup(cluster, vm, None))
+    assert not jm.is_active(vm.uuid)
+
+
+def test_port_claim_released_on_cancelled_probe(tmp_path, monkeypatch):
+    jm = _mgr(tmp_path)
+
+    async def scenario():
+        probing = asyncio.Event()
+
+        async def probe(*args):
+            probing.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(jm, "_nbd_port_free", probe)
+        task = asyncio.create_task(jm._reserve_free_port("host"))
+        await probing.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not jm._used_ports
+
+    asyncio.run(scenario())
+
+
+def test_log_error_reaps_subprocess_and_masks_runner_password(tmp_path, caplog):
+    import sys
+
+    jm = _mgr(tmp_path)
+    job = _port_job(None)
+
+    class FullLog:
+        def write(self, line):
+            raise OSError("disk full")
+
+    cmd = [
+        sys.executable,
+        "-c",
+        'import time; print("ready", flush=True); time.sleep(10)',
+        "--password",
+        "private-value",
+    ]
+    with caplog.at_level("INFO"), pytest.raises(OSError, match="disk full"):
+        asyncio.run(jm._exec_phase(job, cmd, "backup", FullLog()))
+    assert job.procs[0].returncode is not None
+    assert "--password ***" in caplog.text and "private-value" not in caplog.text
+
+
+def test_cancel_signals_even_with_broken_history(tmp_path, monkeypatch):
+    jm = _mgr(tmp_path)
+    job = _port_job(None)
+    job.status = "running"
+    jm._jobs[job.id] = job
+
+    async def fail(job):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(jm, "_persist_job", fail)
+
+    async def scenario():
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/sleep", "10", start_new_session=True
+        )
+        job.procs.append(proc)
+        try:
+            assert await jm.cancel(job.id)
+            assert await asyncio.wait_for(proc.wait(), 2) < 0
+            await job.kill_task
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    asyncio.run(scenario())
+
+
+def test_corrupt_history_prevents_api_startup(tmp_path):
+    from nc_backup.api import create_api_app
+
+    db = state_dir() / "history.db"
+    db.write_bytes(b"corrupt")
+    app = create_api_app(_cluster_cfg(tmp_path))
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            pytest.fail("API started without durable history")
+
+    with pytest.raises(RuntimeError, match="history database unavailable"):
+        asyncio.run(scenario())
+    assert db.read_bytes() == b"corrupt"
+
+
+def test_corrupt_metrics_does_not_block_jobs(tmp_path):
+    from nc_backup.api import create_api_app
+
+    (state_dir() / "metrics.db").write_bytes(b"corrupt")
+    app = create_api_app(_cluster_cfg(tmp_path))
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            jm = app.state.jobs
+            assert jm.store is not None and app.state.metrics() is None
+            job = _port_job(None)
+            job.kind = "verify"
+            await jm._run(job, ["/bin/true"], [], "verify")
+            assert job.status == "succeeded" and job.done.is_set()
+
+    asyncio.run(scenario())
+    assert (state_dir() / "metrics.db").read_bytes() == b"corrupt"
+
+
+def test_failed_launch_stops_resource_sampling(tmp_path):
+    from nc_backup.metrics.store import MetricsStore
+
+    cfg = _cluster_cfg(tmp_path)
+    store = MetricsStore(tmp_path / "samples.db")
+    jm = JobManager(lambda: cfg, metrics=lambda: store)
+
+    async def scenario():
+        job = _port_job(None)
+        job.kind = "verify"
+        await jm._run(job, [str(tmp_path / "missing-command")], [], "verify")
+        assert job.status == "failed" and job.done.is_set()
+        assert not any(
+            t.get_name().startswith("resource-") for t in asyncio.all_tasks()
+        )
+
+    asyncio.run(scenario())
+
+
+def test_raising_worker_limit_wakes_jobs_after_sync_construction(tmp_path):
+    cfg = _cluster_cfg(tmp_path)
+    cfg.config.system.max_workers = 1
+    jm = JobManager(lambda: cfg)
+
+    async def scenario():
+        job = _port_job(None)
+        job.kind = "verify"
+        async with jm._sem:
+            task = asyncio.create_task(jm._run(job, ["/bin/true"], [], "verify"))
+            await asyncio.sleep(0)
+            assert jm._sem._waiting
+            cfg.config.system.max_workers = 2
+            await asyncio.to_thread(jm.limits_changed)
+            await asyncio.wait_for(task, 3)
+            assert job.status == "succeeded"
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_bounds_wait_for_unresponsive_process(tmp_path, monkeypatch):
+    from nc_backup.jobs import manager
+
+    jm = _mgr(tmp_path)
+    job = _port_job(30500)
+    job.kind = "verify"
+    jm._jobs[job.id] = job
+    jm._claim_vm(job.uuid, job.id)
+    jm._used_ports.add(job.nbd_port)
+
+    async def blocked():
+        await asyncio.Event().wait()
+
+    async def launch(*args, **kwargs):
+        return SimpleNamespace(
+            returncode=None, wait=blocked, stdout=asyncio.StreamReader()
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(manager, "_KILL_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(manager, "_CANCEL_GRACE_SECONDS", 0.01)
+    monkeypatch.setattr(jm, "_signal", lambda *a: None)
+
+    async def scenario():
+        job.run_task = asyncio.create_task(jm._run(job, ["verify"], [], "verify"))
+        async with asyncio.timeout(2):
+            while not job.procs:
+                await asyncio.sleep(0.01)
+            await jm.shutdown()
+        assert job.done.is_set() and job.status == "failed"
+        assert "SIGKILL" in job.error
+        assert jm.is_active(job.uuid) and job.nbd_port in jm._used_ports
+
+    asyncio.run(scenario())

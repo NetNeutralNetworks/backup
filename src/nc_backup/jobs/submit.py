@@ -42,7 +42,7 @@ from .engine import (
     chain_dir_name,
     rotation_dir_name,
 )
-from .errors import JobConflict, JobError
+from .errors import JobConflict, JobError, VmReservation
 from .job import Job, _Plan, _Skipped
 from .rbd import RbdRestore, RbdRun, _Cancelled, rbd_disks
 
@@ -63,18 +63,18 @@ class JobSubmitMixin:
         requested_by: str | None = None,
         skip_reason: Callable[[Exception], str | None] | None = None,
         resumed: dict[str, Any] | None = None,
+        job_id: str | None = None,
+        recurring: tuple[str, str] | None = None,
     ) -> Job:
         """Queue a backup and return at once. The job itself finds its VM,
         lists its disks and picks its chain (`_plan_backup`): what keeps it
         from starting makes it a failed job, or a skipped one when
         `skip_reason` has a reason for that error. `resumed` is the row of a
         backup a previous process left queued, taken up under its id."""
-        if vm.uuid in self._active:
-            raise JobConflict(vm.uuid, self._active[vm.uuid])
         # The VM's backups go to its repository (else the default).
         repo = self._config().repository_for(vm)
         job = Job(
-            id=resumed["id"] if resumed else uuidlib.uuid4().hex[:12],
+            id=resumed["id"] if resumed else job_id or uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
             name=vm.name,
             cluster=cluster.name,
@@ -92,18 +92,18 @@ class JobSubmitMixin:
         if resumed:
             job.created_at = resumed["created_at"]
         # Taken before the first await, so a second submit for the VM is refused.
+        self._claim_vm(vm.uuid, job.id)
         self._jobs[job.id] = job
-        self._active[vm.uuid] = job.id
         try:
             # Read before this job is recorded as more than queued, so it
             # tells of the previous one. Off the loop: it's a SQLite read.
             job.last_broken = await asyncio.to_thread(
                 self._last_job_broken, vm.uuid, job.id
             )
-            await self._persist_job(job)
+            await self._persist_job(job, recurring=recurring)
         except BaseException:
             # Even a cancellation must release the VM, or it wedges as "busy".
-            self._active.pop(vm.uuid, None)
+            self._release_vm(vm.uuid)
             self._jobs.pop(job.id, None)
             raise
         self._emit_event("job.queued", job)
@@ -286,6 +286,7 @@ class JobSubmitMixin:
         reason: str,
         *,
         requested_by: str | None = None,
+        recurring: tuple[str, str] | None = None,
     ) -> Job:
         """Record a backup that was intentionally not run as a `skipped` job.
 
@@ -308,7 +309,7 @@ class JobSubmitMixin:
         )
         self._jobs[job.id] = job
         try:
-            await self._persist_job(job)
+            await self._persist_job(job, recurring=recurring)
         except Exception:  # pragma: no cover - defensive
             logger.exception("job %s: could not persist skipped backup", job.id)
         self._emit_event("job.finished", job)
@@ -398,8 +399,9 @@ class JobSubmitMixin:
     ) -> None:
         """What `submit_restore` refuses at once, with nothing queued. Raises
         JobConflict for a busy VM, ValueError otherwise."""
-        if vm.uuid in self._active:
-            raise JobConflict(vm.uuid, self._active[vm.uuid])
+        with self._active_lock:
+            if vm.uuid in self._active:
+                raise JobConflict(vm.uuid, self._active[vm.uuid])
         await asyncio.to_thread(
             functools.partial(self._restore_request, cluster, vm, **request)
         )
@@ -427,8 +429,6 @@ class JobSubmitMixin:
         CloudStack are asked in the job, by `_plan_restore`. With `dry_run`
         nothing is queued: the plan is made at once, its refusal raised
         (ValueError, JobError), and the job returned is not kept."""
-        if vm.uuid in self._active and not dry_run:
-            raise JobConflict(vm.uuid, self._active[vm.uuid])
         request: dict[str, Any] = {
             "pool": pool,
             "until": until,
@@ -469,7 +469,7 @@ class JobSubmitMixin:
                 job, cluster, vm, (rot, ch), files=files, dry_run=True, **request
             )
             return job
-        self._active[vm.uuid] = "pending"
+        self._claim_vm(vm.uuid, VmReservation.PENDING)
         try:
             src_repo, rot, ch, is_rbd, files = await asyncio.to_thread(checked)
             job = new_job(src_repo, is_rbd)
@@ -482,7 +482,7 @@ class JobSubmitMixin:
             await self._persist_job(job)
         except BaseException:
             # See submit_backup: release the VM even on cancellation.
-            held = self._active.pop(vm.uuid, None)
+            held = self._release_vm(vm.uuid)
             self._jobs.pop(held, None)
             raise
         self._emit_event("job.queued", job)
@@ -767,10 +767,8 @@ class JobSubmitMixin:
         or output dir. Takes the per-VM lock so it never verifies a chain that a
         backup is still writing; defaults to the newest chain across repositories.
         """
-        if vm.uuid in self._active:
-            raise JobConflict(vm.uuid, self._active[vm.uuid])
         cfg = self._config()
-        self._active[vm.uuid] = "pending"
+        self._claim_vm(vm.uuid, VmReservation.PENDING)
         try:
             src_repo, rot, ch = await asyncio.to_thread(
                 self._resolve_restore_target, vm.uuid, rotation, chain, repository
@@ -785,25 +783,25 @@ class JobSubmitMixin:
                 uuid=vm.uuid,
             )
             is_rbd = catalog.chain_engine(chain_dir) == "rbd"
+            job = Job(
+                id=uuidlib.uuid4().hex[:12],
+                uuid=vm.uuid,
+                name=vm.name,
+                cluster=cluster.name,
+                kind="verify",
+                engine="rbd" if is_rbd else "virtnbd",
+                requested_by=requested_by,
+                repository=src_repo.name,
+                repository_dir=src_repo.dir,
+                level=f"{rot}/{ch}",  # which chain, for display
+            )
+            self._jobs[job.id] = job
+            self._active[vm.uuid] = job.id
+            await self._persist_job(job)
         except BaseException:
-            # See submit_backup: release the reservation even on cancellation.
-            self._active.pop(vm.uuid, None)
+            held = self._release_vm(vm.uuid)
+            self._jobs.pop(held, None)
             raise
-        job = Job(
-            id=uuidlib.uuid4().hex[:12],
-            uuid=vm.uuid,
-            name=vm.name,
-            cluster=cluster.name,
-            kind="verify",
-            engine="rbd" if is_rbd else "virtnbd",
-            requested_by=requested_by,
-            repository=src_repo.name,
-            repository_dir=src_repo.dir,
-            level=f"{rot}/{ch}",  # which chain, for display
-        )
-        self._jobs[job.id] = job
-        self._active[vm.uuid] = job.id
-        await self._persist_job(job)
         self._emit_event("job.queued", job)
         primary = None
         if is_rbd:
@@ -943,10 +941,9 @@ class JobSubmitMixin:
         store = self._job_store()
         if store is None:
             return False
-        recent = [r for r in store.query(uuid=uuid, limit=2) if r["id"] != but]
-        if not recent:
+        last = store.last_backup(uuid, but)
+        if last is None:
             return False
-        last = recent[0]
         if last["status"] in ("failed", "cancelled") and last.get("chain_intact"):
             return False
         return last["status"] in ("failed", "cancelled", "interrupted")

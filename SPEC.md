@@ -266,7 +266,7 @@ new chain folder** when:
 - full/copy is explicitly requested, or
 - the VM's `type` is `copy`, or
 - the rotation period has no chain yet, or
-- the VM's **last job was broken** (failed / cancelled / interrupted — chain
+- the VM's **last non-skipped backup was broken** (failed / cancelled / interrupted — chain
   suspect; not a run that took its own work back, see below), or
 - the latest chain was written by the **other engine** (the VM's disks moved
   between Ceph RBD and file/block storage), or
@@ -1068,6 +1068,10 @@ backfills). Each `/fleet/*` payload carries per-server `as_of`
 (the last successful reconcile time), so the UI renders "live / cached · as of …"
 and stays readable when a backend is unreachable. Nothing here is authoritative;
 losing the file costs only aggregate-view speed until the next reconcile.
+An unavailable metrics endpoint leaves audit, schedule and job polling active.
+The gateway follows `X-Next-Cursor` through summary pages before advancing
+its watermark. Servers without that header return at most 500 summaries per
+poll. Larger bursts can leave gaps on those servers.
 Permissions are resolved against the built-in role presets, fail-closed: a
 custom (non-built-in) session role is denied the aggregate views and falls back
 to per-server proxy reads (which the backend still authorizes).
@@ -1094,7 +1098,12 @@ least-privilege `metrics` identity). Nothing is stored.
 
 - **One job per VM.** A per-UUID mutex makes backup, manual full/inc, restore,
   and verify mutually exclusive for a VM. Scheduler records a **`skipped`** job
-  for a busy VM; manual API calls get **409** with the running job's id.
+  for a busy VM. Manual API calls get **409** with the job ID in
+  `running_job`, or `"pending"` while a restore or verification is being
+  prepared and has no job ID yet.
+  Chain deletion, forced cleanup, pruning and removal of configured VMs
+  reserve each affected UUID through the disk operation. A conflict with
+  catalog maintenance reports the reason and a null `running_job`.
 - Concurrency across VMs is bounded by `system.max_workers` (default CPU count).
 - **Submit, then plan:** a backup request only records a `queued` job and
   returns; nothing on a hypervisor is asked first. The job then plans itself:
@@ -1332,18 +1341,23 @@ longer has the chain's newest snapshot.
 
 ### Cancellation (clean hypervisor teardown)
 
-A queued or running job can be cancelled: from its page, several at once from
-the Jobs list (live jobs carry a checkbox), or `nbctl jobs cancel <id>…`. A
-queued job, still being planned or waiting for a slot, ends `cancelled` at once
-and runs nothing. A running one:
+Users can cancel a queued or running job from its page, select several
+jobs to cancel together on the Jobs list, or run `nbctl jobs cancel <id>…`.
+A queued job exits without starting its command.
 
-1. Mark `cancelling`; **SIGTERM** the process group (virtnbdbackup traps it and
-   tears down its checkpoint / NBD export itself).
-2. Wait a bounded grace period. If it exits: `cancelled`, delete the partial
-   output dir, free the port, release the lock.
-3. Else escalate to **SIGKILL** (+ best-effort `docker kill nc-backup-{uuid}`)
-   and run `recovery.recover(uuid)`. `_run` awaits this escalation before
-   releasing the per-VM lock, so a new submit can't race the in-flight recovery.
+1. For a running job, send **SIGTERM** to the process group before persisting
+   `cancelling`. A history write failure cannot prevent the signal.
+2. On clean exit, remove partial output created by this run or revert the
+   interrupted incremental checkpoint. Cancellation during verification
+   keeps the completed backup.
+3. After the grace period, send **SIGKILL** and attempt container cleanup.
+   Only recover the hypervisor after the writer exits. If the process or
+   output reader remains stuck, mark the job failed and retain the VM and
+   port reservations for the rest of the process lifetime.
+
+On shutdown, stop scheduling and preserve queued backups for restart.
+Running jobs receive a cancellation with a shutdown reason. Interrupted
+backups use the configured failure alert thresholds.
 
 ### Failure handling & recovery
 
@@ -1363,8 +1377,11 @@ and runs nothing. A running one:
   was just removed can't fail the next full's *redefine* ("missing or broken
   bitmap"). A `copy` never uses this shared store — it gets its own per-backup
   checkpointdir — and a restore never touches it.
-- **Pre-flight:** when a VM whose last job was broken starts again, recovery runs
-  first so it begins clean.
+- **Pre-flight recovery.** If the VM's last non-skipped backup left the
+  chain broken, the next backup checks free space, then recovers the
+  hypervisor before starting the backup command. A failed free-space
+  check leaves the previous chain state intact. Skips, restores,
+  mounts and verification jobs do not change the backup recovery decision.
 - **Recover-again:** if the fresh run also fails, recover once more — bounded, no
   retry loop.
 - The shared `scratch_dir` is only cleared when no other job is running (its
@@ -1446,9 +1463,9 @@ distinct `command` events on the stream; suppressed by
   timestamp, else mtime) is older than `now − count·unit` (months = calendar
   months).
 - **Safety invariant:** never delete the newest **functional** chain (one with a
-  completed `.data` file), matched by stable `(rotation, chain)` key — a VM
-  always keeps one restorable backup. A crashed never-completed newer chain is a
-  victim like any other, not a shield.
+  complete base across the expected disks for RBD). The stable key includes
+  the repository, rotation and chain. An incomplete newer base cannot
+  displace the last restorable backup.
 - Applied **automatically after every successful backup** (under the per-VM
   lock) and **on demand** via `POST /cleanup` (dry-run by default;
   `?force=true` acts (the same confirmation flag as the destructive
@@ -1608,14 +1625,17 @@ distinct `command` events on the stream; suppressed by
   under 1 GiB and deploys a VM only while its template exists. A hand-over
   that fails leaves the restored disks and the volumes imported so far, named
   in the job's error; nc-backup starts, stops and deletes no VM.
-- **Catalog** (filesystem-derived, works without the DB): list chains, per-chain
-  detail (`virtnbdrestore -o dump`), delete a whole chain (always requires
-  `?force=true`; 409 if a job runs). Both listings expose a chain's
+- **Catalog** derives the chain list and per-chain
+  detail from disk. Deleting a chain requires
+  `?force=true` and an exclusive VM reservation. Both listings expose a chain's
   `restore_points` (`--until` tokens, derived from `.data` filenames: full = `0`,
   then each increment's checkpoint name; empty for single-backup chains) and its
   `disks` (target devs), and its `engine`; the chain list also gives an RBD
   chain's `ceph_pools` (the Ceph pools of its images). Raw disks are always full-copied
   (dirty bitmaps are qcow2-only).
+  An incomplete RBD increment blocks verification, continuation and a
+  default restore. An explicit `until` can select a complete earlier point,
+  including `ncbackup.0` when only the full backup remains intact.
 - **File restore (read-only mount):** `POST /mounts {uuid, rotation, chain,
   point?, disk?}` maps one disk of a chain to a `/dev/nbdN` with `virtnbdmap`
   (nbdkit COW overlay — the backup files are never modified) and mounts its
@@ -1623,7 +1643,9 @@ distinct `command` events on the stream; suppressed by
   defaults to the chain's first; `point` picks a restore point (default: latest).
   Then `GET …/mounts/{id}/ls?path=` browses directories and
   `GET …/mounts/{id}/download?path=` streams a single file; `DELETE …/mounts/{id}`
-  unmounts, kills the mapper, and frees the device. `GET /mounts` lists all open
+  cancels pending mount commands and waits for teardown before freeing the
+  device. A mapper that survives SIGKILL keeps its device reserved until a
+  later close succeeds. `GET /mounts` lists all open
   sessions. Local operation (no hypervisor). Refused (409) while a job runs for
   the VM — the newest increment may be mid-write. A Ceph RBD chain is mapped
   by `ceph/rbdmap.py` instead: nbdkit serves the chain's diff files through a
@@ -1659,14 +1681,20 @@ distinct `command` events on the stream; suppressed by
 - **Scheduling:** APScheduler `AsyncIOScheduler` in the `serve-api` lifespan —
   one `CronTrigger.from_crontab(vm.schedule, timezone=UTC)` per scheduled VM
   calling `submit_backup`, with `misfire_grace_time` + coalescing (a window
-  missed during downtime runs once on restart). Rescheduled on config change. A
-  scheduled run for a VM that's already backing up records a `skipped` job (no
-  alert), as does one for a stopped CloudStack VM under `skip_stopped`; one that
-  can't even start for another reason records a `failed` job + fires the alert.
+  missed during downtime runs once on restart). The next run is stored in
+  the same transaction as the queued or skipped job. A schedule change
+  discards the old due time. A busy VM or a stopped CloudStack VM under
+  `skip_stopped` produces a `skipped` job without an alert. Other startup
+  failures produce a `failed` job and follow the configured alert policy.
   The schedules follow the config as backed up: they are rebuilt when an
   inventory read changes which VMs are protected or their settings.
   `schedule`/`rotation` are cron-validated at config time and reject expressions
   that set both day-of-month and day-of-week (APScheduler ANDs; cron ORs).
+
+- **One-off recovery.** Claiming a pending request reserves its `job_id`.
+  While `firing`, the job may not yet exist. On restart, a matching job
+  completes the claim. A reserved ID without a job returns to pending.
+  A claim without a reserved ID becomes `missed` to avoid duplicate backups.
 
 ### Metrics
 
@@ -1930,7 +1958,7 @@ behaviour.
   impossible; only `copy` works. The classifier surfaces this with a hint
   (convert to qcow2 v3, or set the VM `type: copy`). **Raw disks** likewise have
   no bitmaps and are always full-copied.
-- A **broken last job** (failed/cancelled/interrupted) makes the chain suspect,
+- A **broken last non-skipped backup** (failed/cancelled/interrupted) makes the chain suspect,
   so the next run starts a fresh full in a new chain folder rather than layering
   an increment on possibly-corrupt state. A job with `chain_intact` is not
   broken: a cancelled incremental whose leaf checkpoint was reverted, or a
@@ -1970,7 +1998,10 @@ behaviour.
   storage are filesystem-derived — losing/deleting `history.db` still lets you
   browse, restore, and delete backups (recreated empty at next boot); only
   run/audit history and any not-yet-fired one-off backups are lost (recurring
-  schedules live in config and are unaffected).
+  schedules come from config, but the next due times must be rebuilt).
+  API startup requires a usable history database for audit and scheduling.
+  A corrupt database blocks startup. An unavailable metrics database only
+  affects derived data.
 - Backups for a UUID **missing from config** still list (as orphans); config only
   enriches names/labels.
 - Per-job logs on disk and virtnbdbackup's own logfiles survive DB loss.

@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import pathlib
+import sqlite3
 from collections.abc import Callable
 from typing import Any
 
@@ -38,14 +39,14 @@ class JobHistoryMixin:
                             "marked %d job(s) from a previous run as interrupted",
                             interrupted,
                         )
-                except OSError as exc:
-                    # A missing/unwritable state dir must not take the API down;
-                    # history simply degrades to the in-memory registry.
+                except (OSError, sqlite3.Error) as exc:
                     logger.error(
                         "job store unavailable at %s: %s; history disabled",
                         db_path,
                         exc,
                     )
+                    if self._store is not None:
+                        self._store.close()
                     self._store = None
         return self._store
 
@@ -88,7 +89,7 @@ class JobHistoryMixin:
         store.add_oneoff(*rows)
 
     def list_oneoff(
-        self, *, status: str | None = None, limit: int = 200
+        self, *, status: str | None = None, limit: int | None = 200
     ) -> list[dict[str, Any]]:
         store = self._job_store()
         return store.list_oneoff(status=status, limit=limit) if store else []
@@ -191,15 +192,23 @@ class JobHistoryMixin:
         # repository the job wrote to.
         return state_dir() / "logs" / uuid / f"{job_id}.log"
 
-    async def _persist_job(self, job: Job) -> None:
+    async def _persist_job(
+        self, job: Job, *, recurring: tuple[str, str] | None = None
+    ) -> None:
         """Write the job's current state to the store, off the event loop. The row
         is snapshotted inside the single writer thread, so however concurrent
         persists interleave, a stale snapshot can never overwrite a newer one."""
         await self.persist_row(
-            lambda: job.summary() | {"requested_level": job.requested_level}
+            lambda: job.summary() | {"requested_level": job.requested_level},
+            recurring=recurring,
         )
 
-    async def persist_row(self, snapshot: Callable[[], dict[str, Any]]) -> None:
+    async def persist_row(
+        self,
+        snapshot: Callable[[], dict[str, Any]],
+        *,
+        recurring: tuple[str, str] | None = None,
+    ) -> None:
         """Persist an arbitrary history row (e.g. a mount) via the same single
         writer + store as jobs, so it lands in `/jobs` history and survives a
         restart. `snapshot` is called inside the writer thread for a fresh view."""
@@ -210,7 +219,7 @@ class JobHistoryMixin:
                 return
             row = snapshot()
             row["commands"] = json.dumps(row.get("commands") or [])
-            store.upsert(row)
+            store.upsert(row, recurring=recurring)
 
         await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
 

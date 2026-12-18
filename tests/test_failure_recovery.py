@@ -838,6 +838,7 @@ def test_insufficient_free_space_fails_backup(tmp_path, monkeypatch):
     job = asyncio.run(scenario())
     assert job.status == "failed"
     assert "insufficient free space" in (job.error or "")
+    assert job.chain_intact and not recover.calls
     assert len(notifier.alerts) == 1
     assert not [c for c in job.commands if c["phase"] == "backup"]  # never launched
 
@@ -926,3 +927,23 @@ def test_submit_verify_runs_standalone_job(tmp_path, monkeypatch):
     # Its summary row feeds the VM page's verify-duration chart.
     s = store.get_summary(job.id)
     assert s["kind"] == "verify" and s["verify_seconds"] is not None
+
+
+def test_shutdown_records_reason_and_alerts_for_active_backup(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "locate", _fake_locate)
+    cfg = _verify_cfg(tmp_path, "exec sleep 30\n", "exit 0\n")
+    notifier = FakeNotifier()
+
+    async def scenario():
+        jm = JobManager(lambda: cfg, notifier=notifier, recover=FakeRecover())
+        cluster = cfg.clusters[0]
+        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        async with asyncio.timeout(5):
+            while not job.procs:
+                await asyncio.sleep(0.01)
+            await jm.shutdown()
+        row = jm.store.get(job.id)
+        assert row["status"] == "cancelled" and "shutdown" in row["error"]
+        assert len(notifier.alerts) == 1 and "shutdown" in notifier.alerts[0][1]
+
+    asyncio.run(scenario())
