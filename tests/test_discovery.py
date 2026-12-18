@@ -344,6 +344,46 @@ def _hostkey_failure(argv):
     )
 
 
+def _asked(states: dict[str, str]):
+    """Fake virsh: `states` maps a hypervisor's URI to its domain's state.
+    Returns the runner and the URIs it was asked `domname` on."""
+    asked = []
+
+    def run(argv):
+        uri, sub = argv[argv.index("-c") + 1], argv[argv.index("-c") + 2]
+        if sub == "domname":
+            asked.append(uri)
+        if uri not in states:
+            return _cp(1)
+        return _cp(0, "dom\n" if sub == "domname" else states[uri] + "\n")
+
+    return run, asked
+
+
+def test_locate_asks_only_the_host_a_vm_last_ran_on():
+    a, b = (resolve_uri(hv) for hv in _hvs())
+    run, asked = _asked({b: "running"})
+    assert locate(_hvs(), "u-1", runner=run, first="b").hypervisor.name == "b"
+    assert asked == [b]
+
+
+def test_locate_asks_every_host_unless_the_vm_runs_on_the_first():
+    a, b = (resolve_uri(hv) for hv in _hvs())
+    # Moved away: found on the other host.
+    run, asked = _asked({a: "running"})
+    assert locate(_hvs(), "u-1", runner=run, first="b").hypervisor.name == "a"
+    assert sorted(asked) == [a, b]
+    # Shut off where it was last seen: another host may run it.
+    run, asked = _asked({a: "running", b: "shut off"})
+    with pytest.raises(discovery.DomainAmbiguous):
+        locate(_hvs(), "u-1", runner=run, first="b")
+    assert sorted(asked) == [a, b]
+    # A host that is no longer the cluster's is no hint.
+    run, asked = _asked({a: "shut off"})
+    assert locate(_hvs(), "u-1", runner=run, first="gone").hypervisor.name == "a"
+    assert sorted(asked) == [a, b]
+
+
 def test_locate_raises_hostkey_unverified_instead_of_not_found():
     with pytest.raises(discovery.HostKeyUnverified) as e:
         locate(_hvs(), "u-1", runner=_hostkey_failure)

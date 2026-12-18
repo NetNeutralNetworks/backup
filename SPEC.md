@@ -157,6 +157,10 @@ repository: <name>               # unset: the default repository
 
 - A VM is defined **on a cluster**, not pinned to a hypervisor. At run time
   `discovery` (via `virsh`) locates which hypervisor currently defines the UUID.
+  A backup or restore asks the hypervisor the VM was last seen on first: a VM
+  running there runs nowhere else, so no other host is asked. In any other
+  state, or not found there, every hypervisor of the cluster is asked, and a
+  UUID defined on more than one fails the job.
 - `fqdn` is optional: a local `qemu:///system` URI needs none. `{fqdn}` in a URI
   template substitutes empty (never the literal `"None"`) when unset.
 - The `uri` is validated (fail closed): its transport must be one of `qemu`,

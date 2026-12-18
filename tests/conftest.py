@@ -32,6 +32,7 @@ def fake_locate(
     timeout=None,
     ssh_dir=None,
     tls_dir=None,
+    first=None,
 ):
     """discovery.locate stand-in: first hypervisor wins, name == uuid."""
     return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")

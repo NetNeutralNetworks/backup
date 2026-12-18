@@ -175,6 +175,30 @@ def _backup_cfg(tmp_path):
     )
 
 
+def test_a_backup_asks_the_host_the_vm_was_last_seen_on_first(tmp_path, monkeypatch):
+    hints = []
+
+    def locate(*args, first=None, **kwargs):
+        hints.append(first)
+        return fake_locate(*args, **kwargs)
+
+    monkeypatch.setattr(discovery, "locate", locate)
+    store = MetricsStore(tmp_path / "m.db")
+    cfg = _backup_cfg(tmp_path)
+
+    async def scenario():
+        jm = JobManager(
+            lambda: cfg, recover=lambda *a, **k: None, metrics=lambda: store
+        )
+        cluster = cfg.clusters[0]
+        for _ in range(2):
+            job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+            await asyncio.wait_for(job.done.wait(), timeout=15)
+
+    asyncio.run(scenario())
+    assert hints == [None, "h"]
+
+
 def test_succeeded_backup_records_summary_and_last_backup(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", fake_locate)
     store = MetricsStore(tmp_path / "m.db")
