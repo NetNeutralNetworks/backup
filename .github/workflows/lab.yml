@@ -24,6 +24,11 @@ on:
 permissions:
   contents: read
 
+# The tests run setup-python's interpreter, with the system's python3 first on
+# PATH as in the image: nbdkit's embedded Python takes its prefix from it.
+env:
+  SYSTEM_FIRST: /usr/sbin:/usr/bin:/sbin:/bin
+
 concurrency:
   group: lab-${{ github.ref }}
   cancel-in-progress: true
@@ -42,7 +47,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
       - run: sudo make -C scripts guests apparmor nbd ssh
-      - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=qcow,nbd,ssh python -m pytest -q tests/lab
+      - run: sudo env "PATH=$SYSTEM_FIRST:$PATH" NC_BACKUP_LAB=qcow,nbd,ssh "$(command -v python)" -m pytest -q tests/lab
 
   ceph:
     name: ceph
@@ -65,7 +70,7 @@ jobs:
       - run: sudo snap unalias microceph
       # Root: the tests read the Ceph key from the libvirt secret, as nc-backup does.
       # ssh: the job tests run again with the host reached as root@localhost.
-      - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=ceph,nbd,ssh python -m pytest -q tests/lab
+      - run: sudo env "PATH=$SYSTEM_FIRST:$PATH" NC_BACKUP_LAB=ceph,nbd,ssh "$(command -v python)" -m pytest -q tests/lab
 
   cloudstack:
     name: cloudstack
@@ -92,7 +97,7 @@ jobs:
       # As in the ceph job: nc-backup's rbd runs are ceph-common's, not MicroCeph's alias.
       - run: sudo snap unalias microceph
       - run: sudo make -C scripts ssh cloudstack-vm cloudstack-qcow cloudstack-tls
-      - run: sudo env "PATH=$PATH" NC_BACKUP_LAB=cloudstack bash scripts/lab.sh cloudstack_exec python -m pytest -q tests/lab
+      - run: sudo env "PATH=$SYSTEM_FIRST:$PATH" NC_BACKUP_LAB=cloudstack bash scripts/lab.sh cloudstack_exec "$(command -v python)" -m pytest -q tests/lab
       # Why a step failed: CloudStack's own logs, with Ceph keys in rbd:// URLs masked.
       - if: failure()
         run: |
