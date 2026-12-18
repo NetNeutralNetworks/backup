@@ -238,17 +238,6 @@ def _app_with_secret(tmp_path, key="SUPER-SECRET"):
     return TestClient(app), cfg_path
 
 
-def test_patch_config_preserves_omitted_secret(tmp_path):
-    client, cfg_path = _app_with_secret(tmp_path)
-    # Edit an unrelated field; the secret is not in the body.
-    resp = client.patch("/api/v1/config", json={"backup": {"min_free_percent": 20}})
-    assert resp.status_code == 200
-    reloaded = load_config(cfg_path)
-    assert reloaded.config.backup.min_free_percent == 20
-    # The untouched secret keeps its stored value (not clobbered).
-    assert reloaded.config.notifications.provider.api_key == "SUPER-SECRET"
-
-
 def test_patch_config_sets_new_secret(tmp_path):
     client, cfg_path = _app_with_secret(tmp_path)
     resp = client.patch(

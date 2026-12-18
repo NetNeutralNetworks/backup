@@ -372,15 +372,6 @@ def test_full_then_incremental_then_skipped(tmp_path, monkeypatch, lab):
     assert not any("secret-get-value" in c for c in recorded)
 
 
-def test_copy_keeps_no_snapshot(tmp_path, monkeypatch, lab):
-    _disks(monkeypatch, "vda")
-    jm, cfg = _manager(tmp_path, type="copy")
-    job = asyncio.run(_backup(jm, cfg))
-    assert (job.status, job.level) == ("succeeded", "copy")
-    assert "vda.copy.data" in _files(job.output_dir)
-    assert lab.snaps() == {"libvirt/guest-vda": []}
-
-
 def test_one_off_copy_leaves_the_chain_continuable(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda")
     jm, cfg = _manager(tmp_path, raw=True)
@@ -394,6 +385,7 @@ def test_one_off_copy_leaves_the_chain_continuable(tmp_path, monkeypatch, lab):
     full, copy, inc = asyncio.run(scenario())
     assert (copy.status, copy.level) == ("succeeded", "copy")
     assert copy.output_dir != full.output_dir
+    assert "vda.copy.data" in _files(copy.output_dir)
     assert (inc.level, inc.output_dir) == ("inc", full.output_dir)
     assert lab.snaps() == {"libvirt/guest-vda": [f"ncbackup-{full.output_dir.name}-1"]}
     assert any("`raw` setting does not apply" in line for line in full.lines)
@@ -693,12 +685,8 @@ def test_chain_of_the_other_engine_is_not_continued(tmp_path):
     assert level == "full" and out != chain
 
 
-def test_mixed_and_unusable_disks_are_refused(tmp_path, monkeypatch, lab):
+def test_an_unusable_rbd_disk_is_refused(tmp_path, monkeypatch, lab):
     jm, cfg = _manager(tmp_path)
-    _disks(monkeypatch, "vda", extra=[Disk("vdb", "file")])
-    job = asyncio.run(_backup(jm, cfg))
-    assert job.status == "failed"
-    assert "Ceph RBD disks (vda) and other disks (vdb)" in job.error
     _disks(monkeypatch, extra=[Disk("vda", "network", None, "invalid pool name")])
     job = asyncio.run(_backup(jm, cfg))
     assert job.status == "failed" and "vda: invalid pool name" in job.error
@@ -711,6 +699,7 @@ def test_mixed_vm_is_refused_whatever_disks_selects(tmp_path, monkeypatch, lab):
         jm, cfg = _manager(tmp_path, disks=selected)
         job = asyncio.run(_backup(jm, cfg))
         assert job.status == "failed"
+        assert "Ceph RBD disks (vda) and other disks (vdb)" in job.error
         assert "a VM with both kinds is not backed up" in job.error
     assert lab.calls() == []
 

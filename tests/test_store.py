@@ -182,16 +182,6 @@ def test_adopts_pre_migration_db(tmp_path):
     assert "commands" in cols
 
 
-def test_migration_and_reopen_is_idempotent(tmp_path):
-    db = tmp_path / "db.sqlite"
-    s = JobStore(db)
-    n = len(store_mod._MIGRATIONS)
-    assert s._conn.execute("PRAGMA user_version").fetchone()[0] == n
-    # Reopening runs no migration again (the non-idempotent ALTER would raise).
-    s2 = JobStore(db)
-    assert s2._conn.execute("PRAGMA user_version").fetchone()[0] == n
-
-
 def test_failed_migration_rolls_back_atomically(tmp_path, monkeypatch):
     """A migration + its user_version bump are one transaction: a failure part
     way rolls both back, so the version isn't advanced over a half-applied

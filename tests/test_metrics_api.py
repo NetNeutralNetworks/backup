@@ -427,8 +427,15 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
     assert vms[0] == vm
 
 
-def test_backups_kind_filter_rejects_unknown_kind(tmp_path):
-    client = TestClient(_app(tmp_path))
+def test_backups_kind_filter(tmp_path):
+    app = _app(tmp_path)
+    client = TestClient(app)
+    store = app.state.metrics()
+    _seed(store)
+    store.record_summary({"job_id": "v1", "uuid": _U1, "ts": _T1, "kind": "verify"})
+    for params in ({"uuid": _U1, "kind": "verify"}, {"kind": "verify"}):
+        samples = client.get("/api/v1/metrics/backups", params=params).json()
+        assert [s["job_id"] for s in samples["samples"]] == ["v1"], params
     for params in ({"uuid": _U1, "kind": "bogus"}, {"kind": "bogus"}):
         assert client.get("/api/v1/metrics/backups", params=params).status_code == 422
 
@@ -519,10 +526,13 @@ def test_success_series_endpoint(tmp_path):
     assert clamped["bucket"] == 3600
 
 
-def test_forecast_endpoint_filters_unknown_repository(tmp_path):
+def test_forecast_endpoint(tmp_path):
     # The fit itself is covered in test_metrics_store.
     client = TestClient(_app(tmp_path))
-    resp = client.get(
-        "/api/v1/metrics/repositories/forecast", params={"repository": "nothing"}
-    )
+    url = "/api/v1/metrics/repositories/forecast"
+    resp = client.get(url, params={"repository": "nothing"})
     assert resp.status_code == 200 and resp.json()["forecasts"] == []
+    # Too little data: a row of nulls, not a missing repository.
+    (row,) = client.get(url).json()["forecasts"]
+    assert row["repository"] == "default"
+    assert row["days_until_full"] is None and row["growth_bytes_per_day"] is None

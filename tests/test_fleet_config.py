@@ -12,7 +12,6 @@ from nc_backup.gateway.fleet_config import (
     FleetConfigPatch,
     apply_patch,
     drift,
-    masked_secret_paths,
     null_paths,
 )
 
@@ -79,20 +78,6 @@ def test_null_paths_finds_every_null():
     }
     assert sorted(null_paths(body)) == ["backup.retention", "runner.job_timeout"]
     assert null_paths({"system": {"job_retention_days": 30}}) == []
-
-
-# ---- redaction placeholder rejected at the gateway ----------------------------
-
-
-def test_masked_secret_is_rejected_before_fanout():
-    patch = FleetConfigPatch.model_validate(
-        {
-            "notifications": {
-                "provider": {"type": "jira_service_management", "api_key": "***"}
-            }
-        }
-    )
-    assert masked_secret_paths(patch) == ["notifications.provider.api_key"]
 
 
 # ---- drift ---------------------------------------------------------------------

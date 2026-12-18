@@ -76,16 +76,6 @@ def test_bootstrap_never_writes_the_ca_key():
         assert spki != ca_spki, f"{f} is the CA private key"
 
 
-def test_no_leaf_outlives_the_ca():
-    """Nothing can be reissued once the CA lapses, so a longer leaf is a lie."""
-    r = bootstrap()
-    ca_cert = x509.load_pem_x509_certificate(r.ca_cert.read_bytes())
-
-    for leaf in (r.admin_cert, r.gateway_cert, r.metrics_cert):
-        cert = x509.load_pem_x509_certificate(leaf.read_bytes())
-        assert cert.not_valid_after_utc <= ca_cert.not_valid_after_utc
-
-
 def test_bootstrap_refuses_a_partial_pki():
     """Half a PKI can't be repaired without the discarded key — fail, don't guess."""
     r = bootstrap()

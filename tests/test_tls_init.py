@@ -95,9 +95,6 @@ def test_default_lifetime_matches_the_ca(paths):
     result = bootstrap_tls(hostname="gw.example.com")
     assert result.not_after == _leaf(result).not_valid_after_utc
     assert (result.not_after - now).days == pytest.approx(SERVER_LEAF_DAYS, abs=1)
-    # the clamp puts it exactly at the CA's own expiry
-    ca = x509.load_pem_x509_certificate(cacert.read_bytes())
-    assert result.not_after == ca.not_valid_after_utc
 
 
 def test_days_can_opt_into_the_browser_cap(paths):

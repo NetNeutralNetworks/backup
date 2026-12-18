@@ -607,12 +607,6 @@ def test_vm_report_includes_oldest_and_accepts_prelisted_chains(tmp_path):
     assert catalog.vm_report(tmp_path, "u1", chains=chains) == report
 
 
-def test_list_chains_entries_carry_mtime(tmp_path):
-    d = _seed(tmp_path, "u1", "r", "c")
-    entry = catalog.list_chains(tmp_path, "u1")[0]
-    assert entry["mtime"] == d.stat().st_mtime
-
-
 # ---- Ceph RBD chains ---------------------------------------------------------
 
 

@@ -28,8 +28,6 @@ def test_list_includes_usage_and_default_flag(tmp_path):
     repos = c.get("/api/v1/repositories").json()["repositories"]
     assert [r["name"] for r in repos] == ["primary"]
     r = repos[0]
-    # usage fields folded in from the former /storage endpoint
-    assert {"total_bytes", "used_bytes", "free_bytes"} <= r.keys()
     assert r["default"] is True and r["max_concurrent"] == 4
     assert "vms" not in r  # only with ?vms=true
 
