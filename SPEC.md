@@ -1525,6 +1525,14 @@ distinct `command` events on the stream; suppressed by
   per VM. `redefine` and mode `replace` are refused (422): a batch writes
   over no VM or disk. Every request is checked as a single restore's is at
   submit before any is queued (400 names the VM).
+- **In the web UI** a restore takes five steps: source (restore point,
+  result, disks), target (KVM cluster or CloudStack, zone, host, name, owner,
+  offering), storage (a pool per disk), network (what each NIC connects to,
+  its IP and MAC) and review, which shows the server's check of each restore
+  and starts nothing while one is refused. A step already taken is a link
+  back to it. Several VMs selected on the VMs page take the same steps, each
+  listing every VM with its own choices under a bar that replaces a target,
+  pool or network on every VM that has it; they are sent as a batch.
 - **What a restore point holds:**
   `GET /vms/{uuid}/backups/{rotation}/{chain}/source?until=&repository=&target_cluster=`
   gives the VM's name, its disks (`path`, or `ceph_pool` and `image`) and its
