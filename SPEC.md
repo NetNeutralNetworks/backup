@@ -1274,7 +1274,8 @@ longer has the chain's newest snapshot.
   for every disk first — it fails on a taken name, so an existing image is
   never written — then `rbd import-diff -` per chain file in order, fed from
   the repository over SSH, then the imported `ncbackup-*` snapshots are
-  removed. Each image is created with the parameters saved in its
+  removed. The disks import side by side, as they export (at most 4 at once);
+  one that fails stops the others. Each image is created with the parameters saved in its
   `.rbd.json`: object size, features, striping and — in its original pool
   only — the data pool. A backup without that file gets the pool's defaults
   (noted in the job log); saved values that are not safe in a command refuse

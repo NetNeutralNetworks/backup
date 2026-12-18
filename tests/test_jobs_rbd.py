@@ -931,7 +931,7 @@ def test_restore_into_new_images_and_define_a_copy(tmp_path, monkeypatch, lab):
     assert vda.startswith("libvirt/guest-vda-restored-") and vda[-15:-7].isdigit()
     assert vdb == vda.replace("guest-vda", "guest-vdb")
     # Every file of each disk, the full first, read whole from the repository.
-    assert lab.imports() == [
+    assert sorted(lab.imports(), key=lambda i: i[0]) == [
         [
             vda,
             f"ncbackup-{chain.name}-0",
@@ -1091,6 +1091,18 @@ def test_restore_never_touches_an_existing_image(tmp_path, monkeypatch, lab):
     assert lab.images() == []
     assert not any(c.startswith("rbd import-diff") for c in lab.calls())
     assert not (lab.path / "defined.xml").exists()
+
+
+def test_disks_are_imported_side_by_side(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    (lab.path / "together").write_text("import-diff 2")
+    _, job = _restore_scenario(jm, cfg)
+    assert job.status == "succeeded", job.error
+    # Each disk still gets its own files in order: the full's first.
+    for image in lab.images():
+        snaps = [snap for target, snap, _ in lab.imports() if target == image]
+        assert [snap[-2:] for snap in snaps] == ["-0", "-1"]
 
 
 def test_failed_import_removes_the_new_images(tmp_path, monkeypatch, lab):
