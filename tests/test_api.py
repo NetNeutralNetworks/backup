@@ -703,8 +703,27 @@ def test_vms_are_listed_by_name_a_page_at_a_time(tmp_path):
     assert first["state"] == "running" and first["hypervisor"] == "kvm01"
     assert first["last_backup_at"] is None and "next_run" in first
 
-    for bad in ("?limit=0", "?limit=501", "?offset=-1", f"?q={'x' * 201}"):
+    for bad in ("?limit=0", "?limit=5001", "?offset=-1", f"?q={'x' * 201}"):
         assert client.get(f"/api/v1/vms{bad}").status_code == 422
+
+    # One VM by its UUID, and names for the UUIDs a page shows.
+    alpha, unknown = "a1a1a1a1-1111-1111-1111-111111111111", "ffffffff" + "-1111" * 3
+    assert names(f"?uuid={alpha}") == (1, ["alpha"])
+    unknown += "-111111111111"
+    got = client.get(f"/api/v1/vms/names?uuid={alpha}&uuid={unknown}").json()
+    assert got == {"names": {alpha: "alpha"}}
+    assert client.get("/api/v1/vms/names").status_code == 422
+    many = "&".join(f"uuid={alpha}" for _ in range(201))
+    assert client.get(f"/api/v1/vms/names?{many}").status_code == 422
+
+    # The clusters without their VMs, which are still counted.
+    lean = client.get("/api/v1/inventory?vms=false").json()["clusters"]
+    assert [(c["name"], c["vms"], c["protected"]) for c in lean] == [
+        ("c1", [], 2),
+        ("c2", [], 2),
+    ]
+    full = client.get("/api/v1/inventory").json()["clusters"]
+    assert [len(c["vms"]) for c in full] == [2, 2]
 
 
 def test_bulk_vm_add_all_or_nothing(tmp_path):

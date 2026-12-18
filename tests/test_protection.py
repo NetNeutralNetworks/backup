@@ -343,6 +343,8 @@ def test_a_zone_cluster_takes_hosts_and_vms_from_cloudstack(client, cloud):
     assert hosts["kvm1"]["hypervisor"]["uri"] == "qemu+tls://root@{fqdn}/system"
     assert hosts["-bad"]["hypervisor"] is None and "invalid" in hosts["-bad"]["error"]
     assert view["errors"] == [] and view["as_of"]
+    one = client.get(f"/api/v1/clusters/zone-1/inventory?uuid={web['uuid']}").json()
+    assert one["vms"] == [web] and one["hosts"] == view["hosts"]
 
     # As configured, the cluster holds neither; as backed up, it holds both.
     stored = client.get("/api/v1/clusters/zone-1").json()

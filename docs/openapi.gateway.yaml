@@ -314,10 +314,10 @@ paths:
       tags: [fleet]
       summary: Cross-server clusters as they are backed up (live fan-out, shared)
       description: >
-        Each backend's GET /inventory: its clusters with the hypervisors they
-        are reached on and every protected VM, picked by hand or by a rule,
-        with its effective settings. Same freshness contract as
-        /fleet/clusters.
+        Each backend's GET /inventory?vms=false: its clusters with the
+        hypervisors they are reached on and a count of the protected VMs
+        (`protected`); the VMs themselves are paged by /fleet/vms/page. Same
+        freshness contract as /fleet/clusters.
       parameters: [ { $ref: "#/components/parameters/Servers" } ]
       responses:
         "200":
@@ -585,6 +585,31 @@ paths:
                         jobs_stream: {}
                         audit_stream: {}
                         ingest: {}
+
+  /fleet/vms/page:
+    get:
+      tags: [fleet]
+      summary: Cross-server protected VMs by name, a page at a time (live fan-out, shared)
+      description: >
+        Each backend's GET /vms rows up to the page's end, merged by name. Only
+        the first 5000 VMs are paged: search to reach the rest.
+      parameters:
+        - { $ref: "#/components/parameters/Servers" }
+        - { name: q, in: query, schema: { type: string, maxLength: 200 }, description: "Keeps the VMs whose name, UUID or cluster contains it." }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer, description: VMs that match, on every server that answered. }
+                  vms: { type: array, items: { type: object, description: A backend VmRow plus `server_id`. } }
+                  errors: { type: object, additionalProperties: { type: string }, description: server id → why it gave no rows. }
+        "400": { description: "Unknown servers, offset or limit not a number, or a page past the first 5000 VMs." }
 
   /fleet/vms:
     get:

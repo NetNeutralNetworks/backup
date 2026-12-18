@@ -1,7 +1,7 @@
 /* Chart series colors — the single source for every hardcoded series color. */
 
 import { addLiveChart } from "./live.js";
-import { esc, fleet, serverLabel, sinceQ, vmShort } from "./core.js";
+import { esc, fleet, nameVms, serverLabel, sinceQ, vmShort } from "./core.js";
 export const C_BLUE = "#4a90d9", C_TERRA = "#e2725b", C_GREEN = "#5cb85c", C_GOLD = "#c9a227";
 const C_RED = "#e05a4e";  // matches --err (dark)
 const _CHART_PALETTE = [C_BLUE, C_TERRA, C_GREEN, C_GOLD];
@@ -30,6 +30,7 @@ export async function fleetSuccessLoader(since) {
 export function fleetBackupBarsLoader(field, limit = 1000) {
   return async (since) => {
     const d = await fleet(`/metrics/backups?kind=backup&limit=${limit}${sinceQ(since, "&")}`);
+    await nameVms(d.samples);  // the bars name VMs in their tooltip
     return backupBars(d.samples, field, { server: true });
   };
 }

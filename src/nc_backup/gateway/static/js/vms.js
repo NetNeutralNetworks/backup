@@ -4,13 +4,14 @@ import { currentServer, setVmView, vmNames, vmView } from "./state.js";
 import {
   $,
   api,
+  backedClusters,
   cachedApi,
   currentServerInfo,
   debounce,
   elapsedHtml,
   esc,
   escJs,
-  fetchAllVms,
+  fanoutCtxHtml,
   findOn,
   fleet,
   fmtBytes,
@@ -21,12 +22,12 @@ import {
   hvCells,
   indexVmNames,
   isAllScope,
-  loadVmNames,
   main,
+  nameVms,
   pill,
   restorePointOptions,
-  scopeContextHtml,
   serverBase,
+  serverCtxHtml,
   serverLabel,
   sinceQ,
   srvChip,
@@ -127,9 +128,9 @@ function protectionText(row) {
 export async function vmEditDialog(vm) {
   const base = `/clusters/${encodeURIComponent(vm.cluster)}`;
   const [ctx, cluster, view] = await Promise.all([
-    settingsContext(), api(base), api(`${base}/inventory`),
+    settingsContext(), api(base), api(`${base}/inventory?uuid=${encodeURIComponent(vm.uuid)}`),
   ]);
-  const row = view.vms.find((v) => v.uuid === vm.uuid);
+  const row = view.vms[0];
   const entry = (cluster.vms || []).find((v) => v.uuid === vm.uuid);
   const rule = cluster.protection.rules.find((r) => r.name === row?.rule);
   const { values: inherited, from } = inheritFrom([
@@ -347,76 +348,36 @@ function lastBackupCell(vm) {
 }
 
 /* The VMs page's data for the current scope. `page(q, first)` gives
- * {total, vms}: one page of the VMs that match, in ONE row shape so both
- * scopes render through the same table: the effective settings plus `server`,
- * live `state`, and the last/next backup hints. A server pages and searches
- * its own VMs; all servers' are merged here from the shared fan-out. `clusters`
- * gives the uniform [{name, server}] the Add VM picker targets. */
+ * {total, vms, errors}: one page of the VMs that match, in ONE row shape so
+ * both scopes render through the same table: the effective settings plus
+ * `server`, live `state`, and the last/next backup hints. A server pages and
+ * searches its own VMs; the gateway merges all servers' pages, and `errors`
+ * names the servers that gave none. `clusters` gives the uniform
+ * [{name, server}] the Add VM picker targets. */
 async function loadVms() {
-  if (!isAllScope()) {
-    return {
-      asOf: null,
-      orphans: await api("/orphans").then((d) => d.orphans || []).catch(() => []),
-      clusters: async () =>
-        ((await api("/clusters")).clusters || []).map((c) => ({ name: c.name, server: null })),
-      page: async (q, first) => {
-        const d = await api(`/vms?${new URLSearchParams({ q, offset: first, limit: VM_PAGE })}`);
-        const vms = d.vms.map((vm) => ({
-          ...vm,
-          last: vm.last_backup_at
-            ? { status: vm.last_backup_status, ended_at: vm.last_backup_at }
-            : null,
-          next: vm.next_run,
-        }));
-        indexVmNames(vms);
-        return { total: d.total, vms };
-      },
-    };
-  }
-  const [cfg, state, orphanResults, sched] = await Promise.all([
-    fleet("/inventory").then((d) => d.servers || []),
-    fleet("/vms").then((d) => d).catch(() => ({ vms: [], as_of: {} })),
-    fleet("/orphans").then((d) => d.servers || []).catch(() => []),
-    fleet("/schedules").catch(() => ({})),
-  ]);
-  const key = (server, uuid) => `${server}\u0000${uuid}`;
-  const cached = new Map((state.vms || []).map((v) => [key(v.server_id, v.uuid), v]));
-  const nextRuns = new Map(
-    (sched.recurring || []).map((r) => [key(r.server_id, r.uuid), r.next_run])
-  );
-  const vms = cfg.flatMap((r) =>
-    (r.clusters || []).flatMap((c) =>
-      (c.vms || []).map((vm) => {
-        const live = cached.get(key(r.server_id, vm.uuid));
-        return {
-          ...vm,
-          cluster: c.name,
-          server: r.server_id,
-          hypervisor: live?.hypervisor,
-          state: live?.state,
-          last: live?.last_backup_at
-            ? { status: live.last_backup_status, ended_at: live.last_backup_at }
-            : null,
-          last_backup_ok_at: live?.last_backup_ok_at,
-          next: nextRuns.get(key(r.server_id, vm.uuid)),
-        };
-      })
-    )
-  );
-  const clusters = cfg.flatMap((r) =>
-    (r.clusters || []).map((c) => ({ name: c.name, server: r.server_id })));
+  const all = isAllScope();
+  const servers = (path, key) => fleet(path).then((d) =>
+    (d.servers || []).flatMap((r) => (r[key] || []).map((x) => ({ server: r.server_id, ...x }))));
   return {
-    clusters: async () => clusters,
-    asOf: state.as_of,
+    orphans: await (all
+      ? servers("/orphans", "orphans")
+      : api("/orphans").then((d) => d.orphans || [])).catch(() => []),
+    clusters: async () => (all ? await servers("/inventory", "clusters") : await backedClusters())
+      .map((c) => ({ name: c.name, server: c.server || null })),
     page: async (q, first) => {
-      const found = q
-        ? vms.filter((vm) => `${vm.name || ""} ${vm.uuid} ${vm.cluster || ""}`.toLowerCase().includes(q.toLowerCase()))
-        : vms;
-      return { total: found.length, vms: found.slice(first, first + VM_PAGE) };
+      const params = new URLSearchParams({ q, offset: first, limit: VM_PAGE });
+      const d = await (all ? fleet(`/vms/page?${params}`) : api(`/vms?${params}`));
+      const vms = d.vms.map((vm) => ({
+        ...vm,
+        server: vm.server_id || null,
+        last: vm.last_backup_at
+          ? { status: vm.last_backup_status, ended_at: vm.last_backup_at }
+          : null,
+        next: vm.next_run,
+      }));
+      indexVmNames(vms);
+      return { total: d.total, vms, errors: d.errors || {} };
     },
-    orphans: orphanResults.flatMap((r) =>
-      (r.orphans || []).map((o) => ({ server: r.server_id, ...o }))
-    ),
   };
 }
 
@@ -492,7 +453,7 @@ window.openVm = (server, uuid) => {
  * holds across pages and searches, to back up several VMs in one go. */
 export async function renderVms() {
   const allScope = isAllScope();
-  const { page, orphans, asOf, clusters } = await loadVms();
+  const { page, orphans, clusters } = await loadVms();
   const simple = vmView === "simple";
   const picked = new Map();  // vmKey -> {server, uuid}
   let rows = [];
@@ -503,7 +464,8 @@ export async function renderVms() {
       ${segmentedHtml("vm-view", simple)}
       <button class="primary" data-perm="inventory.write" id="vm-add">Add VM…</button>
     </div>
-    ${scopeContextHtml(asOf)}
+    ${allScope ? fanoutCtxHtml() : serverCtxHtml()}
+    <div class="callout" id="vm-errors" hidden></div>
     <div class="toolbar">
       <input type="text" id="vm-q" placeholder="Search name, UUID or cluster" autocomplete="off">
       <span class="spacer"></span>
@@ -546,6 +508,10 @@ export async function renderVms() {
     if (mine !== seq || !table.isConnected) return;
     rows = found.vms;
     const { total } = found;
+    const down = Object.entries(found.errors);
+    $("#vm-errors").hidden = !down.length;
+    $("#vm-errors").innerHTML = `Some servers didn't respond: ${down.map(([id, why]) =>
+      `<strong>${esc(serverLabel(id))}</strong> (${esc(why)})`).join(", ")}`;
     table.innerHTML = rows.length
       ? vmsTableHtml(rows, simple, allScope, picked)
       : `<div class="empty">${q ? "no VMs match" : "no VMs configured"}</div>`;
@@ -602,9 +568,9 @@ function wireOrphanButtons(orphans, root = main) {
     btn.addEventListener("click", async () => {
       focusServer(btn.dataset.server);
       const uuid = btn.dataset.restoreOrphan;
-      const [chains, { clusters }] = await Promise.all([
+      const [chains, clusters] = await Promise.all([
         api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
-        fetchAllVms(),  // restore targets come from the owning server's config
+        backedClusters(),  // restore targets come from the owning server's config
       ]);
       restoreDialog(uuid, chains, { orphan: true, clusters });
     });
@@ -622,8 +588,10 @@ function wireOrphanButtons(orphans, root = main) {
 /* ---------------- VM detail ---------------- */
 
 export async function renderVmDetail(uuid) {
-  const { clusters, vms } = await fetchAllVms();
-  const vm = vms.find((v) => v.uuid === uuid);
+  const [vm, clusters] = await Promise.all([
+    api(`/vms?uuid=${encodeURIComponent(uuid)}`).then((d) => { indexVmNames(d.vms); return d.vms[0]; }),
+    backedClusters(),
+  ]);
   const [storage, chains, jobs, orphans, backupCfg, row] = await Promise.all([
     api(`/vms/${encodeURIComponent(uuid)}/storage`).catch(() => null),
     api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
@@ -631,8 +599,8 @@ export async function renderVmDetail(uuid) {
     vm ? Promise.resolve([]) : api("/orphans").then((d) => d.orphans || []).catch(() => []),
     vm ? api("/config/backup").catch(() => null) : Promise.resolve(null),
     // How the VM comes to be backed up, and where each setting comes from.
-    vm ? api(`/clusters/${encodeURIComponent(vm.cluster)}/inventory`)
-      .then((d) => d.vms.find((v) => v.uuid === uuid)).catch(() => null) : Promise.resolve(null),
+    vm ? api(`/clusters/${encodeURIComponent(vm.cluster)}/inventory?uuid=${encodeURIComponent(uuid)}`)
+      .then((d) => d.vms[0]).catch(() => null) : Promise.resolve(null),
   ]);
   const cluster = clusters.find((c) => c.name === vm?.cluster);
   const orphan = vm ? null : orphans.find((o) => o.uuid === uuid) || null;
@@ -719,8 +687,8 @@ export async function renderVmDetail(uuid) {
   });
   $("#prune-btn")?.addEventListener("click", () => pruneOrphanDialog(uuid, orphan?.name));
 
-  wireVmEditButtons(vms);
-  wireVmRemoveButtons(vms);
+  wireVmEditButtons(vm ? [vm] : []);
+  wireVmRemoveButtons(vm ? [vm] : []);
   main.querySelectorAll("[data-revert]").forEach((btn) =>
     btn.addEventListener("click", () => revertSetting(vm, btn.dataset.revert)));
   gatePerms();
@@ -858,7 +826,7 @@ async function mountDialog(uuid, rotation, chain) {
 export async function renderMountJob(job) {
   const uuid = job.uuid;
   const mountId = job.id;
-  await loadVmNames();  // so a deep-linked mount can still show the VM name
+  await nameVms([job]);  // so a deep-linked mount can still show the VM name
   const vmName = vmNames[uuid] || uuid;
 
   // The in-memory mount session, if it's still around, drives live output +
@@ -1398,7 +1366,7 @@ function restoreDialog(uuid, chains, opts = {}) {
         const zone = clusters.find((c) => c.name === clusterName)?.cloudstack;
         try {
           host = zone
-            ? (await api(`${base}/inventory`)).vms.find((v) => v.uuid === uuid)?.hypervisor
+            ? (await api(`${base}/inventory?uuid=${encodeURIComponent(uuid)}`)).vms[0]?.hypervisor
             : (await api(`/vms/${encodeURIComponent(uuid)}/location`)).hypervisor;
         } catch { /* the first host */ }
         const hvs = hypervisorsOf(clusterName);

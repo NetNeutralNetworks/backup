@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import uuid as uuidlib
 from collections import Counter
 from dataclasses import asdict
 from http import HTTPStatus
@@ -30,9 +31,11 @@ from ..config import (
     qemu_tls_dir,
 )
 from ..hypervisor import discovery, hostkeys
+from ..repository import catalog
 from ..virtual_infrastructure.inventory import host_pools, zone_hosts
 from .common import (
     VmUuid,
+    VmUuidFilter,
     all_vm_uuids,
     audit,
     child_or_404,
@@ -79,6 +82,7 @@ class BackedUpCluster(BaseModel):
     cloudstack: CloudStackZone | None
     hypervisors: list[Hypervisor]
     vms: list[Vm]
+    protected: int  # its protected VMs, counted also when `vms` is left out
 
 
 class InventoryList(BaseModel):
@@ -198,6 +202,10 @@ class VmPage(BaseModel):
     vms: list[VmRow]
 
 
+class VmNames(BaseModel):
+    names: dict[str, str]  # uuid → name; a VM with no name known is left out
+
+
 class InventoryHost(BaseModel):
     """A CloudStack host and the hypervisor entry it is reached with."""
 
@@ -253,11 +261,23 @@ def list_clusters(request: Request) -> dict[str, Any]:
 
 
 @router.get("/inventory", response_model=InventoryList)
-def list_inventory(request: Request) -> dict[str, Any]:
+def list_inventory(request: Request, vms: bool = True) -> dict[str, Any]:
     """The clusters as they are backed up: each with the hypervisors it is
     reached on (a CloudStack zone's hosts filled in) and every protected VM,
-    picked by hand or by a rule, with its effective settings."""
-    return {"clusters": [dump(c) for c in effective(request.app.state).clusters]}
+    picked by hand or by a rule, with its effective settings. `?vms=false`
+    leaves the VMs out and only counts them."""
+    return {
+        "clusters": [
+            {
+                "name": c.name,
+                "cloudstack": c.cloudstack,
+                "hypervisors": c.hypervisors,
+                "vms": c.vms if vms else [],
+                "protected": len(c.vms),
+            }
+            for c in effective(request.app.state).clusters
+        ]
+    }
 
 
 _SEEN = (
@@ -269,19 +289,45 @@ _SEEN = (
 )
 
 
+_MAX_PAGE = 5000  # the gateway merges servers' first pages into one
+_MAX_NAMES = 200
+
+
+@router.get("/vms/names", response_model=VmNames)
+def vm_names(
+    request: Request,
+    uuid: Annotated[list[uuidlib.UUID], Query(max_length=_MAX_NAMES)],
+) -> dict[str, Any]:
+    """The names of the VMs asked for (at most 200): as protected, else as
+    last backed up, for one that is gone from the config."""
+    state = request.app.state
+    cfg = effective(state)
+    known = {vm.uuid: vm.name for c in cfg.clusters for vm in c.vms}
+    names = {}
+    for wanted in map(str, uuid):
+        name = known.get(wanted)
+        if wanted not in known:
+            for repo in cfg.repositories.repositories:
+                name = name or (catalog.read_meta(repo.dir, wanted) or {}).get("name")
+        if isinstance(name, str) and name:
+            names[wanted] = name
+    return {"names": names}
+
+
 @router.get("/vms", response_model=VmPage)
 async def list_protected_vms(
     request: Request,
     q: Annotated[str, Query(max_length=200)] = "",
     cluster: Annotated[str | None, Query(max_length=200)] = None,
-    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    uuid: VmUuidFilter = None,
+    limit: Annotated[int, Query(ge=1, le=_MAX_PAGE)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
     """The protected VMs by name, a page at a time, each with its effective
     settings, its last-seen state and backup, and its next scheduled run.
     Nothing is read from a hypervisor, but for a cluster never looked at.
     `q` keeps the VMs whose name, UUID or cluster contains it; `cluster`
-    those of one cluster."""
+    those of one cluster; `uuid` the one VM."""
     state = request.app.state
     needle = q.strip().casefold()
     found = sorted(
@@ -290,7 +336,8 @@ async def list_protected_vms(
             for c in effective(state).clusters
             if cluster in (None, c.name)
             for vm in c.vms
-            if needle in f"{vm.name or ''} {vm.uuid} {c.name}".casefold()
+            if uuid in (None, vm.uuid)
+            and needle in f"{vm.name or ''} {vm.uuid} {c.name}".casefold()
         ),
         key=lambda f: ((f[1].name or f[1].uuid).casefold(), f[1].uuid),
     )
@@ -470,14 +517,15 @@ def put_protection(
 
 @router.get("/clusters/{cluster}/inventory", response_model=ClusterInventory)
 async def cluster_inventory(
-    request: Request, cluster: str, refresh: bool = False
+    request: Request, cluster: str, refresh: bool = False, uuid: VmUuidFilter = None
 ) -> Any:
     """Every VM picked by hand or seen on the cluster: whether it is backed
     up, which rule decided that, and its effective settings with where each
     comes from. A CloudStack zone's hosts are listed too.
 
     Served from the last read. `?refresh=true` reads CloudStack or the
-    cluster's hypervisors first, as does a cluster never read.
+    cluster's hypervisors first, as does a cluster never read. `?uuid=` keeps
+    the one VM.
     """
     state = request.app.state
     _, c = cluster_or_404(state, cluster)
@@ -502,6 +550,7 @@ async def cluster_inventory(
             ),
         }
         for item in inventory.resolved(c)
+        if uuid in (None, item.candidate.uuid)
     ]
     hosts = [
         {**h.host.model_dump(), "hypervisor": h.hypervisor, "error": h.error}

@@ -15,8 +15,7 @@ import {
   fmtRate,
   fmtTime,
   isAllScope,
-  loadFleetVmNames,
-  loadVmNames,
+  nameVms,
   main,
   repoCapacity,
   serverCtxHtml,
@@ -53,7 +52,6 @@ function fleetRepoSummaryHtml(repos) {
 }
 
 async function renderMetricsAll() {
-  await loadFleetVmNames();  // so the per-backup bars name VMs in their tooltip
   main.innerHTML = `
     <div class="pagehead"><h1>Metrics</h1><div class="sub">Across all backup servers.</div></div>
     ${fanoutCtxHtml()}
@@ -125,10 +123,7 @@ async function renderMetricsAll() {
 
 export async function renderMetrics() {
   if (isAllScope()) return renderMetricsAll();
-  const [repos] = await Promise.all([
-    api("/repositories").then((d) => d.repositories || []).catch(() => []),
-    loadVmNames(),  // so the backup table can label VMs by name
-  ]);
+  const repos = await api("/repositories").then((d) => d.repositories || []).catch(() => []);
 
   main.innerHTML = `
     <div class="pagehead"><h1>Metrics</h1>
@@ -290,6 +285,7 @@ export async function renderMetrics() {
     const el = $("#m-backups");
     const { samples } = await api("/metrics/backups?limit=20").catch(() => ({ samples: [] }));
     if (!samples || !samples.length) { el.innerHTML = `<div class="empty">no backup metrics recorded yet</div>`; return; }
+    await nameVms(samples);
     el.innerHTML = `<table>
       <thead><tr><th>VM</th><th>When</th><th>Level</th><th>Written</th>
         <th>Duration</th><th>Avg write</th><th>Peak write</th><th>Avg net</th>

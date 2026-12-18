@@ -17,10 +17,8 @@ import {
   fmtTime,
   gatePerms,
   isAllScope,
-  flattenClusterVms,
   focusServer,
-  loadFleetVmNames,
-  loadVmNames,
+  nameVms,
   main,
   pill,
   scopeContextHtml,
@@ -151,7 +149,6 @@ export async function renderJobs() {
         .then((d) => (d.servers || []).flatMap((r) =>
           (r.mounts || []).map((m) => ({ server_id: r.server_id, ...m }))))
         .catch(() => []);
-      await loadFleetVmNames();  // resolve cross-server VM names
     } else {
       // The job history (server-side filtered) already includes finished mounts,
       // persisted as kind "mount"; only currently-active mounts need the live feed.
@@ -161,6 +158,7 @@ export async function renderJobs() {
       ]);
       jobsAsOf = null;
     }
+    await nameVms([...jobRows, ...mountRows]);
     renderJobsBody();
   }
 
@@ -189,9 +187,10 @@ export async function renderJobs() {
     liveListeners.add(listener);
     onCleanup(() => liveListeners.delete(listener));
   }
-  await loadVmNames();
   await refresh();
 }
+
+const VM_PICKS = 50;  // VMs the schedule dialog lists at once
 
 /* ---------------- scheduled jobs ---------------- */
 
@@ -251,6 +250,7 @@ export async function renderSchedules() {
     let d;
     try { d = await load(); }
     catch (err) { const b = $("#sched-body"); if (b) b.innerHTML = `<div class="empty">${esc(err.message)}</div>`; return; }
+    await nameVms([...d.recurring, ...d.oneoff]);
     const ctx = $("#sched-ctx");
     if (!ctx) return;  // navigated away mid-fetch
     ctx.innerHTML = isAllScope() ? scopeContextHtml(d.asOf) : serverCtxHtml();
@@ -276,7 +276,6 @@ export async function renderSchedules() {
   } else {
     liveListeners.add(soon); onCleanup(() => liveListeners.delete(soon));
   }
-  await loadVmNames();
   await refresh();
 }
 
@@ -360,7 +359,9 @@ export async function scheduleDialog(opts = {}) {
     ? `<label class="field"><span>VMs</span><span>${targets.length} selected</span></label>`
     : fixedUuid
     ? `<label class="field"><span>VM</span><span class="mono">${esc(vmNames[fixedUuid] || fixedUuid)}</span></label>`
-    : `<label class="field"><span>VM</span><select id="sd-vm"><option value="">loading…</option></select></label>`;
+    : `<div class="field"><span class="field-label">VM</span>
+        <input type="text" id="sd-q" placeholder="Search name, UUID or cluster" autocomplete="off" style="width:100%;margin-bottom:6px">
+        <select id="sd-vm" size="6"></select></div>`;
   const backdrop = openModal("Schedule backup", `
     ${serverField}
     ${vmField}
@@ -387,18 +388,23 @@ export async function scheduleDialog(opts = {}) {
 
   const serverOf = () => (fixedUuid ? fixedServer : (multi ? $("#sd-server", backdrop).value : currentServer));
   const vmSel = fixedUuid || targets ? null : $("#sd-vm", backdrop);
+  // The first VMs that match what is typed, asked of the chosen server.
+  let asked = 0;  // drops an answer superseded by another
   async function loadVms() {
-    vmSel.innerHTML = `<option value="">loading…</option>`;
+    const mine = ++asked;
+    const params = new URLSearchParams({ q: $("#sd-q", backdrop).value.trim(), limit: VM_PICKS });
+    let html;
     try {
-      const clusters = (await apiOn(serverOf(), "/inventory")).clusters || [];
-      const vms = [];
-      for (const c of clusters) for (const v of c.vms || []) vms.push({ cluster: c.name, ...v });
-      vms.sort((a, b) => (a.name || a.uuid).localeCompare(b.name || b.uuid));
-      vmSel.innerHTML = vms.length
-        ? vms.map((v) => `<option value="${esc(v.uuid)}">${esc(v.name || v.uuid)} — ${esc(v.cluster)}</option>`).join("")
-        : `<option value="">no VMs on this server</option>`;
-    } catch (err) { vmSel.innerHTML = `<option value="">${esc(err.message)}</option>`; }
+      const d = await apiOn(serverOf(), `/vms?${params}`);
+      const more = d.total - d.vms.length;
+      html = d.vms.map((v, i) =>
+        `<option value="${esc(v.uuid)}"${i ? "" : " selected"}>${esc(v.name || v.uuid)} — ${esc(v.cluster)}</option>`).join("")
+        + (more > 0 ? `<option value="" disabled>${more} more: narrow the search</option>` : "")
+        || `<option value="" disabled>no VMs match</option>`;
+    } catch (err) { html = `<option value="" disabled>${esc(err.message)}</option>`; }
+    if (mine === asked) vmSel.innerHTML = html;
   }
+  if (vmSel) $("#sd-q", backdrop).oninput = debounce(loadVms, 250);
   if (multi) $("#sd-server", backdrop).onchange = loadVms;
 
   const whenSel = $("#sd-when", backdrop);
@@ -466,6 +472,7 @@ export async function renderJobDetail(jobId) {
   // A mount is a job with a special "ready" file-browser section — render it
   // through its own view (same job layout, plus browsing while it's mapped).
   if (job.kind === "mount") return renderMountJob(job);
+  await nameVms([job]);
   const isLive = ["queued", "running", "cancelling"].includes(job.status);
 
   main.innerHTML = `

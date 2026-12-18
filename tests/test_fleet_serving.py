@@ -496,8 +496,9 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
         if request.url.path.endswith("/clusters"):
             return httpx.Response(200, json={"clusters": [{"name": "c1", "vms": []}]})
         if request.url.path.endswith("/inventory"):
+            assert request.url.params["vms"] == "false"
             return httpx.Response(
-                200, json={"clusters": [{"name": "c1", "vms": [{"uuid": "u1"}]}]}
+                200, json={"clusters": [{"name": "c1", "vms": [], "protected": 1}]}
             )
         if request.url.path.endswith("/orphans"):
             return httpx.Response(
@@ -529,9 +530,9 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
         assert [r["server_id"] for r in body["servers"]] == ["a", "b"]
         assert body["servers"][0]["clusters"][0]["name"] == "c1"
         assert "error" in body["servers"][1]
-        # The clusters as they are backed up: the VMs their rules pick too.
+        # The clusters as they are backed up: their VMs are only counted.
         backed = c.get("/fleet/inventory").json()
-        assert backed["servers"][0]["clusters"][0]["vms"] == [{"uuid": "u1"}]
+        assert backed["servers"][0]["clusters"][0]["protected"] == 1
         assert "error" in backed["servers"][1]
         repos = c.get("/fleet/repositories").json()
         assert repos["servers"][0]["repositories"][0]["name"] == "primary"
@@ -547,6 +548,59 @@ def test_fleet_clusters_and_repositories_merge_and_fail_soft():
         # Scoping.
         scoped = c.get("/fleet/clusters?servers=a").json()
         assert [r["server_id"] for r in scoped["servers"]] == ["a"]
+
+
+def test_fleet_vm_page_merges_each_servers_first_rows():
+    import httpx2 as httpx
+
+    asked = []
+
+    def backend(names):
+        vms = [{"uuid": f"u-{n}", "name": n} for n in names]
+
+        def handle(request):
+            params = dict(request.url.params)
+            asked.append((request.url.host, params))
+            found = [vm for vm in vms if params.get("q", "") in vm["name"]]
+            return httpx.Response(
+                200, json={"total": len(found), "vms": found[: int(params["limit"])]}
+            )
+
+        return handle
+
+    def down(request):
+        raise httpx.ConnectError("unreachable")
+
+    def client(host, handler):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url=f"https://{host}"
+        )
+
+    clients = {
+        "a": client("a", backend(["alpha", "Charlie", "echo"])),
+        "b": client("b", backend(["bravo", "delta"])),
+    }
+    app, _ = _metrics_app(clients=clients)
+    with TestClient(app, base_url="https://testserver") as c:
+        page = c.get("/fleet/vms/page?limit=2&offset=1").json()
+        assert page["total"] == 5 and page["errors"] == {}
+        assert [(v["name"], v["server_id"]) for v in page["vms"]] == [
+            ("bravo", "b"),
+            ("Charlie", "a"),
+        ]
+        # Each server is asked for its rows up to the page's end, no more.
+        assert {params["limit"] for _, params in asked} == {"3"}
+        found = c.get("/fleet/vms/page?q=l").json()
+        assert [v["name"] for v in found["vms"]] == ["alpha", "Charlie", "delta"]
+        assert c.get("/fleet/vms/page?offset=4950&limit=100").status_code == 400
+        assert c.get("/fleet/vms/page?offset=x").status_code == 400
+
+    clients = {"a": client("a", backend(["alpha"])), "b": client("b", down)}
+    app, _ = _metrics_app(clients=clients)
+    with TestClient(app, base_url="https://testserver") as c:
+        page = c.get("/fleet/vms/page").json()
+        # A server that is down fails soft: the others' VMs are listed.
+        assert [v["name"] for v in page["vms"]] == ["alpha"] and "b" in page["errors"]
 
 
 def test_fleet_inventory_shared_until_invalidated():
