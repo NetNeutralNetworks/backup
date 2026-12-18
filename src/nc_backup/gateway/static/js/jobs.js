@@ -36,10 +36,17 @@ import { renderMountJob } from "./vms.js";
 import { onCleanup } from "./main.js";
 
 const ENGINE_NAMES = { virtnbd: "virtnbdbackup", rbd: "Ceph RBD" };
+const LIVE = ["queued", "running", "cancelling"];
+const jobKey = (job) => `${job.server_id || ""}|${job.id}`;
 
+/* `opts.picked`, a Map of jobKey → job, adds a column to select live jobs. */
 export function jobsTable(jobs, opts = {}) {
   if (!jobs?.length) return `<div class="empty">no jobs</div>`;
   const showServer = !!opts.showServer;
+  const picked = opts.picked;
+  const live = jobs.filter((j) => LIVE.includes(j.status));
+  const pickCell = (job) => (!picked ? "" : `<td onclick="event.stopPropagation()">${LIVE.includes(job.status)
+    ? `<input type="checkbox" data-pick="${esc(jobKey(job))}"${picked.has(jobKey(job)) ? " checked" : ""}>` : ""}</td>`);
   // A row opens the job-detail view; in all-scope it drills into the owning
   // server (openJob repoints the active server, then navigates).
   const rowAttrs = (job) =>
@@ -47,9 +54,10 @@ export function jobsTable(jobs, opts = {}) {
       ? ` class="clickable" onclick="openJob('${escJs(job.server_id)}','${escJs(job.id)}')"`
       : ` class="clickable" onclick="location.hash='#/jobs/${escJs(job.id)}'"`;
   return `<table>
-    <thead><tr>${showServer ? "<th>Server</th>" : ""}<th>Job</th><th>Kind</th><th>Level</th><th>Engine</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
+    <thead><tr>${!picked ? "" : `<th><input type="checkbox" id="job-all" title="select the live jobs"${live.length && live.every((j) => picked.has(jobKey(j))) ? " checked" : ""}${live.length ? "" : " disabled"}></th>`}${showServer ? "<th>Server</th>" : ""}<th>Job</th><th>Kind</th><th>Level</th><th>Engine</th><th>VM</th><th>Status</th><th>Started</th><th>Duration</th></tr></thead>
     <tbody>${jobs.map((job) => `
       <tr${rowAttrs(job)}>
+        ${pickCell(job)}
         ${showServer ? `<td class="small">${srvChip(job.server_id)}</td>` : ""}
         <td class="mono small">${esc(job.id.slice(0, 8))}</td>
         <td>${esc(job.kind)}</td>
@@ -96,13 +104,21 @@ export async function renderJobs() {
       <span class="spacer"></span>
       <span class="muted small" id="jobs-count"></span>
     </div>
+    <div class="toolbar" id="jobs-bulk" data-perm="job.cancel" hidden>
+      <b id="jobs-bulk-n"></b>
+      <button class="slim danger" data-bulk="cancel">Cancel jobs…</button>
+      <span class="spacer"></span>
+      <button class="slim" data-bulk="clear">Clear selection</button>
+    </div>
     <div class="panel" id="jobs-panel"></div>`;
+  gatePerms(main);
 
   // One state for both scopes; live SSE deltas are applied in place so a job
   // event re-renders from memory instead of re-fetching the whole collection.
   let jobRows = [];
   let mountRows = [];
   let jobsAsOf = null;
+  const picked = new Map();  // jobKey -> job; only live jobs stay picked
 
   function renderJobsBody() {
     const showServer = isAllScope();
@@ -124,10 +140,40 @@ export async function renderJobs() {
     }
     const panel = $("#jobs-panel");
     if (panel) {
-      panel.innerHTML = jobsTable(tableJobs, { showServer });
+      const shown = new Map(tableJobs.map((j) => [jobKey(j), j]));
+      for (const k of picked.keys()) {
+        if (!LIVE.includes(shown.get(k)?.status)) picked.delete(k);
+      }
+      panel.innerHTML = jobsTable(tableJobs, { showServer, picked });
       $("#jobs-count").textContent = `${tableJobs.length} item${tableJobs.length === 1 ? "" : "s"}`;
     }
+    const bulk = $("#jobs-bulk");
+    if (bulk) {  // removed: the caller may not cancel jobs
+      bulk.hidden = !picked.size;
+      $("#jobs-bulk-n", bulk).textContent = `${picked.size} selected`;
+    }
   }
+
+  $("#jobs-panel").addEventListener("change", (e) => {
+    const set = (job) => (e.target.checked ? picked.set(jobKey(job), job) : picked.delete(jobKey(job)));
+    if (e.target.id === "job-all") jobRows.filter((j) => LIVE.includes(j.status)).forEach(set);
+    else if (e.target.dataset.pick) set(jobRows.find((j) => jobKey(j) === e.target.dataset.pick));
+    renderJobsBody();
+  });
+  $("#jobs-bulk")?.addEventListener("click", async (e) => {
+    const k = e.target.dataset.bulk;
+    if (k === "clear") { picked.clear(); renderJobsBody(); }
+    if (k !== "cancel") return;
+    const jobs = [...picked.values()];
+    if (!confirm(`Cancel ${jobs.length} job${jobs.length === 1 ? "" : "s"}?`)) return;
+    const results = await Promise.allSettled(jobs.map((j) =>
+      apiOn(j.server_id || currentServer, `/jobs/${encodeURIComponent(j.id)}/cancel`, { method: "POST" })));
+    const failed = results.filter((r) => r.status === "rejected");
+    picked.clear();
+    if (failed.length) toast(`${failed.length} of ${jobs.length} not cancelled: ${failed[0].reason.message}`, "error");
+    else toast(`cancellation requested for ${jobs.length} job${jobs.length === 1 ? "" : "s"}`);
+    refresh();
+  });
 
   async function refresh() {
     const params = new URLSearchParams({ limit: "100" });

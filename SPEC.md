@@ -1329,6 +1329,11 @@ longer has the chain's newest snapshot.
 
 ### Cancellation (clean hypervisor teardown)
 
+A queued or running job can be cancelled: from its page, several at once from
+the Jobs list (live jobs carry a checkbox), or `nbctl jobs cancel <id>…`. A
+queued job, still being planned or waiting for a slot, ends `cancelled` at once
+and runs nothing. A running one:
+
 1. Mark `cancelling`; **SIGTERM** the process group (virtnbdbackup traps it and
    tears down its checkpoint / NBD export itself).
 2. Wait a bounded grace period. If it exits: `cancelled`, delete the partial
@@ -1780,7 +1785,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /metrics/{repositories,throughput,host,backups,…}` | JSON trend series (see §Metrics) |
 | `GET /metrics/prometheus` | Prometheus/OpenMetrics text exposition |
 | `GET /metrics/stream` | SSE push of fresh host/resource samples |
-| `POST /jobs/{id}/cancel` | request cancellation (202) |
+| `POST /jobs/{id}/cancel` | cancel a queued or running job (202; 404 unknown, 409 finished); needs `job.cancel` |
 | `POST /cleanup?force=` | apply retention (dry-run default) |
 | `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/scan`, `POST /hostkeys/confirm|reject` | SSH host-key trust |
 
@@ -1805,7 +1810,7 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
 `clusters|hypervisors|vms list/get/add/update/rm`, `domains`, `backup`
 (`--level`, `--follow`), `verify` (`--rotation`, `--chain`, `--follow`),
 `locate`, `hostkeys scan/list/pending/confirm/reject`,
-`jobs list/get/log/stream/cancel`, `events`,
+`jobs list/get/log/stream/cancel` (`cancel` takes several ids), `events`,
 `audit` (`--actor`, `--action`, `--category`, `--since`, `--limit`),
 `backups list/get/rm`, `mounts list/open/get/ls/download/stream/close`,
 `restore` (see below), `cleanup`,

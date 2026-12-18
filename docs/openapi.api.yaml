@@ -1829,7 +1829,7 @@ paths:
       tags:
       - jobs
       summary: Cancel Job
-      description: Request cancellation of a running job; 404 unknown, 409 already finished.
+      description: Cancel a queued or running job; 404 unknown, 409 already finished.
       operationId: cancel_job_api_v1_jobs__job_id__cancel_post
       parameters:
       - name: job_id

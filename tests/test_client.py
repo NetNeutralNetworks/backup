@@ -292,7 +292,8 @@ def test_parser_wires_orphans():
     assert parser.parse_args(["jobs", "list"]).func is client._cmd_jobs_list
     g = parser.parse_args(["jobs", "get", "j1"])
     assert g.func is client._cmd_jobs_get and g.id == "j1"
-    assert parser.parse_args(["jobs", "cancel", "j1"]).func is client._cmd_jobs_cancel
+    c = parser.parse_args(["jobs", "cancel", "j1", "j2"])
+    assert c.func is client._cmd_jobs_cancel and c.ids == ["j1", "j2"]
     assert parser.parse_args(["jobs", "stream", "j1"]).func is client._cmd_jobs_stream
 
 
@@ -809,6 +810,21 @@ def test_backup_of_several_vms_is_one_batch(monkeypatch):
     captured.clear()
     assert client._cmd_backup(_args(uuid=["u-4", "u-5"], level=None, follow=True)) == 2
     assert not captured
+
+
+def test_cancel_of_several_jobs_tries_each(monkeypatch, capsys):
+    paths = []
+
+    def fake_req(args, method, path, **kw):
+        paths.append((method, path))
+        if "j2" in path:
+            return httpx.Response(409, json={"detail": "job 'j2' has already finished"})
+        return httpx.Response(202, json={"status": "cancelling", "id": path})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    assert client._cmd_jobs_cancel(_args(ids=["j1", "j2", "j3"])) == 1
+    assert paths == [("POST", f"/api/v1/jobs/{i}/cancel") for i in ("j1", "j2", "j3")]
+    assert "already finished" in capsys.readouterr().out
 
 
 def test_parse_size_units():

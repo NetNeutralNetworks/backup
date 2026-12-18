@@ -392,7 +392,7 @@ async def cancel_job(
     job_id: str,
     ident: CallerIdentity = Depends(require_perm(Permission.JOB_CANCEL)),
 ) -> Any:
-    """Request cancellation of a running job; 404 unknown, 409 already finished."""
+    """Cancel a queued or running job; 404 unknown, 409 already finished."""
     result = await request.app.state.jobs.cancel(job_id)
     if result is None:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown job '{job_id}'")
