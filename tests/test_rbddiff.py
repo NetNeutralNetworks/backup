@@ -264,13 +264,13 @@ def _big(tmp_path):
     )
 
 
-def _compressed(path, name="packed.data"):
+def _compressed(path, name="packed.data", piece=65536):
     packed = path.with_name(name)
     raw = path.read_bytes()
     with packed.open("wb") as out:
         packer = rbddiff.Compressor(out, 2)
-        for i in range(0, len(raw), 65536):  # as a pipe hands it over
-            packer.write(raw[i : i + 65536])
+        for i in range(0, len(raw), piece):  # as a pipe hands it over
+            packer.write(memoryview(raw)[i : i + piece])
         frames = packer.finish()
     return packed, frames
 
@@ -297,6 +297,12 @@ def test_a_compressed_file_holds_the_same_stream(tmp_path):
     with path.open("rb") as f:
         assert not rbddiff.is_compressed(f)
         assert b"".join(rbddiff.stream(f)) == raw
+    # Pieces that straddle frames give frames of FRAME bytes all the same.
+    odd, odd_frames = _compressed(path, "odd.data", piece=100_003)
+    found.clear()
+    with odd.open("rb") as f:
+        assert b"".join(rbddiff.stream(f, found)) == raw
+    assert tuple(found) == odd_frames and len(odd_frames) == 4
 
 
 def test_compressed_index_round_trip(tmp_path):

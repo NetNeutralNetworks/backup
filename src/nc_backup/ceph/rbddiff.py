@@ -81,7 +81,8 @@ def _exact(f: BinaryIO, n: int) -> bytes:
 
 class Compressor:
     """Write a stream to `out` as zstd frames of FRAME bytes, each with a
-    checksum and readable by itself."""
+    checksum and readable by itself. Data is compressed as it comes, not
+    gathered into frames first."""
 
     def __init__(self, out: BinaryIO, level: int) -> None:
         self._out = out
@@ -91,25 +92,28 @@ class Compressor:
                 zstd.CompressionParameter.checksum_flag: 1,
             }
         )
-        self._pending = bytearray()
+        self._room = 0  # stream bytes the open frame still takes; 0: none open
         self._frames: list[int] = []
 
-    def write(self, chunk: bytes) -> None:
-        self._pending += chunk
-        while len(self._pending) >= FRAME:
-            self._frame(bytes(self._pending[:FRAME]))
-            del self._pending[:FRAME]
+    def write(self, chunk: bytes | memoryview) -> None:
+        view = memoryview(chunk)
+        while view:
+            if not self._room:
+                self._frames.append(self._out.tell())
+                self._room = FRAME
+            n = min(self._room, len(view))
+            self._out.write(self._zstd.compress(view[:n]))
+            self._room -= n
+            view = view[n:]
+            if not self._room:
+                self._out.write(self._zstd.flush(zstd.ZstdCompressor.FLUSH_FRAME))
 
     def finish(self) -> tuple[int, ...]:
-        """Write what is left; returns the file offset of every frame."""
-        if self._pending:
-            self._frame(bytes(self._pending))
-            self._pending.clear()
+        """End the open frame; returns the file offset of every frame."""
+        if self._room:
+            self._out.write(self._zstd.flush(zstd.ZstdCompressor.FLUSH_FRAME))
+            self._room = 0
         return tuple(self._frames)
-
-    def _frame(self, data: bytes) -> None:
-        self._frames.append(self._out.tell())
-        self._out.write(self._zstd.compress(data, zstd.ZstdCompressor.FLUSH_FRAME))
 
 
 def _unpack(stored: bytes) -> tuple[bytes, int]:
