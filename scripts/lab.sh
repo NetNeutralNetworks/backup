@@ -1123,9 +1123,9 @@ XML
   cs_ssh "CLOUDSTACK_VERSION=${CLOUDSTACK_VERSION} bash /root/lab.sh cloudstack_agent"
 }
 
-cs_wait_state() {  # <list command> <id> <state>
+cs_wait_state() {  # <list command> <id> <state> [tries, 5 s apart]
   local state=""
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 "${4:-60}"); do
     state="$(cs_call "command=$1" "id=$2" | json 'next(v[0]["state"] for v in next(iter(d.values())).values() if isinstance(v, list))')"
     [ "$state" = "$3" ] && return 0
     sleep 5
@@ -1359,7 +1359,8 @@ step_cloudstack_tls() {
       [ "$(cs_call command=listHosts "id=${host}" | json 'd["listhostsresponse"]["host"][0]["state"]')" = Up ] || break
       sleep 2
     done
-    cs_wait_state listHosts "$host" Up
+    # A loaded runner takes minutes to start the agent's JVM.
+    cs_wait_state listHosts "$host" Up 180
   fi
   install -d -m 700 "$QEMU_TLS_DIR"
   if ! openssl x509 -checkend 86400 -noout -in "${QEMU_TLS_DIR}/clientcert.pem" >/dev/null 2>&1; then
