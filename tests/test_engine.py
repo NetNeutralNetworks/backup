@@ -29,6 +29,8 @@ def test_build_map_argv_joins_files():
         "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
         "-d",
         "/dev/nbd8",
+        "-b",
+        "4M",
     ]
 
 

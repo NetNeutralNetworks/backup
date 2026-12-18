@@ -46,4 +46,4 @@ def get_size(handle):
 
 
 def pread(handle, buf, offset, flags):
-    buf[:] = _image.pread(offset, len(buf))
+    _image.pread(buf, offset)

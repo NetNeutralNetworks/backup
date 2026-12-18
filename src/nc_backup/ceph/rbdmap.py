@@ -63,11 +63,16 @@ def main(args: list[str] | None = None) -> int:
             "--exit-with-parent",
             "--ipaddr=127.0.0.1",
             f"--port={opts.port}",
+            # One thread: the plugin holds Python's lock, more threads only
+            # contend for it.
+            "--threads=1",
             "--filter=cow",
             "python",
             str(_HERE / "rbdmap_plugin.py"),
             f"rbddiff={_HERE / 'rbddiff.py'}",
             *(f"file={name}" for name in opts.file.split(",")),
+            # Copy up 4 KiB at a time, not 64 KiB, for each small read.
+            "cow-block-size=4096",
         ]
     )
     connected = False
@@ -85,6 +90,7 @@ def main(args: list[str] | None = None) -> int:
         _log("INFO", f"{DONE} to [{opts.device}]")
         return server.wait()
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one can't cut this
         if connected:
             subprocess.run(["qemu-nbd", "--disconnect", opts.device])
         server.terminate()

@@ -1269,10 +1269,11 @@ longer has the chain's newest snapshot.
 - **Compression:** the backup server compresses, at zstd level
   `compress_level` (2 when left out); the stream crosses the network as Ceph
   sends it. A compressed file has the name of a plain one and is told apart
-  by its first bytes. It is a standard zstd file of independent frames, each
-  holding 1 MiB of the stream (the last one the rest) with a checksum, so
-  `zstd -dc <file>` gives the `rbd export-diff` stream back and a read unpacks
-  only the frames it touches. Frames of any other size are refused. A chain
+  by its first bytes. It is a standard zstd file of independent frames of
+  equal size, each holding 128 KiB of the stream (the last one the rest) with a
+  checksum, so `zstd -dc <file>` gives the `rbd export-diff` stream back and a
+  read unpacks only the frames it touches. Frames of up to 1 MiB are read (files
+  with a v1 index hold 1 MiB frames); larger or unequal frames are refused. A chain
   may hold plain and compressed files (§2): the chain marker records the
   setting of the full only. The space reserved for a backup stays the uncompressed
   estimate.
@@ -1286,11 +1287,15 @@ longer has the chain's newest snapshot.
   mapper. `ChainImage` (`ceph/rbddiff.py`) resolves each read to the newest write
   or zero record across the chain's files up to the chosen point, so nothing
   is copied. It takes each file's extents from its `<file>.idx` (header with
-  the data file's size and a SHA-256 of the tables, then 24 bytes per
-  extent and, for a compressed file, 8 bytes per frame: its offset in the
-  file); a file whose index is missing, damaged or of another size is walked
-  record by record instead, which reads about the whole file and unpacks all
-  of a compressed one. A mount keeps up to 32 unpacked frames per disk.
+  the data file's size, its frame size and a SHA-256 of the tables, then 24
+  bytes per extent and, for a compressed file, 8 bytes per frame: its offset in
+  the file); a file whose index is missing, damaged or of another size is
+  walked record by record instead, which reads about the whole file and unpacks
+  all of a compressed one. The extents of the chain's files are merged into one
+  map when the disk is mapped; a read copies from the files straight into
+  nbdkit's buffer. nbdkit runs one thread (the plugin holds Python's lock) and
+  its copy-on-write filter works in 4 KiB blocks. A mount keeps up to 64 MiB
+  of unpacked frames per disk.
 - **Restore** (§9): every disk goes into a new image
   `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original Ceph pool or in that
   of the request's `pool` — a libvirt rbd pool on the target hypervisor
