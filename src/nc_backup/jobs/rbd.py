@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 from ..ceph import rbd, rbddiff
 from ..config import Cluster, Hypervisor, Vm, qemu_ssh_dir, qemu_tls_dir, state_dir
 from ..hypervisor import discovery, hostkeys, remote, vmstate
+from ..hypervisor import nics as host_nics
 from ..repository import catalog
 from .engine import DEFAULT_COMPRESS_LEVEL, chain_dir_name
 from .errors import JobError
@@ -1116,11 +1117,14 @@ class RbdJobsMixin:
         name: str | None,
         redefine: bool,
         disks: list[str],
+        disk_pools: dict[str, str] | None = None,  # target dev → its own `pool`
+        nics: list[host_nics.Choice] | None = None,  # None: every NIC as saved
     ) -> RbdRestore:
         """What a restore of an RBD chain does: every disk into a new image
-        `<image>-restored-<timestamp>`, in its original pool or in `pool`; with
-        `name`, the VM is then defined under it (plus `-restored-<timestamp>`
-        unless `redefine`). Raises ValueError for a request the chain can't
+        `<image>-restored-<timestamp>`, in its original pool, in `pool` or in
+        its own of `disk_pools`; with `name`, the VM is then defined under it
+        (plus `-restored-<timestamp>` unless `redefine`), its NICs connected
+        as `nics` says. Raises ValueError for a request the chain can't
         serve."""
         chain_dir = catalog.chain_path(backup_dir, uuid, rotation, chain)
         point: int | str | None = catalog.last_point(chain_dir)
@@ -1151,11 +1155,12 @@ class RbdJobsMixin:
                 f"no usable VM definition saved with restore point {point}: {exc}"
             ) from exc
         sources = {d.dev: d.rbd for d in saved if d.rbd is not None}
-        if pool is not None and pool not in pools:
-            raise discovery.PoolNotFound(pool, "rbd")
+        into = {dev: pool for dev in sources if pool is not None} | (disk_pools or {})
+        for chosen in sorted({pool, *into.values()} - {None}):
+            if chosen not in pools:
+                raise discovery.PoolNotFound(chosen, "rbd")
         self._require_host_key(hv)
-        ceph_pool = pools[pool] if pool is not None else None
-        if ceph_pool is not None and sources:
+        for ceph_pool in sorted({pools[p] for p in into.values()} if sources else ()):
             # The VM's Ceph client must be able to use the pool too.
             via = next(iter(sources.values()))
             result = self._rbd(hv, via, rbd.pool_stats(ceph_pool), lambda argv: None)
@@ -1169,6 +1174,7 @@ class RbdJobsMixin:
         for dev in in_chain if name or not disks else disks:
             if dev not in sources or not files.get(dev):
                 raise ValueError(f"disk '{dev}' is not in this backup")
+            ceph_pool = pools[into[dev]] if dev in into else None
             image = rbd.restore_target(sources[dev], stamp, ceph_pool)
             # Fail closed: a host that does not have the pool is no target.
             if image.pool not in libvirt_pool:
@@ -1199,6 +1205,9 @@ class RbdJobsMixin:
             images = {dev: image for dev, (image, _) in targets.items()}
             plan.name = name if redefine else f"{name}{rbd.RESTORE_TAG}{stamp}"
             plan.domain_xml = restored_domain_xml(xml, images, plan.name)
+            if nics is not None:
+                saved_nics = host_nics.parse(xml)
+                plan.domain_xml = host_nics.rewrite(plan.domain_xml, saved_nics, nics)
         return plan
 
     async def _rbd_restore(

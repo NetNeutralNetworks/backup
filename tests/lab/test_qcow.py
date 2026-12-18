@@ -18,6 +18,7 @@ from .labenv import LAB, needs_nbd, virsh
 
 from nc_backup.config import AppConfig
 from nc_backup.jobs import engine
+from nc_backup.jobs.changes import Changes, NicChoice
 from nc_backup.jobs.manager import JobManager
 from nc_backup.repository import catalog
 from nc_backup.repository.mount import MountManager
@@ -30,6 +31,7 @@ QCOW_OFF = "cafe0000-0000-4000-8000-000000000011"
 QCOW_ON = "cafe0000-0000-4000-8000-000000000012"
 QCOW_TWO = "cafe0000-0000-4000-8000-000000000013"
 RESTORE_POOL = "lab-restore"
+NAMED = "qcow-twodisk-named"
 
 
 def _config(tmp_path, hypervisor: dict, vm: dict, **config) -> AppConfig:
@@ -115,6 +117,18 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
         await restore.done.wait()
         return full, inc, verify, restore
 
+    async def named_copy():
+        # Under a name of its own, its NIC on the host's bridge with the
+        # address the guest has.
+        changes = Changes(
+            name=NAMED, nics=(NicChoice(0, bridge="virbr0", keep_mac=True),)
+        )
+        job = await jm.submit_restore(
+            cfg.clusters[0], cfg.clusters[0].vms[0], pool=RESTORE_POOL, changes=changes
+        )
+        await job.done.wait()
+        return job
+
     try:
         full, inc, verify, restore = asyncio.run(scenario())
         _succeeded(full, inc, verify, restore)
@@ -145,6 +159,15 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
             text=True,
         )
         assert compare.returncode == 0, compare.stdout + compare.stderr
+        # virtnbdrestore writes over no file: the first copy goes first.
+        virsh("undefine", copy)
+        shutil.rmtree(target)
+        named = asyncio.run(named_copy())
+        assert (named.status, named.error) == ("succeeded", None), named.lines[-10:]
+        nic = virsh("domiflist", NAMED).stdout.splitlines()[2].split()
+        mac = virsh("domiflist", QCOW_TWO).stdout.splitlines()[2].split()[4]
+        assert nic[1:3] == ["bridge", "virbr0"] and nic[4] == mac, nic
+        assert virsh("domstate", NAMED).stdout.strip() == "shut off"
     finally:
         for domain in (
             set(virsh("list", "--all", "--name").stdout.split()) - domains_before

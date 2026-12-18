@@ -14,7 +14,7 @@ import uuid as uuidlib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 from ..config import (
@@ -27,10 +27,12 @@ from ..config import (
     qemu_ssh_dir,
     qemu_tls_dir,
 )
-from ..hypervisor import discovery, hostkeys
+from ..hypervisor import discovery, hostkeys, nics
 from ..repository import catalog
 from ..util import utcnow_iso as _now
 from . import cloudstack as cs_jobs
+from .changes import Changes
+from .changes import check as check_changes
 from .engine import (
     BackupSpec,
     RestoreSpec,
@@ -42,7 +44,7 @@ from .engine import (
 )
 from .errors import JobConflict, JobError
 from .job import Job, _Plan, _Skipped
-from .rbd import RbdRestore, RbdRun, rbd_disks
+from .rbd import RbdRestore, RbdRun, _Cancelled, rbd_disks
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +316,94 @@ class JobSubmitMixin:
         self._evict_finished()
         return job
 
+    def _restore_request(
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        *,
+        pool: str | None,
+        rotation: str | None,
+        chain: str | None,
+        repository: str | None,
+        until: str | None,
+        target_hypervisor: str | None,
+        mode: str,
+        redefine: bool,
+        disks: list[str],
+        changes: Changes,
+    ) -> tuple[BackupRepository, str, str, bool, dict[str, str]]:
+        """What the request and the repository show of a restore: its
+        repository, rotation and chain, whether it is an RBD chain and, for a
+        hand-over of files, target dev → file name. Raises ValueError. Stats
+        directories: off the loop."""
+        cloud = mode in cs_jobs.MODES
+        zone = cluster.cloudstack is not None
+        if cloud and not zone:
+            raise ValueError(
+                f"mode '{mode}' takes a CloudStack zone, which cluster "
+                f"'{cluster.name}' is not"
+            )
+        if mode == "define" and zone:
+            # A domain defined behind CloudStack's back is no VM of its own.
+            raise ValueError(
+                f"cluster '{cluster.name}' is a CloudStack zone: restore with "
+                f"mode {', '.join(cs_jobs.MODES)} or files_only"
+            )
+        if mode == "new_vm" and disks:
+            raise ValueError("mode 'new_vm' restores every disk")
+        check_changes(changes, mode, zone=zone, redefine=redefine)
+        hvs = cluster.hypervisors
+        if not hvs:
+            raise ValueError(f"cluster '{cluster.name}' has no hypervisors")
+        if target_hypervisor and all(h.name != target_hypervisor for h in hvs):
+            raise ValueError(
+                f"unknown hypervisor '{target_hypervisor}' in cluster '{cluster.name}'"
+            )
+        src_repo, rot, ch = self._resolve_restore_target(
+            vm.uuid, rotation, chain, repository
+        )
+        chain_dir = catalog.chain_path(src_repo.dir, vm.uuid, rot, ch)
+        is_rbd = catalog.chain_engine(chain_dir) == "rbd"
+        restored = disks or catalog.chain_disks(p.name for p in chain_dir.iterdir())
+        for dev in changes.pools:
+            if dev not in restored:
+                raise ValueError(f"'pools' names disk '{dev}', which is not restored")
+        if changes.nics is not None and mode == "define":
+            xml = catalog.saved_definition(chain_dir, until)
+            try:
+                nics.rewrite(xml, nics.parse(xml), changes.libvirt_nics() or [])
+            except ET.ParseError as exc:
+                raise ValueError(f"no usable VM definition saved: {exc}") from None
+        files: dict[str, str] = {}
+        if not is_rbd:
+            into = {changes.pools.get(dev, pool) for dev in restored}
+            if None in into:
+                raise ValueError("'pool' is required to restore this chain")
+            if mode == "define" and len(into) > 1:
+                raise ValueError("the file disks of a defined VM go to one pool")
+            if not catalog._components_safe(vm.uuid):
+                raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
+            if mode == "define" and vm.raw and self._chain_has_raw_disks(chain_dir):
+                # virtnbdrestore copies them but leaves the copy's
+                # definition on the source VM's own disk files.
+                raise ValueError(
+                    "this backup has raw disks: restore it with mode files_only"
+                )
+            if cloud:
+                files = cs_jobs.restored_files(chain_dir, until, disks)
+        return src_repo, rot, ch, is_rbd, files
+
+    async def check_restore_request(
+        self, cluster: Cluster, vm: Vm, **request: Any
+    ) -> None:
+        """What `submit_restore` refuses at once, with nothing queued. Raises
+        JobConflict for a busy VM, ValueError otherwise."""
+        if vm.uuid in self._active:
+            raise JobConflict(vm.uuid, self._active[vm.uuid])
+        await asyncio.to_thread(
+            functools.partial(self._restore_request, cluster, vm, **request)
+        )
+
     async def submit_restore(
         self,
         cluster: Cluster,
@@ -328,57 +418,38 @@ class JobSubmitMixin:
         mode: str = "define",
         redefine: bool = False,
         disks: list[str] | None = None,
+        changes: Changes | None = None,
         requested_by: str | None = None,
+        dry_run: bool = False,
     ) -> Job:
         """Queue a restore and return at once. What the request and the
         repository show is checked here (ValueError); the hypervisor and
-        CloudStack are asked in the job, by `_plan_restore`."""
-        if vm.uuid in self._active:
+        CloudStack are asked in the job, by `_plan_restore`. With `dry_run`
+        nothing is queued: the plan is made at once, its refusal raised
+        (ValueError, JobError), and the job returned is not kept."""
+        if vm.uuid in self._active and not dry_run:
             raise JobConflict(vm.uuid, self._active[vm.uuid])
-        cloud = mode in cs_jobs.MODES
-        if cloud and cluster.cloudstack is None:
-            raise ValueError(
-                f"mode '{mode}' takes a CloudStack zone, which cluster "
-                f"'{cluster.name}' is not"
-            )
-        if mode == "define" and cluster.cloudstack is not None:
-            # A domain defined behind CloudStack's back is no VM of its own.
-            raise ValueError(
-                f"cluster '{cluster.name}' is a CloudStack zone: restore with "
-                f"mode {', '.join(cs_jobs.MODES)} or files_only"
-            )
-        if mode == "new_vm" and disks:
-            raise ValueError("mode 'new_vm' restores every disk")
-        hvs = cluster.hypervisors
-        if not hvs:
-            raise ValueError(f"cluster '{cluster.name}' has no hypervisors")
-        if target_hypervisor and all(h.name != target_hypervisor for h in hvs):
-            raise ValueError(
-                f"unknown hypervisor '{target_hypervisor}' in cluster '{cluster.name}'"
-            )
-        self._active[vm.uuid] = "pending"
-        files: dict[str, str] = {}
-        try:
-            # Locate the chain across repositories (off the loop — it stats dirs).
-            src_repo, rot, ch = await asyncio.to_thread(
-                self._resolve_restore_target, vm.uuid, rotation, chain, repository
-            )
-            chain_dir = catalog.chain_path(src_repo.dir, vm.uuid, rot, ch)
-            is_rbd = catalog.chain_engine(chain_dir) == "rbd"
-            if not is_rbd:
-                if pool is None:
-                    raise ValueError("'pool' is required to restore this chain")
-                if not catalog._components_safe(vm.uuid):
-                    raise ValueError(f"unsafe VM uuid '{vm.uuid}'")
-                if mode == "define" and vm.raw and self._chain_has_raw_disks(chain_dir):
-                    # virtnbdrestore copies them but leaves the copy's
-                    # definition on the source VM's own disk files.
-                    raise ValueError(
-                        "this backup has raw disks: restore it with mode files_only"
-                    )
-                if cloud:
-                    files = cs_jobs.restored_files(chain_dir, until, disks or [])
-            job = Job(
+        request: dict[str, Any] = {
+            "pool": pool,
+            "until": until,
+            "target_hypervisor": target_hypervisor,
+            "mode": mode,
+            "redefine": redefine,
+            "disks": disks or [],
+            "changes": changes or Changes(),
+        }
+        checked = functools.partial(
+            self._restore_request,
+            cluster,
+            vm,
+            rotation=rotation,
+            chain=chain,
+            repository=repository,
+            **request,
+        )
+
+        def new_job(src_repo: BackupRepository, is_rbd: bool) -> Job:
+            return Job(
                 id=uuidlib.uuid4().hex[:12],
                 uuid=vm.uuid,
                 name=vm.name,
@@ -390,6 +461,18 @@ class JobSubmitMixin:
                 repository=src_repo.name,
                 repository_dir=src_repo.dir,
             )
+
+        if dry_run:
+            src_repo, rot, ch, is_rbd, files = await asyncio.to_thread(checked)
+            job = new_job(src_repo, is_rbd)
+            await self._plan_restore(
+                job, cluster, vm, (rot, ch), files=files, dry_run=True, **request
+            )
+            return job
+        self._active[vm.uuid] = "pending"
+        try:
+            src_repo, rot, ch, is_rbd, files = await asyncio.to_thread(checked)
+            job = new_job(src_repo, is_rbd)
             self._jobs[job.id] = job
             self._active[vm.uuid] = job.id
             # As for a backup: tells of the job before this one.
@@ -404,18 +487,7 @@ class JobSubmitMixin:
             raise
         self._emit_event("job.queued", job)
         plan = functools.partial(
-            self._plan_restore,
-            job,
-            cluster,
-            vm,
-            (rot, ch),
-            pool=pool,
-            until=until,
-            target_hypervisor=target_hypervisor,
-            mode=mode,
-            redefine=redefine,
-            disks=disks or [],
-            files=files,
+            self._plan_restore, job, cluster, vm, (rot, ch), files=files, **request
         )
         job.run_task = asyncio.create_task(self._run(job, [], [], "restore", plan=plan))
         return job
@@ -433,12 +505,16 @@ class JobSubmitMixin:
         mode: str,
         redefine: bool,
         disks: list[str],
+        changes: Changes,
         files: dict[str, str],
+        dry_run: bool = False,
     ) -> _Plan:
-        """Pick the hypervisor, check its storage pools and, for a hand-over,
-        CloudStack; fills in the job. What stops it raises JobError."""
+        """Pick the hypervisor, check its storage pools and networks and, for a
+        hand-over, CloudStack; fills in the job. What stops it raises JobError.
+        `dry_run` takes no port and leaves the job as it is."""
         cfg = self._config()
         cloud = mode in cs_jobs.MODES
+        define = mode == "define"
         rot, ch = point
         repo_dir = job.repository_dir
         assert repo_dir is not None
@@ -448,11 +524,13 @@ class JobSubmitMixin:
         volumes: dict[str, tuple[str, str]] = {}
         staged: dict[pathlib.Path, pathlib.Path] = {}
         rbd_plan: RbdRestore | None = None
+        finish: Any = None
+        chosen = changes.libvirt_nics() if define else None
         try:
             hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, probes)
             # A restore only writes into an active libvirt storage pool of the
             # target hypervisor (asked over ssh, so off the loop).
-            pools_of: Any = functools.partial(
+            asked: Any = functools.partial(
                 asyncio.to_thread,
                 hv=hv,
                 virsh_command=cfg.config.runner.virsh_command,
@@ -461,10 +539,17 @@ class JobSubmitMixin:
                 ssh_dir=qemu_ssh_dir(),
                 tls_dir=qemu_tls_dir(),
             )
+            if define and changes.name:
+                await asyncio.to_thread(
+                    self._name_free, hv, changes.name, probes.append
+                )
+            if chosen:
+                found = await asked(nics.host_networks)
+                chosen = nics.on_host(chosen, found, hv.name)
             if job.engine == "rbd":
-                # `pool` names a libvirt rbd pool; its Ceph pool takes the
-                # images. Without it each disk's own Ceph pool does.
-                rbd_pools = await pools_of(discovery.list_pools, kind="rbd")
+                # A libvirt rbd pool's Ceph pool takes the images. A disk
+                # without one goes to its own Ceph pool.
+                rbd_pools = await asked(discovery.list_pools, kind="rbd")
                 rbd_plan = await asyncio.to_thread(
                     self._rbd_restore_plan,
                     hv,
@@ -473,11 +558,13 @@ class JobSubmitMixin:
                     rot,
                     ch,
                     pool=pool,
+                    disk_pools=changes.pools,
                     pools={p.name: p.path for p in rbd_pools if p.active},
                     until=until,
-                    name=(vm.name or vm.uuid) if mode == "define" else None,
-                    redefine=redefine,
+                    name=(changes.name or vm.name or vm.uuid) if define else None,
+                    redefine=redefine or bool(changes.name),
                     disks=disks,
+                    nics=chosen,
                 )
                 if cloud:
                     # CloudStack's pool id is the libvirt pool's name.
@@ -487,17 +574,27 @@ class JobSubmitMixin:
                         for dev, (image, _) in rbd_plan.disks.items()
                     }
             else:
-                # Never an arbitrary caller-supplied path: the pool's target
+                restored = disks or catalog.chain_disks(
+                    p.name for p in chain_dir.iterdir()
+                )
+                into = {
+                    dev: p for dev in restored if (p := changes.pools.get(dev, pool))
+                }
+                if not into:
+                    raise ValueError("this backup has no disk to restore")
+                # Never an arbitrary caller-supplied path: a pool's target
                 # dir, with this VM's images in a per-VM subdir under it.
-                pool_path = await pools_of(discovery.resolve_pool_path, pool=pool)
-                output_dir = pool_path / vm.uuid
+                paths = {
+                    name: await asked(discovery.resolve_pool_path, pool=name)
+                    for name in sorted(set(into.values()))
+                }
+                outputs = {dev: paths[p] / vm.uuid for dev, p in into.items()}
                 # CloudStack lists a pool's own directory only, and its
                 # volumes by a UUID there.
                 for dev, name in files.items():
                     listed = str(uuidlib.uuid4())
-                    volumes[dev] = (pool, listed)
-                    staged[output_dir / name] = pool_path / listed
-                define = mode == "define"
+                    volumes[dev] = (into[dev], listed)
+                    staged[outputs[dev] / name] = paths[into[dev]] / listed
                 name = None
                 if define:
                     base = vm.name or vm.uuid
@@ -508,17 +605,22 @@ class JobSubmitMixin:
                         stamp = datetime.datetime.now(datetime.UTC).strftime(
                             "%Y%m%d_%H%M%S"
                         )
-                        name = f"{base}-restored-{stamp}"
+                        name = changes.name or f"{base}-restored-{stamp}"
+                    if chosen is not None:
+                        xml = catalog.saved_definition(chain_dir, until)
+                        finish = functools.partial(
+                            self._connect_nics, job, hv, name, nics.parse(xml), chosen
+                        )
                 uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
                 restore_ssh_user, restore_ssh_key = self._ssh_credentials(uri)
-                job.nbd_port = self._alloc_port()
+                job.nbd_port = None if dry_run else self._alloc_port()
                 rspec = RestoreSpec(
                     command_template=cfg.config.runner.restore_command,
                     uri=uri,
                     input_dir=chain_dir,
-                    output_dir=output_dir,
+                    output_dir=next(iter(outputs.values())),
                     nbd_ip=hv.nbd_ip or hv.fqdn,
-                    nbd_port=job.nbd_port,
+                    nbd_port=job.nbd_port or 0,
                     nbd_tls=hv.nbd_tls,
                     until=until,
                     define=define,
@@ -531,36 +633,35 @@ class JobSubmitMixin:
                     ssh_user=restore_ssh_user,
                     ssh_private_key=restore_ssh_key,
                 )
-                # Per-disk file restore: virtnbdrestore's -d takes a single dev, so
-                # a subset of disks becomes one invocation per disk (all writing to
-                # the same output dir). Only meaningful for files-only restores;
-                # a define/full restore always runs once with every disk.
-                selected = [] if define else disks
-                if selected:
+                # virtnbdrestore's -d takes one dev and it writes one output
+                # dir: chosen disks, or disks for more than one pool, become
+                # a run per disk. A define always runs once with every disk.
+                if not define and (disks or len(paths) > 1):
                     argvs = [
-                        build_restore_argv(replace(rspec, disk=d)) for d in selected
+                        build_restore_argv(
+                            replace(rspec, disk=d, output_dir=outputs[d])
+                        )
+                        for d in into
                     ]
                 else:
                     argvs = [build_restore_argv(rspec)]
             if cloud:
                 handover = await self._cloudstack_restore_plan(
-                    cluster, vm, hv, mode, chain_dir, cfg, volumes
+                    cluster, vm, hv, mode, chain_dir, cfg, volumes, changes
                 )
                 handover.staged = staged
+                finish = functools.partial(self._cloudstack_handover, job, handover)
         except Exception as exc:
             raise JobError(f"failed to start: {exc}") from exc
         finally:
             for argv in probes:
                 self._add_command(job, "discovery", argv)
         job.hypervisor = hv.name
+        if dry_run:
+            return _Plan([], [])
         job.planned = True
         await self._persist_job(job)
         self._emit_event("job.planned", job)
-        finish = (
-            functools.partial(self._cloudstack_handover, job, handover)
-            if handover is not None
-            else None
-        )
         if rbd_plan is not None:
             return _Plan(
                 [],
@@ -570,11 +671,44 @@ class JobSubmitMixin:
             )
         return _Plan(
             argvs[0],
-            [output_dir],
+            sorted(set(outputs.values())),
             nbd_host=rspec.nbd_ip,
             extra_phases=argvs[1:],
             finish=finish,
         )
+
+    def _name_free(self, hv: Hypervisor, name: str, record: Any) -> None:
+        """Raises ValueError when `hv` has a domain named `name`."""
+        if self._rbd_virsh(hv, record, "domuuid", name).returncode == 0:
+            raise ValueError(f"hypervisor '{hv.name}' already has a VM named '{name}'")
+
+    async def _connect_nics(
+        self,
+        job: Job,
+        hv: Hypervisor,
+        name: str,
+        saved: list[nics.Nic],
+        chosen: list[nics.Choice],
+        log_file: TextIO | None,
+    ) -> None:
+        """After virtnbdrestore defined `name`: connect its NICs as chosen."""
+
+        def connect(record: Any) -> None:
+            args = ("dumpxml", "--inactive", "--security-info", name)
+            dumped = self._rbd_virsh(hv, record, *args)
+            if dumped.returncode != 0:
+                raise JobError(f"virsh dumpxml: {dumped.stderr.strip()}")
+            try:
+                xml = nics.rewrite(dumped.stdout, saved, chosen)
+            except (ValueError, ET.ParseError) as exc:
+                raise JobError(f"the VM is defined, its NICs are as saved: {exc}")
+            self._rbd_define(hv, xml, record)
+
+        try:
+            await self._rbd_thread(job, connect, phase="restore")
+        except _Cancelled:
+            return
+        self._rbd_say(job, log_file, "[nc-backup] NICs connected as chosen")
 
     async def submit_verify(
         self,
@@ -655,6 +789,18 @@ class JobSubmitMixin:
             ssh_dir=qemu_ssh_dir(),
             tls_dir=qemu_tls_dir(),
             kind=kind,
+        )
+
+    async def host_networks(self, hv: Hypervisor) -> "list[nics.HostNetwork]":
+        """What a restored VM's NICs can connect to on a hypervisor."""
+        cfg = self._config()
+        return await asyncio.to_thread(
+            nics.host_networks,
+            hv,
+            cfg.config.runner.virsh_command,
+            timeout=cfg.config.runner.discovery_timeout,
+            ssh_dir=qemu_ssh_dir(),
+            tls_dir=qemu_tls_dir(),
         )
 
     async def _restore_target(

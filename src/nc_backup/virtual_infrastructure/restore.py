@@ -27,6 +27,15 @@ def device_id(dev: str) -> int:
     return ord(match.group(1)) - ord("a")
 
 
+class Nic(BaseModel):
+    """A NIC as CloudStack has it, or as a new VM is to get it."""
+
+    network: str  # id
+    network_name: str | None = None
+    ip: str | None = None
+    mac: str | None = None
+
+
 class VmSpec(BaseModel):
     """What it takes to deploy a VM like this one, by CloudStack's ids."""
 
@@ -37,6 +46,7 @@ class VmSpec(BaseModel):
     offering: str
     template: str
     networks: list[str] = []  # the default NIC's first
+    nics: list[Nic] = []  # the same NICs in full; none in an older backup
     security_groups: list[str] = []
     account: str | None = None
     domain: str | None = None
@@ -53,6 +63,10 @@ class VmSpec(BaseModel):
         if self.account and self.domain:
             return {"account": self.account, "domainid": self.domain}
         return {}  # the API key's own account
+
+    @property
+    def saved_nics(self) -> list[Nic]:
+        return self.nics or [Nic(network=n) for n in self.networks]
 
 
 def vm_spec(item: dict) -> VmSpec | None:
@@ -82,6 +96,15 @@ def vm_spec(item: dict) -> VmSpec | None:
         offering=offering,
         template=template,
         networks=[n["networkid"] for n in nics],
+        nics=[
+            Nic(
+                network=n["networkid"],
+                network_name=text(n, "networkname"),
+                ip=text(n, "ipaddress"),
+                mac=text(n, "macaddress"),
+            )
+            for n in nics
+        ],
         security_groups=[g["id"] for g in ids("securitygroup", "id")],
         account=text(item, "account"),
         domain=text(item, "domainid"),
@@ -152,30 +175,53 @@ async def replace_disks(api: Api, uuid: str, volumes: dict[int, str], say: Say) 
         raise
 
 
+class Changes(BaseModel):
+    """Where a new VM differs from its `VmSpec`. None: as the spec has it."""
+
+    zone: str | None = None  # id
+    owner: dict[str, str] | None = None
+    offering: str | None = None
+    nics: list[Nic] | None = None  # the default NIC's first
+
+
 async def new_vm(
-    api: Api, spec: VmSpec, name: str, volumes: dict[int, str], say: Say
+    api: Api,
+    spec: VmSpec,
+    name: str,
+    volumes: dict[int, str],
+    say: Say,
+    changes: Changes | None = None,
 ) -> str:
     """Deploy a stopped VM like `spec` under `name`, with `volumes` (device id
     → volume) in place of the empty disks it is deployed with. Returns its id.
-    A VM that does not get its disks is left as it is."""
+    A VM that does not get its disks is left as it is. Security groups and
+    key pairs are an account's: another owner gets its own defaults."""
+    changes = changes or Changes()
+    owner = spec.owner if changes.owner is None else changes.owner
     params = {
-        "zoneid": spec.zone,
-        "serviceofferingid": spec.offering,
+        "zoneid": changes.zone or spec.zone,
+        "serviceofferingid": changes.offering or spec.offering,
         "templateid": spec.template,
         "name": name,
         "displayname": name,
         "startvm": "false",
-        **spec.owner,
+        **owner,
     }
-    if spec.networks:
+    if changes.nics is not None:
+        for i, nic in enumerate(changes.nics):
+            given = {"networkid": nic.network, "ip": nic.ip, "mac": nic.mac}
+            params |= {f"iptonetworklist[{i}].{k}": v for k, v in given.items() if v}
+    elif spec.networks:
         params["networkids"] = ",".join(spec.networks)
-    if spec.security_groups:
-        params["securitygroupids"] = ",".join(spec.security_groups)
+    if owner == spec.owner:
+        if spec.security_groups:
+            params["securitygroupids"] = ",".join(spec.security_groups)
+        if spec.keypairs:
+            params["keypairs"] = spec.keypairs
     if spec.boot_type and spec.boot_mode:
         params |= {"boottype": spec.boot_type, "bootmode": spec.boot_mode}
-    if spec.keypairs:
-        params["keypairs"] = spec.keypairs
-    params |= {f"details[0].{k}": v for k, v in spec.custom.items()}
+    if changes.offering in (None, spec.offering):
+        params |= {f"details[0].{k}": v for k, v in spec.custom.items()}
     result = await api.job("deployVirtualMachine", **params)
     vm = result.get("virtualmachine")
     if not isinstance(vm, dict) or not isinstance(vm.get("id"), str):
