@@ -1305,7 +1305,9 @@ longer has the chain's newest snapshot.
   the VM's Ceph client can't use is written as the libvirt pool itself
   reaches Ceph (the monitors, cephx user and secret uuid of its `<source>`),
   and the VM defined gets its disk there the same way: a host of another
-  cluster need not know the VM's client. A pool neither can use fails the
+  cluster need not know the VM's client. A disk left in its own pool is
+  restored that way too where the host has no libvirt secret of the uuid the
+  saved definition names (`virsh secret-dumpxml`). A pool neither can use fails the
   job before any image is created, and so does a chain whose disks do not
   end at the same backup. The saved boot files are
   put back before the VM is defined, and the TPM state under the new VM's uuid

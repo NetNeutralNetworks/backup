@@ -1196,28 +1196,46 @@ class RbdJobsMixin:
         # Ceph pool → its libvirt pool's `<source>` and Ceph client, where the
         # restore and the VM defined take those in place of the VM's own.
         own: dict[str, tuple[ET.Element, rbd.CephAuth]] = {}
+        via = next(iter(sources.values()), None)
+
+        def quiet(argv: list[str]) -> None:
+            pass
+
+        def as_its_pool(ceph_pool: str, refusal: str) -> None:
+            access = self._rbd_pool_access(hv, libvirt_pool[ceph_pool])
+            stats = rbd.pool_stats(ceph_pool)
+            if access is None or (
+                self._rbd(hv, replace(via, auth=access[1]), stats, quiet).returncode
+                != 0
+            ):
+                raise ValueError(refusal)
+            own[ceph_pool] = access
+
         for ceph_pool in sorted({pools[p] for p in into.values()} if sources else ()):
             # The VM's Ceph client must be able to use the pool too. A host
             # that does not know that client takes the pool's.
-            via = next(iter(sources.values()))
-            stats = rbd.pool_stats(ceph_pool)
-            result = self._rbd(hv, via, stats, lambda argv: None)
-            if result.returncode == 0:
-                continue
-            access = self._rbd_pool_access(hv, libvirt_pool[ceph_pool])
-            if access is None or (
-                self._rbd(
-                    hv, replace(via, auth=access[1]), stats, lambda argv: None
-                ).returncode
-                != 0
-            ):
-                raise ValueError(
-                    str(_failed(f"Ceph pool '{ceph_pool}': rbd pool stats", result))
-                )
-            own[ceph_pool] = access
+            result = self._rbd(hv, via, rbd.pool_stats(ceph_pool), quiet)
+            if result.returncode != 0:
+                failed = _failed(f"Ceph pool '{ceph_pool}': rbd pool stats", result)
+                as_its_pool(ceph_pool, str(failed))
+        devs = in_chain if name or not disks else disks
+        # A disk that stays in its own pool: on a host without the secret of
+        # the VM's Ceph client, as that pool reaches Ceph too.
+        kept = {sources[d].pool for d in devs if d in sources and d not in into}
+        kept = kept & set(libvirt_pool) - set(own)
+        secret = via.auth.secret if via is not None and via.auth else None
+        if secret and kept:
+            if self._rbd_virsh(hv, quiet, "secret-dumpxml", secret).returncode != 0:
+                for ceph_pool in sorted(kept):
+                    as_its_pool(
+                        ceph_pool,
+                        f"hypervisor '{hv.name}' has no libvirt secret {secret}, of "
+                        f"the VM's Ceph client, and its pool for '{ceph_pool}' "
+                        "names none that works",
+                    )
         stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
         targets: dict[str, tuple[rbd.Image, list[pathlib.Path]]] = {}
-        for dev in in_chain if name or not disks else disks:
+        for dev in devs:
             if dev not in sources or not files.get(dev):
                 raise ValueError(f"disk '{dev}' is not in this backup")
             ceph_pool = pools[into[dev]] if dev in into else None
