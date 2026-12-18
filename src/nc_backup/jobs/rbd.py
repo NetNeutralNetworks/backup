@@ -49,9 +49,9 @@ _TIMED_OUT = 124
 _SSH_FAILED = 255
 _HASH_CHUNK = 1 << 20
 _PROGRESS_SECONDS = 1.0  # between two progress frames of an import or verify
-# Disks exported at once, each over its own hypervisor session (below sshd's
-# default MaxStartups of 10).
-_PARALLEL_EXPORTS = 4
+# A VM's disks exported or imported at once, each over its own hypervisor
+# session (below sshd's default MaxStartups of 10).
+_PARALLEL_DISKS = 4
 
 Record = Callable[[list[str]], None]
 
@@ -816,7 +816,7 @@ class RbdJobsMixin:
         an export that cannot finish stops the others."""
         run, chain = job.rbd, job.output_dir
         assert run is not None and chain is not None
-        gate, stop = asyncio.Semaphore(_PARALLEL_EXPORTS), asyncio.Event()
+        gate, stop = asyncio.Semaphore(_PARALLEL_DISKS), asyncio.Event()
 
         async def export(dev: str, image: rbd.Image) -> tuple[int, bool]:
             final = chain / rbd.data_file(dev, job.level, run.ident)
@@ -1232,48 +1232,9 @@ class RbdJobsMixin:
                     phase="restore",
                 )
                 created.append(image)
-            for dev, (image, files) in plan.disks.items():
-                for path in files:
-                    argv = self._rbd_argv(
-                        hv, image, rbd.import_diff(image), stream=True
-                    )
-                    self._rbd_say(
-                        job,
-                        log_file,
-                        f"[nc-backup] importing {path.name} into {image.spec}",
-                    )
-                    with path.open("rb") as data:
-                        progress = asyncio.ensure_future(
-                            self._rbd_import_progress(job, data, path.name)
-                        )
-                        try:
-                            rc, timed_out = await self._rbd_import(
-                                job, argv, data, log_file
-                            )
-                        finally:
-                            progress.cancel()
-                    if timed_out or job.status == "cancelling":
-                        return rc, timed_out
-                    if rc != 0:
-                        raise JobError(
-                            f"rbd import-diff of {path.name} into {image.spec} "
-                            f"failed (exit code {rc})"
-                        )
-                    self._publish(
-                        job, "progress", f"Importing {path.name}: 100% complete...done."
-                    )
-                # The diffs brought the backup's snapshots along.
-                await self._rbd_thread(
-                    job,
-                    self._rbd_clear_snapshots,
-                    hv,
-                    {dev: image},
-                    None,
-                    phase="restore",
-                )
-                self._rbd_say(
-                    job, log_file, f"[nc-backup] restored {dev} to {image.spec}"
-                )
+            rc, timed_out = await self._rbd_import_disks(job, plan, log_file)
+            if rc != 0 or timed_out or job.status == "cancelling":
+                return rc, timed_out
             try:
                 boot = vmstate.boot_files(plan.saved_xml)
             except vmstate.InvalidPath as exc:
@@ -1310,6 +1271,77 @@ class RbdJobsMixin:
                 ):
                     self._rbd_say(job, log_file, f"[nc-backup] {failure}")
 
+    async def _rbd_import_disks(
+        self, job: Job, plan: RbdRestore, log_file: TextIO | None
+    ) -> tuple[int, bool]:
+        """Apply each disk's diffs in order, the disks side by side. Returns
+        the first import that timed out or failed as (rc, timed_out); an import
+        that cannot finish stops the others."""
+        gate, stop = asyncio.Semaphore(_PARALLEL_DISKS), asyncio.Event()
+
+        async def restore(
+            dev: str, image: rbd.Image, files: list[pathlib.Path]
+        ) -> tuple[int, bool]:
+            async with gate:
+                for path in files:
+                    if stop.is_set():  # another disk failed
+                        return -1, False
+                    argv = self._rbd_argv(
+                        plan.hv, image, rbd.import_diff(image), stream=True
+                    )
+                    self._rbd_say(
+                        job,
+                        log_file,
+                        f"[nc-backup] importing {path.name} into {image.spec}",
+                    )
+                    with path.open("rb") as data:
+                        progress = asyncio.ensure_future(
+                            self._rbd_import_progress(job, data, path.name)
+                        )
+                        try:
+                            rc, timed_out = await self._rbd_import(
+                                job, argv, data, log_file, dev
+                            )
+                        finally:
+                            progress.cancel()
+                    if timed_out or job.status == "cancelling":
+                        return rc, timed_out
+                    if rc != 0:
+                        raise JobError(
+                            f"rbd import-diff of {path.name} into {image.spec} "
+                            f"failed (exit code {rc})"
+                        )
+                    self._publish(
+                        job, "progress", f"Importing {path.name}: 100% complete...done."
+                    )
+                # The diffs brought the backup's snapshots along.
+                await self._rbd_thread(
+                    job,
+                    self._rbd_clear_snapshots,
+                    plan.hv,
+                    {dev: image},
+                    None,
+                    phase="restore",
+                )
+                self._rbd_say(
+                    job, log_file, f"[nc-backup] restored {dev} to {image.spec}"
+                )
+            return 0, False
+
+        tasks = [
+            asyncio.ensure_future(restore(dev, image, files))
+            for dev, (image, files) in plan.disks.items()
+        ]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            stop.set()
+            for proc in self._live_procs(job):
+                self._signal(proc, signal.SIGTERM)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return next(((rc, t) for rc, t in results if t or rc != 0), (0, False))
+
     def _rbd_create(
         self, hv: Hypervisor, image: rbd.Image, options: list[str], record: Record
     ) -> None:
@@ -1318,12 +1350,20 @@ class RbdJobsMixin:
             raise _failed(f"rbd create {image.spec}", result)
 
     async def _rbd_import(
-        self, job: Job, argv: list[str], data: BinaryIO, log_file: TextIO | None
+        self,
+        job: Job,
+        argv: list[str],
+        data: BinaryIO,
+        log_file: TextIO | None,
+        label: str,
     ) -> tuple[int, bool]:
         """Run one import fed with the stream of diff file `data`: the file
-        itself, or what a compressed one unpacks to. Returns (rc, timed_out)."""
+        itself, or what a compressed one unpacks to; its output lines carry
+        `label`. Returns (rc, timed_out)."""
         if not rbddiff.is_compressed(data):
-            result = await self._exec_phase(job, argv, "restore", log_file, stdin=data)
+            result = await self._exec_phase(
+                job, argv, "restore", log_file, stdin=data, label=label
+            )
             job.streamed_bytes += data.tell()
             return result
         read_end, write_end = os.pipe()
@@ -1333,7 +1373,7 @@ class RbdJobsMixin:
             # Closed when the import is over, so a pump still writing stops.
             with open(read_end, "rb") as source:
                 rc, timed_out = await self._exec_phase(
-                    job, argv, "restore", log_file, stdin=source
+                    job, argv, "restore", log_file, stdin=source, label=label
                 )
         finally:
             try:
