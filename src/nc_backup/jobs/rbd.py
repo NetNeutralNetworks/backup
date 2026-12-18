@@ -227,11 +227,13 @@ def _tee(
     packer = None if level is None else rbddiff.Compressor(out, level)
     write = out.write if packer is None else packer.write
     size = 0
+    buffer = memoryview(bytearray(_HASH_CHUNK))  # reused: no allocation per read
     with open(pipe, "rb", buffering=0) as source:
-        while chunk := source.read(_HASH_CHUNK):
+        while n := source.readinto(buffer):
+            chunk = buffer[:n]
             digest.update(chunk)
             write(chunk)
-            size += len(chunk)
+            size += n
             if indexer is not None:
                 try:
                     indexer.feed(chunk)
