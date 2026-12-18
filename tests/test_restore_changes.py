@@ -622,13 +622,18 @@ def test_a_zones_lists_are_served(tmp_path, monkeypatch):
     api = FakeCloudStack(lists=LISTS)
     monkeypatch.setattr(clusters_router, "Api", api)
     base = "/api/v1/clusters/zone/cloudstack"
-    with _client(cfg, tmp_path) as c:
-        assert c.get(f"{base}/domains").status_code == 200
-        assert c.get(f"{base}/owners", params={"domain": UUID}).status_code == 200
-        assert c.get(f"{base}/offerings").status_code == 200
-        assert c.get(f"{base}/templates", params={"project": UUID}).status_code == 200
-        assert c.get(f"{base}/owners", params={"domain": "x"}).status_code == 422
-        assert c.get(f"{base}/networks", params={"project": UUID}).status_code == 200
-        assert api.asked[-1] == ("listNetworks", {"projectid": UUID})
-        assert c.get(f"{base}/networks", params={"account": "a"}).status_code == 400
-        assert c.get(f"{base}/templates", params={"domain": UUID}).status_code == 400
+    # These lookups don't need the background inventory poller.
+    c = _client(cfg, tmp_path)
+    assert c.get(f"{base}/domains").json()["domains"][0]["id"] == "d-1"
+    owners = c.get(f"{base}/owners", params={"domain": UUID}).json()
+    assert owners["projects"][0]["id"] == "p-1"
+    assert ("listAccounts", {"domainid": UUID}) in api.asked
+    assert c.get(f"{base}/offerings").json()["offerings"][0]["id"] == "o-1"
+    templates = c.get(f"{base}/templates", params={"project": UUID}).json()
+    assert templates["templates"][0]["id"] == "t-1"
+    networks = c.get(f"{base}/networks", params={"project": UUID}).json()
+    assert networks["networks"][0]["id"] == "n-1"
+    assert api.asked[-1] == ("listNetworks", {"projectid": UUID})
+    assert c.get(f"{base}/owners", params={"domain": "x"}).status_code == 422
+    assert c.get(f"{base}/networks", params={"account": "a"}).status_code == 400
+    assert c.get(f"{base}/templates", params={"domain": UUID}).status_code == 400

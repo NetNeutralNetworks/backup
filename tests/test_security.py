@@ -124,6 +124,34 @@ def _mint(
     )
 
 
+@pytest.mark.parametrize("with_cert", [True, False])
+def test_listener_marks_every_request_with_peer_credentials(monkeypatch, with_cert):
+    from nc_backup.auth import security
+
+    monkeypatch.setattr(security.H11Protocol, "connection_made", lambda self, t: None)
+    proto = security.ClientCertProtocol.__new__(security.ClientCertProtocol)
+    cert = {"subject": ((("commonName", GATEWAY_CN),),)} if with_cert else None
+    der = b"peer certificate" if with_cert else None
+    ssl = types.SimpleNamespace(
+        getpeercert=lambda binary_form=False: der if binary_form else cert
+    )
+    proto.connection_made(
+        types.SimpleNamespace(
+            get_extra_info=lambda key: ssl if key == "ssl_object" else None
+        )
+    )
+    for _ in range(2):
+        scope = {"type": "http", "extensions": {"other": {}}}
+        proto.scope = scope
+        # An absent marker would grant in-process privileges.
+        assert proto.scope is scope
+        assert scope["extensions"] == {
+            "other": {},
+            _TLS_CERT_EXT: cert,
+            _TLS_DER_EXT: der,
+        }
+
+
 # ---- RBAC: resolve_identity + require_perm ----------------------------------
 
 

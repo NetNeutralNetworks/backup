@@ -125,13 +125,11 @@ def _ingest(tmp_path, client, **over):
 # ---- config defaults -----------------------------------------------------
 
 
-def test_default_ingest_role_can_read_audit():
+def test_default_ingest_uses_the_read_only_cache_role():
     from nc_backup.config import GatewayConfig
-    from nc_backup.auth.rbac import BUILTIN_ROLES, Permission
 
-    # Audit is mirrored unconditionally, so the default identity needs audit.read.
-    role = GatewayConfig().cache.ingest_role
-    assert Permission.AUDIT_READ in BUILTIN_ROLES[role]
+    # test_builtin_role_presets pins the cache role's exact read permissions.
+    assert GatewayConfig().cache.ingest_role == "cache"
 
 
 # ---- cache store ---------------------------------------------------------

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 
 import pytest
@@ -20,6 +21,7 @@ from nc_backup.hypervisor import discovery, hostkeys
 from nc_backup.cli.ca import generate_ca, issue_client_cert, issue_server_cert
 from nc_backup.config import ADMIN_CN, METRICS_CN, GATEWAY_CN
 from nc_backup.hypervisor.discovery import DomainLocation
+from nc_backup.jobs.manager import JobManager
 
 
 def fake_locate(
@@ -82,6 +84,29 @@ def json_record(message: str, level: str = "INFO", **extra: str) -> str:
 def json_log(message: str, level: str = "INFO") -> str:
     """A shell line for a stub tool: log one `--json` record to stderr."""
     return f"echo {shlex.quote(json_record(message, level))} >&2\n"
+
+
+@pytest.fixture(scope="session")
+def _stub_tools(tmp_path_factory):
+    tools = tmp_path_factory.mktemp("tools")
+    (tools / "virsh").symlink_to("/bin/false")
+    return tools
+
+
+@pytest.fixture(autouse=True)
+def _isolate_hypervisors(request, monkeypatch, _stub_tools):
+    """Keep inventory and NBD probes local. Per-test virsh stubs take precedence."""
+    if request.node.path.parent.name == "lab":
+        return
+    monkeypatch.setenv("PATH", str(_stub_tools), prepend=os.pathsep)
+    probe = JobManager._nbd_port_free
+
+    async def local_only(host, port):
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            return True
+        return await probe(host, port)
+
+    monkeypatch.setattr(JobManager, "_nbd_port_free", staticmethod(local_only))
 
 
 @pytest.fixture(autouse=True)

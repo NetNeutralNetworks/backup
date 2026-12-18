@@ -423,8 +423,15 @@ def test_await_ready_zero_timeout_waits_but_returns_when_ready(tmp_path):
     """0 = no deadline; it must still return promptly once the device is ready."""
     mgr = make_manager(tmp_path, mount_ready_timeout_seconds=0)
     session = make_session(tmp_path)
-    session.ready_event.set()
-    asyncio.run(mgr._await_ready(session))  # returns without timing out
+
+    async def scenario():
+        waiting = asyncio.create_task(mgr._await_ready(session))
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        session.ready_event.set()
+        await asyncio.wait_for(waiting, timeout=2)
+
+    asyncio.run(scenario())
 
 
 def test_open_rejects_unknown_disk(tmp_path, monkeypatch):

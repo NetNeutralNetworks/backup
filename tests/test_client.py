@@ -675,28 +675,36 @@ def test_backup_of_several_vms_is_one_batch(monkeypatch):
 
 
 def test_arguments_stay_one_path_segment(monkeypatch):
-    """A `/`, `..` or `?` in an argument never sends a request to another route."""
     paths = []
 
-    def fake_req(args, method, path, **kw):
-        paths.append((method, path))
+    def handle(request):
+        paths.append((request.method, request.url.raw_path))
         return httpx.Response(200, json={})
 
-    monkeypatch.setattr(client, "_api_request", fake_req)
-    parser = client.build_parser()
-    for argv in (
-        ["backups", "rm", "../../clusters/c1", "2026-12", "chain-1?x=1", "--force"],
-        ["vms", "get", "c1", "../../config"],
-    ):
-        args = parser.parse_args(argv)
-        args.func(args)
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(
+        client, "_transport", lambda args: ("https://api", {"transport": transport})
+    )
+    assert client.main(["backups", "rm", "u", "r", "c?x=1", "--force"]) == 0
+    assert client.main(["clusters", "get", "a b#c"]) == 0
     assert paths == [
-        (
-            "DELETE",
-            "/api/v1/vms/..%2F..%2Fclusters%2Fc1/backups/2026-12/chain-1%3Fx%3D1",
-        ),
-        ("GET", "/api/v1/clusters/c1/vms/..%2F..%2Fconfig"),
+        ("DELETE", b"/api/v1/vms/u/backups/r/c%3Fx%3D1?force=true"),
+        ("GET", b"/api/v1/clusters/a%20b%23c"),
     ]
+
+    paths.clear()
+    for argv in (
+        ["jobs", "get", ".."],
+        ["jobs", "cancel", "j1", ".."],
+        ["config", "get", "."],
+        ["vms", "get", "c1", "../../config"],
+        ["backups", "rm", "u", "r", "..", "--force"],
+        ["mounts", "close", ""],
+        ["storage", ""],
+    ):
+        with pytest.raises(SystemExit, match="invalid URL path segment"):
+            client.main(argv)
+    assert not paths
 
 
 def test_cancel_of_several_jobs_tries_each(monkeypatch, capsys):

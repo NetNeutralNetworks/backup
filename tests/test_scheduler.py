@@ -32,7 +32,7 @@ def _cfg(tmp_path, schedule="0 0 * * *"):
 
 
 def test_reload_schedules_only_vms_with_schedule(tmp_path):
-    cfg = _cfg(tmp_path)
+    cfg = _cfg(tmp_path, schedule="* * 2,15 * *")
     sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)
     sched.reload()
     assert set(sched.next_runs()) == {"a1a1a1a1-1111-1111-1111-111111111111"}
