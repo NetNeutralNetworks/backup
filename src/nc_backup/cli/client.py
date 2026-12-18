@@ -1177,7 +1177,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 
 def _cmd_jobs_cancel(args: argparse.Namespace) -> int:
-    return _emit(args, _api_request(args, "POST", f"/api/v1/jobs/{args.id}/cancel"))
+    """Cancel each job, queued or running; non-zero if any could not be."""
+    rc = 0
+    for job_id in args.ids:
+        path = f"/api/v1/jobs/{quote(job_id, safe='')}/cancel"
+        rc |= _emit(args, _api_request(args, "POST", path))
+    return rc
 
 
 # Terminal job states that mean the job did not succeed; a followed stream
@@ -1661,12 +1666,14 @@ def _add_job_commands(subparsers: Any) -> None:
     for op, fn, helptext in (
         ("get", _cmd_jobs_get, "show one job"),
         ("log", _cmd_jobs_log, "print a job's stored log"),
-        ("cancel", _cmd_jobs_cancel, "cancel a running job"),
         ("stream", _cmd_jobs_stream, "follow a job's live output (SSE)"),
     ):
         p = jobs_sub.add_parser(op, help=helptext)
         p.add_argument("id", help="job id")
         p.set_defaults(func=fn)
+    p = jobs_sub.add_parser("cancel", help="cancel queued or running jobs")
+    p.add_argument("ids", nargs="+", metavar="id", help="job id")
+    p.set_defaults(func=_cmd_jobs_cancel)
 
     events = subparsers.add_parser("events", help="follow global job events (SSE)")
     events.set_defaults(func=_cmd_events)

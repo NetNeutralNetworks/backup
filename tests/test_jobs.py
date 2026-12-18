@@ -772,6 +772,49 @@ def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
     asyncio.run(scenario())
 
 
+def test_a_job_is_cancelled_before_it_is_planned(tmp_path, monkeypatch):
+    """A queued job still asking the hypervisor, or waiting its turn to, is
+    cancelled at once: nothing runs, and its VM takes the next job."""
+    import threading
+
+    asked, release = threading.Event(), threading.Event()
+
+    def slow_locate(*args, **kwargs):
+        asked.set()
+        release.wait(10)
+        return fake_locate(*args, **kwargs)
+
+    monkeypatch.setattr(discovery, "locate", slow_locate)
+    stub = tmp_path / "vnb"
+    stub.write_text(f"#!/bin/bash\ntouch {tmp_path}/ran\n")
+    stub.chmod(0o755)
+    vms = [{"uuid": f"a1a1a1a1-1111-1111-1111-11111111111{i}"} for i in (1, 2)]
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "r", "dir": str(tmp_path / "b")}]},
+        config={"runner": {"backup_command": str(stub)}},
+        clusters=[
+            {"name": "c1", "hypervisors": [{"name": "h", "fqdn": "h"}], "vms": vms}
+        ],
+    )
+
+    async def scenario():
+        jm = JobManager(lambda: cfg)
+        cluster = cfg.clusters[0]
+        first = await jm.submit_backup(cluster, cluster.vms[0], "copy")
+        second = await jm.submit_backup(cluster, cluster.vms[1], "copy")
+        await asyncio.to_thread(asked.wait, 10)  # the first is asking the host
+        assert (first.status, second.status) == ("queued", "queued")
+        assert await jm.cancel(second.id) and await jm.cancel(first.id)
+        await asyncio.wait_for(first.done.wait(), 5)
+        await asyncio.wait_for(second.done.wait(), 5)
+        release.set()
+        return jm, first, second
+
+    jm, first, second = asyncio.run(scenario())
+    assert (first.status, second.status) == ("cancelled", "cancelled")
+    assert jm._active == {} and not (tmp_path / "ran").exists()
+
+
 def test_global_events_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", fake_locate)
     stub = tmp_path / "vnb"
