@@ -241,10 +241,11 @@ def build_map_argv(
 ) -> list[str]:
     """virtnbdmap argv: map a chain to an NBD block device for read-only browsing.
 
-    `data_files` is the ordered sequence to replay — base image first, then
-    increments up to the restore point — passed as one comma-separated `-f` value
-    and replayed onto an nbdkit copy-on-write overlay, so the backup files are
-    never modified. Fewer increments = an earlier point in time.
+    `data_files` is the chain — base image first, then increments up to the
+    restore point — passed as one comma-separated `-f` value. Reads come from
+    the newest file holding each block; writes go to an nbdkit copy-on-write
+    overlay, so the backup files are never modified. Fewer increments = an
+    earlier point in time.
 
     `listen_port` (`-p`) MUST be distinct per mount: nbdkit defaults to the standard
     NBD port 10809, so a second mount would fail with "Address already in use".
@@ -262,6 +263,10 @@ def build_map_argv(
         ",".join(str(f) for f in data_files),
         "-d",
         device,
+        # nbdkit's request size limit: virtnbdmap's default 4096 splits every
+        # read into 4 KiB plugin calls, about 5x slower.
+        "-b",
+        "4M",
     ]
     if listen_port is not None:
         argv += ["-p", str(listen_port)]

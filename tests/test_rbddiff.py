@@ -105,6 +105,12 @@ def test_read_rejects_malformed(tmp_path, records, magic, message):
 # ---- ChainImage ---------------------------------------------------------------
 
 
+def _read(image, offset, length):
+    buf = bytearray(length)
+    image.pread(buf, offset)
+    return bytes(buf)
+
+
 def _layer(tmp_path, name, size, *records):
     path = tmp_path / name
     path.write_bytes(rbddiff.MAGIC + _size(size) + b"".join(records) + b"e")
@@ -118,21 +124,22 @@ def test_chain_image_latest_write_or_zero_wins(tmp_path):
     image = rbddiff.ChainImage([full, inc1, inc2])
     try:
         assert image.size == 32
-        whole = image.pread(0, 32)
+        whole = _read(image, 0, 32)
         assert whole == (
             b"AAAAccdd" + bytes(8) + bytes(4) + b"BBBB" + bytes(4) + b"eeee"
         )
-        # Any window reads the same bytes; a read past the end is cut short.
+        # Any window reads the same bytes; past the end it reads zeros.
+        padded = whole + bytes(40)
         for offset in range(33):
             for length in (1, 3, 9, 40):
-                assert image.pread(offset, length) == whole[offset : offset + length]
+                assert _read(image, offset, length) == padded[offset : offset + length]
     finally:
         image.close()
     # The chain up to an earlier point is an earlier state of the disk.
     earlier = rbddiff.ChainImage([full, inc1])
     assert (
-        earlier.pread(0, 8) == b"AAAAcccc"
-        and earlier.pread(16, 8) == bytes(4) + b"BBBB"
+        _read(earlier, 0, 8) == b"AAAAcccc"
+        and _read(earlier, 16, 8) == bytes(4) + b"BBBB"
     )
     earlier.close()
 
@@ -142,7 +149,7 @@ def test_chain_image_shrink_then_grow_reads_zero(tmp_path):
     shrunk = _layer(tmp_path, "inc1", 8)
     grown = _layer(tmp_path, "inc2", 16, _write(12, b"zz"))
     image = rbddiff.ChainImage([full, shrunk, grown])
-    assert image.pread(0, 16) == b"A" * 8 + bytes(4) + b"zz" + bytes(2)
+    assert _read(image, 0, 16) == b"A" * 8 + bytes(4) + b"zz" + bytes(2)
     image.close()
 
 
@@ -152,6 +159,9 @@ def test_chain_image_rejects_a_broken_file(tmp_path):
     torn.write_bytes(rbddiff.MAGIC + _size(16))
     with pytest.raises(rbddiff.DiffError):
         rbddiff.ChainImage([full, torn])
+    overlapping = _layer(tmp_path, "inc2", 16, _write(0, b"BB"), _write(1, b"CC"))
+    with pytest.raises(rbddiff.DiffError, match="overlapping"):
+        rbddiff.ChainImage([full, overlapping])
 
 
 def _sample(tmp_path):
@@ -160,7 +170,7 @@ def _sample(tmp_path):
         _name(b"f", b"ncbackup-c-0"),
         _name(b"t", b"ncbackup-c-1"),
         _size(1 << 20),
-        _write(4096, b"A" * 5000),
+        _write(4096, b"A" * 4000),
         _zero(8192, 4096),
         _write(65536, b"B" * 100),
         b"e",
@@ -290,7 +300,15 @@ def test_a_compressed_file_holds_the_same_stream(tmp_path):
     # Its extents sit where they do in the stream.
     diff = rbddiff.read(packed)
     plain = rbddiff.read(path)
-    assert (diff.frames, diff.extents) == (frames, plain.extents)
+    assert (tuple(diff.frames), diff.frame, diff.extents) == (
+        frames,
+        rbddiff.FRAME,
+        plain.extents,
+    )
+    # A backup indexes the stream as it passes: the same Diff as a walk.
+    indexer = rbddiff.Indexer()
+    indexer.feed(raw)
+    assert indexer.finish(frames, rbddiff.FRAME) == diff
     assert rbddiff.read(packed, header_only=True) == rbddiff.read(
         path, header_only=True
     )
@@ -303,6 +321,12 @@ def test_a_compressed_file_holds_the_same_stream(tmp_path):
     with odd.open("rb") as f:
         assert b"".join(rbddiff.stream(f, found)) == raw
     assert tuple(found) == odd_frames and len(odd_frames) == 4
+    # One frame: its size says nothing, a walk and a backup agree all the same.
+    small = _sample(tmp_path)
+    one, one_frames = _compressed(small, "one.data")
+    indexer = rbddiff.Indexer()
+    indexer.feed(small.read_bytes())
+    assert len(one_frames) == 1 and indexer.finish(one_frames) == rbddiff.read(one)
 
 
 def test_compressed_index_round_trip(tmp_path):
@@ -317,17 +341,46 @@ def test_compressed_index_round_trip(tmp_path):
         (0, *(f + rbddiff.FRAME * 2 for f in diff.frames[1:])),
         (*diff.frames[:2], *diff.frames[:2]),
     ):
-        bad = rbddiff.Diff(None, diff.to_snap, diff.size, diff.extents, frames)
+        bad = rbddiff.Diff(
+            None, diff.to_snap, diff.size, diff.extents, frames, diff.frame
+        )
         rbddiff.write_index(rbddiff.index_path(packed), bad, size)
         with pytest.raises(rbddiff.DiffError, match="frame offsets"):
             rbddiff.read_index(packed)
     # An extent past the frames' stream too.
     far = rbddiff.Extent(0, 4096, 5 * rbddiff.FRAME)
-    bad = rbddiff.Diff(None, diff.to_snap, diff.size, (far,), diff.frames)
+    bad = rbddiff.Diff(None, diff.to_snap, diff.size, (far,), diff.frames, diff.frame)
     rbddiff.write_index(rbddiff.index_path(packed), bad, size)
     with pytest.raises(rbddiff.DiffError, match="outside the diff file"):
         rbddiff.read_index(packed)
     assert rbddiff.load(packed) == diff  # walked instead
+    # A frame size past the largest read, or none for a compressed file.
+    for frame in (0, (1 << 20) + 1):
+        bad = rbddiff.Diff(
+            None, diff.to_snap, diff.size, diff.extents, diff.frames, frame
+        )
+        rbddiff.write_index(rbddiff.index_path(packed), bad, size)
+        with pytest.raises(rbddiff.DiffError, match="bad index header"):
+            rbddiff.read_index(packed)
+
+
+def test_a_v1_index_describes_frames_of_1_mib(tmp_path, monkeypatch):
+    monkeypatch.setattr(rbddiff, "FRAME", 1 << 20)
+    path = _big(tmp_path)
+    packed, frames = _compressed(path)
+    monkeypatch.undo()
+    diff = rbddiff.read(packed)
+    assert diff.frame == 1 << 20 and len(frames) == 4
+    index = rbddiff.index_path(packed)
+    rbddiff.write_index(index, diff, packed.stat().st_size)
+    index.write_bytes(
+        index.read_bytes().replace(rbddiff.INDEX_MAGIC, b"ncbackup rbd index v1\n")
+    )
+    assert rbddiff.read_index(packed) == diff
+    image, plain = rbddiff.ChainImage([packed]), rbddiff.ChainImage([path])
+    assert _read(image, 0, 8 << 20) == _read(plain, 0, 8 << 20)
+    image.close()
+    plain.close()
 
 
 @pytest.mark.parametrize("indexed", [True, False])
@@ -353,7 +406,7 @@ def test_chain_image_reads_compressed_and_plain_files_alike(tmp_path, indexed):
             (3 << 20, rbddiff.FRAME),
             (0, 8 << 20),
         ):
-            assert image.pread(offset, length) == plain.pread(offset, length)
+            assert _read(image, offset, length) == _read(plain, offset, length)
         image.close()
     plain.close()
 
@@ -370,17 +423,21 @@ def test_damaged_compressed_files_are_refused(tmp_path):
     with pytest.raises(rbddiff.DiffError, match="zstd frame"):
         rbddiff.read(packed)
     image = rbddiff.ChainImage([packed])  # the index is sound
-    assert image.pread(0, 4096)
+    assert _read(image, 0, 4096)
     with pytest.raises(rbddiff.DiffError, match="zstd frame"):
-        image.pread(rbddiff.FRAME, 4096)
+        _read(image, rbddiff.FRAME, 4096)
     image.close()
-    # Frames of another size: not written by Compressor, so not read.
+    # A frame past the largest read, or frames of unequal size, are refused.
     whole = tmp_path / "whole.data"
-    whole.write_bytes(zstd.compress(path.read_bytes()))
+    whole.write_bytes(
+        zstd.compress(rbddiff.MAGIC + _size(4 << 20) + _write(0, bytes(2 << 20)) + b"e")
+    )
     with pytest.raises(rbddiff.DiffError, match="oversized"):
         rbddiff.read(whole)
     short = tmp_path / "short.data"
-    short.write_bytes(zstd.compress(rbddiff.MAGIC) + zstd.compress(_size(16) + b"e"))
+    short.write_bytes(
+        zstd.compress(rbddiff.MAGIC) + zstd.compress(_size(16)) + zstd.compress(b"e")
+    )
     with pytest.raises(rbddiff.DiffError, match="wrong size"):
         rbddiff.read(short)
     cut = tmp_path / "cut.data"

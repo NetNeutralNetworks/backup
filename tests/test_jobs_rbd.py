@@ -1431,7 +1431,7 @@ def test_compressed_backup_verifies_and_restores_the_stream(tmp_path, monkeypatc
         recorded = (chain / f"{name}.sha256").read_text().split()
         assert recorded == [hashlib.sha256(stream).hexdigest(), name]
         diff = rbddiff.read_index(path)
-        assert diff.frames == (0,) and diff == rbddiff.read(path)
+        assert tuple(diff.frames) == (0,) and diff == rbddiff.read(path)
     assert any("vda.full.data:" in x and "sha256 matches" in x for x in verify.lines)
     # The import got each stream, not the file; both count as streamed.
     assert [int(size) for _, _, size in lab.imports()] == [len(s) for s in streams]
@@ -1662,3 +1662,27 @@ def test_incomplete_increment_is_never_offered_or_verified(tmp_path, monkeypatch
         assert "incomplete" in verify.error
 
     asyncio.run(scenario())
+
+
+def test_verify_keeps_the_index_of_a_file_with_1_mib_frames(tmp_path, monkeypatch):
+    stream = (
+        rbddiff.MAGIC
+        + b"s"
+        + (8 << 20).to_bytes(8, "little")
+        + b"w"
+        + (0).to_bytes(8, "little")
+        + (3 << 20).to_bytes(8, "little")
+        + os.urandom(3 << 20)
+        + b"e"
+    )
+    path = tmp_path / "vda.full.data"
+    monkeypatch.setattr(rbddiff, "FRAME", 1 << 20)  # as files written before
+    with path.open("wb") as out:
+        packer = rbddiff.Compressor(out, 1)
+        packer.write(stream)
+        packer.finish()
+    monkeypatch.undo()
+    walked = rbddiff.read(path)
+    assert walked.frame == 1 << 20 and len(walked.frames) == 4
+    digest, diff = jobs_rbd._scan(path, lambda: False, lambda _: None)
+    assert digest == hashlib.sha256(stream).hexdigest() and diff == walked

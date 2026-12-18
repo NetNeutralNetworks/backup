@@ -205,14 +205,16 @@ def _scan(
     digest = hashlib.sha256()
     indexer = rbddiff.Indexer()
     frames: list[int] = []
+    frame = 0  # a compressed file's first piece is a whole frame
     with path.open("rb") as f:
         for chunk in rbddiff.stream(f, frames):
             if stop():
                 return None
+            frame = frame or len(chunk)
             digest.update(chunk)
             indexer.feed(chunk)
             progress(f.tell())
-    return digest.hexdigest(), indexer.finish(frames)
+    return digest.hexdigest(), indexer.finish(frames, frame)
 
 
 def _tee(
@@ -242,7 +244,7 @@ def _tee(
     frames = () if packer is None else packer.finish()
     out.flush()
     try:
-        diff = indexer.finish(frames) if indexer else None
+        diff = indexer.finish(frames, rbddiff.FRAME) if indexer else None
     except rbddiff.DiffError:
         diff = None
     return digest.hexdigest(), diff, size
