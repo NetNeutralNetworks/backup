@@ -535,7 +535,7 @@ class JobManager(
                 timed_out = True
                 job.error = f"timed out after {timeout:g}s"
                 logger.warning("job %s: %s; terminating", job.id, job.error)
-                self._publish(job, "line", f"[nc-backup] {job.error}; terminating")
+                self._say(job, log_file, f"[nc-backup] {job.error}; terminating")
                 self._signal(proc, signal.SIGTERM)
                 if job.kill_task is None:
                     job.kill_task = asyncio.create_task(self._kill_after_grace(job))
@@ -599,8 +599,8 @@ class JobManager(
             "reallocate-port-retry": (False, "moving to another NBD port"),
         }.get(failure.remediation or "", (False, "recovering"))
         logger.info("job %s: %s; %s and retrying once", job.id, failure.name, action)
-        self._publish(
-            job, "line", f"[nc-backup] {failure.name}: {action} and retrying once"
+        self._say(
+            job, log_file, f"[nc-backup] {failure.name}: {action} and retrying once"
         )
         await self._run_recovery(job, checkpoints=checkpoints)
         if failure.remediation == "reallocate-port-retry" and nbd_host:
@@ -746,7 +746,7 @@ class JobManager(
                     # been queued for hours, and the hypervisor may have picked up
                     # a listener on the reserved port since.
                     argv, *rest = await self._rebind_nbd_port(
-                        job, [argv, *(extra_phases or [])], nbd_host
+                        job, [argv, *(extra_phases or [])], nbd_host, log_file
                     )
                     extra_phases = rest or None
                 # Sample this phase only; a backup's inline verify gets its own
@@ -803,9 +803,9 @@ class JobManager(
                         if job.verify:
                             await self._verify_after_backup(job, mkdirs, log_file)
                         else:
-                            self._publish(
+                            self._say(
                                 job,
-                                "line",
+                                log_file,
                                 "[nc-backup] post-backup verify disabled for "
                                 "this VM; skipping",
                             )

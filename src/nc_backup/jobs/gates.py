@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import functools
 import logging
-from typing import Any
+from typing import Any, TextIO
 
 from .engine import (
     with_nbd_port,
@@ -94,7 +94,11 @@ class JobGatesMixin:
         )
 
     async def _rebind_nbd_port(
-        self, job: Job, argvs: list[list[str]], nbd_host: str | None
+        self,
+        job: Job,
+        argvs: list[list[str]],
+        nbd_host: str | None,
+        log_file: TextIO | None,
     ) -> list[list[str]]:
         """Move the job to a free NBD port if its own is taken on the hypervisor.
 
@@ -114,9 +118,9 @@ class JobGatesMixin:
         logger.info(
             "job %s: nbd port %d busy on %s; using %d", job.id, stale, nbd_host, port
         )
-        self._publish(
+        self._say(
             job,
-            "line",
+            log_file,
             f"[nc-backup] NBD port {stale} in use on {nbd_host}; using {port}",
         )
         return [with_nbd_port(argv, port) for argv in argvs]

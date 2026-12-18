@@ -744,9 +744,9 @@ class JobSubmitMixin:
         except _Cancelled:
             return
         if chosen is not None:
-            self._rbd_say(job, log_file, "[nc-backup] NICs connected as chosen")
+            self._say(job, log_file, "[nc-backup] NICs connected as chosen")
         if rebind:
-            self._rbd_say(
+            self._say(
                 job, log_file, "[nc-backup] console on the host's default address"
             )
 
