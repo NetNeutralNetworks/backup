@@ -326,13 +326,17 @@ def test_retention_explicit_none_means_forever():
     assert config.retention_for(config.clusters[0].vms[0]) is None
 
 
-def test_retention_rejects_bad_unit_and_count():
-    with pytest.raises(ValidationError):
-        AppConfig(backup={"retention": {"count": 6, "unit": "fortnights"}})
-    with pytest.raises(ValidationError):
-        AppConfig(backup={"retention": {"count": 0, "unit": "days"}})
-    with pytest.raises(ValidationError):
-        AppConfig(backup={"retention": 6})  # bare int rejected; unit must be explicit
+@pytest.mark.parametrize(
+    "retention",
+    [
+        {"count": 6, "unit": "fortnights"},
+        {"count": 0, "unit": "days"},
+        6,  # a bare int: the unit must be explicit
+    ],
+)
+def test_retention_rejects_bad_unit_and_count(retention):
+    with pytest.raises(ValidationError, match="retention"):
+        AppConfig(config={"backup": {"retention": retention}})
 
 
 def test_vm_disk_selection_fields():

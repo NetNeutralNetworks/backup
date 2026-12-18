@@ -812,6 +812,31 @@ def test_backup_of_several_vms_is_one_batch(monkeypatch):
     assert not captured
 
 
+def test_arguments_stay_one_path_segment(monkeypatch):
+    """A `/`, `..` or `?` in an argument never sends a request to another route."""
+    paths = []
+
+    def fake_req(args, method, path, **kw):
+        paths.append((method, path))
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
+    parser = client.build_parser()
+    for argv in (
+        ["backups", "rm", "../../clusters/c1", "2026-12", "chain-1?x=1", "--force"],
+        ["vms", "get", "c1", "../../config"],
+    ):
+        args = parser.parse_args(argv)
+        args.func(args)
+    assert paths == [
+        (
+            "DELETE",
+            "/api/v1/vms/..%2F..%2Fclusters%2Fc1/backups/2026-12/chain-1%3Fx%3D1",
+        ),
+        ("GET", "/api/v1/clusters/c1/vms/..%2F..%2Fconfig"),
+    ]
+
+
 def test_cancel_of_several_jobs_tries_each(monkeypatch, capsys):
     paths = []
 
