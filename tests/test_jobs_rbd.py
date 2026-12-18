@@ -22,6 +22,7 @@ from nc_backup.repository import catalog
 from nc_backup.hypervisor import discovery, vmstate
 from nc_backup.jobs import cloudstack as cs_jobs
 from nc_backup.jobs import rbd as jobs_rbd
+from nc_backup.jobs.changes import Changes, NicChoice
 from nc_backup.ceph import rbd, rbddiff
 from nc_backup.config import AppConfig, CloudStackZone, state_dir
 from nc_backup.hypervisor.discovery import Disk
@@ -188,7 +189,12 @@ elif sub == "pool-dumpxml":
 elif sub == "dominfo":
     print("Autostart:      " + ("enable" if (state / "autostart").exists() else "disable"))
 elif sub == "domuuid":
+    if not (state / "defined.xml").exists():
+        print("error: failed to get domain", file=sys.stderr)
+        sys.exit(1)
     print("22222222-2222-2222-2222-222222222222\n")
+elif sub == "net-list":
+    print("n\nlab")
 elif sub == "define":
     (state / "defined.xml").write_text(open(sys.argv[4]).read())
     print("Domain defined from /dev/stdin")
@@ -1079,6 +1085,42 @@ def test_restore_redefine_keeps_the_name_only(tmp_path, monkeypatch, lab):
     assert domain.findtext("name") == UUID
     assert domain.find("uuid") is None
     assert domain.find(".//disk/source[@protocol='rbd']").get("name") in lab.images()
+
+
+def test_restore_takes_a_name_a_pool_per_disk_and_nic_choices(
+    tmp_path, monkeypatch, lab
+):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path, name="web")
+    changes = Changes(
+        name="web-copy",
+        pools={"vdb": "scratchpool"},
+        nics=(NicChoice(0, network="lab", keep_mac=True),),
+    )
+    _, job = _restore_scenario(jm, cfg, changes=changes)
+    assert (job.status, job.error) == ("succeeded", None)
+    vda, vdb = lab.images()
+    assert vda.startswith("libvirt/guest-vda-restored-")
+    assert vdb.startswith("scratch/guest-vdb-restored-")
+    domain = lab.defined()
+    assert domain.findtext("name") == "web-copy"  # as given, no timestamp
+    (nic,) = domain.iter("interface")
+    assert nic.find("source").attrib == {"network": "lab"}
+    assert nic.find("mac").get("address") == "52:54:00:00:00:01"
+    cluster = cfg.clusters[0]
+
+    def refusal(**changed) -> str:
+        submit = jm.submit_restore(cluster, cluster.vms[0], changes=Changes(**changed))
+        return asyncio.run(restore_refusal(submit))
+
+    # The host has that VM now, and no such network or pool.
+    assert "already has a VM named 'web-copy'" in refusal(name="web-copy")
+    nowhere = (NicChoice(0, network="nowhere"),)
+    assert "has no libvirt network 'nowhere'" in refusal(nics=nowhere)
+    assert "has no NIC 2" in refusal(nics=(NicChoice(1),))
+    assert "storage pool 'nope'" in refusal(pools={"vda": "nope"})
+    assert "'vdz', which is not restored" in refusal(pools={"vdz": "vms"})
+    assert len(lab.images()) == 2 and jm._active == {}
 
 
 def test_restore_never_touches_an_existing_image(tmp_path, monkeypatch, lab):

@@ -244,6 +244,23 @@ def chain_disks(names: Iterable[str]) -> list[str]:
     return _disks_from_matches(_parse_data_files(names))
 
 
+def saved_definition(chain_dir: pathlib.Path, until: str | None = None) -> str:
+    """The domain XML saved with restore point `until`, or the newest one.
+    Raises ValueError when the chain has none to read."""
+    configs = {p.name: p for p in chain_dir.glob("vmconfig.*.xml")}
+    try:
+        config = (
+            configs[f"vmconfig.{until}.xml"]
+            if until
+            else max(configs.values(), key=lambda p: p.stat().st_mtime)
+        )
+        return config.read_text(encoding="utf-8")
+    except (KeyError, ValueError, OSError) as exc:
+        raise ValueError(
+            f"no usable VM definition saved with this backup: {exc}"
+        ) from None
+
+
 def last_point(chain_dir: pathlib.Path) -> int | None:
     """Number of a chain's newest restore point (0 = only the base), or None
     when it has no base."""

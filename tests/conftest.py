@@ -185,12 +185,14 @@ def certs(tmp_path_factory) -> dict[str, str]:
 
 class FakeCloudStack:
     """Stands in for `cloudstack.Api`: one VM, the volumes and the zone's
-    pools. Every call that changes state is kept in `jobs`; one in `refuse`,
-    by its command or (command, id), fails."""
+    pools; `lists` answers any other list command. Every call that changes
+    state is kept in `jobs`; one in `refuse`, by its command or (command, id),
+    fails."""
 
-    def __init__(self, vm=None, volumes=(), pools=(), refuse=()):
+    def __init__(self, vm=None, volumes=(), pools=(), refuse=(), lists=None):
         self._vm, self.volumes, self.pools = vm, list(volumes), list(pools)
         self.refuse, self.jobs = set(refuse), []
+        self.lists, self.asked = lists or {}, []
 
     def __call__(self, server, *, timeout):
         return self
@@ -207,6 +209,9 @@ class FakeCloudStack:
     async def list(self, command, key, **params):
         if command == "listStoragePools":
             return self.pools
+        if command in self.lists:
+            self.asked.append((command, params))
+            return self.lists[command]
         assert command == "listVolumes", command
         of = params["virtualmachineid"]
         return [v for v in self.volumes if v.get("virtualmachineid") == of]

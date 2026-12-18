@@ -32,8 +32,9 @@ from nc_backup.config import (
     qemu_tls_dir,
 )
 from nc_backup.hypervisor import discovery
+from nc_backup.jobs.changes import Changes, NicChoice
 from nc_backup.jobs.manager import JobManager
-from nc_backup.virtual_infrastructure import cloudstack, restore
+from nc_backup.virtual_infrastructure import cloudstack, lookup, restore
 
 pytestmark = pytest.mark.skipif(
     "cloudstack" not in LAB,
@@ -475,8 +476,8 @@ def test_restore_into_cloudstack(tmp_path, cloud, admin, storage):
         pool = None if full.engine == "rbd" else own["storageid"]
         with pytest.raises(ValueError, match="CloudStack zone"):
             await jm.submit_restore(cluster, target, pool=pool, mode="define")
-        with pytest.raises(ValueError, match="stop it"):
-            await jm.submit_restore(cluster, target, pool=pool, mode="replace")
+        running = await run(jm.submit_restore, pool=pool, mode="replace")
+        assert running.status == "failed" and "stop it" in running.error
         as_volume = await run(jm.submit_restore, pool=pool, mode="volumes")
         new = await run(jm.submit_restore, pool=pool, mode="new_vm")
         await _cs(admin, "stopVirtualMachine", id=vm.id, forced="true")
@@ -544,3 +545,86 @@ def test_restore_into_cloudstack(tmp_path, cloud, admin, storage):
     (back,) = [v for v in volumes() if v.get("virtualmachineid") == vm.id]
     assert back["id"] == own["id"]
     assert "running" in _on_host(ip, f"virsh domstate {vm.instance_name}")
+
+
+def test_a_new_vm_takes_a_name_and_a_network(tmp_path, cloud, admin):
+    """What the role's keys list for a restore holds the VM's own owner,
+    network and offering; a new VM gets the name asked for and its NIC on the
+    network chosen, with a MAC of its own. A name its owner has is refused,
+    and so is the MAC address the VM still holds, before a disk is written."""
+    server, vms, _ = cloud
+    vm = vms[VMS["ceph"][0]]
+    for mine, lab in ((qemu_ssh_dir(), LAB_SSH_DIR), (qemu_tls_dir(), LAB_TLS_DIR)):
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.symlink_to(lab)
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]},
+        clusters=[
+            {"name": "zone", "cloudstack": _zone(vm), "protection": {"mode": "all"}}
+        ],
+        virtual_infrastructure=[server],
+    )
+    app = create_api_app(config=cfg, config_path=tmp_path / "c.yaml")
+    name = "ncb-named"
+
+    async def listed(command: str, key: str) -> list[dict]:
+        async with cloudstack.Api(admin, timeout=30) as api:
+            return await api.list(command, key)
+
+    async def scenario():
+        async with cloudstack.Api(server, timeout=30) as api:
+            spec = restore.vm_spec(await api.vm(vm.id))
+            assert spec.domain in {d.id for d in await lookup.domains(api)}
+            owners = await lookup.owners(api, spec.domain)
+            assert spec.account in {a.name for a in owners.accounts}
+            networks = await lookup.networks(api, vm.zone, spec.owner)
+            assert spec.nics[0].network in {n.id for n in networks}
+            assert spec.offering in {o.id for o in await lookup.offerings(api)}
+        await app.state.inventory.refresh()
+        effective = app.state.inventory.effective()
+        (cluster,) = effective.clusters
+        target = next(v for v in cluster.vms if v.uuid == vm.id)
+        jm = JobManager(lambda: effective)
+        full = await jm.submit_backup(cluster, target, None)
+        await full.done.wait()
+        changes = Changes(name=name, nics=(NicChoice(0, network=spec.nics[0].network),))
+        new = await jm.submit_restore(cluster, target, mode="new_vm", changes=changes)
+        await new.done.wait()
+        again = await jm.submit_restore(cluster, target, mode="new_vm", changes=changes)
+        await again.done.wait()
+        nic = NicChoice(0, network=spec.nics[0].network, keep_mac=True)
+        held = await jm.submit_restore(
+            cluster, target, mode="new_vm", changes=Changes(nics=(nic,))
+        )
+        await held.done.wait()
+        return spec, full, new, again, held
+
+    try:
+        spec, full, new, again, held = asyncio.run(scenario())
+        _succeeded(full, new)
+        assert again.status == "failed"
+        assert f"already has a VM named '{name}'" in again.error
+        assert held.status == "failed"
+        assert f"the VM still has {spec.nics[0].mac}" in held.error
+        volumes = asyncio.run(listed("listVolumes", "volume"))
+        assert not [v for v in volumes if v["name"].startswith(f"{vm.name}-restored")]
+        found = asyncio.run(listed("listVirtualMachines", "virtualmachine"))
+        (made,) = [v for v in found if v["name"] == name]
+        (nic,) = made["nic"]
+        assert (nic["networkid"], nic["isdefault"]) == (spec.nics[0].network, True)
+        assert nic["macaddress"] != spec.nics[0].mac
+    finally:
+        for made in asyncio.run(listed("listVirtualMachines", "virtualmachine")):
+            if made["name"] == name:
+                asyncio.run(
+                    _cs(admin, "destroyVirtualMachine", id=made["id"], expunge="true")
+                )
+        for volume in asyncio.run(listed("listVolumes", "volume")):
+            if volume["name"].startswith(name) and "vmname" not in volume:
+                asyncio.run(_cs(admin, "deleteVolume", id=volume["id"]))
+            if volume.get("virtualmachineid") == vm.id:
+                image = f"cloudstack/{volume['path']}"
+                for snap in _own_snaps(image):
+                    subprocess.run(
+                        [RBD, "snap", "rm", "--no-progress", f"{image}@{snap}"]
+                    )

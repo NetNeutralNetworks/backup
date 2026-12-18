@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import ipaddress
 import os
 import pathlib
 import posixpath
@@ -15,8 +16,9 @@ from typing import TYPE_CHECKING, TextIO
 from ..config import AppConfig, CloudStackServer, Cluster, Hypervisor, Vm
 from ..hypervisor import discovery
 from ..repository import catalog
-from ..virtual_infrastructure import restore
+from ..virtual_infrastructure import lookup, restore
 from ..virtual_infrastructure.cloudstack import Api, CloudStackError
+from .changes import Changes, NicChoice
 from .errors import JobError
 from .rbd import Record, _Cancelled, _failed
 
@@ -44,6 +46,7 @@ class CloudStackRestore:
     disks: dict[str, tuple[str, str]]
     # restored file → the name its pool lists it under
     staged: dict[pathlib.Path, pathlib.Path] = field(default_factory=dict)
+    changes: restore.Changes | None = None  # where a new VM differs from `spec`
 
 
 def server_of(cluster: Cluster, cfg: AppConfig) -> CloudStackServer:
@@ -59,15 +62,10 @@ def restored_files(
 ) -> dict[str, str]:
     """Target dev → the file name virtnbdrestore gives its disk: that of its
     source in the definition saved with the restore point."""
-    configs = {p.name: p for p in chain_dir.glob("vmconfig.*.xml")}
     try:
-        config = (
-            configs[f"vmconfig.{until}.xml"]
-            if until
-            else max(configs.values(), key=lambda p: p.stat().st_mtime)
-        )
-        saved = {d.dev: d.path for d in discovery.parse_disks(config.read_text())}
-    except (KeyError, ValueError, OSError, ET.ParseError) as exc:
+        xml = catalog.saved_definition(chain_dir, until)
+        saved = {d.dev: d.path for d in discovery.parse_disks(xml)}
+    except ET.ParseError as exc:
         raise ValueError(f"no usable VM definition saved with this backup: {exc}")
     backed_up = catalog.chain_disks(p.name for p in chain_dir.iterdir())
     names: dict[str, str] = {}
@@ -77,6 +75,106 @@ def restored_files(
             raise ValueError(f"disk '{dev}' is not in this backup")
         names[dev] = name
     return names
+
+
+async def vm_description(
+    cluster: Cluster, cfg: AppConfig, uuid: str, chain_dir: pathlib.Path
+) -> restore.VmSpec | None:
+    """A zone's VM as a restore takes it: from CloudStack while it has the VM,
+    else as saved with the chain."""
+    timeout = cfg.config.runner.discovery_timeout
+    try:
+        async with Api(server_of(cluster, cfg), timeout=timeout) as api:
+            live = await api.vm(uuid)
+    except CloudStackError:
+        live = None
+    spec = restore.vm_spec(live) if live is not None else None
+    return spec or CloudStackJobsMixin._cloudstack_saved_spec(chain_dir)
+
+
+async def _check_owner(api: Api, owner: dict[str, str]) -> None:
+    """Raises ValueError for an account or project CloudStack does not list."""
+    if "projectid" in owner:
+        found = await api.list("listProjects", "project", id=owner["projectid"])
+        what = f"project {owner['projectid']}"
+    else:
+        found = await api.list(
+            "listAccounts", "account", name=owner["account"], domainid=owner["domainid"]
+        )
+        found = [a for a in found if a.get("name") == owner["account"]]
+        what = f"account '{owner['account']}' in domain {owner['domainid']}"
+    if not found:
+        raise ValueError(f"CloudStack has no {what}")
+
+
+async def _new_vm_changes(
+    api: Api, zone: str, spec: restore.VmSpec, changes: Changes, exists: bool
+) -> restore.Changes | None:
+    """Where the new VM in zone `zone` differs from `spec`, checked against
+    CloudStack; None when it does not. `exists`: CloudStack still has the VM,
+    which holds its addresses. Raises ValueError."""
+    moved = spec.zone_name != zone
+    if not (moved or changes.owner or changes.offering or changes.nics is not None):
+        return None
+    made = restore.Changes(owner=changes.owner, offering=changes.offering)
+    if moved:
+        zones = {
+            z.get("name"): z.get("id") for z in await api.list("listZones", "zone")
+        }
+        if spec.zone_name not in zones or not isinstance(zones.get(zone), str):
+            # Its template and offering are another server's.
+            raise ValueError(
+                f"this server has no zone '{spec.zone_name}', which the VM was in"
+            )
+        made.zone = zones[zone]
+    if changes.offering:
+        if changes.offering not in {o.id for o in await lookup.offerings(api)}:
+            raise ValueError(f"CloudStack has no compute offering {changes.offering}")
+    if not (moved or changes.owner or changes.nics is not None):
+        return made
+    owner = changes.owner or spec.owner
+    usable = {n.id: n for n in await lookup.networks(api, zone, owner)}
+    saved = spec.saved_nics
+    chosen = changes.nics
+    if chosen is None:
+        chosen = tuple(NicChoice(i) for i in range(len(saved)))
+    made.nics = []
+    for choice in chosen:
+        label = f"NIC {choice.nic + 1}"
+        if choice.nic >= len(saved):
+            raise ValueError(f"the VM has no {label}")
+        was = saved[choice.nic]
+        network = usable.get(choice.network or was.network)
+        if network is None:
+            raise ValueError(
+                f"{label}: network {choice.network or was.network} is not one its "
+                f"owner can use in zone '{zone}'"
+            )
+        if choice.ip and network.cidr:
+            if ipaddress.ip_address(choice.ip) not in ipaddress.ip_network(
+                network.cidr, strict=False
+            ):
+                raise ValueError(
+                    f"{label}: {choice.ip} is not in {network.cidr} of network "
+                    f"'{network.name}'"
+                )
+        if choice.keep_mac and not was.mac:
+            raise ValueError(f"no MAC address is saved for {label}")
+        # CloudStack refuses these only once the disks are imported.
+        if exists and network.id == was.network:
+            for held in (choice.keep_mac and was.mac, choice.ip == was.ip and was.ip):
+                if held:
+                    raise ValueError(
+                        f"{label}: the VM still has {held} on network '{network.name}'"
+                    )
+        made.nics.append(
+            restore.Nic(
+                network=network.id,
+                ip=choice.ip,
+                mac=was.mac if choice.keep_mac else None,
+            )
+        )
+    return made
 
 
 class CloudStackJobsMixin:
@@ -91,6 +189,7 @@ class CloudStackJobsMixin:
         chain_dir: pathlib.Path,
         cfg: AppConfig,
         disks: dict[str, tuple[str, str]],
+        changes: Changes,
     ) -> CloudStackRestore:
         """Check a hand-over before any disk is written. Raises ValueError."""
         devices = [restore.device_id(dev) for dev in disks]
@@ -98,10 +197,34 @@ class CloudStackJobsMixin:
             raise ValueError("this backup has no first disk for a new VM to boot from")
         server = server_of(cluster, cfg)
         zone = cluster.cloudstack.zone
+        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
+        deploy: restore.Changes | None = None
         try:
             async with Api(server, timeout=cfg.config.runner.discovery_timeout) as api:
                 live = await api.vm(vm.uuid)
                 pools = await api.list("listStoragePools", "storagepool")
+                spec = restore.vm_spec(live) if live is not None else None
+                exists = spec is not None
+                if spec is None:
+                    spec = self._cloudstack_saved_spec(chain_dir)
+                base = spec.name if spec is not None else vm.name or vm.uuid
+                name = changes.name or f"{base[:_NAME_ROOM]}-restored-{stamp}"
+                owner = changes.owner or (spec.owner if spec is not None else {})
+                if changes.owner:
+                    await _check_owner(api, changes.owner)
+                if mode == "new_vm":
+                    if spec is None:
+                        raise ValueError(
+                            "neither CloudStack nor this backup describes the VM"
+                        )
+                    deploy = await _new_vm_changes(api, zone, spec, changes, exists)
+                    if changes.name and any(
+                        v.get("name") == name
+                        for v in await api.list(
+                            "listVirtualMachines", "virtualmachine", name=name, **owner
+                        )
+                    ):
+                        raise ValueError(f"its owner already has a VM named '{name}'")
         except CloudStackError as exc:
             raise ValueError(f"CloudStack server '{server.name}': {exc}") from None
         usable = {
@@ -114,9 +237,6 @@ class CloudStackJobsMixin:
                 raise ValueError(
                     f"storage pool '{storage}' is not an Up pool of zone '{zone}'"
                 )
-        spec = restore.vm_spec(live) if live is not None else None
-        if spec is None:
-            spec = self._cloudstack_saved_spec(chain_dir)
         if mode == "replace":
             if live is None or live.get("zonename") != zone:
                 raise ValueError(
@@ -126,21 +246,16 @@ class CloudStackJobsMixin:
                 raise ValueError(
                     f"the VM is {live.get('state')}: stop it in CloudStack first"
                 )
-        if mode == "new_vm" and (spec is None or spec.zone_name != zone):
-            raise ValueError(
-                f"neither CloudStack nor this backup describes the VM in zone '{zone}'"
-            )
-        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
-        base = spec.name if spec is not None else vm.name or vm.uuid
         return CloudStackRestore(
             server=server,
             mode=mode,
             uuid=vm.uuid,
             hv=hv,
-            name=f"{base[:_NAME_ROOM]}-restored-{stamp}",
-            owner=spec.owner if spec is not None else {},
+            name=name,
+            owner=owner,
             spec=spec,
             disks=disks,
+            changes=deploy,
         )
 
     @staticmethod
@@ -193,7 +308,9 @@ class CloudStackJobsMixin:
                 if plan.mode == "replace":
                     await restore.replace_disks(api, plan.uuid, volumes, say)
                 elif plan.mode == "new_vm" and plan.spec is not None:
-                    await restore.new_vm(api, plan.spec, plan.name, volumes, say)
+                    await restore.new_vm(
+                        api, plan.spec, plan.name, volumes, say, plan.changes
+                    )
         except CloudStackError as exc:
             kept = f"; imported volumes are kept: {', '.join(volumes.values())}"
             raise JobError(f"CloudStack: {exc}{kept if volumes else ''}") from None

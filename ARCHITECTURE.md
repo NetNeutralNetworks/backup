@@ -207,6 +207,8 @@ Top level — configuration, the app and its history store:
   socket/scratch removal). Deliberately never touches qcow2 bitmaps.
 - `hypervisor/remote.py` — runs a command on a hypervisor (local execve, or ssh with the
   managed host keys); the one place that builds an ssh command line.
+- `hypervisor/nics.py` — a domain's NICs: read from a definition, re-pointed in one for
+  a restore, and the networks and bridges a host can connect them to.
 - `hypervisor/vmstate.py` — what a VM needs besides its disks (firmware, NVRAM, kernel,
   initrd, TPM state): where it lives on the hypervisor, the script that reads
   and writes it there, and its names in a chain. Pure.
@@ -241,6 +243,8 @@ Top level — configuration, the app and its history store:
   read-model), `jobs/space.py` (the free-space estimate and guard) and
   `jobs/rbd.py`. `jobs/job.py` holds the `Job` they share; `jobs/errors.py`
   holds `JobConflict`/`JobError` as a leaf all can raise.
+- `jobs/changes.py` — where a restored VM is to differ from the one backed up (name,
+  owner, offering, a pool per disk, NICs) and which of that a mode takes.
 - `jobs/scheduler.py` — the APScheduler `AsyncIOScheduler`; one cron trigger per
   scheduled VM; reloads on config change; records + alerts on scheduled runs
   that can't even start.

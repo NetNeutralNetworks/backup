@@ -197,6 +197,7 @@ virtual_infrastructure:
   | restore `volumes` | `importVolume`, `queryAsyncJobResult` |
   | restore `replace` | the above, `listVolumes`, `detachVolume`, `attachVolume` |
   | restore `new_vm` | the above, `deployVirtualMachine`; `deleteVolume` to remove the unwritten disk the VM is deployed with, which is left detached without it |
+  | choosing a restore's owner, offering or networks | `listDomains`, `listAccounts`, `listProjects`, `listNetworks`, `listServiceOfferings` |
 
   The built-in *Read-Only Admin* role covers the first row. For the rest, give
   the key's account a role of type *Admin* with one `allow` rule per command
@@ -1492,6 +1493,45 @@ distinct `command` events on the stream; suppressed by
   virtnbdrestore copies them but leaves the defined copy on the source VM's raw
   disk files. Restore them `files_only`. A Ceph RBD chain is restored with
   `rbd import-diff` (§6).
+- **What a restore may change.** All optional; without them a restore is as
+  described above.
+
+  | Field | For | Meaning |
+  |---|---|---|
+  | `name` | `define`, `new_vm`, `volumes` | the VM's name, or the volumes' (`<name>-<dev>`), as given: no timestamp is added. Not with `redefine`. In a zone it is a host name (letters, digits, hyphens, 63 at most) |
+  | `pools` | every mode | target dev → pool, for single disks; `pool` takes the others. A file chain's disks go to more than one pool with one virtnbdrestore run per disk; a `define` of a file chain takes one pool, as virtnbdrestore defines from one directory |
+  | `nics` | `define`, `new_vm` | one entry per NIC the restored VM gets, by its position `nic` (from 0) in the VM backed up; a NIC not listed is left out. Without `nics` every NIC is as it was. `keep_mac` gives it the MAC address it had (default: a new one). KVM: `bridge` or `network` (a libvirt network) to connect it to, default where it was. Zone: `network` (a CloudStack network id, default the one it was on) and `ip` (default: a new address); the first entry is the default NIC. A MAC or IP address the VM still has on that network is refused |
+  | `owner` | `new_vm`, `volumes` | `{domain, account}` or `{project}`, CloudStack ids: who the VM and volumes belong to (default: the original owner). Security groups and SSH key pairs are an account's: a VM for another owner gets that owner's defaults |
+  | `offering` | `new_vm` | a compute offering id (default: the original); a custom offering's CPU and memory go with the original only |
+
+  Checked before any disk is written, in the job's plan: a `name` no VM of
+  the hypervisor (KVM) or the owner (zone) has; each `bridge` and `network`
+  on the target hypervisor; in a zone, that the owner exists, the offering
+  exists, each NIC's network is one the owner can use in the zone and an `ip`
+  lies in its network. On a KVM cluster the NICs of a file chain are set
+  after virtnbdrestore defined the VM (`virsh dumpxml --inactive`, `virsh
+  define`); an RBD chain's definition is written with them.
+- **A new VM in another zone.** `new_vm` into another zone of the same
+  CloudStack server takes `nics` with a network for each NIC, as the
+  original networks are the other zone's. The template must be available
+  in the target zone: CloudStack refuses the deploy otherwise, after the
+  volumes are imported. A description from another server is refused.
+- **Check without restoring:** `POST /vms/{uuid}/restore/check` takes the same
+  body and answers `{ok, error, hypervisor}`: the request and the plan are
+  checked as the job checks them, nothing is queued or written, and a busy VM
+  is not refused.
+- **Several VMs at once:** `POST /restores/batch {restores: [{uuid, …}]}`
+  (1–100, each a restore body with its VM's `uuid`) queues one restore job
+  per VM. `redefine` and mode `replace` are refused (422): a batch writes
+  over no VM or disk. Every request is checked as a single restore's is at
+  submit before any is queued (400 names the VM).
+- **What a restore point holds:**
+  `GET /vms/{uuid}/backups/{rotation}/{chain}/source?until=&repository=&target_cluster=`
+  gives the VM's name, its disks (`path`, or `ceph_pool` and `image`) and its
+  NICs (`kind`, `source`, `mac`, `model`) from the definition saved with the
+  restore point, and for a zone the VM as CloudStack describes it (owner,
+  offering, NICs with network, IP and MAC address): from CloudStack while it
+  has the VM, else as saved with the chain.
 - **A restore is queued at once, as a backup is.** The request is checked
   against what it and the repository show (the mode for the cluster, the
   target hypervisor's name, the chain, `pool` for a file chain, raw disks,
@@ -1510,7 +1550,7 @@ distinct `command` events on the stream; suppressed by
   |---|---|
   | `volumes` | each disk is imported as a volume (`importVolume`), named `<vm>-restored-<YYYYmmdd-HHMMSS>-<dev>`, owned by the VM's account or project |
   | `replace` | the volumes are attached to the VM in place of its own, by device (`vda` is device 0, `vdb` 1, …). The VM must be `Stopped`, at submit (400) and again before the swap. Its own volumes stay, detached. A swap that fails puts them back |
-  | `new_vm` | a VM named `<vm>-restored-<YYYYmmdd-HHMMSS>` is deployed like the original (zone, offering, template, networks, security groups, owner, boot type), not started, and gets the volumes in place of the unwritten disks it was deployed with. Its IP addresses are new |
+  | `new_vm` | a VM named `<vm>-restored-<YYYYmmdd-HHMMSS>` is deployed like the original (zone, offering, template, networks, security groups, owner, boot type), not started, and gets the volumes in place of the unwritten disks it was deployed with. Its IP and MAC addresses are new unless `nics` keeps them |
 
   `disks` selects devs for `volumes` and `replace`; `new_vm` takes every disk.
   Checked before any disk is written: the VM in CloudStack (or, for `new_vm`,
@@ -1668,6 +1708,8 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /clusters/{cluster}/inventory?refresh=&uuid=` | every VM picked by hand or seen on the cluster (`uuid`: the one VM): `status` (`protected`/`excluded`/`unprotected`), deciding `rule`, `listed`, effective `settings`, per-setting `sources` (`default`/`rule`/`vm`; absent = built in) and last backup; plus a zone's `hosts` with the hypervisor entry or the `error` each gets |
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
 | `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools?kind=file\|rbd` | storage pools on a host — the valid restore `pool` choices: `file` (default) lists dir/fs/netfs pools, `rbd` the Ceph RBD pools. A KVM cluster's host is asked for its libvirt pools; a zone's host gets the pools CloudStack lists for it, each with its CloudStack name as `title` |
+| `GET /clusters/{cluster}/hypervisors/{hypervisor}/networks` | what a restored VM's NICs can connect to on a KVM cluster's host: its libvirt networks (`virsh net-list`) and its Linux bridges (`ip link show type bridge`) and Open vSwitch bridges (`ovs-vsctl list-br`, kind `ovs`), both over SSH; the valid `network` and `bridge` choices of a restore's `nics`; needs `restore.run` |
+| `GET /clusters/{cluster}/cloudstack/domains`, `…/owners?domain=`, `…/networks?domain=&account=` or `?project=`, `…/offerings` | a zone's CloudStack server asked for what a restore can choose: domains, a domain's accounts and projects, the zone's networks an owner can use, compute offerings. Read on request, never kept; needs `restore.run` |
 | `GET /clusters/{cluster}/domains/{uuid}/engine` | which engine would back up a domain, configured or not, and why it would be refused |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | CRUD of the VMs picked by hand (POST accepts one or a batch, all-or-nothing); an entry holds only the settings the VM sets itself |
 | `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`, with the `cloudstack` VM of its UUID; a KVM cluster leaves out the domains CloudStack runs, unless picked by hand in it) |
@@ -1681,6 +1723,9 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
+| `POST /vms/{uuid}/restore/check` | whether that restore would start: `{ok, error, hypervisor}`; nothing is queued |
+| `POST /restores/batch` | one restore job per VM (`{restores: [{uuid, …}]}`; all checked before any is queued; no `redefine` or `replace`) |
+| `GET /vms/{uuid}/backups/{rotation}/{chain}/source?until=&target_cluster=` | what a restore point holds: name, disks, NICs and, for a zone, the VM as CloudStack describes it; needs `restore.run` |
 | `GET /vms/{uuid}/location` | which hypervisor currently defines the VM, its `engine` (by its disks) and any `problem` that keeps it from being backed up |
 | `GET /backups?uuid=&repository=` | list chains (unfiltered = whole catalog) |
 | `GET /vms/{uuid}/backups/{rotation}/{chain}` | chain detail |

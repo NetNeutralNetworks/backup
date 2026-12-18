@@ -11,6 +11,7 @@ from conftest import FakeCloudStack, fake_locate, restore_refusal
 from nc_backup.config import AppConfig, Hypervisor
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs import cloudstack as cs_jobs
+from nc_backup.jobs.changes import Changes, NicChoice
 from nc_backup.jobs.manager import Job, JobManager
 from nc_backup.virtual_infrastructure import restore
 from nc_backup.virtual_infrastructure.cloudstack import CloudStackError
@@ -141,6 +142,56 @@ def test_new_vm_is_deployed_like_the_spec_on_the_restored_disks():
         ("deleteVolume", {"id": "empty"}),
         ("attachVolume", {"id": "new-a", "virtualmachineid": "new", "deviceid": "0"}),
     ]
+
+
+def test_spec_keeps_each_nic_in_full():
+    nic = {
+        "networkname": "web",
+        "ipaddress": "10.0.1.5",
+        "macaddress": "02:00:00:00:00:01",
+    }
+    vm = {**VM, "nic": [{"networkid": "n-1", "isdefault": True, **nic}]}
+    assert restore.vm_spec(vm).saved_nics == [
+        restore.Nic(
+            network="n-1", network_name="web", ip="10.0.1.5", mac="02:00:00:00:00:01"
+        )
+    ]
+    # A backup from before NICs were saved in full still has their networks.
+    old = restore.vm_spec(VM).model_copy(update={"nics": []})
+    assert [n.network for n in old.saved_nics] == ["n-1", "n-2"]
+
+
+def test_new_vm_differs_where_asked():
+    api = FakeCloudStack()
+    spec = restore.vm_spec(VM)
+    changes = restore.Changes(
+        zone="z-2",
+        owner={"projectid": "p-1"},
+        offering="o-9",
+        nics=[
+            restore.Nic(network="n-7", ip="10.0.7.5", mac="02:00:00:00:00:07"),
+            restore.Nic(network="n-8"),
+        ],
+    )
+    asyncio.run(restore.new_vm(api, spec, "web-2", {0: "new-a"}, print, changes))
+    params = api.jobs[0][1]
+    assert params == {
+        "zoneid": "z-2",
+        "serviceofferingid": "o-9",
+        "templateid": "t-1",
+        "name": "web-2",
+        "displayname": "web-2",
+        "startvm": "false",
+        "projectid": "p-1",
+        "iptonetworklist[0].networkid": "n-7",
+        "iptonetworklist[0].ip": "10.0.7.5",
+        "iptonetworklist[0].mac": "02:00:00:00:00:07",
+        "iptonetworklist[1].networkid": "n-8",
+        # Security groups, key pairs and custom sizes are the original
+        # owner's and offering's.
+        "boottype": "UEFI",
+        "bootmode": "SECURE",
+    }
 
 
 def test_new_vm_deletes_no_written_disk_and_goes_on_without_the_right_to():
@@ -288,6 +339,124 @@ def test_a_new_vm_comes_from_the_description_saved_with_the_chain(
     assert commands.count("attachVolume") == 2
     name = api.jobs[2][1]["name"]
     assert name.startswith("web-restored-") and "_" not in name and len(name) <= 63
+
+
+DOMAIN, PROJECT = (f"{c * 8}-0000-4000-8000-000000000000" for c in "dp")
+LISTS = {
+    "listZones": [{"id": "z-1", "name": "dc1"}, {"id": "z-2", "name": "dc2"}],
+    "listAccounts": [{"name": "globex"}],
+    "listProjects": [{"id": PROJECT, "name": "migration"}],
+    "listNetworks": [
+        {"id": "n-1", "name": "web", "cidr": "10.0.1.0/24", "zonename": "dc1"},
+        {"id": "n-9", "name": "dr", "cidr": "10.0.9.0/24", "zonename": "dc1"},
+    ],
+    "listServiceOfferings": [
+        {"id": "o-1", "name": "small"},
+        {"id": "o-9", "name": "big"},
+    ],
+    "listVirtualMachines": [{"id": "x", "name": "taken"}],
+}
+NICS = [
+    {"networkid": "n-2", "macaddress": "02:00:00:00:00:02"},
+    {
+        "networkid": "n-1",
+        "isdefault": True,
+        "macaddress": "02:00:00:00:00:01",
+        "ipaddress": "10.0.1.15",
+    },
+]
+
+
+def test_a_new_vm_for_another_owner_on_other_networks(tmp_path, monkeypatch):
+    api = FakeCloudStack(lists=LISTS)  # the VM is gone: its MAC address is free
+    jm, cfg, chain, _ = _zone(tmp_path, monkeypatch, api, _writes_disks(tmp_path))
+    was = restore.vm_spec({**VM, "nic": NICS})
+    (chain / restore.SPEC_FILE).write_text(was.model_dump_json())
+    changes = Changes(
+        name="web-dr",
+        owner={"account": "globex", "domainid": DOMAIN},
+        offering="o-9",
+        nics=(NicChoice(1, network="n-9", ip="10.0.9.5"), NicChoice(0, keep_mac=True)),
+    )
+    job = _restore(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
+    assert (job.status, job.error) == ("succeeded", None)
+    imports = [params for command, params in api.jobs if command == "importVolume"]
+    assert {(p["account"], p["domainid"]) for p in imports} == {("globex", DOMAIN)}
+    assert {p["name"] for p in imports} == {"web-dr-vda", "web-dr-vdb"}
+    deploy = next(p for command, p in api.jobs if command == "deployVirtualMachine")
+    assert deploy["name"] == "web-dr" and deploy["serviceofferingid"] == "o-9"
+    assert (deploy["account"], deploy["domainid"]) == ("globex", DOMAIN)
+    assert "securitygroupids" not in deploy and "details[0].memory" not in deploy
+    # NIC 2 of the VM (n-2) goes first, on another network with its address;
+    # the default NIC keeps its network and MAC address.
+    assert {k: v for k, v in deploy.items() if k.startswith("iptonetworklist")} == {
+        "iptonetworklist[0].networkid": "n-9",
+        "iptonetworklist[0].ip": "10.0.9.5",
+        "iptonetworklist[1].networkid": "n-1",
+        "iptonetworklist[1].mac": "02:00:00:00:00:01",
+    }
+    owner = {"account": "globex", "domainid": DOMAIN}
+    assert ("listNetworks", owner) in api.asked
+
+
+def test_changes_cloudstack_does_not_take(tmp_path, monkeypatch):
+    api = FakeCloudStack({**VM, "nic": NICS}, lists=LISTS)
+    jm, cfg, _, pool = _zone(tmp_path, monkeypatch, api)
+    globex = {"account": "globex", "domainid": DOMAIN}
+    for changes, why in (
+        (
+            Changes(owner={"account": "nobody", "domainid": DOMAIN}),
+            "no account 'nobody'",
+        ),
+        (Changes(offering="o-7"), "no compute offering o-7"),
+        # n-2, which the second NIC was on, is not the new owner's.
+        (Changes(owner=globex), "NIC 2: network n-2 is not one its owner can use"),
+        (Changes(nics=(NicChoice(0, network="n-5"),)), "NIC 1: network n-5 is not"),
+        (Changes(nics=(NicChoice(2, network="n-1"),)), "the VM has no NIC 3"),
+        (
+            Changes(nics=(NicChoice(0, network="n-9", ip="10.0.1.5"),)),
+            "NIC 1: 10.0.1.5 is not in 10.0.9.0/24 of network 'dr'",
+        ),
+        (Changes(name="taken", nics=(NicChoice(0),)), "already has a VM named 'taken'"),
+        # The VM is still there, with its addresses.
+        (
+            Changes(nics=(NicChoice(0, keep_mac=True),)),
+            "NIC 1: the VM still has 02:00:00:00:00:01 on network 'web'",
+        ),
+        (
+            Changes(nics=(NicChoice(0, ip="10.0.1.15"),)),
+            "NIC 1: the VM still has 10.0.1.15 on network 'web'",
+        ),
+    ):
+        refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
+        assert why in refusal, refusal
+    api.lists["listProjects"] = []
+    changes = Changes(owner={"projectid": PROJECT})
+    refusal = _refusal(jm, cfg, pool=POOL, mode="volumes", changes=changes)
+    assert f"CloudStack has no project {PROJECT}" in refusal
+    assert api.jobs == [] and not list(pool.iterdir()) and jm._active == {}
+
+
+def test_a_new_vm_in_another_zone_of_the_server(tmp_path, monkeypatch):
+    api = FakeCloudStack(lists=LISTS)  # the VM is gone; its description is saved
+    jm, cfg, chain, _ = _zone(tmp_path, monkeypatch, api, _writes_disks(tmp_path))
+    was = restore.vm_spec({**VM, "zoneid": "z-2", "zonename": "dc2", "nic": NICS})
+    (chain / restore.SPEC_FILE).write_text(was.model_dump_json())
+    # Its networks are the other zone's: they are chosen again.
+    refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm")
+    assert (
+        "NIC 1: network n-1 is not" not in refusal and "NIC 2: network n-2" in refusal
+    )
+    changes = Changes(nics=(NicChoice(0, network="n-1"),))
+    job = _restore(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
+    assert (job.status, job.error) == ("succeeded", None)
+    deploy = next(p for command, p in api.jobs if command == "deployVirtualMachine")
+    assert deploy["zoneid"] == "z-1" and deploy["iptonetworklist[0].networkid"] == "n-1"
+    # A description from another server names a zone this one does not have.
+    elsewhere = was.model_copy(update={"zone_name": "other"})
+    (chain / restore.SPEC_FILE).write_text(elsewhere.model_dump_json())
+    refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
+    assert "this server has no zone 'other', which the VM was in" in refusal
 
 
 def test_requests_a_zone_does_not_take(tmp_path, monkeypatch):

@@ -363,6 +363,155 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/cloudstack/domains:
+    get:
+      tags:
+      - clusters
+      summary: List Cloudstack Domains
+      description: The domains of a zone's CloudStack server, for a restore's `owner`.
+      operationId: list_cloudstack_domains_api_v1_clusters__cluster__cloudstack_domains_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainList'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/cloudstack/networks:
+    get:
+      tags:
+      - clusters
+      summary: List Cloudstack Networks
+      description: 'The zone''s networks an owner can put a NIC on: `domain` and `account`,
+
+        or `project`; without either, all the API key sees. These are the valid
+
+        `network` choices of a restore''s `nics`.'
+      operationId: list_cloudstack_networks_api_v1_clusters__cluster__cloudstack_networks_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      - name: domain
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Domain
+      - name: account
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            minLength: 1
+            maxLength: 255
+          - type: 'null'
+          title: Account
+      - name: project
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Project
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NetworkList'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/cloudstack/offerings:
+    get:
+      tags:
+      - clusters
+      summary: List Cloudstack Offerings
+      description: 'The compute offerings of a zone''s CloudStack server, for a restore''s
+
+        `offering`.'
+      operationId: list_cloudstack_offerings_api_v1_clusters__cluster__cloudstack_offerings_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfferingList'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/cloudstack/owners:
+    get:
+      tags:
+      - clusters
+      summary: List Cloudstack Owners
+      description: The accounts and projects of one domain, for a restore's `owner`.
+      operationId: list_cloudstack_owners_api_v1_clusters__cluster__cloudstack_owners_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      - name: domain
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Domain
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Owners'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/clusters/{cluster}/discover:
     get:
       tags:
@@ -612,6 +761,43 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HypervisorHostkeys'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/hypervisors/{hypervisor}/networks:
+    get:
+      tags:
+      - clusters
+      summary: List Hypervisor Networks
+      description: 'What a VM defined on a KVM cluster''s host can connect its NICs to: the
+
+        host''s libvirt networks and, where commands can be run on it, its bridges.
+
+        These are the valid `network` and `bridge` choices of a restore''s `nics`.'
+      operationId: list_hypervisor_networks_api_v1_clusters__cluster__hypervisors__hypervisor__networks_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      - name: hypervisor
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Hypervisor
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostNetworkList'
         '422':
           description: Validation Error
           content:
@@ -2862,6 +3048,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/restores/batch:
+    post:
+      tags:
+      - jobs
+      summary: Batch Restore
+      description: 'Queue one restore per VM, each with its own `RestoreRequest`. No VM or
+
+        disk is replaced: `redefine` and mode `replace` are refused. Every request
+
+        is checked as `POST /vms/{uuid}/restore` checks it before any is queued;
+
+        409 names a VM that is busy.'
+      operationId: batch_restore_api_v1_restores_batch_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchRestoreRequest'
+        required: true
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchRestoreResult'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/schedules:
     get:
       tags:
@@ -3456,6 +3674,80 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/vms/{uuid}/backups/{rotation}/{chain}/source:
+    get:
+      tags:
+      - jobs
+      summary: Restore Source
+      description: 'What a restore point holds: the VM''s name, disks and NICs from the
+
+        definition saved with it (`until`: that restore point''s, default the
+
+        newest), and for a restore into zone `target_cluster` (default: the VM''s
+
+        own cluster) the VM as CloudStack describes it. A NIC''s position here is
+
+        its `nic` in a restore''s `nics`.'
+      operationId: restore_source_api_v1_vms__uuid__backups__rotation___chain__source_get
+      parameters:
+      - name: uuid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          description: Canonical UUID of the target VM (8-4-4-4-12 form).
+          title: Uuid
+        description: Canonical UUID of the target VM (8-4-4-4-12 form).
+      - name: rotation
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Rotation
+      - name: chain
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Chain
+      - name: repository
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+      - name: until
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Until
+      - name: target_cluster
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target Cluster
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestoreSource'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/vms/{uuid}/location:
     get:
       tags:
@@ -3570,6 +3862,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/vms/{uuid}/restore/check:
+    post:
+      tags:
+      - jobs
+      summary: Check Restore
+      description: 'Whether `POST /vms/{uuid}/restore` with this body would start: the
+
+        request, the chain, the target hypervisor with its pools and networks and,
+
+        for a hand-over, CloudStack are checked as the job checks them. Nothing is
+
+        queued or written. A VM that is busy is not refused here.'
+      operationId: check_restore_api_v1_vms__uuid__restore_check_post
+      parameters:
+      - name: uuid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          description: Canonical UUID of the target VM (8-4-4-4-12 form).
+          title: Uuid
+        description: Canonical UUID of the target VM (8-4-4-4-12 form).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RestoreRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestoreCheck'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/vms/{uuid}/storage:
     get:
       tags:
@@ -3657,6 +3991,15 @@ paths:
                 $ref: '#/components/schemas/HealthStatus'
 components:
   schemas:
+    Account:
+      properties:
+        name:
+          type: string
+          title: Name
+      type: object
+      required:
+      - name
+      title: Account
     ApiConfig:
       properties:
         host:
@@ -4088,6 +4431,120 @@ components:
       - auto
       - copy
       title: BackupType
+    BatchRestore:
+      properties:
+        pool:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Pool
+        pools:
+          patternProperties:
+            ^[a-z]{2,4}[a-z0-9]{0,6}$:
+              type: string
+          type: object
+          title: Pools
+          default: {}
+        rotation:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Rotation
+        chain:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Chain
+        repository:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+        until:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Until
+        target_cluster:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target Cluster
+        target_hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target Hypervisor
+        mode:
+          $ref: '#/components/schemas/RestoreMode'
+          default: define
+        redefine:
+          type: boolean
+          title: Redefine
+          default: false
+        disks:
+          items:
+            type: string
+          type: array
+          title: Disks
+          default: []
+        name:
+          anyOf:
+          - type: string
+            maxLength: 128
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+          - type: 'null'
+          title: Name
+        owner:
+          anyOf:
+          - $ref: '#/components/schemas/RestoreOwner'
+          - type: 'null'
+        offering:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Offering
+        nics:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/RestoreNic'
+            type: array
+            maxItems: 64
+          - type: 'null'
+          title: Nics
+        uuid:
+          type: string
+          format: uuid
+          title: Uuid
+      type: object
+      required:
+      - uuid
+      title: BatchRestore
+    BatchRestoreRequest:
+      properties:
+        restores:
+          items:
+            $ref: '#/components/schemas/BatchRestore'
+          type: array
+          maxItems: 100
+          minItems: 1
+          title: Restores
+      type: object
+      required:
+      - restores
+      title: BatchRestoreRequest
+    BatchRestoreResult:
+      properties:
+        jobs:
+          items:
+            $ref: '#/components/schemas/JobRecord'
+          type: array
+          title: Jobs
+      type: object
+      required:
+      - jobs
+      title: BatchRestoreResult
     Caller:
       properties:
         user:
@@ -4814,6 +5271,19 @@ components:
       - last_backup_job_id
       - last_backup_ok_at
       title: DiscoveredDomain
+    Domain:
+      properties:
+        id:
+          type: string
+          title: Id
+        path:
+          type: string
+          title: Path
+      type: object
+      required:
+      - id
+      - path
+      title: Domain
     DomainEngine:
       properties:
         engine:
@@ -4831,6 +5301,17 @@ components:
       - engine
       - problem
       title: DomainEngine
+    DomainList:
+      properties:
+        domains:
+          items:
+            $ref: '#/components/schemas/Domain'
+          type: array
+          title: Domains
+      type: object
+      required:
+      - domains
+      title: DomainList
     HTTPValidationError:
       properties:
         detail:
@@ -5077,6 +5558,30 @@ components:
       required:
       - samples
       title: HostNetSamples
+    HostNetwork:
+      properties:
+        kind:
+          type: string
+          title: Kind
+        name:
+          type: string
+          title: Name
+      type: object
+      required:
+      - kind
+      - name
+      title: HostNetwork
+    HostNetworkList:
+      properties:
+        networks:
+          items:
+            $ref: '#/components/schemas/HostNetwork'
+          type: array
+          title: Networks
+      type: object
+      required:
+      - networks
+      title: HostNetworkList
     HostOverride:
       properties:
         fqdn:
@@ -5932,6 +6437,42 @@ components:
       - created_at
       - roots
       title: MountSummary
+    Network:
+      properties:
+        id:
+          type: string
+          title: Id
+        name:
+          type: string
+          title: Name
+        cidr:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cidr
+        type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Type
+      type: object
+      required:
+      - id
+      - name
+      - cidr
+      - type
+      title: Network
+    NetworkList:
+      properties:
+        networks:
+          items:
+            $ref: '#/components/schemas/Network'
+          type: array
+          title: Networks
+      type: object
+      required:
+      - networks
+      title: NetworkList
     NotificationsConfig:
       properties:
         enabled:
@@ -5986,6 +6527,46 @@ components:
       required:
       - enabled
       title: NotificationsStatus
+    Offering:
+      properties:
+        id:
+          type: string
+          title: Id
+        name:
+          type: string
+          title: Name
+        cpu:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Cpu
+        memory:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Memory
+        custom:
+          type: boolean
+          title: Custom
+      type: object
+      required:
+      - id
+      - name
+      - cpu
+      - memory
+      - custom
+      title: Offering
+    OfferingList:
+      properties:
+        offerings:
+          items:
+            $ref: '#/components/schemas/Offering'
+          type: array
+          title: Offerings
+      type: object
+      required:
+      - offerings
+      title: OfferingList
     Oneoff:
       properties:
         id:
@@ -6188,6 +6769,24 @@ components:
       - newest
       - oldest
       title: OrphanRow
+    Owners:
+      properties:
+        accounts:
+          items:
+            $ref: '#/components/schemas/Account'
+          type: array
+          title: Accounts
+        projects:
+          items:
+            $ref: '#/components/schemas/Project'
+          type: array
+          title: Projects
+      type: object
+      required:
+      - accounts
+      - projects
+      title: Owners
+      description: Who can own a VM or volume in one domain.
     PendingEntry:
       properties:
         host:
@@ -6266,6 +6865,19 @@ components:
       required:
       - pools
       title: PoolList
+    Project:
+      properties:
+        id:
+          type: string
+          title: Id
+        name:
+          type: string
+          title: Name
+      type: object
+      required:
+      - id
+      - name
+      title: Project
     Protection-Input:
       properties:
         mode:
@@ -6800,6 +7412,25 @@ components:
       - rss_bytes
       title: ResourceRow
       description: A running job's per-process counters (cumulative from process start).
+    RestoreCheck:
+      properties:
+        ok:
+          type: boolean
+          title: Ok
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+        hypervisor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Hypervisor
+      type: object
+      required:
+      - ok
+      title: RestoreCheck
     RestoreMode:
       type: string
       enum:
@@ -6809,6 +7440,70 @@ components:
       - replace
       - new_vm
       title: RestoreMode
+    RestoreNic:
+      properties:
+        nic:
+          type: integer
+          maximum: 63.0
+          minimum: 0.0
+          title: Nic
+        network:
+          anyOf:
+          - type: string
+            maxLength: 255
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+          - type: 'null'
+          title: Network
+        bridge:
+          anyOf:
+          - type: string
+            maxLength: 15
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+          - type: 'null'
+          title: Bridge
+        ip:
+          anyOf:
+          - type: string
+            format: ipvanyaddress
+          - type: 'null'
+          title: Ip
+        keep_mac:
+          type: boolean
+          title: Keep Mac
+          default: false
+      type: object
+      required:
+      - nic
+      title: RestoreNic
+      description: 'What becomes of one NIC of the VM backed up. A NIC not listed is left
+
+        out of the restored VM.'
+    RestoreOwner:
+      properties:
+        domain:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Domain
+        account:
+          anyOf:
+          - type: string
+            maxLength: 255
+            minLength: 1
+          - type: 'null'
+          title: Account
+        project:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Project
+      type: object
+      title: RestoreOwner
+      description: 'Who a restored VM or volume belongs to in CloudStack: an account of a
+
+        domain, or a project.'
     RestoreRequest:
       properties:
         pool:
@@ -6816,6 +7511,13 @@ components:
           - type: string
           - type: 'null'
           title: Pool
+        pools:
+          patternProperties:
+            ^[a-z]{2,4}[a-z0-9]{0,6}$:
+              type: string
+          type: object
+          title: Pools
+          default: {}
         rotation:
           anyOf:
           - type: string
@@ -6859,8 +7561,66 @@ components:
           type: array
           title: Disks
           default: []
+        name:
+          anyOf:
+          - type: string
+            maxLength: 128
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+          - type: 'null'
+          title: Name
+        owner:
+          anyOf:
+          - $ref: '#/components/schemas/RestoreOwner'
+          - type: 'null'
+        offering:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Offering
+        nics:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/RestoreNic'
+            type: array
+            maxItems: 64
+          - type: 'null'
+          title: Nics
       type: object
       title: RestoreRequest
+    RestoreSource:
+      properties:
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        engine:
+          type: string
+          title: Engine
+        disks:
+          items:
+            $ref: '#/components/schemas/SourceDisk'
+          type: array
+          title: Disks
+        nics:
+          items:
+            $ref: '#/components/schemas/nc_backup__hypervisor__nics__Nic'
+          type: array
+          title: Nics
+        cloudstack:
+          anyOf:
+          - $ref: '#/components/schemas/VmSpec'
+          - type: 'null'
+      type: object
+      required:
+      - name
+      - engine
+      - disks
+      - nics
+      - cloudstack
+      title: RestoreSource
+      description: What a restore point holds, for choosing where it goes.
     RetentionPolicy:
       properties:
         count:
@@ -7181,6 +7941,37 @@ components:
       - listeners
       - caller
       title: ServiceStatus
+    SourceDisk:
+      properties:
+        dev:
+          type: string
+          title: Dev
+        format:
+          type: string
+          title: Format
+        path:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Path
+        ceph_pool:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Ceph Pool
+        image:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Image
+      type: object
+      required:
+      - dev
+      - format
+      - path
+      - ceph_pool
+      - image
+      title: SourceDisk
     StoragePool:
       properties:
         name:
@@ -8060,6 +8851,92 @@ components:
       - next_run
       title: VmRow
       description: 'A protected VM: its effective settings and what was last seen of it.'
+    VmSpec:
+      properties:
+        name:
+          type: string
+          title: Name
+        display_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Display Name
+        zone:
+          type: string
+          title: Zone
+        zone_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Zone Name
+        offering:
+          type: string
+          title: Offering
+        template:
+          type: string
+          title: Template
+        networks:
+          items:
+            type: string
+          type: array
+          title: Networks
+          default: []
+        nics:
+          items:
+            $ref: '#/components/schemas/nc_backup__virtual_infrastructure__restore__Nic'
+          type: array
+          title: Nics
+          default: []
+        security_groups:
+          items:
+            type: string
+          type: array
+          title: Security Groups
+          default: []
+        account:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Account
+        domain:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Domain
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Project
+        boot_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Boot Type
+        boot_mode:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Boot Mode
+        custom:
+          additionalProperties:
+            type: string
+          type: object
+          title: Custom
+          default: {}
+        keypairs:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Keypairs
+      type: object
+      required:
+      - name
+      - zone
+      - offering
+      - template
+      title: VmSpec
+      description: What it takes to deploy a VM like this one, by CloudStack's ids.
     VmStateRow:
       properties:
         uuid:
@@ -8215,6 +9092,58 @@ components:
       - total_used_bytes
       - per_repository
       title: VmStorage
+    nc_backup__hypervisor__nics__Nic:
+      properties:
+        kind:
+          type: string
+          title: Kind
+        source:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Source
+        mac:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Mac
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model
+      type: object
+      required:
+      - kind
+      - source
+      - mac
+      - model
+      title: Nic
+    nc_backup__virtual_infrastructure__restore__Nic:
+      properties:
+        network:
+          type: string
+          title: Network
+        network_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Network Name
+        ip:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Ip
+        mac:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Mac
+      type: object
+      required:
+      - network
+      title: Nic
+      description: A NIC as CloudStack has it, or as a new VM is to get it.
   securitySchemes:
     mutualTLS:
       type: mutualTLS
