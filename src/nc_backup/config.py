@@ -21,6 +21,7 @@ from typing import Annotated, Any, ClassVar, Literal, Self, get_args
 from urllib.parse import urlsplit
 
 import yaml
+from apscheduler.triggers.cron import CronTrigger
 from croniter import croniter
 from pydantic import (
     AfterValidator,
@@ -185,6 +186,12 @@ def _validate_cron(expr: str) -> str:
     return expr
 
 
+def _validate_schedule(expr: str) -> str:
+    # Rotation uses croniter alone. Schedules must also load into APScheduler.
+    CronTrigger.from_crontab(expr, timezone="UTC")
+    return expr
+
+
 def _validate_ip(value: str) -> str:
     """Validate an IPv4/IPv6 literal, keeping it a str (used as an argv token)."""
     ipaddress.ip_address(value)  # raises ValueError on anything that isn't an IP
@@ -284,7 +291,7 @@ class BackupSettings(_Model):
     raw: bool = False  # also back up raw disks (virtnbdbackup --raw): full/copy only
     # Run the post-backup verify phase. False still leaves on-demand verify.
     verify: bool = True
-    schedule: CronExpr | None = None  # cron; no schedule → not auto-backed-up
+    schedule: Annotated[CronExpr, AfterValidator(_validate_schedule)] | None = None
     # When a chained (`auto`) VM starts a new period folder. Must be unset for a
     # `copy` (each is a standalone full in its own folder); defaults to monthly.
     rotation: CronExpr | None = None

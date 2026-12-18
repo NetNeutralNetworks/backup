@@ -121,7 +121,7 @@ def test_config_write_records_an_audit_row(tmp_path):
     # detail names the changed field paths (never values — no secret leakage)
     assert row["detail"] == "api.port"
     # category filters server-side on the action's dotted prefix
-    assert client.get("/api/v1/audit?category=config").json()
+    assert client.get("/api/v1/audit?category=config").json()["audit"] == [row]
     assert client.get("/api/v1/audit?category=catalog").json() == {"audit": []}
 
 
@@ -763,8 +763,10 @@ def test_cluster_domains_discovery(tmp_path, monkeypatch):
         "/api/v1/clusters/c1/vms", json={"uuid": "a1a1a1a1-1111-1111-1111-111111111111"}
     )
 
+    probes = []
+
     def fake_list_domains(hypervisors, virsh_command="virsh", **_):
-        assert [h.name for h in hypervisors] == ["hv1"]
+        probes.append([h.name for h in hypervisors])
         return (
             [
                 discovery.DomainInfo(
@@ -797,6 +799,7 @@ def test_cluster_domains_discovery(tmp_path, monkeypatch):
     )  # available to add
     # A second read without refresh serves the persisted snapshot (no live probe).
     cached = client.get("/api/v1/clusters/c1/discover").json()
+    assert probes == [["hv1"]]
     assert {d["uuid"] for d in cached["domains"]} == {
         "a1a1a1a1-1111-1111-1111-111111111111",
         "a2a2a2a2-2222-2222-2222-222222222222",
@@ -1293,12 +1296,13 @@ def test_storage_vms_served_from_cache(tmp_path):
         repo["vms"][0]["uuid"] == "a1a1a1a1-1111-1111-1111-111111111111"
         and repo["vms"][0]["used_bytes"] > 0
     )
-    # A second read is served from the cached snapshot: same timestamp, no rewalk.
+    # A new chain is invisible until the caller requests a refresh.
+    _seed_chain(tmp_path / "b", _BACKUP_VM, "r", "c2")
     again = c.get("/api/v1/repositories?vms=true").json()["repositories"]
-    assert again[0]["vms_as_of"] == repo["vms_as_of"]
-    # ?refresh=true forces a recompute -> a newer snapshot timestamp.
+    assert again[0]["vms"] == repo["vms"]
+    assert repo["vms"][0]["chains"] == 1
     forced = c.get("/api/v1/repositories?vms=true&refresh=true").json()["repositories"]
-    assert forced[0]["vms_as_of"] >= repo["vms_as_of"]
+    assert forced[0]["vms"][0]["chains"] == 2
 
 
 def test_restore_runs(tmp_path, monkeypatch):

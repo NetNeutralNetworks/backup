@@ -178,7 +178,10 @@ def test_resolve_chain_new_full_for_raw_disks(tmp_path):
     assert level == "full" and output != chain
 
 
-def test_backup_with_raw_disks_refuses_incrementals(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "vm", [{"raw": True}, {"raw": False}, {"raw": True, "disks": ["vdb"]}]
+)
+def test_backup_with_raw_disks_refuses_incrementals(tmp_path, monkeypatch, vm):
     """A raw disk has no dirty bitmap: a backup that includes one is a full or
     a copy. Left out (`raw: false`, or not in `disks`), it doesn't count."""
     monkeypatch.setattr(discovery, "locate", fake_locate)
@@ -188,10 +191,10 @@ def test_backup_with_raw_disks_refuses_incrementals(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(discovery, "list_disks", lambda *a, **k: disks)
 
-    async def submit(level: str, **vm) -> Job:
+    async def submit(level: str) -> Job:
         cfg = AppConfig(
             repositories={"repositories": [{"name": "d", "dir": str(tmp_path / "b")}]},
-            config={"runner": {"backup_command": "true"}},
+            config={"runner": {"backup_command": "true", "restore_command": "true"}},
             clusters=[
                 {
                     "name": "c1",
@@ -206,11 +209,22 @@ def test_backup_with_raw_disks_refuses_incrementals(tmp_path, monkeypatch):
         await asyncio.wait_for(job.done.wait(), timeout=15)
         return job
 
-    for level in ("inc", "diff"):
-        job = asyncio.run(submit(level, raw=True))
-        assert job.status == "failed" and "full or copy only" in job.error
-    for vm in ({"raw": False}, {"raw": True, "disks": ["vdb"]}):
-        assert "full or copy only" not in (asyncio.run(submit("inc", **vm)).error or "")
+    if vm == {"raw": True}:
+        for level in ("inc", "diff"):
+            job = asyncio.run(submit(level))
+            assert job.status == "failed" and "full or copy only" in job.error
+        return
+
+    full = asyncio.run(submit("full"))
+    assert full.status == "succeeded", full.error
+    inc = asyncio.run(submit("inc"))
+    assert inc.status == "succeeded", inc.error
+    assert inc.level == "inc" and inc.output_dir == full.output_dir
+    (argv,) = [c["argv"] for c in inc.commands if c["phase"] == "backup"]
+    if vm["raw"]:
+        assert argv[argv.index("--exclude") + 1] == "vda"
+    else:
+        assert "--raw" not in argv
 
 
 def test_resolve_chain_new_full_when_last_broken(tmp_path, monkeypatch):

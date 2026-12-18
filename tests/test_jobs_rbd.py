@@ -573,6 +573,20 @@ def test_failed_export_stops_the_others(tmp_path, monkeypatch, lab):
     )
 
 
+async def _cancel_during_transfer(jm, job, lab, prefix):
+    try:
+        async with asyncio.timeout(10):
+            while len({c for c in lab.calls() if c.startswith(prefix)}) < 2:
+                assert not job.done.is_set(), job.error
+                await asyncio.sleep(0.01)
+            if job.kind == "restore":
+                assert len(lab.images()) == 2
+    finally:
+        if not job.done.is_set():
+            assert await jm.cancel(job.id) is True
+            await asyncio.wait_for(job.done.wait(), timeout=10)
+
+
 def test_cancel_during_export(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda", "vdb")
     jm, cfg = _manager(tmp_path)
@@ -582,18 +596,10 @@ def test_cancel_during_export(tmp_path, monkeypatch, lab):
         (lab.path / "hang").touch()
         cluster = cfg.clusters[0]
         job = await jm.submit_backup(cluster, cluster.vms[0], None)
-        for _ in range(400):
-            started = [c for c in lab.calls() if c.startswith("rbd export-diff --from")]
-            if len(started) == 2:
-                break
-            await asyncio.sleep(0.01)
-        assert await jm.cancel(job.id) is True
-        await job.done.wait()
+        await _cancel_during_transfer(jm, job, lab, "rbd export-diff --from")
         return full, job
 
-    t0 = time.monotonic()
     full, job = asyncio.run(scenario())
-    assert time.monotonic() - t0 < 30  # both exports were stopped
     assert job.status == "cancelled"
     assert job.chain_intact is True  # the next backup continues the chain
     anchor = [f"ncbackup-{full.output_dir.name}-0"]
@@ -1231,13 +1237,7 @@ def test_cancelled_restore_removes_the_new_images(tmp_path, monkeypatch, lab):
         await _backup(jm, cfg)
         (lab.path / "hang").touch()
         job = await jm.submit_restore(cluster, cluster.vms[0])
-        for _ in range(400):
-            if any(c.startswith("rbd import-diff") for c in lab.calls()):
-                break
-            await asyncio.sleep(0.01)
-        assert len(lab.images()) == 2
-        assert await jm.cancel(job.id) is True
-        await job.done.wait()
+        await _cancel_during_transfer(jm, job, lab, "rbd import-diff")
         return job
 
     job = asyncio.run(scenario())

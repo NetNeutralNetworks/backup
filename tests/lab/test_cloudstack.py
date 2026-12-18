@@ -9,6 +9,7 @@ commands over ssh with the lab's key. CloudStack is called with the keys of
 the lab's nc-backup role; what a test itself does to a VM, with the admin's."""
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import os
@@ -16,6 +17,7 @@ import pathlib
 import shlex
 import shutil
 import subprocess
+import uuid as uuidlib
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -274,7 +276,21 @@ def test_a_zone_is_a_cluster_of_its_hosts_and_vms(tmp_path, cloud, cs_host):
     assert where["state"] == "running"
 
 
-def test_backup_and_restore_on_ceph(tmp_path, cloud, cs_host):
+@pytest.fixture
+def restored_images(monkeypatch):
+    """Track only images successfully created by this test's restores."""
+    created = []
+    create = JobManager._rbd_create
+
+    def track(self, hv, image, options, record):
+        create(self, hv, image, options, record)
+        created.append(image)
+
+    monkeypatch.setattr(JobManager, "_rbd_create", track)
+    return created
+
+
+def test_backup_and_restore_on_ceph(tmp_path, cloud, cs_host, restored_images):
     """Full and incremental of the running CloudStack VM, its root disk a
     clone of the template, rbd run on its KVM host. The chain is restored next
     to it as files only (an image CloudStack does not know, no domain), with
@@ -304,10 +320,6 @@ def test_backup_and_restore_on_ceph(tmp_path, cloud, cs_host):
         restore = await run(jm.submit_restore, pool=pool, mode="files_only")
         return full, inc, verify, restore
 
-    def restored_images() -> list[str]:
-        out = subprocess.run([RBD, "ls", ceph_pool], capture_output=True, text=True)
-        return [n for n in out.stdout.split() if rbd.RESTORE_TAG in n]
-
     try:
         full, inc, verify, restore = asyncio.run(scenario())
         _succeeded(full, inc, verify, restore)
@@ -318,12 +330,15 @@ def test_backup_and_restore_on_ceph(tmp_path, cloud, cs_host):
         assert list(chain.glob("vmconfig*.xml"))
         anchor = rbd.snap_name(chain.name, 1)
         assert _own_snaps(image.spec) == [anchor]
-        (copy,) = [n for n in restored_images() if n.startswith(image.name)]
-        assert _sha256(f"{ceph_pool}/{copy}") == _sha256(f"{image.spec}@{anchor}")
+        (copy,) = restored_images
+        assert copy.pool == ceph_pool and copy.name.startswith(
+            image.name + rbd.RESTORE_TAG
+        )
+        assert _sha256(copy.spec) == _sha256(f"{image.spec}@{anchor}")
         assert "running" in _on_host(ip, f"virsh domstate {vm.id}")
     finally:
-        for name in restored_images():
-            subprocess.run([RBD, "rm", "--no-progress", f"{ceph_pool}/{name}"])
+        for copy in restored_images:
+            subprocess.run([RBD, "rm", "--no-progress", copy.spec])
         for image in images.values():
             for snap in _own_snaps(image.spec):
                 subprocess.run(
@@ -636,32 +651,43 @@ def source_guest(tmp_path, storage):
     """A shut-off guest on two new, empty disks of 1 GiB (the least CloudStack
     imports): images in the lab's Ceph pool, or qcow2 files in a transient dir
     pool, which a restore may also use. Removed after the test."""
-    guest, pool = f"ncb-source-{storage}", f"ncb-dir-{storage}"
+    guest_id = uuidlib.uuid4()
+    suffix = f"{storage}-{guest_id.hex[:12]}"
+    guest, pool = f"ncb-source-{suffix}", f"ncb-dir-{suffix}"
     files = pathlib.Path("/var/lib/libvirt/images") / pool
-    images = []
 
     def virsh(*args: str) -> str:
         return subprocess.run(
             ["virsh", *args], capture_output=True, text=True, check=True
         ).stdout
 
-    try:
-        virsh("pool-create-as", pool, "dir", "--target", str(files), "--build")
+    # Register teardown only once this run owns each resource.
+    with contextlib.ExitStack() as cleanup:
+        files.mkdir(parents=True)
+        cleanup.callback(shutil.rmtree, files)
+        virsh("pool-create-as", pool, "dir", "--target", str(files))
+        cleanup.callback(virsh, "pool-destroy", pool)
         if storage == "ceph":
             ceph = ET.fromstring(virsh("pool-dumpxml", "libvirt")).find("source")
             auth = ceph.find("auth")
         disks = ""
         for dev in ("vda", "vdb"):
             if storage == "ceph":
-                images.append(f"libvirt/{guest}-{dev}")
-                subprocess.run(
-                    [RBD, "create", "--size", "1024", images[-1]], check=True
+                image = f"libvirt/{guest}-{dev}"
+                subprocess.run([RBD, "create", "--size", "1024", image], check=True)
+                cleanup.callback(
+                    subprocess.run, [RBD, "rm", "--no-progress", image], check=True
+                )
+                cleanup.callback(
+                    subprocess.run,
+                    [RBD, "snap", "purge", "--no-progress", image],
+                    check=True,
                 )
                 disks += (
                     "<disk type='network'><driver name='qemu' type='raw'/>"
                     f"<auth username='{auth.get('username')}'><secret type='ceph' "
                     f"uuid='{auth.find('secret').get('uuid')}'/></auth>"
-                    f"<source protocol='rbd' name='{images[-1]}'>"
+                    f"<source protocol='rbd' name='{image}'>"
                     f"<host name='{ceph.find('host').get('name')}'/></source>"
                 )
             else:
@@ -674,25 +700,19 @@ def source_guest(tmp_path, storage):
                 )
             disks += f"<target dev='{dev}' bus='virtio'/></disk>"
         (tmp_path / "guest.xml").write_text(
-            f"<domain type='qemu'><name>{guest}</name>"
+            f"<domain type='qemu'><name>{guest}</name><uuid>{guest_id}</uuid>"
             "<memory unit='MiB'>128</memory><os><type arch='x86_64'>hvm</type></os>"
             f"<devices>{disks}<interface type='network'>"
             "<source network='default'/></interface></devices></domain>"
         )
         virsh("define", str(tmp_path / "guest.xml"))
+        cleanup.callback(virsh, "undefine", str(guest_id), "--checkpoints-metadata")
         yield guest, pool
-    finally:
-        subprocess.run(["virsh", "undefine", guest, "--checkpoints-metadata"])
-        subprocess.run(["virsh", "pool-destroy", pool])
-        shutil.rmtree(files, ignore_errors=True)
-        for image in images:
-            subprocess.run([RBD, "snap", "purge", "--no-progress", image])
-            subprocess.run([RBD, "rm", "--no-progress", image])
 
 
 @pytest.mark.parametrize("storage", ["ceph", "nfs"])
 def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(
-    tmp_path, cloud, admin, storage, source_guest
+    tmp_path, cloud, admin, storage, source_guest, restored_images
 ):
     """A KVM cluster's VM comes back as a new CloudStack VM, of the owner and
     on the offering, template and network chosen; a zone's VM as a domain of
@@ -706,7 +726,7 @@ def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(
     kvm_pool, other_pool = (
         (ceph_pool, dir_pool) if storage == "ceph" else (dir_pool, ceph_pool)
     )
-    name = f"ncb-moved-{storage}"
+    name = guest.replace("ncb-source-", "ncb-moved-")
     for mine, lab in ((qemu_ssh_dir(), LAB_SSH_DIR), (qemu_tls_dir(), LAB_TLS_DIR)):
         mine.parent.mkdir(parents=True, exist_ok=True)
         mine.symlink_to(lab)
@@ -841,11 +861,8 @@ def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(
         if storage == "ceph":
             # What the zone's VM left in the local pool, and the source guest
             # in CloudStack's where its import failed.
-            for pool, mine in ((kvm_pool, ""), ("cloudstack", guest)):
-                listing = subprocess.run([RBD, "ls", pool], capture_output=True)
-                for image in listing.stdout.decode().split():
-                    if rbd.RESTORE_TAG in image and image.startswith(mine):
-                        subprocess.run([RBD, "rm", "--no-progress", f"{pool}/{image}"])
+            for copy in restored_images:
+                subprocess.run([RBD, "rm", "--no-progress", copy.spec])
             image = f"cloudstack/{own['path']}"
             for snap in _own_snaps(image):
                 subprocess.run([RBD, "snap", "rm", "--no-progress", f"{image}@{snap}"])

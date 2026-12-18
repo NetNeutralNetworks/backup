@@ -28,12 +28,13 @@ def _stub_ui_server(monkeypatch):
     return captured
 
 
-def test_serve_exits_on_invalid_config(tmp_path):
+def test_serve_exits_on_invalid_config(tmp_path, caplog):
     bad = tmp_path / "bad.yaml"
     bad.write_text("bogus_top_key: true\n")
     with pytest.raises(SystemExit) as excinfo:
         serve_api(bad)
     assert excinfo.value.code == 1
+    assert "Invalid configuration" in caplog.text and "bogus_top_key" in caplog.text
 
 
 def test_require_config_dir_creates_missing_dir(tmp_path):

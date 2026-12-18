@@ -97,7 +97,9 @@ def _transport(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
 
 
 def _seg(value: str) -> str:
-    """One path segment: `/`, `..` or `?` in an argument never reach another route."""
+    """HTTP clients normalize dot segments and ASGI decodes escaped slashes."""
+    if value in ("", ".", "..") or "/" in value:
+        raise SystemExit(f"error: invalid URL path segment {value!r}")
     return quote(value, safe="")
 
 
@@ -732,7 +734,7 @@ def _load_body(args: argparse.Namespace) -> Any:
 
 
 def _config_path(section: str | None) -> str:
-    return "/api/v1/config" + (f"/{section}" if section else "")
+    return "/api/v1/config" + (f"/{_seg(section)}" if section is not None else "")
 
 
 def _cmd_config_get(args: argparse.Namespace) -> int:
@@ -754,9 +756,7 @@ def _crud(args: argparse.Namespace) -> int:
     `path_template` is formatted with the parsed args (e.g. {cluster}, {uuid});
     POST/PUT read a body from --json/--file/stdin.
     """
-    path = args.path_template.format(
-        **{k: _seg(v) if isinstance(v, str) else v for k, v in vars(args).items()}
-    )
+    path = re.sub(r"\{(\w+)\}", lambda m: _seg(getattr(args, m[1])), args.path_template)
     if args.method in ("POST", "PUT"):
         try:
             kwargs = {"json": _normalize_sizes(_load_body(args))}
@@ -791,7 +791,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
             job_id = data["job"]["id"]
             print(f"== backup {job_id} started; following live output ==")
             return _stream_sse(
-                args, f"/api/v1/jobs/{job_id}/stream", reflect_status=True
+                args, f"/api/v1/jobs/{_seg(job_id)}/stream", reflect_status=True
             )
     return _emit(args, response)
 
@@ -1051,13 +1051,11 @@ def _restore_list(args: argparse.Namespace, what: str) -> int:
         )
         return 2
     base = f"/api/v1/clusters/{_seg(cluster)}"
+    target = f"/hypervisors/{_seg(host)}" if on_host and host else ""
     path, params = {
-        "pools": (f"/hypervisors/{_seg(host or '')}/pools", None),
-        "rbd-pools": (
-            f"/hypervisors/{_seg(host or '')}/pools",
-            {"kind": "rbd"},
-        ),
-        "bridges": (f"/hypervisors/{_seg(host or '')}/networks", None),
+        "pools": (f"{target}/pools", None),
+        "rbd-pools": (f"{target}/pools", {"kind": "rbd"}),
+        "bridges": (f"{target}/networks", None),
         "networks": ("/cloudstack/networks", owner),
         "domains": ("/cloudstack/domains", None),
         "owners": ("/cloudstack/owners", owner),
@@ -1135,17 +1133,19 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if getattr(args, "follow", False) and response.is_success:
         job_id = response.json()["id"]
         print(f"== verify {job_id} started; following live output ==")
-        return _stream_sse(args, f"/api/v1/jobs/{job_id}/stream", reflect_status=True)
+        return _stream_sse(
+            args, f"/api/v1/jobs/{_seg(job_id)}/stream", reflect_status=True
+        )
     return _emit(args, response)
 
 
 def _cmd_storage(args: argparse.Namespace) -> int:
     path = (
         f"/api/v1/vms/{_seg(args.uuid)}/storage"
-        if args.uuid
+        if args.uuid is not None
         else "/api/v1/repositories"
     )
-    if not args.uuid:
+    if args.uuid is None:
         args.unwrap = "repositories"
     return _emit(args, _api_request(args, "GET", path))
 
@@ -1194,8 +1194,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _cmd_jobs_cancel(args: argparse.Namespace) -> int:
     """Cancel each job, queued or running; non-zero if any could not be."""
     rc = 0
-    for job_id in args.ids:
-        path = f"/api/v1/jobs/{_seg(job_id)}/cancel"
+    paths = [f"/api/v1/jobs/{_seg(job_id)}/cancel" for job_id in args.ids]
+    for path in paths:
         rc |= _emit(args, _api_request(args, "POST", path))
     return rc
 

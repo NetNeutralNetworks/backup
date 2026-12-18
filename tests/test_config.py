@@ -254,16 +254,19 @@ def test_retention_rejects_bad_unit_and_count(retention):
 _UUID = "00000000-0000-0000-0000-000000000000"
 
 
-# 6-field exprs carry trailing seconds: dom/dow are still fields 2 and 4.
-@pytest.mark.parametrize("cron", ["* * 2,15 * *", "0 0 * 6 * 30"])
-def test_schedule_accepts(cron):
-    assert Vm(uuid=_UUID, schedule=cron).schedule == cron
+def test_trailing_seconds_are_for_rotation_only():
+    cron = "0 0 * 6 * 30"
+    assert Vm(uuid=_UUID, rotation=cron).rotation == cron
+    with pytest.raises(ValidationError, match="schedule"):
+        Vm(uuid=_UUID, schedule=cron)
+    with pytest.raises(ValidationError, match="sets both"):
+        Vm(uuid=_UUID, rotation="0 0 1 * MON 30")
 
 
 # Restricting both dom and dow is ambiguous: the scheduler ANDs, rotation ORs.
-@pytest.mark.parametrize("cron", ["0 0 1 * 1", "0 0 1 * MON 30", "not a cron"])
+@pytest.mark.parametrize("cron", ["0 0 1 * 1", "0 0 * * 7", "not a cron"])
 def test_schedule_rejects(cron):
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="schedule"):
         Vm(uuid=_UUID, schedule=cron)
 
 
@@ -487,6 +490,7 @@ def test_load_gateway_config_initialize_hardens_gateway(tmp_path, mode):
         yaml.safe_dump(
             GatewayServiceConfig.model_validate(
                 {
+                    "tls": {"server_names": ["gw.example.com"]},
                     "gateway": {
                         "auth": {
                             "mode": mode,
@@ -508,8 +512,9 @@ def test_load_gateway_config_initialize_hardens_gateway(tmp_path, mode):
     assert passwords.verify_password("changeme", stored)
     assert svc.gateway.session_secret
     # persisted to disk (a plain reload sees the hashed password)
-    reloaded = load_gateway_config(p).gateway
-    assert reloaded.auth.local.users[0].password == stored
+    reloaded = load_gateway_config(p)
+    assert reloaded.tls.server_names == ["gw.example.com"]
+    assert reloaded.gateway.auth.local.users[0].password == stored
     # idempotent: a second initialise neither re-hashes nor regenerates
     again = load_gateway_config(p, initialize=True).gateway
     assert again.auth.local.users[0].password == stored

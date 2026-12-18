@@ -65,6 +65,7 @@ def _payload(resolved, **kw):
 def test_round_trip_installs_a_usable_server(host, gateway):
     resolved = host()
     cfg = gateway
+    cfg.write_text("tls:\n  server_names: [gw.example.com]\n")
     payload = _payload(resolved, configured_names=["hv01.example.com"])
 
     # the token survives a copy-paste that wrapped across lines
@@ -73,7 +74,9 @@ def test_round_trip_installs_a_usable_server(host, gateway):
 
     assert entry.id == "hv01.example.com"
     assert str(entry.url) == "https://hv01.example.com:8443"
-    servers = load_gateway_config(cfg).gateway.servers
+    service = load_gateway_config(cfg)
+    assert service.tls.server_names == ["gw.example.com"]
+    servers = service.gateway.servers
     assert [s.id for s in servers] == ["hv01.example.com"]
     # the derived bundle paths hold the bundle we just wrote — the real material
     bundle = config.server_bundle(entry.id)
