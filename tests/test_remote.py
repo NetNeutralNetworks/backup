@@ -28,6 +28,7 @@ def test_ssh_prefix_pins_key_and_known_hosts(tmp_path):
     assert prefix[:5] == ["ssh", "-p", "2222", "-i", str(ssh / "id_ed25519")]
     assert f"UserKnownHostsFile={ssh / 'known_hosts'}" in prefix
     assert "StrictHostKeyChecking=yes" in prefix and "BatchMode=yes" in prefix
+    assert "Ciphers=^aes256-gcm@openssh.com,aes128-gcm@openssh.com" in prefix
     assert prefix[-2:] == ["--", "root@h1.example.com"]
 
 

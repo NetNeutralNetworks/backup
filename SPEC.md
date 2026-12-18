@@ -871,6 +871,9 @@ Trust is **review-then-confirm**:
   in `<state dir>/ssh-mux`, mode `0700`): a call takes a session on it instead
   of logging in, and it closes after 60 idle seconds. An `rbd export-diff` or
   `import-diff` stream logs in for itself, so image data shares no connection.
+  The service's ssh puts AES-GCM first (`Ciphers=^aes256-gcm@openssh.com,
+  aes128-gcm@openssh.com`): with AES instructions it takes half the CPU of
+  ssh's default ChaCha20-Poly1305, which the host may still choose.
   When the host allows no further session (sshd `MaxSessions`, 10 by default),
   ssh logs in for that call. No other ssh of the service uses that directory,
   so a shared connection is one checked against the managed `known_hosts`.
