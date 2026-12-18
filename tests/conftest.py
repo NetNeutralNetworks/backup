@@ -38,6 +38,18 @@ def fake_locate(
     return DomainLocation(hypervisor=hypervisors[0], name=uuid, state="shut off")
 
 
+async def restore_refusal(submit) -> str:
+    """Why the restore `submit` awaits was refused: at once, when the request
+    or the repository shows it, else as the reason its job failed with."""
+    try:
+        job = await submit
+    except Exception as exc:
+        return str(exc)
+    await job.done.wait()
+    assert job.status == "failed", job.status
+    return job.error
+
+
 @pytest.fixture(autouse=True)
 def _isolated_paths(monkeypatch, tmp_path_factory):
     """Point the fixed path tree and the state dir at per-test tmp dirs.

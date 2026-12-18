@@ -1281,8 +1281,8 @@ longer has the chain's newest snapshot.
   `<image>-restored-<YYYYmmdd_HHMMSS>`, in its original Ceph pool or in that
   of the request's `pool` — a libvirt rbd pool on the target hypervisor
   (`…/pools?kind=rbd`). Either way the target hypervisor must have an active
-  libvirt rbd pool for the Ceph pool an image goes into, or the request is
-  refused (400); those pools are refreshed afterwards. On the target hypervisor: `rbd create`
+  libvirt rbd pool for the Ceph pool an image goes into, or the job fails
+  before any image is created; those pools are refreshed afterwards. On the target hypervisor: `rbd create`
   for every disk first — it fails on a taken name, so an existing image is
   never written — then `rbd import-diff -` per chain file in order, fed from
   the repository over SSH, then the imported `ncbackup-*` snapshots are
@@ -1290,8 +1290,8 @@ longer has the chain's newest snapshot.
   one that fails stops the others. Each image is created with the parameters saved in its
   `.rbd.json`: object size, features, striping and — in its original pool
   only — the data pool. A backup without that file gets the pool's defaults
-  (noted in the job log); saved values that are not safe in a command refuse
-  the restore (400). An import reads its file from stdin, a compressed one unpacked
+  (noted in the job log); saved values that are not safe in a command fail
+  the restore before any image is created. An import reads its file from stdin, a compressed one unpacked
   on the way, so `rbd` reports
   no progress for it: the job publishes `Importing <file>: N% complete...`
   frames from how far the file has been read. `define` rewrites the saved `vmconfig` as `virtnbdrestore -c`
@@ -1300,8 +1300,8 @@ longer has the chain's newest snapshot.
   `<name>-restored-<YYYYmmdd_HHMMSS>`, or with `redefine` as `<name>`, which
   libvirt refuses while a VM of that name exists. A failed or cancelled
   restore removes the images it created, and only those (`rbd rm` is refused for a name without `-restored-`). A `pool`
-  the VM's Ceph client can't use is refused at submit, and so is a chain whose
-  disks do not end at the same backup. The saved boot files are
+  the VM's Ceph client can't use fails the job before any image is created,
+  and so does a chain whose disks do not end at the same backup. The saved boot files are
   put back before the VM is defined, and the TPM state under the new VM's uuid
   after it, laid out as libvirt does (the emulator's user gets it at start) —
   only below `/var/lib/libvirt/`, and never over an existing file.
@@ -1491,6 +1491,15 @@ distinct `command` events on the stream; suppressed by
   virtnbdrestore copies them but leaves the defined copy on the source VM's raw
   disk files. Restore them `files_only`. A Ceph RBD chain is restored with
   `rbd import-diff` (§6).
+- **A restore is queued at once, as a backup is.** The request is checked
+  against what it and the repository show (the mode for the cluster, the
+  target hypervisor's name, the chain, `pool` for a file chain, raw disks,
+  the disks of a hand-over): that is refused with 400. The job then plans
+  itself (`job.planned`): it picks the hypervisor, asks it for its storage
+  pools and, for a hand-over, asks CloudStack. What stops it there fails the
+  job with `failed to start: …` before anything is written, and leaves the
+  chain as the job before it did. Verify and mount read the repository only:
+  they too return once their job is recorded.
 - **Restore into a CloudStack zone.** No domain is defined in a zone:
   `define` is refused there (400), and the modes below are refused for a KVM
   cluster. The disks are restored as for `files_only`, then handed to
