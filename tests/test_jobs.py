@@ -588,7 +588,7 @@ def test_rebind_nbd_port_moves_the_job_off_a_busy_port(tmp_path):
             ["virtnbdbackup", "--nbd-port", str(busy), "-d", "vda"],
             ["virtnbdbackup", "--nbd-port", str(busy), "-d", "vdb"],
         ]
-        out = asyncio.run(jm._rebind_nbd_port(job, argvs, "127.0.0.1"))
+        out = asyncio.run(jm._rebind_nbd_port(job, argvs, "127.0.0.1", None))
 
     assert busy < job.nbd_port <= busy + 8
     assert jm._used_ports == {job.nbd_port}  # the stale reservation is released
@@ -606,7 +606,7 @@ def test_rebind_nbd_port_keeps_a_free_port(tmp_path):
     job = _port_job(free)
     jm._used_ports.add(free)
     argv = ["virtnbdbackup", "--nbd-port", str(free)]
-    assert asyncio.run(jm._rebind_nbd_port(job, [argv], "127.0.0.1")) == [argv]
+    assert asyncio.run(jm._rebind_nbd_port(job, [argv], "127.0.0.1", None)) == [argv]
     assert job.nbd_port == free
     assert jm._used_ports == {free}
 
@@ -618,7 +618,7 @@ def test_rebind_nbd_port_is_a_noop_without_a_host(tmp_path):
     job = _port_job(30500)
     argv = ["virtnbdbackup", "--nbd-port", "30500"]
     for host in ("", None):
-        assert asyncio.run(jm._rebind_nbd_port(job, [argv], host)) == [argv]
+        assert asyncio.run(jm._rebind_nbd_port(job, [argv], host, None)) == [argv]
     assert job.nbd_port == 30500
 
 
@@ -629,7 +629,7 @@ def test_unreachable_host_counts_as_free(tmp_path):
     jm = JobManager(lambda: _port_cfg(tmp_path, 30500, 30501))
     job = _port_job(30500)
     argv = ["virtnbdbackup", "--nbd-port", "30500"]
-    out = asyncio.run(jm._rebind_nbd_port(job, [argv], "no-such-host.invalid"))
+    out = asyncio.run(jm._rebind_nbd_port(job, [argv], "no-such-host.invalid", None))
     assert out == [argv] and job.nbd_port == 30500
 
 
@@ -1110,12 +1110,15 @@ def test_vm_verify_disabled_skips_post_backup_verify(tmp_path, monkeypatch):
         cluster = cfg.clusters[0]
         job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
         await asyncio.wait_for(job.done.wait(), timeout=15)
-        return job
+        return jm, job
 
-    job = asyncio.run(scenario())
+    jm, job = asyncio.run(scenario())
     assert job.status == "succeeded", job.error
     assert job.verify_failed is False
     assert all(c["phase"] != "verify" for c in job.commands)
+    # nc-backup's own lines are in the stored log, not only the live stream.
+    stored = jm._log_path(job.uuid, job.id).read_text()
+    assert "post-backup verify disabled for this VM; skipping" in stored
 
 
 def test_successful_backup_records_vm_meta(tmp_path, monkeypatch):

@@ -362,7 +362,7 @@ class CloudStackJobsMixin:
         them as the mode asks. A failure leaves what exists and fails the job."""
 
         def say(line: str) -> None:
-            self._rbd_say(job, log_file, f"[nc-backup] CloudStack: {line}")
+            self._say(job, log_file, f"[nc-backup] CloudStack: {line}")
 
         if job.status == "cancelling":
             return
@@ -413,7 +413,7 @@ class CloudStackJobsMixin:
             await asyncio.to_thread(tmp.write_text, spec.model_dump_json(), "utf-8")
             os.replace(tmp, path)
         except (CloudStackError, ValueError, OSError) as exc:
-            self._rbd_say(
+            self._say(
                 job,
                 log_file,
                 f"[nc-backup] CloudStack: VM description not saved: {exc}",

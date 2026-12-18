@@ -733,11 +733,6 @@ class RbdJobsMixin:
             for argv in commands:
                 self._add_command(job, phase, argv)
 
-    def _rbd_say(self, job: Job, log_file: TextIO | None, line: str) -> None:
-        if log_file is not None:
-            log_file.write(line + "\n")
-        self._publish(job, "line", line)
-
     async def _rbd_backup(self, job: Job, log_file: TextIO | None) -> tuple[int, bool]:
         """The backup phase of an RBD job: snapshot every disk under one freeze,
         export the diffs into the chain side by side, then move the anchor
@@ -752,7 +747,7 @@ class RbdJobsMixin:
         partials: dict[pathlib.Path, pathlib.Path] = {}  # partial → final name
         try:
             for note in run.notes:
-                self._rbd_say(job, log_file, note)
+                self._say(job, log_file, note)
             await self._rbd_thread(job, self.release_frozen_guests, job.uuid)
             if parent and await self._rbd_below_threshold(job, parent, log_file):
                 job.threshold_skipped = run.intact = True
@@ -782,7 +777,7 @@ class RbdJobsMixin:
                 )
             finally:
                 for note in notes:
-                    self._rbd_say(job, log_file, note)
+                    self._say(job, log_file, note)
             # NVRAM and TPM state as they are right after the snapshot.
             for note in await self._rbd_thread(
                 job,
@@ -794,7 +789,7 @@ class RbdJobsMixin:
                 run.ident,
                 partials,
             ):
-                self._rbd_say(job, log_file, note)
+                self._say(job, log_file, note)
             for note in await self._rbd_thread(
                 job,
                 self._rbd_save_guest_info,
@@ -804,7 +799,7 @@ class RbdJobsMixin:
                 run.ident,
                 partials,
             ):
-                self._rbd_say(job, log_file, note)
+                self._say(job, log_file, note)
             for dev, image in disks.items():
                 # How the image is built (size, features, object size, data pool).
                 info = await self._rbd_thread(
@@ -835,7 +830,7 @@ class RbdJobsMixin:
             for failure in await self._rbd_thread(
                 job, self._rbd_remove_snapshots, hv, created, stale, always=True
             ):
-                self._rbd_say(job, log_file, f"[nc-backup] {failure}")
+                self._say(job, log_file, f"[nc-backup] {failure}")
         return 0, False
 
     async def _rbd_export_all(
@@ -862,9 +857,7 @@ class RbdJobsMixin:
             async with gate:
                 if stop.is_set():  # another export failed while this one waited
                     return -1, False
-                self._rbd_say(
-                    job, log_file, f"[nc-backup] exporting {dev}: {image.spec}"
-                )
+                self._say(job, log_file, f"[nc-backup] exporting {dev}: {image.spec}")
                 rc, timed_out, digest, diff = await self._rbd_export(
                     job, argv, partial, log_file, dev
                 )
@@ -937,11 +930,11 @@ class RbdJobsMixin:
                 job, self._rbd_size, run.hv, run.disks, parent
             )
         except JobError as exc:
-            self._rbd_say(job, log_file, f"[nc-backup] {exc}; threshold not applied")
+            self._say(job, log_file, f"[nc-backup] {exc}; threshold not applied")
             return False
         if changed >= run.threshold:
             return False
-        self._rbd_say(
+        self._say(
             job,
             log_file,
             f"[nc-backup] skipping backup: {changed} changed bytes is below the "
@@ -1296,7 +1289,7 @@ class RbdJobsMixin:
             # written, and no data is copied before every name is known free.
             for dev, (image, _) in plan.disks.items():
                 if dev not in plan.options:
-                    self._rbd_say(
+                    self._say(
                         job,
                         log_file,
                         f"[nc-backup] {dev}: no image parameters in this backup; "
@@ -1323,7 +1316,7 @@ class RbdJobsMixin:
                 name = await self._rbd_thread(
                     job, self._rbd_define, hv, plan.domain_xml, phase="restore"
                 )
-                self._rbd_say(job, log_file, f"[nc-backup] {name}")
+                self._say(job, log_file, f"[nc-backup] {name}")
             done = True  # from here on a failure leaves the images and the VM
             for pool in plan.libvirt_pools:  # so libvirt lists the new volumes
                 await self._rbd_thread(
@@ -1339,7 +1332,7 @@ class RbdJobsMixin:
                 )
                 await self._rbd_put_back(job, plan, state, log_file)
                 if autostart:
-                    self._rbd_say(job, log_file, "[nc-backup] marked for autostart")
+                    self._say(job, log_file, "[nc-backup] marked for autostart")
             return 0, False
         except _Cancelled:
             return -1, False
@@ -1348,7 +1341,7 @@ class RbdJobsMixin:
                 for failure in await self._rbd_thread(
                     job, self._rbd_discard, hv, created, phase="recovery", always=True
                 ):
-                    self._rbd_say(job, log_file, f"[nc-backup] {failure}")
+                    self._say(job, log_file, f"[nc-backup] {failure}")
 
     async def _rbd_import_disks(
         self, job: Job, plan: RbdRestore, log_file: TextIO | None
@@ -1368,7 +1361,7 @@ class RbdJobsMixin:
                     argv = self._rbd_argv(
                         plan.hv, image, rbd.import_diff(image), stream=True
                     )
-                    self._rbd_say(
+                    self._say(
                         job,
                         log_file,
                         f"[nc-backup] importing {path.name} into {image.spec}",
@@ -1402,9 +1395,7 @@ class RbdJobsMixin:
                     None,
                     phase="restore",
                 )
-                self._rbd_say(
-                    job, log_file, f"[nc-backup] restored {dev} to {image.spec}"
-                )
+                self._say(job, log_file, f"[nc-backup] restored {dev} to {image.spec}")
             return 0, False
 
         tasks = [
@@ -1494,7 +1485,7 @@ class RbdJobsMixin:
         for line in await self._rbd_thread(
             job, self._rbd_write_files, plan, files, phase="restore"
         ):
-            self._rbd_say(job, log_file, f"[nc-backup] {line}")
+            self._say(job, log_file, f"[nc-backup] {line}")
 
     def _rbd_write_files(
         self, plan: RbdRestore, files: dict[str, str], record: Record
@@ -1612,7 +1603,7 @@ class RbdJobsMixin:
         loop = asyncio.get_running_loop()
 
         def say(line: str) -> None:  # from the thread, as each file is done
-            loop.call_soon_threadsafe(self._rbd_say, job, log_file, line)
+            loop.call_soon_threadsafe(self._say, job, log_file, line)
 
         last = 0.0
 
@@ -1637,7 +1628,7 @@ class RbdJobsMixin:
         problem = await asyncio.to_thread(check)
         await asyncio.sleep(0)  # let the last lines through first
         if problem is not None:
-            self._rbd_say(job, log_file, f"[nc-backup] verify failed: {problem}")
+            self._say(job, log_file, f"[nc-backup] verify failed: {problem}")
         return problem
 
     async def _rbd_verify_new(self, job: Job, log_file: TextIO | None) -> str | None:

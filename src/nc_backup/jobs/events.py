@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, TextIO
 
 from ..util import offer_drop_oldest, replay_then_follow
 from ..util import utcnow_iso as _now
@@ -66,6 +66,12 @@ class JobEventsMixin:
             offer_drop_oldest(queue, payload)
 
     # ---- pub/sub -----------------------------------------------------------
+
+    def _say(self, job: Job, log_file: TextIO | None, line: str) -> None:
+        """A line of nc-backup's own in the job's log and stream."""
+        if log_file is not None:
+            log_file.write(line + "\n")
+        self._publish(job, "line", line)
 
     def _publish(self, job: Job, kind: str, data: Any) -> None:
         if kind == "line":
