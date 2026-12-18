@@ -74,9 +74,11 @@ def _collisions(routes):
 
 
 def test_no_static_route_is_shadowed_by_a_param_sibling():
-    routes = _api_routes(_app())
-    assert routes
-    for static_path, si, param_path, pi, _seg in _collisions(routes):
+    collisions = list(_collisions(_api_routes(_app())))
+    # A known pair proves the walk reached the included routers.
+    pairs = {(s, p) for s, _si, p, _pi, _seg in collisions}
+    assert ("/api/v1/jobs/stream", "/api/v1/jobs/{job_id}") in pairs
+    for static_path, si, param_path, pi, _seg in collisions:
         assert si < pi, (
             f"{static_path!r} is registered after its param sibling "
             f"{param_path!r} and would be shadowed — register the static route first"

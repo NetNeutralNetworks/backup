@@ -40,14 +40,6 @@ def test_sample_self_and_vanished():
     assert resource.sample(2**30) is None
 
 
-def test_read_proc_stat_self_and_vanished():
-    stat = resource.read_proc_stat(os.getpid())
-    assert stat is not None
-    cpu_seconds, rss_bytes = stat
-    assert cpu_seconds >= 0.0 and rss_bytes > 0
-    assert resource.read_proc_stat(2**30) is None
-
-
 def _fake_files(monkeypatch, files):
     """Serve `files` (path -> text) from open(); everything else is real."""
     real_open = open
@@ -58,6 +50,18 @@ def _fake_files(monkeypatch, files):
         return real_open(path, *a, **k)
 
     monkeypatch.setattr("builtins.open", fake_open)
+
+
+def test_read_proc_stat_reads_past_a_comm_with_parens(monkeypatch):
+    # Fields 3..24 after the comm; utime 300, stime 200 (14, 15), rss 10 (24).
+    fields = ["S"] + ["0"] * 21
+    fields[11], fields[12], fields[21] = "300", "200", "10"
+    _fake_files(monkeypatch, {"/proc/77/stat": "77 (a) b) " + " ".join(fields)})
+    assert resource.read_proc_stat(77) == (
+        500 / resource._CLK_TCK,
+        10 * resource._PAGE_SIZE,
+    )
+    assert resource.read_proc_stat(2**30) is None
 
 
 def test_unescape_mountinfo():

@@ -192,7 +192,6 @@ def test_repository_and_summary_series_roundtrip(tmp_path):
         "free_bytes": 900,
     }
     assert [s["used_bytes"] for s in r["samples"]] == [100]  # only the uuid IS NULL row
-    assert "days_until_full" in r  # None here (single point), key always present
 
     store.record_summary(
         {

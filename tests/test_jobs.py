@@ -973,46 +973,6 @@ def test_unwritable_backup_dir_fails_job_with_reason(tmp_path, monkeypatch):
         vm_dir.chmod(0o700)  # let pytest clean up the tmp tree
 
 
-def test_job_timeout_terminates_hung_run(tmp_path, monkeypatch):
-    """runner.job_timeout bounds a wedged run: past the ceiling it is torn
-    down via the normal SIGTERM path and marked failed — the worker slot,
-    per-VM lock and NBD port come back."""
-    from nc_backup.jobs import manager as jobs_mod
-
-    monkeypatch.setattr(discovery, "locate", fake_locate)
-    monkeypatch.setattr(jobs_mod, "_CANCEL_GRACE_SECONDS", 0.3)
-    stub = tmp_path / "vnb-hang"
-    stub.write_text("#!/bin/bash\necho running\nsleep 60\n")
-    stub.chmod(0o755)
-    cfg = AppConfig(
-        repositories={
-            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
-        },
-        config={"runner": {"backup_command": str(stub), "job_timeout": 0.3}},
-        clusters=[
-            {
-                "name": "c1",
-                "hypervisors": [{"name": "h", "fqdn": "h"}],
-                "vms": [
-                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
-                ],
-            }
-        ],
-    )
-
-    async def scenario():
-        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
-        cluster = cfg.clusters[0]
-        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
-        await asyncio.wait_for(job.done.wait(), timeout=15)
-        return job, jm
-
-    job, jm = asyncio.run(scenario())
-    assert job.status == "failed"
-    assert "timed out" in (job.error or "")
-    assert not jm.is_active("a1a1a1a1-1111-1111-1111-111111111111")
-
-
 def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
     """A successful base backup records its compression in the chain's marker."""
     monkeypatch.setattr(discovery, "locate", fake_locate)

@@ -623,6 +623,10 @@ def test_a_zones_lists_are_served(tmp_path, monkeypatch):
     monkeypatch.setattr(clusters_router, "Api", api)
     base = "/api/v1/clusters/zone/cloudstack"
     with _client(cfg, tmp_path) as c:
+        assert c.get(f"{base}/domains").status_code == 200
+        assert c.get(f"{base}/owners", params={"domain": UUID}).status_code == 200
+        assert c.get(f"{base}/offerings").status_code == 200
+        assert c.get(f"{base}/templates", params={"project": UUID}).status_code == 200
         assert c.get(f"{base}/owners", params={"domain": "x"}).status_code == 422
         assert c.get(f"{base}/networks", params={"project": UUID}).status_code == 200
         assert api.asked[-1] == ("listNetworks", {"projectid": UUID})

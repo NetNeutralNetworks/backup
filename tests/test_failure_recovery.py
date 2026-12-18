@@ -619,10 +619,11 @@ def test_timeout_escalation_recovers_only_once(tmp_path, monkeypatch):
         cluster = cfg.clusters[0]
         job = await jm.submit_backup(cluster, cluster.vms[0], "full")
         await asyncio.wait_for(job.done.wait(), timeout=15)
-        return job
+        return job, jm
 
-    job = asyncio.run(scenario())
-    assert job.status == "failed"
+    job, jm = asyncio.run(scenario())
+    assert job.status == "failed" and "timed out" in (job.error or "")
+    assert not jm.is_active("a1a1a1a1-1111-1111-1111-111111111111")
     assert len(recover.calls) == 1  # not double-recovered
     assert len(notifier.alerts) == 1
 

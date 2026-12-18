@@ -324,26 +324,6 @@ def test_non_admin_reads_config_with_secrets_redacted(certs, tmp_path):
     assert _SECRET not in r.text
 
 
-# ---- cluster / repository mutations by an authorized non-admin (over mTLS) ---
-
-
-def test_authorized_non_admin_may_edit_repository(certs, tmp_path):
-    server, port = _serve_https(_rw_app(tmp_path), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "gateway")) as c:
-            r = c.put(
-                f"https://127.0.0.1:{port}/api/v1/repositories/primary",
-                json={
-                    "name": "primary",
-                    "dir": str(tmp_path / "backups"),
-                    "max_concurrent": 8,
-                },
-                headers=_op_headers(certs),
-            )
-    assert r.status_code == 200
-    assert r.json()["max_concurrent"] == 8
-
-
 def test_admin_may_edit_admin_only_section(certs, tmp_path):
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:

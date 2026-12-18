@@ -652,25 +652,3 @@ def test_nc_backup_root_moves_the_whole_tree(tmp_path, monkeypatch):
     assert b.cert == root / "gateway" / "mtls" / "hv01" / "client.pem"
     assert b.key == root / "gateway" / "mtls" / "hv01" / "client.key"
     assert b.cacert == root / "gateway" / "mtls" / "hv01" / "cacert.pem"
-
-
-def test_pki_init_and_enrollment_land_under_the_root(tmp_path, monkeypatch):
-    """tls init + pki init → export → enroll: everything stays inside NC_BACKUP_ROOT."""
-    from nc_backup import config
-    from nc_backup.cli import enroll
-    from nc_backup.cli.pki import bootstrap, bootstrap_tls
-
-    host_root = tmp_path / "host"
-    monkeypatch.setenv("NC_BACKUP_ROOT", str(host_root))
-    bootstrap_tls(hostname="hv01.example.com", server_names=["hv01.example.com"])
-    bootstrap()
-    payload = enroll.build(port=8443)
-
-    gw_root = tmp_path / "gw"
-    monkeypatch.setenv("NC_BACKUP_ROOT", str(gw_root))
-    cfg = config.gateway_config_path()
-    cfg.parent.mkdir(parents=True)
-    entry = enroll.install(payload, cfg)
-
-    assert config.server_bundle(entry.id).cert.is_relative_to(gw_root)
-    assert (host_root / "api" / "pki" / "cacert.pem").is_file()

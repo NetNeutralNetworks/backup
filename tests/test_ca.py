@@ -34,6 +34,8 @@ def test_issue_client_cert_is_signed_and_client_auth():
 
     assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "dash"
     assert cert.issuer == ca_cert.subject
+    # 30 days asked of a 10-day CA: no leaf outlives its CA.
+    assert cert.not_valid_after_utc == ca_cert.not_valid_after_utc
     eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     assert ExtendedKeyUsageOID.CLIENT_AUTH in eku
     assert (

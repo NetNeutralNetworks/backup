@@ -9,6 +9,8 @@ router tolerates that (next_run null, trigger registration skipped).
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from fastapi.testclient import TestClient
 
 from nc_backup.api import create_api_app
@@ -147,6 +149,26 @@ def test_batch_makes_a_pending_oneoff_per_vm(tmp_path):
     assert {o["id"] for o in listed} == {o["id"] for o in oneoffs}
     actions = [r["action"] for r in client.get("/api/v1/audit").json()["audit"]]
     assert actions.count("schedule.oneoff.create") == 2
+
+
+def test_batch_now_or_in_the_past_is_pending_at_about_now(tmp_path):
+    app = _app(tmp_path)
+
+    async def no_submit(*a, **k):
+        raise AssertionError("a batch never starts a job in the request")
+
+    app.state.jobs.submit_backup = no_submit
+    client = TestClient(app)
+    for extra in ({}, {"run_at": "2000-01-01T00:00:00+00:00"}):
+        before = datetime.now(timezone.utc)
+        r = client.post(
+            "/api/v1/schedules/oneoff/batch", json={"uuids": [_U1], **extra}
+        )
+        assert r.status_code == 202, extra
+        (oneoff,) = r.json()["oneoffs"]
+        assert oneoff["status"] == "pending"
+        run_at = datetime.fromisoformat(oneoff["run_at"])
+        assert before - timedelta(seconds=1) <= run_at <= datetime.now(timezone.utc)
 
 
 def test_batch_with_an_unknown_vm_schedules_nothing(tmp_path):
