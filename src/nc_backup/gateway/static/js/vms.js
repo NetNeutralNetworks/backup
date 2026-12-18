@@ -37,6 +37,7 @@ import {
 import { C_GOLD, C_GREEN, C_TERRA, backupBarLabel, fmtSecs, ncChart } from "./charts.js";
 import { cronNextFires, cronShort, logView, openModal, parseCron, segmentedHtml, wireForm, wireTypedConfirm, wireViewToggle } from "./components.js";
 import { jobsTable, scheduleDialog } from "./jobs.js";
+import { restoreWizard } from "./restore.js";
 import { excludeDialog } from "./protection-editor.js";
 import { BUILTIN_SOURCE, collectSettings, inheritFrom, ownSettings, settingRows, settingsContext, settingsFormHtml, wireSettingsForm } from "./settings-form.js";
 import { onCleanup, route } from "./main.js";
@@ -473,9 +474,10 @@ export async function renderVms() {
       <button class="slim" id="vm-prev">Previous</button>
       <button class="slim" id="vm-next">Next</button>
     </div>
-    <div class="toolbar" id="vm-bulk" data-perm="backup.run" hidden>
+    <div class="toolbar" id="vm-bulk" hidden>
       <b id="vm-bulk-n"></b>
-      <button class="slim primary" data-bulk="backup">Back up…</button>
+      <button class="slim primary" data-perm="backup.run" data-bulk="backup">Back up…</button>
+      <button class="slim" data-perm="restore.run" data-bulk="restore">Restore…</button>
       <span class="spacer"></span>
       <button class="slim" data-bulk="clear">Clear selection</button>
     </div>
@@ -531,7 +533,7 @@ export async function renderVms() {
   $("#vm-next").addEventListener("click", () => { first += VM_PAGE; draw(); });
   table.addEventListener("change", (e) => {
     const set = (vm) => (e.target.checked
-      ? picked.set(vmKey(vm), { server: vm.server || currentServer, uuid: vm.uuid })
+      ? picked.set(vmKey(vm), { server: vm.server || currentServer, uuid: vm.uuid, name: vm.name, cluster: vm.cluster })
       : picked.delete(vmKey(vm)));
     if (e.target.id === "vm-all") {
       rows.forEach(set);
@@ -544,12 +546,9 @@ export async function renderVms() {
   $("#vm-bulk").addEventListener("click", (e) => {
     const k = e.target.dataset.bulk;
     if (k === "clear") { picked.clear(); draw(); }
-    if (k === "backup") {
-      scheduleDialog({
-        targets: [...picked.values()],
-        onDone: () => { picked.clear(); draw(); },
-      });
-    }
+    const onDone = () => { picked.clear(); draw(); };
+    if (k === "backup") scheduleDialog({ targets: [...picked.values()], onDone });
+    if (k === "restore") restoreWizard([...picked.values()], { onDone });
   });
   $("#vm-add")?.addEventListener("click", async () => {
     const list = await clusters().catch(() => []);
@@ -568,11 +567,7 @@ function wireOrphanButtons(orphans, root = main) {
     btn.addEventListener("click", async () => {
       focusServer(btn.dataset.server);
       const uuid = btn.dataset.restoreOrphan;
-      const [chains, clusters] = await Promise.all([
-        api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
-        backedClusters(),  // restore targets come from the owning server's config
-      ]);
-      restoreDialog(uuid, chains, { orphan: true, clusters });
+      restoreWizard([{ uuid, name: orphans.find((o) => o.uuid === uuid)?.name }]);
     });
   });
   root.querySelectorAll("[data-prune]").forEach((btn) => {
@@ -679,11 +674,7 @@ export async function renderVmDetail(uuid) {
     }
   });
   $("#restore-btn")?.addEventListener("click", () => {
-    if (orphan) {
-      restoreDialog(uuid, chains, { orphan: true, clusters });
-    } else {
-      restoreDialog(uuid, chains, { clusters, defaultCluster: vm.cluster });
-    }
+    restoreWizard([{ uuid, name: vm?.name || orphan?.name, cluster: vm?.cluster }]);
   });
   $("#prune-btn")?.addEventListener("click", () => pruneOrphanDialog(uuid, orphan?.name));
 
@@ -1180,254 +1171,6 @@ function pruneOrphanDialog(uuid, name) {
     toast(`orphan ${name || confirmation} pruned`, "success");
     location.hash = "#/vms";
     route();
-  });
-}
-
-/* opts: { clusters (all clusters, for the target selectors), defaultCluster
- * (preselected cluster name), orphan (VM not in config → a cluster must be
- * chosen explicitly) }. */
-function restoreDialog(uuid, chains, opts = {}) {
-  // Cluster + hypervisor are both selectable so a VM can be restored onto a
-  // different cluster than its own. Default = the VM's current cluster (a
-  // placeholder for orphans, which have none). "auto" (resolve the current
-  // owner via discovery) is only offered on the VM's own cluster; on any other
-  // cluster the VM isn't defined, so a hypervisor must be picked explicitly.
-  const clusters = opts.clusters || [];
-  const hypervisorsOf = (name) =>
-    clusters.find((c) => c.name === name)?.hypervisors || [];
-  const autoAllowed = (name) => Boolean(name) && name === opts.defaultCluster;
-  const clusterOptions = (opts.orphan
-    ? `<option value="">— choose a cluster —</option>` : "")
-    + clusters.map((c) =>
-      `<option value="${esc(c.name)}"${c.name === opts.defaultCluster ? " selected" : ""}>${esc(c.name)}</option>`
-    ).join("");
-  // A CloudStack zone's VMs are CloudStack's: a restore hands the disks to it
-  // instead of defining a domain. Replacing disks is for the VM's own zone.
-  const isZone = (name) => Boolean(clusters.find((c) => c.name === name)?.cloudstack);
-  const modeOptionsFor = (clusterName) => (isZone(clusterName)
-    ? `<option value="volumes">CloudStack volumes (disks imported, not attached)</option>
-       <option value="replace"${autoAllowed(clusterName) ? "" : " disabled"}>replace the VM's disks (VM stopped; its own disks stay as volumes)</option>
-       <option value="new_vm">new CloudStack VM (like the original, not started)</option>
-       <option value="files_only">disks only (not imported into CloudStack)</option>`
-    : `<option value="define">define (restore + define as new domain)</option>
-       <option value="files_only">disks only (VM not defined)</option>`);
-  const targetOptionsFor = (clusterName) =>
-    (autoAllowed(clusterName)
-      ? `<option value="">auto (current owner)</option>`
-      : `<option value="">— choose a hypervisor —</option>`)
-    + hypervisorsOf(clusterName).map((hv) =>
-      `<option value="${esc(hv.name)}">${esc(hv.name)}</option>`).join("");
-  const backdrop = openModal(opts.orphan ? "Restore orphaned VM" : "Restore VM", `
-    ${opts.orphan ? `<p class="muted small">This VM is no longer in the config; pick the
-      cluster and hypervisor to restore onto explicitly.</p>` : ""}
-    <label class="field"><span>Restore from</span>
-      <select id="r-chain">
-        <option value="">latest chain</option>
-        ${chains.map((c) => `<option value="${esc(c.rotation)}|${esc(c.chain)}">${esc(c.rotation)} / ${esc(c.chain)}</option>`).join("")}
-      </select>
-    </label>
-    <label class="field" id="r-until-field"><span>Restore up to (point in time)</span>
-      <select id="r-until"></select>
-    </label>
-    <label class="field"><span>Target cluster${opts.orphan ? " (required)" : ""}</span>
-      <select id="r-cluster">${clusterOptions}</select>
-    </label>
-    <label class="field"><span>Target hypervisor</span>
-      <select id="r-target">${targetOptionsFor(opts.orphan ? "" : opts.defaultCluster)}</select>
-    </label>
-    <label class="field"><span id="r-pool-label"></span>
-      <select id="r-pool"></select>
-    </label>
-    <label class="field"><span>Mode</span>
-      <select id="r-mode">${modeOptionsFor(opts.orphan ? "" : opts.defaultCluster)}</select>
-    </label>
-    <label class="check" id="r-redefine-row"><input type="checkbox" class="toggle" id="r-redefine"> redefine over the original domain name</label>
-    <div class="field" id="r-disks-field">
-      <span>Disks to restore (none checked = all)</span>
-      <div id="r-disks" class="domain-list"></div>
-    </div>
-    <div class="modal-actions">
-      <button data-cancel>Cancel</button>
-      <button class="primary" data-go>Start restore</button>
-    </div>`);
-  // Point-in-time: populate the "restore up to" list from the selected chain's
-  // restore points (newest-first list → "latest chain" is chains[0]). Hidden
-  // for single-backup chains (no intermediate point to choose).
-  const chainByKey = new Map(chains.map((c) => [`${c.rotation}|${c.chain}`, c]));
-  const selectedChain = () => {
-    const v = $("#r-chain", backdrop).value;
-    return v ? chainByKey.get(v) : chains[0];
-  };
-  const populateUntil = () => {
-    const chain = selectedChain();
-    const points = chain?.restore_points || [];
-    $("#r-until", backdrop).innerHTML = restorePointOptions(
-      points,
-      chain?.restore_point_times,
-    );
-    $("#r-until-field", backdrop).style.display = points.length ? "" : "none";
-  };
-  populateUntil();
-  // Per-disk restore: a multi-select of the selected chain's disks, shown for
-  // the modes that take a subset (a defined or new VM gets every disk).
-  const perDisk = () => ["files_only", "volumes", "replace"].includes($("#r-mode", backdrop).value);
-  const populateDisks = () => {
-    const filesOnly = perDisk();
-    const disks = selectedChain()?.disks || [];
-    $("#r-redefine-row", backdrop).style.display =
-      $("#r-mode", backdrop).value === "define" ? "" : "none";
-    $("#r-disks", backdrop).innerHTML = disks.map((d) =>
-      `<label class="check"><input type="checkbox" data-disk="${esc(d)}" checked> <span class="mono">${esc(d)}</span></label>`
-    ).join("");
-    $("#r-disks-field", backdrop).style.display = filesOnly && disks.length ? "" : "none";
-  };
-  populateDisks();
-  $("#r-mode", backdrop).addEventListener("change", populateDisks);
-  $("#r-chain", backdrop).addEventListener("change", () => {
-    populateUntil(); populateDisks(); vetHosts(); loadPools();
-  });
-  // Rebuild the hypervisor list from the chosen cluster whenever it changes.
-  const clusterSel = $("#r-cluster", backdrop);
-  const targetSel = $("#r-target", backdrop);
-  clusterSel.addEventListener("change", () => {
-    targetSel.innerHTML = targetOptionsFor(clusterSel.value);
-    $("#r-mode", backdrop).innerHTML = modeOptionsFor(clusterSel.value);
-    populateDisks();
-    vetHosts();
-    loadPools();
-  });
-  // Storage pools live on the target hypervisor and their kind follows the
-  // chain's engine, so (re)load them whenever the chain, cluster or hypervisor
-  // changes. A Ceph RBD chain restores into a libvirt rbd pool — by default each
-  // disk's original one; any other chain needs one of the host's file pools.
-  const isRbd = () => selectedChain()?.engine === "rbd";
-  const poolSel = $("#r-pool", backdrop);
-  const hostPools = new Map();  // "cluster|host|kind" -> its pools, asked once
-  const poolsOf = (clusterName, host, kind) => {
-    const key = `${clusterName}|${host}|${kind}`;
-    if (!hostPools.has(key)) {
-      hostPools.set(key, api(
-        `/clusters/${encodeURIComponent(clusterName)}/hypervisors/${encodeURIComponent(host)}/pools?kind=${kind}`,
-      ).then((r) => r.pools || [], (err) => { hostPools.delete(key); throw err; }));
-    }
-    return hostPools.get(key);
-  };
-  /* A hypervisor is a target only with an active pool of the chain's kind
-   * (the API refuses the others): those are greyed out, with the reason. */
-  let hostVet = 0;  // drops a verdict superseded by a newer selection
-  const vetHosts = () => {
-    const mine = ++hostVet;
-    const clusterName = clusterSel.value;
-    const kind = isRbd() ? "rbd" : "file";
-    [...targetSel.options].filter((o) => o.value).forEach(async (o) => {
-      let why = "";
-      try {
-        const pools = await poolsOf(clusterName, o.value, kind);
-        if (!pools.some((p) => p.active)) why = kind === "rbd" ? "no Ceph RBD pool" : "no storage pool";
-      } catch {
-        why = "pools not readable";
-      }
-      if (mine !== hostVet) return;
-      o.disabled = Boolean(why);
-      o.textContent = why ? `${o.value} — ${why}` : o.value;
-      if (why && o.selected) { targetSel.value = ""; loadPools(); }
-    });
-  };
-  let poolLoad = 0;  // drops a list superseded by a newer selection
-  const loadPools = async () => {
-    const mine = ++poolLoad;
-    const rbd = isRbd();
-    const clusterName = clusterSel.value;
-    const target = targetSel.value;
-    $("#r-pool-label", backdrop).textContent = rbd
-      ? "Storage pool (images restore as <image>-restored-<time> in that pool)"
-      : `Storage pool (images restore into <pool>/${uuid.slice(0, 8)}…)`;
-    const original = rbd ? `<option value="">original pool (default)</option>` : "";
-    const note = (text) =>
-      `${original}<option value=""${rbd ? " disabled" : ""}>${esc(text)}</option>`;
-    if (!clusterName) {
-      poolSel.innerHTML = note("— choose a cluster first —");
-      return;
-    }
-    if (!autoAllowed(clusterName) && !target) {
-      poolSel.innerHTML = note("— choose a hypervisor first —");
-      return;
-    }
-    poolSel.innerHTML = note("loading pools…");
-    let html;
-    try {
-      // Pools live on a specific host. For the "auto (current owner)" case,
-      // resolve the owning hypervisor (falling back to the cluster's first
-      // host), so we can query that host's pools directly. CloudStack names a
-      // zone VM's host; any other is found by discovery.
-      let host = target;
-      if (!host) {
-        const base = `/clusters/${encodeURIComponent(clusterName)}`;
-        const zone = clusters.find((c) => c.name === clusterName)?.cloudstack;
-        try {
-          host = zone
-            ? (await api(`${base}/inventory?uuid=${encodeURIComponent(uuid)}`)).vms[0]?.hypervisor
-            : (await api(`/vms/${encodeURIComponent(uuid)}/location`)).hypervisor;
-        } catch { /* the first host */ }
-        const hvs = hypervisorsOf(clusterName);
-        if (!hvs.some((hv) => hv.name === host)) host = hvs.length ? hvs[0].name : "";
-      }
-      if (!host) {
-        html = note("no hypervisor to query");
-      } else {
-        const pools = await poolsOf(clusterName, host, rbd ? "rbd" : "file");
-        // The default needs the chain's own Ceph pools on this host (the API
-        // refuses it otherwise): without them a pool has to be chosen.
-        const missing = (selectedChain()?.ceph_pools || [])
-          .filter((ceph) => !pools.some((p) => p.active && p.path === ceph));
-        const first = missing.length
-          ? `<option value="" disabled selected>original pool (${esc(missing.join(", "))}) not available — choose one</option>`
-          : original;
-        html = pools.some((p) => p.active)
-          ? first + pools.map((p) => {
-            const label = `${esc(p.title || p.name)} · ${esc(p.path)} · ${fmtBytes(p.available_bytes)} free`
-              + (p.active ? "" : " (inactive)");
-            return `<option value="${esc(p.name)}"${p.active ? "" : " disabled"}>${label}</option>`;
-          }).join("")
-          : `<option value="" disabled>no eligible pools on this hypervisor</option>`;
-      }
-    } catch (err) {
-      html = note(`could not load pools: ${err.message}`);
-    }
-    if (mine === poolLoad) poolSel.innerHTML = html;
-  };
-  vetHosts();
-  loadPools();
-  targetSel.addEventListener("change", loadPools);
-  wireForm(backdrop, async () => {  // no .form-error here: errors surface as toasts
-    const clusterName = clusterSel.value;
-    if (!clusterName) throw new Error("pick a target cluster");
-    if (!autoAllowed(clusterName) && !targetSel.value) throw new Error("pick a target hypervisor");
-    const pool = poolSel.value;
-    // A disabled choice is a note, not a pool. Else only RBD has a default.
-    const chosen = poolSel.selectedOptions[0];
-    if (!chosen || chosen.disabled || (!pool && !isRbd())) throw new Error("pick a storage pool");
-    const [rotation, chain] = ($("#r-chain", backdrop).value || "|").split("|");
-    const body = { mode: $("#r-mode", backdrop).value };
-    if (body.mode === "define") body.redefine = $("#r-redefine", backdrop).checked;
-    if (pool) body.pool = pool;
-    if (rotation) { body.rotation = rotation; body.chain = chain; }
-    const until = $("#r-until", backdrop).value;
-    if (until) body.until = until;
-    if (perDisk()) {
-      const boxes = [...backdrop.querySelectorAll("#r-disks [data-disk]")];
-      const checked = boxes.filter((b) => b.checked).map((b) => b.dataset.disk);
-      if (boxes.length && !checked.length) throw new Error("select at least one disk (or switch mode)");
-      // A strict subset → send it; all (or none available) → omit = all disks.
-      if (checked.length && checked.length < boxes.length) body.disks = checked;
-    }
-    body.target_cluster = clusterName;
-    const target = targetSel.value;
-    if (target) body.target_hypervisor = target;
-    const job = await api(`/vms/${encodeURIComponent(uuid)}/restore`, { method: "POST", body });
-    backdrop.remove();
-    toast(`restore queued (${job.id.slice(0, 8)})`, "success");
-    location.hash = `#/jobs/${job.id}`;
   });
 }
 

@@ -482,6 +482,31 @@ label.check.admin-only::after { content: " (admin only)"; color: var(--text-dim)
   overflow: auto;
 }
 .modal h3 { margin: 0 0 14px; font-size: 16px; }
+.modal.wide { width: 1180px; }
+.modal .spacer { flex: 1; }
+
+/* restore wizard */
+
+.wz-steps { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0 0 14px; padding: 0 0 12px; list-style: none; border-bottom: 1px solid var(--border); color: var(--text-dim); font-size: 12.5px; }
+.wz-steps li { display: flex; align-items: center; gap: 7px; }
+.wz-steps button { all: unset; display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.wz-steps button:hover { color: var(--text); text-decoration: underline; }
+.wz-steps button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+.wz-steps span { width: 20px; height: 20px; box-sizing: border-box; border: 1px solid currentColor; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 11px; }
+.wz-steps .done span { color: var(--ok); }
+.wz-steps .now { color: var(--text); font-weight: 600; }
+.wz-steps .now span { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.wz-body { overflow-x: auto; }
+.wz-body table select, .wz-body table input[type=text] { width: 100%; min-width: 120px; }
+.wz-body th[scope=row] { text-transform: none; letter-spacing: 0; font-size: 13px; color: var(--text); }
+.wz-body th[rowspan] { vertical-align: top; padding-top: 16px; }
+.wz-body tr:last-child td { border-bottom: 1px solid var(--border); }
+.wz-body label.check { margin-bottom: 2px; }
+.wz-vm { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.wz-name { display: flex; flex-direction: column; gap: 2px; padding-top: 20px; overflow-wrap: anywhere; }
+.wz-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 0 14px; }
+.wz-all { background: var(--bg-hover); padding: 8px 12px; border-radius: 8px; font-size: 12.5px; color: var(--text-dim); }
+select.wz-ask { border-color: var(--warn); }
 .modal .modal-actions, .step-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
 /* misc */
