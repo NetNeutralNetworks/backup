@@ -360,14 +360,19 @@ Top level — configuration, the app and its history store:
 - `jobs/engine.py` — pure backup/restore argv construction from the runner template
   (placeholder substitution + standard args); rotation/chain folder naming;
   argv secret redaction; parsing of the tools' `--json` log records.
-- `jobs/manager.py` — `JobManager`: per-UUID mutex, run registry, NBD port pool, live
-  output pub/sub (progress classification), failure/recovery/retention
-  orchestration. Mixes in `jobs/metrics.py` (sampling, summaries, chain sizes,
-  `vm_state`), `jobs/space.py` (free-space guard), `jobs/rbd.py` (the Ceph
-  RBD backup, verify and restore phases) and `jobs/cloudstack.py` (a restore's
-  hand-over to CloudStack, the VM description saved with a backup);
-  `jobs/errors.py` holds
-  `JobConflict`/`JobError`, re-exported from `jobs/manager.py`.
+- `jobs/manager.py` — `JobManager`: runs a job's phases as subprocesses
+  (progress classification), cancels it, and orchestrates failure recovery,
+  retries and retention. The rest of it is mixed in:
+  `jobs/submit.py` (a backup, restore or verify checked, planned and queued),
+  `jobs/gates.py` (per-UUID mutex, NBD port pool, slots per hypervisor and
+  repository), `jobs/slots.py` (the gate that reads its limit live),
+  `jobs/events.py` (live output pub/sub, lifecycle and audit streams),
+  `jobs/history.py` (the history DB and job logs),
+  `jobs/metrics.py` (sampling, summaries, chain sizes, `vm_state`),
+  `jobs/space.py` (free-space guard), `jobs/rbd.py` (the Ceph RBD backup,
+  verify and restore phases) and `jobs/cloudstack.py` (a restore's hand-over
+  to CloudStack, the VM description saved with a backup). `jobs/job.py` holds
+  the `Job` they share, `jobs/errors.py` `JobConflict`/`JobError`.
 - `jobs/scheduler.py` — APScheduler `AsyncIOScheduler`: per-VM cron triggers for
   recurring backups + per-request date triggers for one-off backups,
   re-registered from the durable store on start/reload so they survive a restart.

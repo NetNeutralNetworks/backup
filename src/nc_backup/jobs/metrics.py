@@ -28,7 +28,7 @@ from ..util import utcnow_iso as _now
 from .engine import build_local_chain_argv
 
 if TYPE_CHECKING:
-    from .manager import Job
+    from .job import Job
 
 logger = logging.getLogger(__name__)
 

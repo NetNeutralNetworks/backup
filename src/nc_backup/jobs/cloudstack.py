@@ -21,7 +21,7 @@ from .errors import JobError
 from .rbd import Record, _Cancelled, _failed
 
 if TYPE_CHECKING:
-    from .manager import Job
+    from .job import Job
 
 # Restore modes that end in CloudStack: the disks as volumes, those in place
 # of the VM's own disks, or as the disks of a new VM.

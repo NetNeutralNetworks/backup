@@ -35,7 +35,7 @@ from .engine import DEFAULT_COMPRESS_LEVEL, chain_dir_name
 from .errors import JobError
 
 if TYPE_CHECKING:
-    from .manager import Job
+    from .job import Job
 
 logger = logging.getLogger(__name__)
 
