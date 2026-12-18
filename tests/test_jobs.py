@@ -749,7 +749,7 @@ def test_cancel_unsticks_job_parked_on_worker_slot(tmp_path):
     jm._jobs[job.id] = job
 
     async def scenario():
-        await jm._sem.acquire()  # exhaust the single worker slot
+        await jm._sem.__aenter__()  # exhaust the single worker slot
         job.run_task = asyncio.create_task(jm._run(job, ["/bin/true"], [], "backup"))
         for _ in range(50):  # let it reach and park on the semaphore
             await asyncio.sleep(0)

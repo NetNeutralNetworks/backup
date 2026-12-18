@@ -332,6 +332,7 @@ def persist_config(state: State, new_config: AppConfig) -> None:
     if state.scheduler is not None:  # pick up schedule changes
         state.scheduler.reload()
     state.inventory.poke()  # a new zone or rule may need a read
+    state.jobs.limits_changed()
 
 
 def save_clusters(state: State, clusters: list[Cluster]) -> None:
