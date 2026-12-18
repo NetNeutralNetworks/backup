@@ -773,6 +773,7 @@ class JobManager(
                 record=probes.append,
                 ssh_dir=qemu_ssh_dir(),
                 tls_dir=qemu_tls_dir(),
+                first=await asyncio.to_thread(self._last_host, vm.uuid),
             )
             self._record_discovery(cluster.name, vm.uuid, location)
             all_disks = await asyncio.to_thread(
@@ -1273,6 +1274,7 @@ class JobManager(
                 record=probes.append,
                 ssh_dir=qemu_ssh_dir(),
                 tls_dir=qemu_tls_dir(),
+                first=await asyncio.to_thread(self._last_host, vm.uuid),
             )
             return location.hypervisor
         except discovery.DomainNotFound, discovery.DomainAmbiguous:

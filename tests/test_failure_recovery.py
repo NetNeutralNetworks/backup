@@ -67,6 +67,7 @@ def _fake_locate(
     timeout=None,
     ssh_dir=None,
     tls_dir=None,
+    first=None,
 ):
     return discovery.DomainLocation(hypervisors[0], name="domA", state="shut off")
 

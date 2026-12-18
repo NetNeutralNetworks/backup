@@ -200,6 +200,16 @@ class JobMetricsMixin:
         except Exception:  # metrics must never affect the job outcome
             logger.exception("job %s: metrics finalize failed", job.id)
 
+    def _last_host(self, uuid: str) -> str | None:
+        """The hypervisor the VM was last seen on: the one to ask first."""
+        metrics = self._metrics()
+        try:
+            row = metrics.get_vm(uuid) if metrics is not None else None
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("could not read where %s was last seen", uuid)
+            return None
+        return row["hypervisor"] if row else None
+
     def _record_discovery(
         self, cluster_name: str, uuid: str, location: "discovery.DomainLocation"
     ) -> None:

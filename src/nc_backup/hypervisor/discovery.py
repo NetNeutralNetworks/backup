@@ -187,8 +187,13 @@ def locate(
     timeout: float | None = None,
     ssh_dir: pathlib.Path | None = None,
     tls_dir: pathlib.Path | None = None,
+    first: str | None = None,
 ) -> DomainLocation:
     """Return where `uuid` is defined, or raise DomainNotFound / DomainAmbiguous.
+
+    `first` names the hypervisor it was last seen on, which is asked alone:
+    a VM running there runs nowhere else, so no other host is asked. In any
+    other state, or not found there, every host is.
 
     A probe that failed because the host's SSH key isn't trusted is tracked
     separately: if the VM is found nowhere and at least one host was
@@ -220,7 +225,12 @@ def locate(
             state=_safe_field(virsh_command, uri, "domstate", uuid, run, record),
         )
 
-    matches = [m for m in probe_map(hypervisors, probe) if m is not None]
+    hinted = next((hv for hv in hypervisors if hv.name == first), None)
+    found = probe(hinted) if hinted is not None else None
+    if found is not None and found.state == "running":
+        return found
+    rest = [hv for hv in hypervisors if hv is not hinted]
+    matches = [m for m in (found, *probe_map(rest, probe)) if m is not None]
     if not matches:
         if hostkey_failures:
             raise HostKeyUnverified(sorted(hostkey_failures))

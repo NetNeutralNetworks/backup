@@ -971,7 +971,11 @@ def test_restore_into_new_images_and_define_a_copy(tmp_path, monkeypatch, lab):
     assert [c for c in lab.calls() if c.startswith("rbd create")] == [
         f"rbd create --size 1 {built} {image}" for image in (vda, vdb)
     ]
-    assert job.progress == "Importing vdb.inc.ncbackup.1.data: 100% complete...done."
+    # The disks import side by side: either may report last.
+    assert job.progress in {
+        f"Importing {dev}.inc.ncbackup.1.data: 100% complete...done."
+        for dev in ("vda", "vdb")
+    }
     assert job.streamed_bytes == sum(int(size) for _, _, size in lab.imports())
     assert job.summary()["engine"] == "rbd"
     # The copy, as the qcow restore defines one: own name from the configured
