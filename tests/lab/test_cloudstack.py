@@ -370,9 +370,12 @@ def test_backup_restart_and_restore_of_qcow(tmp_path, cloud, admin, cs_host, sto
         # A forced stop: CirrOS ignores ACPI, so a clean one ends the same way
         # after CloudStack's timeout.
         await _cs(admin, "stopVirtualMachine", id=vm.id, forced="true")
-        with pytest.raises(discovery.DomainNotFound):
-            await jm.submit_backup(cluster, cluster.vms[0], None)
-        await _cs(admin, "startVirtualMachine", id=vm.id)
+        try:
+            gone = await run(jm.submit_backup, None)
+        finally:
+            await _cs(admin, "startVirtualMachine", id=vm.id)
+        lost = f"failed to start: {discovery.DomainNotFound(vm.id)}"
+        assert (gone.status, gone.error) == ("failed", lost)
         restarted = await run(jm.submit_backup, None)
         _on_host(ip, f"virsh suspend {domain}")
         try:
@@ -631,56 +634,82 @@ def test_a_new_vm_takes_a_name_and_a_network(tmp_path, cloud, admin):
                     )
 
 
-def _guest_of_a_gib(like: str, name: str, tmp_path: pathlib.Path) -> list[str]:
-    """Define `name`, shut off, like lab guest `like` but on new, empty disks
-    of 1 GiB: the least CloudStack imports. Returns the disks made."""
-    dumped = subprocess.run(
-        ["virsh", "dumpxml", "--inactive", "--security-info", like],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    root = ET.fromstring(dumped)
-    root.find("name").text = name
-    root.remove(root.find("uuid"))
-    made = []
-    for nic in root.iterfind("devices/interface"):
-        nic.remove(nic.find("mac"))
-    for disk in root.iterfind("devices/disk"):
-        source, dev = disk.find("source"), disk.find("target").get("dev")
-        if source.get("protocol") == "rbd":
-            made.append(f"libvirt/{name}-{dev}")
-            subprocess.run([RBD, "create", "--size", "1024", made[-1]], check=True)
-            source.set("name", made[-1])
-        else:
-            path = pathlib.Path(source.get("file")).with_name(f"{name}-{dev}.qcow2")
-            made.append(str(path))
-            create = ["qemu-img", "create", "-q", "-f", "qcow2", made[-1], "1G"]
-            subprocess.run(create, check=True)
-            source.set("file", made[-1])
-    (tmp_path / "guest.xml").write_text(ET.tostring(root, encoding="unicode"))
-    subprocess.run(["virsh", "define", str(tmp_path / "guest.xml")], check=True)
-    return made
+@pytest.fixture
+def source_guest(tmp_path, storage):
+    """A shut-off guest on two new, empty disks of 1 GiB (the least CloudStack
+    imports): images in the lab's Ceph pool, or qcow2 files in a transient dir
+    pool, which a restore may also use. Removed after the test."""
+    guest, pool = f"ncb-source-{storage}", f"ncb-dir-{storage}"
+    files = pathlib.Path("/var/lib/libvirt/images") / pool
+    images = []
+
+    def virsh(*args: str) -> str:
+        return subprocess.run(
+            ["virsh", *args], capture_output=True, text=True, check=True
+        ).stdout
+
+    try:
+        virsh("pool-create-as", pool, "dir", "--target", str(files), "--build")
+        if storage == "ceph":
+            ceph = ET.fromstring(virsh("pool-dumpxml", "libvirt")).find("source")
+            auth = ceph.find("auth")
+        disks = ""
+        for dev in ("vda", "vdb"):
+            if storage == "ceph":
+                images.append(f"libvirt/{guest}-{dev}")
+                subprocess.run(
+                    [RBD, "create", "--size", "1024", images[-1]], check=True
+                )
+                disks += (
+                    "<disk type='network'><driver name='qemu' type='raw'/>"
+                    f"<auth username='{auth.get('username')}'><secret type='ceph' "
+                    f"uuid='{auth.find('secret').get('uuid')}'/></auth>"
+                    f"<source protocol='rbd' name='{images[-1]}'>"
+                    f"<host name='{ceph.find('host').get('name')}'/></source>"
+                )
+            else:
+                path = files / f"{dev}.qcow2"
+                create = ["qemu-img", "create", "-q", "-f", "qcow2", str(path), "1G"]
+                subprocess.run(create, check=True)
+                disks += (
+                    "<disk type='file'><driver name='qemu' type='qcow2'/>"
+                    f"<source file='{path}'/>"
+                )
+            disks += f"<target dev='{dev}' bus='virtio'/></disk>"
+        (tmp_path / "guest.xml").write_text(
+            f"<domain type='qemu'><name>{guest}</name>"
+            "<memory unit='MiB'>128</memory><os><type arch='x86_64'>hvm</type></os>"
+            f"<devices>{disks}<interface type='network'>"
+            "<source network='default'/></interface></devices></domain>"
+        )
+        virsh("define", str(tmp_path / "guest.xml"))
+        yield guest, pool
+    finally:
+        subprocess.run(["virsh", "undefine", guest, "--checkpoints-metadata"])
+        subprocess.run(["virsh", "pool-destroy", pool])
+        shutil.rmtree(files, ignore_errors=True)
+        for image in images:
+            subprocess.run([RBD, "snap", "purge", "--no-progress", image])
+            subprocess.run([RBD, "rm", "--no-progress", image])
 
 
-# Primary storage → the KVM lab guest on storage of that kind, the local pool
-# of that kind and one of the other.
-KVM = {
-    "ceph": ("rbd-twodisk", "libvirt-restore", "lab-restore"),
-    "nfs": ("qcow-twodisk", "lab-restore", "libvirt-restore"),
-}
-
-
-@pytest.mark.parametrize("storage", KVM)
-def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(tmp_path, cloud, admin, storage):
+@pytest.mark.parametrize("storage", ["ceph", "nfs"])
+def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(
+    tmp_path, cloud, admin, storage, source_guest
+):
     """A KVM cluster's VM comes back as a new CloudStack VM, of the owner and
     on the offering, template and network chosen; a zone's VM as a domain of
     the KVM cluster on its network. Both start. A pool of the other kind is
     refused: no disk is converted."""
     server, vms, _ = cloud
     vm = vms[VMS[storage][0]]
-    like, kvm_pool, other_pool = KVM[storage]
-    guest, name = f"ncb-source-{storage}", f"ncb-moved-{storage}"
+    guest, dir_pool = source_guest
+    ceph_pool = "libvirt-restore"
+    # The pool of the VM's kind, and one of the other.
+    kvm_pool, other_pool = (
+        (ceph_pool, dir_pool) if storage == "ceph" else (dir_pool, ceph_pool)
+    )
+    name = f"ncb-moved-{storage}"
     for mine, lab in ((qemu_ssh_dir(), LAB_SSH_DIR), (qemu_tls_dir(), LAB_TLS_DIR)):
         mine.parent.mkdir(parents=True, exist_ok=True)
         mine.symlink_to(lab)
@@ -688,7 +717,6 @@ def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(tmp_path, cloud, admin, s
     def virsh(*args: str) -> subprocess.CompletedProcess:
         return subprocess.run(["virsh", *args], capture_output=True, text=True)
 
-    disks = _guest_of_a_gib(like, guest, tmp_path)
     uuid = virsh("domuuid", guest).stdout.strip()
     local = {"name": "local", "uri": "qemu:///system"}
     cfg = AppConfig(
@@ -811,9 +839,8 @@ def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(tmp_path, cloud, admin, s
         for volume in asyncio.run(listed("listVolumes", "volume")):
             if volume["name"].startswith(name) and "vmname" not in volume:
                 asyncio.run(_cs(admin, "deleteVolume", id=volume["id"]))
-        for domain in (name, guest):
-            virsh("destroy", domain)
-            virsh("undefine", domain, "--checkpoints-metadata")
+        virsh("destroy", name)
+        virsh("undefine", name, "--checkpoints-metadata")
         if storage == "ceph":
             # What the zone's VM left in the local pool, and the source guest
             # in CloudStack's where its import failed.
@@ -822,16 +849,6 @@ def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(tmp_path, cloud, admin, s
                 for image in listing.stdout.decode().split():
                     if rbd.RESTORE_TAG in image and image.startswith(mine):
                         subprocess.run([RBD, "rm", "--no-progress", f"{pool}/{image}"])
-            for image in (*disks, f"cloudstack/{own['path']}"):
-                for snap in _own_snaps(image):
-                    subprocess.run(
-                        [RBD, "snap", "rm", "--no-progress", f"{image}@{snap}"]
-                    )
-            for image in disks:
-                subprocess.run([RBD, "rm", "--no-progress", image])
-        else:
-            path = virsh("pool-dumpxml", kvm_pool).stdout
-            path = path.split("<path>")[1].split("</path>")[0]
-            shutil.rmtree(pathlib.Path(path) / vm.id, ignore_errors=True)
-            for disk in disks:
-                pathlib.Path(disk).unlink(missing_ok=True)
+            image = f"cloudstack/{own['path']}"
+            for snap in _own_snaps(image):
+                subprocess.run([RBD, "snap", "rm", "--no-progress", f"{image}@{snap}"])
