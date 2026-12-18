@@ -964,51 +964,148 @@ def _cmd_mounts_close(args: argparse.Namespace) -> int:
     return _emit(args, _api_request(args, "DELETE", _mount_path(args)))
 
 
-def _cmd_restore(args: argparse.Namespace) -> int:
-    # `--list-pools`: show the eligible storage pools on the target hypervisor
-    # (the valid `--pool` values) and exit.
-    if getattr(args, "list_pools", False):
-        # Pools live on a specific host. Use the explicit target, else resolve
-        # the VM's current owner (the default restore target) via discovery.
-        cluster = args.target_cluster
-        host = args.target
-        if not host:
-            loc = _api_request(args, "GET", f"/api/v1/vms/{args.uuid}/location")
-            if not loc.is_success:
-                return _emit(args, loc)
+def _restore_nic(text: str) -> dict[str, Any]:
+    """`N[=bridge:NAME|network:NAME][,ip=ADDR][,keep-mac]` as a restore's NIC
+    entry. N counts from 1, as the server's messages do."""
+    head, *more = text.split(",")
+    number, _, to = head.partition("=")
+    if not number.isdigit() or int(number) < 1:
+        raise argparse.ArgumentTypeError(f"'{text}': a NIC is numbered from 1")
+    nic: dict[str, Any] = {"nic": int(number) - 1}
+    kind, _, name = to.partition(":")
+    if to and (kind not in ("bridge", "network") or not name):
+        raise argparse.ArgumentTypeError(f"'{text}': bridge:NAME or network:NAME")
+    if to:
+        nic[kind] = name
+    for item in more:
+        if item == "keep-mac":
+            nic["keep_mac"] = True
+        elif item.startswith("ip=") and item[3:]:
+            nic["ip"] = item[3:]
+        else:
+            raise argparse.ArgumentTypeError(f"'{text}': ip=ADDR or keep-mac")
+    return nic
+
+
+def _disk_pool(text: str) -> tuple[str, str]:
+    dev, _, pool = text.partition("=")
+    if not dev or not pool:
+        raise argparse.ArgumentTypeError(f"'{text}': DEV=POOL")
+    return dev, pool
+
+
+def _restore_where(
+    args: argparse.Namespace, on_host: bool
+) -> tuple[str | None, str | None]:
+    """The cluster and host a restore's lists are asked of: as given, else
+    where the VM is."""
+    cluster, host = args.target_cluster, args.target
+    if not cluster or (on_host and not host):
+        loc = _api_request(args, "GET", f"/api/v1/vms/{args.uuid[0]}/location")
+        if loc.is_success:
             info = loc.json()
-            host = info.get("hypervisor")
-            cluster = cluster or info.get("cluster")
-        if not cluster or not host:
-            print(
-                "Error: --target-cluster and --target are required to list pools.",
-                file=sys.stderr,
+            cluster, host = (
+                cluster or info.get("cluster"),
+                host or info.get("hypervisor"),
             )
+    return cluster, host
+
+
+def _restore_list(args: argparse.Namespace, what: str) -> int:
+    """Answer `--list WHAT`: the choices a restore to that target has."""
+    owner = {
+        key: value
+        for key in ("domain", "account", "project")
+        if (value := getattr(args, key, None))
+    }
+    if what == "source":
+        if not (args.rotation and args.chain):
+            print("Error: --list source takes --rotation and --chain.", file=sys.stderr)
             return 2
         path = (
-            f"/api/v1/clusters/{quote(cluster, safe='')}"
-            f"/hypervisors/{quote(host, safe='')}/pools"
+            f"/api/v1/vms/{args.uuid[0]}/backups/{quote(args.rotation, safe='')}"
+            f"/{quote(args.chain, safe='')}/source"
         )
-        args.unwrap = "pools"
-        params = {"kind": "rbd"} if getattr(args, "rbd", False) else None
-        return _emit(args, _api_request(args, "GET", path, params=params))
+        params = {
+            "until": args.until,
+            "repository": getattr(args, "repository", None),
+            "target_cluster": args.target_cluster,
+        }
+        params = {k: v for k, v in params.items() if v}
+        return _emit(args, _api_request(args, "GET", path, params=params or None))
+    on_host = what in ("pools", "rbd-pools", "bridges")
+    cluster, host = _restore_where(args, on_host)
+    if not cluster or (on_host and not host):
+        print(
+            "Error: --target-cluster and --target are required to list this.",
+            file=sys.stderr,
+        )
+        return 2
+    base = f"/api/v1/clusters/{quote(cluster, safe='')}"
+    path, params = {
+        "pools": (f"/hypervisors/{quote(host or '', safe='')}/pools", None),
+        "rbd-pools": (
+            f"/hypervisors/{quote(host or '', safe='')}/pools",
+            {"kind": "rbd"},
+        ),
+        "bridges": (f"/hypervisors/{quote(host or '', safe='')}/networks", None),
+        "networks": ("/cloudstack/networks", owner),
+        "domains": ("/cloudstack/domains", None),
+        "owners": ("/cloudstack/owners", owner),
+        "offerings": ("/cloudstack/offerings", None),
+    }[what]
+    # `owners` answers accounts and projects: printed whole.
+    args.unwrap = {"rbd-pools": "pools", "bridges": "networks", "owners": None}.get(
+        what, what
+    )
+    return _emit(args, _api_request(args, "GET", base + path, params=params or None))
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    several = len(args.uuid) > 1
+    what = args.list
+    if several and (what or args.name or args.check):
+        print("--list, --name and --check take one VM", file=sys.stderr)
+        return 2
+    if what:
+        return _restore_list(args, what)
     body: dict[str, Any] = {"mode": args.mode, "redefine": args.redefine}
+    owner = {
+        key: value
+        for key in ("domain", "account", "project")
+        if (value := getattr(args, key, None))
+    }
     for key, value in (
         ("pool", args.pool),
+        ("pools", dict(args.disk_pools or ())),
         ("rotation", args.rotation),
         ("chain", args.chain),
         ("repository", getattr(args, "repository", None)),
         ("until", args.until),
         ("target_cluster", args.target_cluster),
         ("target_hypervisor", args.target),
+        ("disks", args.disks),
+        ("name", args.name),
+        ("owner", owner),
+        ("offering", args.offering),
+        ("nics", args.nics),
     ):
-        if value is not None:
+        if value:
             body[key] = value
-    if args.disks:
-        body["disks"] = args.disks
-    return _emit(
-        args, _api_request(args, "POST", f"/api/v1/vms/{args.uuid}/restore", json=body)
-    )
+    if several:  # one restore job per VM
+        restores = [{"uuid": uuid, **body} for uuid in args.uuid]
+        return _emit(
+            args,
+            _api_request(
+                args, "POST", "/api/v1/restores/batch", json={"restores": restores}
+            ),
+        )
+    path = f"/api/v1/vms/{args.uuid[0]}/restore"
+    if args.check:
+        response = _api_request(args, "POST", f"{path}/check", json=body)
+        refused = response.is_success and not response.json().get("ok")
+        return _emit(args, response) or int(refused)
+    return _emit(args, _api_request(args, "POST", path, json=body))
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -1716,24 +1813,42 @@ def _add_catalog_commands(subparsers: Any) -> None:
 
 def _add_restore_commands(subparsers: Any) -> None:
     """Restore, verify and storage usage."""
-    restore = subparsers.add_parser("restore", help="restore a VM from a backup chain")
-    restore.add_argument("uuid")
+    restore = subparsers.add_parser(
+        "restore",
+        help="restore a VM from a backup chain; several VMs queue one restore each",
+    )
+    restore.add_argument("uuid", nargs="+")
     restore.add_argument(
         "--pool",
-        help="target libvirt storage pool (see --list-pools); "
+        help="target libvirt storage pool (see --list pools); "
         "images land in <pool>/<uuid>. For a Ceph RBD backup: a libvirt rbd "
-        "pool (see --list-pools --rbd; default: each disk's original Ceph pool)",
+        "pool (see --list rbd-pools; default: each disk's original Ceph pool)",
     )
     restore.add_argument(
-        "--list-pools",
-        action="store_true",
-        help="list the eligible libvirt storage pools on the target hypervisor "
-        "and exit",
+        "--disk-pool",
+        action="append",
+        dest="disk_pools",
+        type=_disk_pool,
+        metavar="DEV=POOL",
+        help="the pool of one disk (repeatable); the others go to --pool",
     )
     restore.add_argument(
-        "--rbd",
-        action="store_true",
-        help="with --list-pools: list the Ceph RBD pools, for a Ceph RBD backup",
+        "--list",
+        choices=[
+            "pools",
+            "rbd-pools",
+            "bridges",
+            "networks",
+            "domains",
+            "owners",
+            "offerings",
+            "source",
+        ],
+        help="list what a restore to the target can choose and exit. On a KVM "
+        "host: pools, rbd-pools, bridges (and libvirt networks). In a "
+        "CloudStack zone: networks (of --domain/--account or --project), "
+        "domains, owners (of --domain), offerings. source: the disks, NICs "
+        "and CloudStack description saved with --rotation/--chain",
     )
     restore.add_argument("--rotation")
     restore.add_argument("--chain")
@@ -1745,7 +1860,36 @@ def _add_restore_commands(subparsers: Any) -> None:
         "--target-cluster", help="target cluster (default: the VM's own cluster)"
     )
     restore.add_argument("--target", help="target hypervisor (default: current owner)")
-    restore.add_argument("--mode", choices=["files_only", "define"], default="define")
+    restore.add_argument(
+        "--mode",
+        choices=["define", "files_only", "new_vm", "volumes", "replace"],
+        default="define",
+        help="KVM cluster: define | files_only. CloudStack zone: new_vm | "
+        "volumes | replace | files_only",
+    )
+    restore.add_argument(
+        "--name", help="the new VM's name (default: <name>-restored-…)"
+    )
+    restore.add_argument(
+        "--nic",
+        action="append",
+        dest="nics",
+        type=_restore_nic,
+        metavar="N[=bridge:NAME|network:NAME][,ip=ADDR][,keep-mac]",
+        help="a NIC of the new VM, numbered from 1 (repeatable); a NIC not "
+        "named is left out. Without a target it stays on what it was on. "
+        "network: a libvirt network, or a CloudStack network id; ip: "
+        "CloudStack only; keep-mac: its saved MAC address",
+    )
+    restore.add_argument("--domain", help="CloudStack: the owner's domain id")
+    restore.add_argument("--account", help="CloudStack: the owning account")
+    restore.add_argument("--project", help="CloudStack: the owning project's id")
+    restore.add_argument("--offering", help="CloudStack: compute offering id")
+    restore.add_argument(
+        "--check",
+        action="store_true",
+        help="check the restore as the job would and start nothing",
+    )
     restore.add_argument(
         "--redefine", action="store_true", help="overwrite the original domain"
     )
