@@ -428,10 +428,16 @@ def test_a_new_vm_of_one_cloudstack_never_had(tmp_path, monkeypatch):
     ):
         refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
         assert why in refusal, refusal
+    # No host of the zone starts a UEFI VM, which this one is.
+    uefi = {"ueficapability": True}
+    hosts = [{"zonename": "dc1"}, {"zonename": "dc2"} | uefi]
+    api.lists = LISTS | {"listHosts": hosts}
+    changes = Changes(**given, nics=one)
+    refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
+    assert "boots with UEFI, and zone 'dc1' has no host" in refusal
     assert api.jobs == [] and not list(pool.iterdir())
-    job = _restore(
-        jm, cfg, pool=POOL, mode="new_vm", changes=Changes(**given, nics=one)
-    )
+    hosts.append({"zonename": "dc1"} | uefi)
+    job = _restore(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
     assert (job.status, job.error) == ("succeeded", None)
     deploy = next(p for command, p in api.jobs if command == "deployVirtualMachine")
     assert (deploy["zoneid"], deploy["templateid"]) == ("z-1", "t-9")

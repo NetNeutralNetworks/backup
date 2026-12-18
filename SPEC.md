@@ -1515,7 +1515,9 @@ distinct `command` events on the stream; suppressed by
   the hypervisor (KVM) or the owner (zone) has; each `bridge` and `network`
   on the target hypervisor; in a zone, that the owner exists, the offering
   exists, each NIC's network is one the owner can use in the zone and an `ip`
-  lies in its network. On a KVM cluster the NICs of a file chain are set
+  lies in its network, and for a VM that boots with UEFI that CloudStack
+  reports a host of the zone as able to start one (`listHosts`,
+  `ueficapability`). On a KVM cluster the NICs of a file chain are set
   after virtnbdrestore defined the VM (`virsh dumpxml --inactive`, `virsh
   define`); an RBD chain's definition is written with them.
 - **Between a KVM cluster and CloudStack.** A VM's backup is restored onto

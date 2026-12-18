@@ -289,6 +289,14 @@ class CloudStackJobsMixin:
                             api, zone, vm, chain_dir, until, changes
                         )
                     deploy = await _new_vm_changes(api, zone, spec, changes, exists)
+                    if (spec.boot_type or "").upper() == "UEFI" and not any(
+                        h.get("zonename") == zone and h.get("ueficapability") is True
+                        for h in await api.list("listHosts", "host", type="Routing")
+                    ):
+                        raise ValueError(
+                            f"the VM boots with UEFI, and zone '{zone}' has no host "
+                            "CloudStack starts a UEFI VM on"
+                        )
                     if changes.name and any(
                         v.get("name") == name
                         for v in await api.list(

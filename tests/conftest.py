@@ -209,6 +209,8 @@ class FakeCloudStack:
     async def list(self, command, key, **params):
         if command == "listStoragePools":
             return self.pools
+        if command == "listHosts" and command not in self.lists:
+            return [{"zonename": "dc1", "ueficapability": True}]
         if command in self.lists:
             self.asked.append((command, params))
             return self.lists[command]
