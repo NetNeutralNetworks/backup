@@ -3,7 +3,7 @@
 `nc-backup` is a long-lived scheduling service and control-plane for backing up
 libvirt/QEMU virtual machines with [virtnbdbackup]. It owns *when* and *how*
 VMs are backed up, exposes an HTTPS+mTLS control API and a web UI, and keeps
-YAML as the source of truth. This document specifies its behaviour, interfaces,
+its configuration editable as YAML. This document specifies its behaviour, interfaces,
 and configuration.
 
 [virtnbdbackup]: https://github.com/abbbi/virtnbdbackup
@@ -24,8 +24,9 @@ and configuration.
   **gateway** (`serve-gateway`, web UI + API proxy), plus a **client CLI** (`client`).
 - Single control-plane transport: **HTTPS with mandatory mutual TLS**. No plain
   HTTP, no Unix socket.
-- Configuration is two YAML files (source of truth), one per service. SQLite
-  holds operational job history only — never what backups exist.
+- Configuration is two YAML files, one per service. The API's is also stored
+  in SQLite, next to the job history, and the two are kept the same (§4).
+  SQLite never says what backups exist.
 
 ### Requirements
 
@@ -238,7 +239,7 @@ virtual_infrastructure:
                                  # a `copy` uses its own per-backup dir instead)
     logs/{job_id}.log            # per-job captured output
     meta.json                    # last-known {name,cluster,raw,deleted_at} (orphans)
-  state/history.db               # SQLite job + audit history (reserved top-level dir)
+  state/history.db               # SQLite job + audit history and the stored config (reserved top-level dir)
 ```
 
 - **rotation** — the rotation-cron period folder (`%Y%m%d_%H%M%S` of the period
@@ -303,7 +304,9 @@ Top level — configuration, the app and its history store:
 
 - `config.py` — Pydantic models, YAML load + atomic write, secret redaction.
 - `store.py` — `JobStore` (SQLite, WAL) with `PRAGMA user_version` migrations;
-  keyset-paginated history.
+  keyset-paginated history, the stored config.
+- `config_store.py` — keeps the stored config and the config file the same: at
+  start and on every change.
 - `serve.py` — uvicorn wiring, HTTPS/mTLS socket setup, graceful shutdown.
 - `api.py` + `routers/` — FastAPI app factory and feature routers.
 
@@ -411,12 +414,28 @@ The separate programs:
 
 Two YAML files, each in its own folder, each carrying a shared `tls` section
 (the same server cert — its paths default to the shared `/etc/ncubed/nc-backup/tls`)
-plus one service section. Both are the source of truth for their service:
+plus one service section:
 
 | File | Sections | Read by |
 |---|---|---|
 | `/etc/ncubed/nc-backup/api/config.yaml` | `tls` + `backup_server` | `nc-backup serve-api`, `nbctl pki` |
 | `/etc/ncubed/nc-backup/gateway/config.yaml` | `tls` + `gateway` | `nc-backup serve-gateway` |
+
+**The API's config is stored in the database too.** `history.db` holds the
+`backup_server` section (table `config`: one row with the JSON document, a
+`version` that counts its changes, and `updated_at`). `tls` is the server's own
+and lives in the file only.
+
+- A change over the API is stored and written to the file in one step: when
+  the file can't be written, nothing is stored and the request fails.
+- At start the file is read. When it differs from what is stored (edited by
+  hand, or a new database), it is stored as the next version.
+- A file that is gone is written again from the database before it is read. A
+  stored config this build rejects stops the start.
+- `history.db` is created `0600`, as the config file is: both hold secrets.
+- Without a usable database the file stands alone.
+
+`GET /status` reports the stored `config_version`.
 
 Complete field shape:
 
@@ -1817,8 +1836,9 @@ behaviour.
 
 ## 14. Durability invariants
 
-- SQLite (`state/history.db`) is **only** operational history (job records +
-  the audit log + pending one-off backup requests). Catalog, restore, delete, and
+- SQLite (`state/history.db`) holds operational history (job records +
+  the audit log + pending one-off backup requests) and a copy of the
+  configuration that the config file can rebuild (§4). Catalog, restore, delete, and
   storage are filesystem-derived — losing/deleting `history.db` still lets you
   browse, restore, and delete backups (recreated empty at next boot); only
   run/audit history and any not-yet-fired one-off backups are lost (recurring
@@ -1834,7 +1854,7 @@ behaviour.
   schema-equivalence test guards drift between the two). The window is kept
   finite by squashing: old deltas fold into `_SCHEMA` and the baseline floor
   rises — a DB older than the floor is recreated from `_SCHEMA` (it only holds
-  derived data, per the invariants above). A DB *newer* than the running build
+  derived data, per the invariants above; the config comes back from its file). A DB *newer* than the running build
   is refused with a clear error (fail closed; a downgraded binary never runs
   against an unknown schema).
 
@@ -1910,5 +1930,4 @@ behaviour.
 - Cross-server backend clustering (backends stay independent; the gateway
   aggregates read-models at the access layer only).
 - Live cross-cluster migration handling beyond UUID-keyed storage.
-- Config in a database (YAML stays source of truth).
 - Automatic expiry of orphaned backups (pruned manually today).

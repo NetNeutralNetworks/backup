@@ -465,6 +465,11 @@ class JobManager(
                     self._store = None
         return self._store
 
+    @property
+    def store(self) -> JobStore | None:
+        """The history DB; None when it can't be opened."""
+        return self._job_store()
+
     def record_audit(
         self,
         actor: str,

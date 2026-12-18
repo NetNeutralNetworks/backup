@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import pathlib
+import sqlite3
 import subprocess
 import uuid as uuidlib
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +30,7 @@ from fastapi import HTTPException, Path, Query
 from pydantic import AfterValidator, BaseModel, PlainSerializer, ValidationError
 from starlette.datastructures import State
 
+from .. import config_store
 from ..repository import catalog
 from ..hypervisor import discovery
 from ..config import (
@@ -41,7 +43,6 @@ from ..config import (
     masked_secret_fields,
     qemu_ssh_dir,
     qemu_tls_dir,
-    save_service_section,
 )
 from ..jobs.rbd import rbd_disks
 from ..auth.security import CallerIdentity
@@ -316,13 +317,12 @@ def require_config_path(state: State) -> pathlib.Path:
 
 
 def persist_config(state: State, new_config: AppConfig) -> None:
-    """Write the config to disk and swap it in. `state.config_lock` must be held."""
+    """Store the config, write it to its file and swap it in.
+    `state.config_lock` must be held."""
     path = require_config_path(state)
     try:
-        # Write only the backup_server section so the co-resident `tls` section
-        # in the API config file is preserved.
-        save_service_section(path, "backup_server", new_config.model_dump(mode="json"))
-    except OSError as exc:
+        config_store.save(path, new_config, state.jobs.store)
+    except (OSError, sqlite3.Error) as exc:
         raise HTTPException(
             HTTPStatus.INTERNAL_SERVER_ERROR, f"Failed to write config to {path}: {exc}"
         )

@@ -1,20 +1,24 @@
-"""Persistent job + audit history (SQLite, stdlib `sqlite3`).
+"""Persistent job + audit history and the configuration (SQLite, stdlib
+`sqlite3`).
 
-Operational history only — never the source of truth for what backups exist
-(that's the filesystem + YAML). Lives at `{state_dir}/history.db`; recreated
-empty if absent. Job *log text* is kept on disk per job, not here. Holds job
-history plus an `audit` table (who did which mutating action). Schema evolves
-via a `PRAGMA user_version` migration runner (see `_MIGRATIONS`).
+Never the source of truth for what backups exist (that's the filesystem).
+Lives at `{state_dir}/history.db`; recreated empty if absent. Job *log text* is
+kept on disk per job, not here. Holds job history, an `audit` table (who did
+which mutating action) and the configuration, which the config file mirrors
+(see `config_store`). Schema evolves via a `PRAGMA user_version` migration
+runner (see `_MIGRATIONS`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import logging
+import os
 import pathlib
 import sqlite3
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 from .util import escape_like
 from .util import utcnow_iso as _now
@@ -79,8 +83,12 @@ _SCHEMA = """
       requested_by TEXT, created_at TEXT NOT NULL, job_id TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_oneoff_status ON oneoff_backups(status);
+    CREATE TABLE IF NOT EXISTS config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      version INTEGER NOT NULL, doc TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
 """
-_VERSION = 9  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 10  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. `PRAGMA user_version` is
@@ -145,6 +153,13 @@ _MIGRATIONS: tuple[str, ...] = (
     # 9 — the level a backup was asked for (NULL: by the VM's type), so a
     # queued one can be taken up again after a restart
     "ALTER TABLE jobs ADD COLUMN requested_level TEXT",
+    # 10 — the configuration: the config file's `backup_server` section (JSON)
+    """
+    CREATE TABLE IF NOT EXISTS config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      version INTEGER NOT NULL, doc TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    """,
 )
 
 # Non-terminal statuses: a row left in one of these by a crashed process is an
@@ -390,6 +405,12 @@ class JobStore:
     def __init__(self, path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(path)
         self._lock = threading.Lock()
+        # Holds the configuration, secrets included: its owner's alone.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
+        for suffix in ("", "-wal", "-shm"):
+            with contextlib.suppress(FileNotFoundError):
+                os.chmod(f"{self.path}{suffix}", 0o600)
         self._conn = open_db(
             self.path,
             schema=_SCHEMA,
@@ -398,6 +419,38 @@ class JobStore:
             floor=_BASELINE,
             name="history.db",
         )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ---- configuration -----------------------------------------------------
+
+    def config(self) -> dict[str, Any] | None:
+        """The stored configuration: `version`, `doc` (JSON) and `updated_at`."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM config").fetchone()
+        return dict(row) if row else None
+
+    def save_config(self, doc: str, export: Callable[[], None] | None = None) -> int:
+        """Store `doc` as the next version and return that. `export` runs
+        before the commit: when it raises, nothing is stored."""
+        with self._lock:
+            try:
+                version = self._conn.execute(
+                    "INSERT INTO config (id, version, doc, updated_at) "
+                    "VALUES (1, 1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                    "version = version + 1, doc = excluded.doc, "
+                    "updated_at = excluded.updated_at RETURNING version",
+                    (doc, _now()),
+                ).fetchone()[0]
+                if export is not None:
+                    export()
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return version
 
     def record_audit(
         self,

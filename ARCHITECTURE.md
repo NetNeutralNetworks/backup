@@ -13,7 +13,7 @@ surface. Where this document would restate behaviour, it points to SPEC instead.
 ## 1. Context & motivation
 
 `nc-backup` is a **long-lived service**: it owns scheduling, is driven by an HTTP
-API, and keeps YAML as the source of truth. A stateless, cron-driven CLI is the
+API, and keeps its configuration editable as YAML. A stateless, cron-driven CLI is the
 obvious simpler shape; three of its properties are unworkable here, and each maps
 to a decision in §2:
 
@@ -70,11 +70,12 @@ one is a large change, not a tweak.
   that would collide with an in-flight job for the same VM is skipped rather than
   stacked.
 
-- **YAML is the source of truth; SQLite is only operational history.** The API
-  reads and writes the one YAML config atomically. The database holds job
-  history/progress and *never* records what backups exist — see the durability
-  invariant (§6). This keeps config human-editable and git-friendly, and makes
-  DB loss non-catastrophic.
+- **The config is YAML and a database row, kept the same.** A change is stored
+  in SQLite and written to the YAML file in one step; at start an edited file
+  is taken over and a missing one is written from the database. The database
+  also holds job history/progress and *never* records what backups exist — see
+  the durability invariant (§6). This keeps config human-editable and
+  git-friendly, and makes the loss of either copy non-catastrophic.
 
 - **One canonical config schema (`clusters → hypervisors + vms`).** The schema
   mirrors the real topology — a cluster owns hypervisors, and VMs float across
@@ -186,8 +187,9 @@ Top level — configuration, the app and its history store:
   `os.replace`), secret redaction. Two per-service files, each with a shared
   `tls` section: the API file (`tls` + `backup_server`) and the gateway file
   (`tls` + `gateway`).
-- `store.py` — `JobStore` on SQLite (operational history only; `user_version`
-  migrations).
+- `store.py` — `JobStore` on SQLite (operational history and the stored
+  config; `user_version` migrations).
+- `config_store.py` — keeps the stored config and the config file the same.
 - `api.py` + `routers/` — the FastAPI app and feature routers.
 
 `auth/` — who may call the API:
@@ -331,8 +333,9 @@ internals is a deliberate, test-gated upgrade rather than a silent break.
 
 ## 6. Durability invariant (DB loss is survivable)
 
-A deliberate architectural invariant: **the SQLite DB is only operational job
-history — never the source of truth for what backups exist.** The DB lives under
+A deliberate architectural invariant: **the SQLite DB is never the source of
+truth for what backups exist.** It holds operational job history and a copy of
+the config that the config file can rebuild. The DB lives under
 the state dir (`NC_BACKUP_STATE_DIR`, off the backup volumes); catalog, restore,
 delete, and
 storage are all filesystem-derived (reading `{repository.dir}/{uuid}/…` across
@@ -350,6 +353,5 @@ the full guarantees.
   *access* (§2), but a cross-server rollup — one merged view or metrics total
   across backup servers — does not exist; you switch between servers.
 - **Live cross-cluster migration handling** beyond UUID-keyed storage.
-- **Config in a database.** YAML stays the source of truth.
 - **Automatic expiry of orphaned backups.** Orphans are pruned manually today; a
   global "orphans older than N" sweep is a possible addition.
