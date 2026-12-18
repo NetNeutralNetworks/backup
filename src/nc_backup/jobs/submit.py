@@ -27,7 +27,7 @@ from ..config import (
     qemu_ssh_dir,
     qemu_tls_dir,
 )
-from ..hypervisor import discovery, hostkeys, nics
+from ..hypervisor import console, discovery, hostkeys, nics
 from ..repository import catalog
 from ..util import utcnow_iso as _now
 from . import cloudstack as cs_jobs
@@ -566,6 +566,11 @@ class JobSubmitMixin:
                     disks=disks,
                     nics=chosen,
                 )
+                if rbd_plan.domain_xml and not redefine:
+                    rbd_plan.domain_xml = (
+                        console.on_host_default(rbd_plan.domain_xml)
+                        or rbd_plan.domain_xml
+                    )
                 if cloud:
                     # CloudStack's pool id is the libvirt pool's name.
                     storage = {p.path: p.name for p in rbd_pools if p.active}
@@ -606,11 +611,9 @@ class JobSubmitMixin:
                             "%Y%m%d_%H%M%S"
                         )
                         name = changes.name or f"{base}-restored-{stamp}"
-                    if chosen is not None:
-                        xml = catalog.saved_definition(chain_dir, until)
-                        finish = functools.partial(
-                            self._connect_nics, job, hv, name, nics.parse(xml), chosen
-                        )
+                    finish = self._after_define(
+                        job, hv, name, chain_dir, until, chosen, redefine
+                    )
                 uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
                 restore_ssh_user, restore_ssh_key = self._ssh_credentials(uri)
                 job.nbd_port = None if dry_run else self._alloc_port()
@@ -682,33 +685,70 @@ class JobSubmitMixin:
         if self._rbd_virsh(hv, record, "domuuid", name).returncode == 0:
             raise ValueError(f"hypervisor '{hv.name}' already has a VM named '{name}'")
 
-    async def _connect_nics(
+    def _after_define(
+        self,
+        job: Job,
+        hv: Hypervisor,
+        name: str,
+        chain_dir: pathlib.Path,
+        until: str | None,
+        chosen: list[nics.Choice] | None,
+        redefine: bool,
+    ) -> Any:
+        """What is left once virtnbdrestore defined `name`: its NICs connected
+        as `chosen`, and a copy's console taken off an address of one host.
+        None when nothing is."""
+        try:
+            xml = catalog.saved_definition(chain_dir, until)
+            saved = nics.parse(xml)
+            rebind = not redefine and console.on_host_default(xml) is not None
+        except ValueError, ET.ParseError:
+            if chosen is not None:
+                raise
+            return None
+        if chosen is None and not rebind:
+            return None
+        return functools.partial(
+            self._adjust_defined, job, hv, name, saved, chosen, rebind
+        )
+
+    async def _adjust_defined(
         self,
         job: Job,
         hv: Hypervisor,
         name: str,
         saved: list[nics.Nic],
-        chosen: list[nics.Choice],
+        chosen: list[nics.Choice] | None,
+        rebind: bool,
         log_file: TextIO | None,
     ) -> None:
-        """After virtnbdrestore defined `name`: connect its NICs as chosen."""
+        """After virtnbdrestore defined `name`: see `_after_define`."""
 
-        def connect(record: Any) -> None:
+        def adjust(record: Any) -> None:
             args = ("dumpxml", "--inactive", "--security-info", name)
             dumped = self._rbd_virsh(hv, record, *args)
             if dumped.returncode != 0:
                 raise JobError(f"virsh dumpxml: {dumped.stderr.strip()}")
             try:
-                xml = nics.rewrite(dumped.stdout, saved, chosen)
+                xml = dumped.stdout
+                if chosen is not None:
+                    xml = nics.rewrite(xml, saved, chosen)
+                if rebind:
+                    xml = console.on_host_default(xml) or xml
             except (ValueError, ET.ParseError) as exc:
                 raise JobError(f"the VM is defined, its NICs are as saved: {exc}")
             self._rbd_define(hv, xml, record)
 
         try:
-            await self._rbd_thread(job, connect, phase="restore")
+            await self._rbd_thread(job, adjust, phase="restore")
         except _Cancelled:
             return
-        self._rbd_say(job, log_file, "[nc-backup] NICs connected as chosen")
+        if chosen is not None:
+            self._rbd_say(job, log_file, "[nc-backup] NICs connected as chosen")
+        if rebind:
+            self._rbd_say(
+                job, log_file, "[nc-backup] console on the host's default address"
+            )
 
     async def submit_verify(
         self,

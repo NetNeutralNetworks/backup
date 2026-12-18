@@ -24,7 +24,7 @@ import time
 import uuid as uuidlib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
 from ..ceph import rbd, rbddiff
@@ -108,12 +108,18 @@ class RbdRestore:
     options: dict[str, list[str]] = field(default_factory=dict)
 
 
-def restored_domain_xml(xml: str, images: dict[str, rbd.Image], name: str) -> str:
+def restored_domain_xml(
+    xml: str,
+    images: dict[str, rbd.Image],
+    name: str,
+    pools: dict[str, ET.Element] | None = None,
+) -> str:
     """A saved domain XML as `virtnbdrestore -c -N <name>` leaves one: named
     `name`, without uuid and MAC addresses (libvirt assigns new ones), and with
     only the restored disks, pointed at their new images. So the definition
     never shares an image with the original VM, and can't replace a VM that
-    still exists."""
+    still exists. A disk in a Ceph pool of `pools` reaches Ceph as that
+    libvirt pool's `<source>` does: by its monitors, cephx user and secret."""
     root = ET.fromstring(xml)
     for uuid in root.findall("uuid"):
         root.remove(uuid)
@@ -130,8 +136,19 @@ def restored_domain_xml(xml: str, images: dict[str, rbd.Image], name: str) -> st
             image = images.get(target.get("dev") or "") if target is not None else None
             if disk.get("device") != "disk" or image is None or source is None:
                 devices.remove(disk)
-            else:
-                source.set("name", image.spec)
+                continue
+            source.set("name", image.spec)
+            pool = (pools or {}).get(image.pool)
+            if pool is None:
+                continue
+            for parent in (disk, source):
+                for old in parent.findall("auth") + parent.findall("host"):
+                    parent.remove(old)
+            for host in pool.findall("host"):
+                ET.SubElement(source, "host", host.attrib)
+            auth, secret = pool.find("auth"), pool.find("auth/secret")
+            made = ET.SubElement(disk, "auth", username=auth.get("username") or "")
+            ET.SubElement(made, "secret", type="ceph", uuid=secret.get("uuid") or "")
     return ET.tostring(root, encoding="unicode")
 
 
@@ -394,6 +411,21 @@ class RbdJobsMixin:
         uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
         virsh = shlex.split(self._config().config.runner.virsh_command)
         return self._rbd_exec([*virsh, "-c", uri, *args], record)
+
+    def _rbd_pool_access(
+        self, hv: Hypervisor, pool: str
+    ) -> tuple[ET.Element, rbd.CephAuth] | None:
+        """How libvirt rbd pool `pool` of `hv` reaches Ceph: its `<source>` and
+        the client that names. None unless it names a secret by its uuid."""
+        dumped = self._rbd_virsh(hv, lambda argv: None, "pool-dumpxml", pool)
+        try:
+            source = ET.fromstring(dumped.stdout).find("source")
+            auth = source.find("auth") if source is not None else None
+            if source is None or auth is None:
+                return None
+            return source, discovery.ceph_auth(source, auth)
+        except ET.ParseError, rbd.InvalidName:
+            return None
 
     def _rbd_snap_names(
         self, hv: Hypervisor, image: rbd.Image, record: Record
@@ -1160,22 +1192,38 @@ class RbdJobsMixin:
             if chosen not in pools:
                 raise discovery.PoolNotFound(chosen, "rbd")
         self._require_host_key(hv)
+        libvirt_pool = {ceph: name for name, ceph in pools.items()}
+        # Ceph pool → its libvirt pool's `<source>` and Ceph client, where the
+        # restore and the VM defined take those in place of the VM's own.
+        own: dict[str, tuple[ET.Element, rbd.CephAuth]] = {}
         for ceph_pool in sorted({pools[p] for p in into.values()} if sources else ()):
-            # The VM's Ceph client must be able to use the pool too.
+            # The VM's Ceph client must be able to use the pool too. A host
+            # that does not know that client takes the pool's.
             via = next(iter(sources.values()))
-            result = self._rbd(hv, via, rbd.pool_stats(ceph_pool), lambda argv: None)
-            if result.returncode != 0:
+            stats = rbd.pool_stats(ceph_pool)
+            result = self._rbd(hv, via, stats, lambda argv: None)
+            if result.returncode == 0:
+                continue
+            access = self._rbd_pool_access(hv, libvirt_pool[ceph_pool])
+            if access is None or (
+                self._rbd(
+                    hv, replace(via, auth=access[1]), stats, lambda argv: None
+                ).returncode
+                != 0
+            ):
                 raise ValueError(
                     str(_failed(f"Ceph pool '{ceph_pool}': rbd pool stats", result))
                 )
+            own[ceph_pool] = access
         stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
-        libvirt_pool = {ceph: name for name, ceph in pools.items()}
         targets: dict[str, tuple[rbd.Image, list[pathlib.Path]]] = {}
         for dev in in_chain if name or not disks else disks:
             if dev not in sources or not files.get(dev):
                 raise ValueError(f"disk '{dev}' is not in this backup")
             ceph_pool = pools[into[dev]] if dev in into else None
             image = rbd.restore_target(sources[dev], stamp, ceph_pool)
+            if image.pool in own:
+                image = replace(image, auth=own[image.pool][1])
             # Fail closed: a host that does not have the pool is no target.
             if image.pool not in libvirt_pool:
                 raise ValueError(
@@ -1204,7 +1252,9 @@ class RbdJobsMixin:
         if name:
             images = {dev: image for dev, (image, _) in targets.items()}
             plan.name = name if redefine else f"{name}{rbd.RESTORE_TAG}{stamp}"
-            plan.domain_xml = restored_domain_xml(xml, images, plan.name)
+            plan.domain_xml = restored_domain_xml(
+                xml, images, plan.name, {pool: of[0] for pool, of in own.items()}
+            )
             if nics is not None:
                 saved_nics = host_nics.parse(xml)
                 plan.domain_xml = host_nics.rewrite(plan.domain_xml, saved_nics, nics)

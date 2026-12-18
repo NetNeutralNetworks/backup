@@ -377,6 +377,22 @@ class Disk:
     path: str = ""  # a file or block disk's source
 
 
+def ceph_auth(source: ET.Element, auth: ET.Element) -> rbd.CephAuth:
+    """A disk's or an rbd pool's way to Ceph: the monitors of its `source`,
+    the user and secret of `auth`. Raises `rbd.InvalidName`."""
+    secret = auth.find("secret")
+    secret_uuid = secret.get("uuid") if secret is not None else None
+    if not secret_uuid:
+        raise rbd.InvalidName("rbd disk auth has no secret uuid")
+    mons = []
+    for host in source.findall("host"):
+        name = host.get("name") or ""
+        name = f"[{name}]" if ":" in name else name  # IPv6 literal
+        port = host.get("port")
+        mons.append(f"{name}:{port}" if port else name)
+    return rbd.CephAuth(tuple(mons), auth.get("username") or "", secret_uuid)
+
+
 def _rbd_image(disk: ET.Element) -> rbd.Image | None:
     """The Ceph image behind a `type='network'` rbd disk, else None. Raises
     `rbd.InvalidName` on a name or address unsafe to use in a command."""
@@ -387,23 +403,11 @@ def _rbd_image(disk: ET.Element) -> rbd.Image | None:
         or source.get("protocol") != "rbd"
     ):
         return None
-    auth = None
     # libvirt accepts <auth> under <disk> or under <source>.
     auth_el = disk.find("auth")
     if auth_el is None:
         auth_el = source.find("auth")
-    if auth_el is not None:
-        secret = auth_el.find("secret")
-        secret_uuid = secret.get("uuid") if secret is not None else None
-        if not secret_uuid:
-            raise rbd.InvalidName("rbd disk auth has no secret uuid")
-        mons = []
-        for host in source.findall("host"):
-            name = host.get("name") or ""
-            name = f"[{name}]" if ":" in name else name  # IPv6 literal
-            port = host.get("port")
-            mons.append(f"{name}:{port}" if port else name)
-        auth = rbd.CephAuth(tuple(mons), auth_el.get("username") or "", secret_uuid)
+    auth = ceph_auth(source, auth_el) if auth_el is not None else None
     return rbd.Image.parse(source.get("name") or "", auth)
 
 

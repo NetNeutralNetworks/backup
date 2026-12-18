@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -185,7 +186,10 @@ elif sub == "pool-list":
     print(pools.read_text() if pools.exists() else "vms\nscratchpool")
 elif sub == "pool-dumpxml":
     ceph = {"vms": "libvirt", "scratchpool": "scratch"}[sys.argv[4]]
-    print(f"<pool type='rbd'><name>{sys.argv[4]}</name><source><name>{ceph}</name></source></pool>")
+    # state/pool-access: how the pools reach Ceph, if they say.
+    access = state / "pool-access"
+    access = access.read_text() if access.exists() else ""
+    print(f"<pool type='rbd'><name>{sys.argv[4]}</name><source><name>{ceph}</name>{access}</source></pool>")
 elif sub == "dominfo":
     print("Autostart:      " + ("enable" if (state / "autostart").exists() else "disable"))
 elif sub == "domuuid":
@@ -1121,6 +1125,57 @@ def test_restore_takes_a_name_a_pool_per_disk_and_nic_choices(
     assert "storage pool 'nope'" in refusal(pools={"vda": "nope"})
     assert "'vdz', which is not restored" in refusal(pools={"vdz": "vms"})
     assert len(lab.images()) == 2 and jm._active == {}
+
+
+def test_a_host_without_the_vms_ceph_client_restores_as_its_pool(
+    tmp_path, monkeypatch, lab
+):
+    _disks(monkeypatch, "vda")
+    jm, cfg = _manager(tmp_path, name="web")
+    chain = asyncio.run(_backup(jm, cfg)).output_dir
+    secret = "5ec2e7e7-0000-4000-8000-000000000001"
+    (lab.path / "pool-access").write_text(
+        f"<host name='mon1' port='6789'/><auth type='ceph' username='pools'>"
+        f"<secret uuid='{secret}'/></auth>"
+    )
+    asked = []
+
+    def pool_stats(hv, image, args, record):
+        asked.append(image.auth and image.auth.user)
+        known = image.auth is not None  # the VM's own client is not, here
+        return subprocess.CompletedProcess(args, 0 if known else 1, "", "no secret")
+
+    monkeypatch.setattr(jm, "_rbd", pool_stats)
+    plan = jm._rbd_restore_plan(
+        cfg.clusters[0].hypervisors[0],
+        *(chain.parents[2], UUID, chain.parent.name, chain.name),
+        pool="scratchpool",
+        pools={"vms": "libvirt", "scratchpool": "scratch"},
+        until=None,
+        name="web",
+        redefine=False,
+        disks=[],
+    )
+    assert asked == [None, "pools"]
+    ((image, _),) = plan.disks.values()
+    assert image.auth == rbd.CephAuth(("mon1:6789",), "pools", secret)
+    (disk,) = ET.fromstring(plan.domain_xml).iter("disk")
+    assert disk.find("source/host").attrib == {"name": "mon1", "port": "6789"}
+    assert disk.find("auth").get("username") == "pools"
+    assert disk.find("auth/secret").attrib == {"type": "ceph", "uuid": secret}
+    # A pool that does not say how it reaches Ceph leaves the refusal.
+    (lab.path / "pool-access").write_text("")
+    with pytest.raises(ValueError, match="Ceph pool 'scratch': rbd pool stats"):
+        jm._rbd_restore_plan(
+            cfg.clusters[0].hypervisors[0],
+            *(chain.parents[2], UUID, chain.parent.name, chain.name),
+            pool="scratchpool",
+            pools={"vms": "libvirt", "scratchpool": "scratch"},
+            until=None,
+            name=None,
+            redefine=False,
+            disks=[],
+        )
 
 
 def test_restore_never_touches_an_existing_image(tmp_path, monkeypatch, lab):
