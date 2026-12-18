@@ -96,7 +96,8 @@ jobs:
       - run: sudo make -C scripts cloudstack-guest cloudstack-zone cloudstack-check CEPH_OSD_SIZE=7G CS_GUEST_MEM_MIB=2560
       # As in the ceph job: nc-backup's rbd runs are ceph-common's, not MicroCeph's alias.
       - run: sudo snap unalias microceph
-      - run: sudo make -C scripts ssh cloudstack-vm cloudstack-qcow cloudstack-tls
+      # The migration test backs up a local QCOW2 guest over a Unix NBD socket.
+      - run: sudo make -C scripts apparmor ssh cloudstack-vm cloudstack-qcow cloudstack-tls
       - run: sudo env "PATH=$SYSTEM_FIRST:$PATH" NC_BACKUP_LAB=cloudstack bash scripts/lab.sh cloudstack_exec "$(command -v python)" -m pytest -q tests/lab
       # Why a step failed: CloudStack's own logs, with Ceph keys in rbd:// URLs masked.
       - if: failure()
