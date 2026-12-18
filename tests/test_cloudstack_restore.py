@@ -330,7 +330,7 @@ def test_a_new_vm_comes_from_the_description_saved_with_the_chain(
     api = FakeCloudStack()  # CloudStack no longer has the VM
     jm, cfg, chain, _ = _zone(tmp_path, monkeypatch, api, _writes_disks(tmp_path))
     refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm")
-    assert "neither CloudStack nor this backup" in refusal
+    assert "CloudStack does not describe this VM" in refusal
     (chain / restore.SPEC_FILE).write_text(restore.vm_spec(VM).model_dump_json())
     job = _restore(jm, cfg, pool=POOL, mode="new_vm")
     assert (job.status, job.error) == ("succeeded", None)
@@ -353,6 +353,13 @@ LISTS = {
     "listServiceOfferings": [
         {"id": "o-1", "name": "small"},
         {"id": "o-9", "name": "big"},
+        {"id": "o-c", "name": "any size", "iscustomized": True},
+    ],
+    "listTemplates": [
+        {"id": "t-9", "name": "ubuntu", "zonename": "dc1", "hypervisor": "KVM"}
+        | {"isready": True, "ostypename": "Ubuntu 24.04"},
+        {"id": "t-8", "name": "elsewhere", "zonename": "dc2", "hypervisor": "KVM"}
+        | {"isready": True},
     ],
     "listVirtualMachines": [{"id": "x", "name": "taken"}],
 }
@@ -399,6 +406,45 @@ def test_a_new_vm_for_another_owner_on_other_networks(tmp_path, monkeypatch):
     assert ("listNetworks", owner) in api.asked
 
 
+def test_a_new_vm_of_one_cloudstack_never_had(tmp_path, monkeypatch):
+    api = FakeCloudStack(lists=LISTS)  # as for a KVM cluster's VM
+    jm, cfg, chain, pool = _zone(tmp_path, monkeypatch, api, _writes_disks(tmp_path))
+    nics = (
+        "<interface type='bridge'><mac address='52:54:00:00:00:01'/>"
+        "<source bridge='br0'/></interface>"
+        "<interface type='bridge'><source bridge='br1'/></interface>"
+    )
+    uefi = "<os firmware='efi'><loader secure='yes'/></os>"
+    xml = XML.replace("<devices>", f"{uefi}<devices>{nics}")
+    (chain / "vmconfig.virtnbdbackup.0.xml").write_text(xml)
+    globex = {"account": "globex", "domainid": DOMAIN}
+    given = {"owner": globex, "offering": "o-9", "template": "t-9"}
+    one = (NicChoice(0, network="n-9", keep_mac=True),)
+    for changes, why in (
+        (Changes(owner=globex, offering="o-9"), "takes 'owner', 'offering' and"),
+        (Changes(**given), "NIC 1: choose a network"),
+        (Changes(**given | {"template": "t-8"}, nics=one), "template t-8 is not one"),
+        (Changes(**given | {"offering": "o-c"}, nics=one), "'any size' takes a CPU"),
+    ):
+        refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm", changes=changes)
+        assert why in refusal, refusal
+    assert api.jobs == [] and not list(pool.iterdir())
+    job = _restore(
+        jm, cfg, pool=POOL, mode="new_vm", changes=Changes(**given, nics=one)
+    )
+    assert (job.status, job.error) == ("succeeded", None)
+    deploy = next(p for command, p in api.jobs if command == "deployVirtualMachine")
+    assert (deploy["zoneid"], deploy["templateid"]) == ("z-1", "t-9")
+    assert (deploy["serviceofferingid"], deploy["account"]) == ("o-9", "globex")
+    assert (deploy["boottype"], deploy["bootmode"]) == ("UEFI", "SECURE")
+    # Its second NIC is left out; the first keeps the MAC address libvirt had.
+    assert {k: v for k, v in deploy.items() if k.startswith("iptonetworklist")} == {
+        "iptonetworklist[0].networkid": "n-9",
+        "iptonetworklist[0].mac": "52:54:00:00:00:01",
+    }
+    assert ("listTemplates", {"templatefilter": "executable", **globex}) in api.asked
+
+
 def test_changes_cloudstack_does_not_take(tmp_path, monkeypatch):
     api = FakeCloudStack({**VM, "nic": NICS}, lists=LISTS)
     jm, cfg, _, pool = _zone(tmp_path, monkeypatch, api)
@@ -409,6 +455,7 @@ def test_changes_cloudstack_does_not_take(tmp_path, monkeypatch):
             "no account 'nobody'",
         ),
         (Changes(offering="o-7"), "no compute offering o-7"),
+        (Changes(template="t-7"), "template t-7 is not one its owner can deploy"),
         # n-2, which the second NIC was on, is not the new owner's.
         (Changes(owner=globex), "NIC 2: network n-2 is not one its owner can use"),
         (Changes(nics=(NicChoice(0, network="n-5"),)), "NIC 1: network n-5 is not"),

@@ -181,6 +181,7 @@ class Changes(BaseModel):
     zone: str | None = None  # id
     owner: dict[str, str] | None = None
     offering: str | None = None
+    template: str | None = None
     nics: list[Nic] | None = None  # the default NIC's first
 
 
@@ -201,7 +202,7 @@ async def new_vm(
     params = {
         "zoneid": changes.zone or spec.zone,
         "serviceofferingid": changes.offering or spec.offering,
-        "templateid": spec.template,
+        "templateid": changes.template or spec.template,
         "name": name,
         "displayname": name,
         "startvm": "false",

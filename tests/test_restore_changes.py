@@ -182,6 +182,7 @@ def test_a_host_lists_its_networks_and_bridges(host):
         (Changes(name="a"), "files_only", False, "'name' is for mode"),
         (Changes(owner={"projectid": "p"}), "define", False, "'owner' is for mode"),
         (Changes(offering="o"), "volumes", True, "'offering' is for mode new_vm"),
+        (Changes(template="t"), "volumes", True, "'template' is for mode new_vm"),
         (Changes(nics=()), "replace", True, "'nics' is for mode"),
         (Changes(name="web_1"), "new_vm", True, "a CloudStack name is letters"),
         (Changes(name="1web"), "volumes", True, "a CloudStack name is letters"),
@@ -470,6 +471,7 @@ def test_a_restore_request_carries_the_changes(tmp_path, monkeypatch, host):
         ("owner", {"domain": UUID, "account": "acme", "project": UUID}),
         ("owner", {"project": "not-an-id"}),
         ("offering", "o-1"),
+        ("template", "t-1"),
         ("pools", {"../x": "a"}),
     ],
 )
@@ -567,6 +569,14 @@ LISTS = {
         {"id": "o-2", "name": "small", "cpunumber": 2, "memory": 4096},
         {"id": "o-1", "name": "custom", "iscustomized": True},
     ],
+    "listTemplates": [
+        {"id": "t-1", "name": "ubuntu", "ostypename": "Ubuntu 24.04"}
+        | {"zonename": "dc1", "hypervisor": "KVM", "isready": True},
+        # Not ready, another zone's, another hypervisor's: no choice.
+        {"id": "t-2", "name": "a", "zonename": "dc1", "hypervisor": "KVM"},
+        {"id": "t-3", "zonename": "dc2", "hypervisor": "KVM", "isready": True},
+        {"id": "t-4", "zonename": "dc1", "hypervisor": "VMware", "isready": True},
+    ],
 }
 
 
@@ -580,9 +590,15 @@ def test_what_cloudstack_lists_for_a_restore():
             await lookup.owners(api, "d-2"),
             await lookup.networks(api, "dc1", owner),
             await lookup.offerings(api),
+            await lookup.templates(api, "dc1", owner),
         )
 
-    domains, owners, networks, offerings = asyncio.run(read())
+    domains, owners, networks, offerings, templates = asyncio.run(read())
+    assert [(t.id, t.name, t.os) for t in templates] == [
+        ("t-1", "ubuntu", "Ubuntu 24.04")
+    ]
+    listed = {"templatefilter": "executable", "account": "Acme", "domainid": "d-2"}
+    assert ("listTemplates", listed) in api.asked
     assert [(d.id, d.path) for d in domains] == [("d-1", "ROOT"), ("d-2", "ROOT/acme")]
     assert [a.name for a in owners.accounts] == ["Acme", "zeta"]
     assert [(p.id, p.name) for p in owners.projects] == [("p-1", "migration")]
@@ -619,3 +635,6 @@ def test_a_zones_lists_are_served(tmp_path, monkeypatch):
         assert api.asked[-1] == ("listNetworks", {"projectid": UUID})
         assert c.get(f"{base}/networks", params={"account": "a"}).status_code == 400
         assert len(c.get(f"{base}/offerings").json()["offerings"]) == 2
+        templates = c.get(f"{base}/templates", params={"project": UUID}).json()
+        assert [t["id"] for t in templates["templates"]] == ["t-1"]
+        assert c.get(f"{base}/templates", params={"domain": UUID}).status_code == 400

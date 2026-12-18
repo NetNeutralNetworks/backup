@@ -197,7 +197,7 @@ virtual_infrastructure:
   | restore `volumes` | `importVolume`, `queryAsyncJobResult` |
   | restore `replace` | the above, `listVolumes`, `detachVolume`, `attachVolume` |
   | restore `new_vm` | the above, `deployVirtualMachine`; `deleteVolume` to remove the unwritten disk the VM is deployed with, which is left detached without it |
-  | choosing a restore's owner, offering or networks | `listDomains`, `listAccounts`, `listProjects`, `listNetworks`, `listServiceOfferings` |
+  | choosing a restore's owner, offering, template or networks | `listDomains`, `listAccounts`, `listProjects`, `listNetworks`, `listServiceOfferings`, `listTemplates` |
 
   The built-in *Read-Only Admin* role covers the first row. For the rest, give
   the key's account a role of type *Admin* with one `allow` rule per command
@@ -1506,7 +1506,8 @@ distinct `command` events on the stream; suppressed by
   | `pools` | every mode | target dev → pool, for single disks; `pool` takes the others. A file chain's disks go to more than one pool with one virtnbdrestore run per disk; a `define` of a file chain takes one pool, as virtnbdrestore defines from one directory |
   | `nics` | `define`, `new_vm` | one entry per NIC the restored VM gets, by its position `nic` (from 0) in the VM backed up; a NIC not listed is left out. Without `nics` every NIC is as it was. `keep_mac` gives it the MAC address it had (default: a new one). KVM: `bridge` or `network` (a libvirt network) to connect it to, default where it was. Zone: `network` (a CloudStack network id, default the one it was on) and `ip` (default: a new address); the first entry is the default NIC. A MAC or IP address the VM still has on that network is refused |
   | `owner` | `new_vm`, `volumes` | `{domain, account}` or `{project}`, CloudStack ids: who the VM and volumes belong to (default: the original owner). Security groups and SSH key pairs are an account's: a VM for another owner gets that owner's defaults |
-  | `offering` | `new_vm` | a compute offering id (default: the original); a custom offering's CPU and memory go with the original only |
+  | `offering` | `new_vm` | a compute offering id (default: the original). A custom offering takes a CPU and memory size, which a restore gives with the VM's own offering only: another custom one is refused |
+  | `template` | `new_vm` | a template id (default: the original), one its owner can deploy in the zone: its own or a public one. It gives the VM its OS type; its disk is not used |
 
   Checked before any disk is written, in the job's plan: a `name` no VM of
   the hypervisor (KVM) or the owner (zone) has; each `bridge` and `network`
@@ -1515,6 +1516,21 @@ distinct `command` events on the stream; suppressed by
   lies in its network. On a KVM cluster the NICs of a file chain are set
   after virtnbdrestore defined the VM (`virsh dumpxml --inactive`, `virsh
   define`); an RBD chain's definition is written with them.
+- **Between a KVM cluster and CloudStack.** A VM's backup is restored onto
+  any cluster of its storage kind: a file chain into a file pool, an RBD
+  chain into a Ceph RBD pool. No disk is converted, so a pool of the other
+  kind is refused.
+  - *Into a zone* a VM CloudStack does not describe (a KVM cluster's, or a
+    zone's that is gone and was backed up without its description) becomes
+    `volumes`, or a `new_vm` that takes `owner`, `offering`, `template` and
+    `nics` with a network for each NIC kept. Its NICs are those of the
+    definition saved with the restore point, in its order, the first the
+    default one; `keep_mac` gives one the address libvirt had. UEFI and
+    secure boot are taken from that definition. The default name must be a
+    CloudStack name, or `name` is required.
+  - *Onto a KVM cluster* a zone's VM is restored with `define` from the
+    definition CloudStack gave it: `nics` names a bridge or network of the
+    target host for each NIC kept.
 - **A copy's console.** A VM defined under a new name whose console
   (`<graphics>`) listens on an address that is one host's own, as
   CloudStack's VMs do, listens on libvirt's default instead: another host
@@ -1524,7 +1540,8 @@ distinct `command` events on the stream; suppressed by
   CloudStack server takes `nics` with a network for each NIC, as the
   original networks are the other zone's. The template must be available
   in the target zone: CloudStack refuses the deploy otherwise, after the
-  volumes are imported. A description from another server is refused.
+  volumes are imported, unless a `template` of that zone is given. A
+  description from another server is refused.
 - **Check without restoring:** `POST /vms/{uuid}/restore/check` takes the same
   body and answers `{ok, error, hypervisor}`: the request and the plan are
   checked as the job checks them, nothing is queued or written, and a busy VM
@@ -1536,9 +1553,10 @@ distinct `command` events on the stream; suppressed by
   submit before any is queued (400 names the VM).
 - **In the web UI** a restore takes five steps: source (restore point,
   result, disks), target (KVM cluster or CloudStack, zone, host, name, owner,
-  offering), storage (a pool per disk), network (what each NIC connects to,
+  offering, template), storage (a pool per disk), network (what each NIC connects to,
   its IP and MAC) and review, which shows the server's check of each restore
-  and starts nothing while one is refused. A step already taken is a link
+  and starts nothing while one is refused. A pool of the other storage kind
+  is listed as needing conversion and can't be chosen. A step already taken is a link
   back to it. Several VMs selected on the VMs page take the same steps, each
   listing every VM with its own choices under a bar that replaces a target,
   pool or network on every VM that has it; they are sent as a batch.
@@ -1726,7 +1744,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET/POST …/hypervisors`, `GET/PUT/DELETE …/hypervisors/{hypervisor}` | hypervisor CRUD |
 | `GET /clusters/{cluster}/hypervisors/{hypervisor}/pools?kind=file\|rbd` | storage pools on a host — the valid restore `pool` choices: `file` (default) lists dir/fs/netfs pools, `rbd` the Ceph RBD pools. A KVM cluster's host is asked for its libvirt pools; a zone's host gets the pools CloudStack lists for it, each with its CloudStack name as `title` |
 | `GET /clusters/{cluster}/hypervisors/{hypervisor}/networks` | what a restored VM's NICs can connect to on a KVM cluster's host: its libvirt networks (`virsh net-list`) and its Linux bridges (`ip link show type bridge`) and Open vSwitch bridges (`ovs-vsctl list-br`, kind `ovs`), both over SSH; the valid `network` and `bridge` choices of a restore's `nics`; needs `restore.run` |
-| `GET /clusters/{cluster}/cloudstack/domains`, `…/owners?domain=`, `…/networks?domain=&account=` or `?project=`, `…/offerings` | a zone's CloudStack server asked for what a restore can choose: domains, a domain's accounts and projects, the zone's networks an owner can use, compute offerings. Read on request, never kept; needs `restore.run` |
+| `GET /clusters/{cluster}/cloudstack/domains`, `…/owners?domain=`, `…/networks?domain=&account=` or `?project=`, `…/templates` (the same owner), `…/offerings` | a zone's CloudStack server asked for what a restore can choose: domains, a domain's accounts and projects, the zone's networks an owner can use and the KVM templates it can deploy, compute offerings. Read on request, never kept; needs `restore.run` |
 | `GET /clusters/{cluster}/domains/{uuid}/engine` | which engine would back up a domain, configured or not, and why it would be refused |
 | `GET/POST …/vms`, `GET/PUT/DELETE …/vms/{uuid}` | CRUD of the VMs picked by hand (POST accepts one or a batch, all-or-nothing); an entry holds only the settings the VM sets itself |
 | `GET /clusters/{cluster}/discover` | discover all libvirt domains on the cluster's hosts (each flagged `configured`, with the `cloudstack` VM of its UUID; a KVM cluster leaves out the domains CloudStack runs, unless picked by hand in it) |
@@ -1803,11 +1821,11 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
   `--until`), the target (`--target-cluster`, `--target`, `--mode`,
   `--redefine`) and what the restore changes: `--pool`, `--disk-pool DEV=POOL`
   and `--disk DEV` (repeatable), `--name`, `--domain` with `--account` or
-  `--project`, `--offering`, and
+  `--project`, `--offering`, `--template`, and
   `--nic N[=bridge:NAME|network:NAME][,ip=ADDR][,keep-mac]` (repeatable; N
   counts from 1, a NIC not named is left out). `--check` asks
   `POST …/restore/check` and exits 1 when the restore is refused.
-  `--list pools|rbd-pools|bridges|networks|domains|owners|offerings|source`
+  `--list pools|rbd-pools|bridges|networks|domains|owners|offerings|templates|source`
   prints what the target offers, or what the restore point holds, and exits.
   `restore <uuid> <uuid>…` queues one restore per VM with the same options
   (`POST /restores/batch`) and takes no `--name`, `--check` or `--list`.

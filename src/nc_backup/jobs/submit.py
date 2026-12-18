@@ -650,7 +650,7 @@ class JobSubmitMixin:
                     argvs = [build_restore_argv(rspec)]
             if cloud:
                 handover = await self._cloudstack_restore_plan(
-                    cluster, vm, hv, mode, chain_dir, cfg, volumes, changes
+                    cluster, vm, hv, mode, chain_dir, cfg, volumes, changes, until
                 )
                 handover.staged = staged
                 finish = functools.partial(self._cloudstack_handover, job, handover)

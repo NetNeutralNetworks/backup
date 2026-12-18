@@ -1053,6 +1053,7 @@ def _restore_list(args: argparse.Namespace, what: str) -> int:
         "domains": ("/cloudstack/domains", None),
         "owners": ("/cloudstack/owners", owner),
         "offerings": ("/cloudstack/offerings", None),
+        "templates": ("/cloudstack/templates", owner),
     }[what]
     # `owners` answers accounts and projects: printed whole.
     args.unwrap = {"rbd-pools": "pools", "bridges": "networks", "owners": None}.get(
@@ -1088,6 +1089,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         ("name", args.name),
         ("owner", owner),
         ("offering", args.offering),
+        ("template", args.template),
         ("nics", args.nics),
     ):
         if value:
@@ -1842,12 +1844,13 @@ def _add_restore_commands(subparsers: Any) -> None:
             "domains",
             "owners",
             "offerings",
+            "templates",
             "source",
         ],
         help="list what a restore to the target can choose and exit. On a KVM "
         "host: pools, rbd-pools, bridges (and libvirt networks). In a "
-        "CloudStack zone: networks (of --domain/--account or --project), "
-        "domains, owners (of --domain), offerings. source: the disks, NICs "
+        "CloudStack zone: networks and templates (of --domain/--account or "
+        "--project), domains, owners (of --domain), offerings. source: the disks, NICs "
         "and CloudStack description saved with --rotation/--chain",
     )
     restore.add_argument("--rotation")
@@ -1885,6 +1888,13 @@ def _add_restore_commands(subparsers: Any) -> None:
     restore.add_argument("--account", help="CloudStack: the owning account")
     restore.add_argument("--project", help="CloudStack: the owning project's id")
     restore.add_argument("--offering", help="CloudStack: compute offering id")
+    restore.add_argument(
+        "--template",
+        help="CloudStack: the template a new VM gets its OS type from (its "
+        "disk is not used). With --domain/--account or --project, --offering "
+        "and a network for each --nic it makes a new VM of one CloudStack "
+        "never had",
+    )
     restore.add_argument(
         "--check",
         action="store_true",

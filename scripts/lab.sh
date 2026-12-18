@@ -1409,7 +1409,7 @@ step_cloudstack_exec() {  # <command>…
 CS_ROLE=nc-backup
 CS_ROLE_RULES="listVirtualMachines listSystemVms listRouters listHosts listStoragePools listZones \
 listVolumes queryAsyncJobResult importVolume detachVolume attachVolume deployVirtualMachine deleteVolume \
-listDomains listAccounts listProjects listNetworks listServiceOfferings"
+listDomains listAccounts listProjects listNetworks listServiceOfferings listTemplates"
 
 # The id of that role's user, both made on first use; the role's rules are
 # made again when they differ from the list.

@@ -1,5 +1,5 @@
-"""What a restore into a CloudStack zone can choose from: owners, networks
-and compute offerings. Read on request, never kept."""
+"""What a restore into a CloudStack zone can choose from: owners, networks,
+compute offerings and templates. Read on request, never kept."""
 
 from __future__ import annotations
 
@@ -42,6 +42,12 @@ class Offering(BaseModel):
     cpu: int | None
     memory: int | None  # MiB
     custom: bool  # CPU and memory are given with the VM
+
+
+class Template(BaseModel):
+    id: str
+    name: str
+    os: str | None  # the OS type a VM deployed from it gets
 
 
 def _text(item: dict, key: str) -> str | None:
@@ -111,3 +117,20 @@ async def offerings(api: Api) -> list[Offering]:
         if (i := _text(o, "id"))
     ]
     return sorted(found, key=lambda o: o.name.casefold())
+
+
+async def templates(api: Api, zone: str, owner: dict[str, str]) -> list[Template]:
+    """The KVM templates `owner` can deploy a VM from in zone `zone` (its
+    name): its own and the public ones."""
+    listed = await api.list(
+        "listTemplates", "template", templatefilter="executable", **owner
+    )
+    found = {
+        i: Template(id=i, name=_text(t, "name") or i, os=_text(t, "ostypename"))
+        for t in listed
+        if (i := _text(t, "id"))
+        and t.get("zonename") == zone
+        and t.get("hypervisor") == "KVM"
+        and t.get("isready") is True
+    }
+    return sorted(found.values(), key=lambda t: t.name.casefold())
