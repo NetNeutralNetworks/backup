@@ -167,7 +167,10 @@ def _config(tmp_path, hypervisor: dict, vm) -> AppConfig:
 
 def _succeeded(*jobs) -> None:
     for job in jobs:
-        assert (job.status, job.error) == ("succeeded", None), job.lines[-10:]
+        assert (job.status, job.error) == ("succeeded", None), (
+            f"{job.kind} for {job.uuid} ended {job.status}: {job.error}\n"
+            + "\n".join(job.lines[-10:])
+        )
 
 
 def _zone(vm) -> dict:
@@ -779,10 +782,8 @@ def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(
             await job.done.wait()
             return job
 
-        backups = [
-            await run(jm.submit_backup, kvm, ours, None),
-            await run(jm.submit_backup, zone, theirs, None),
-        ]
+        _succeeded(await run(jm.submit_backup, kvm, ours, None))
+        _succeeded(await run(jm.submit_backup, zone, theirs, None))
         cs_pool = own["storageid"]
         bare = await run(
             jm.submit_restore,
@@ -819,11 +820,11 @@ def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(
             mode="define",
             changes=Changes(name=f"{name}-x", nics=onto),
         )
-        return spec, backups, bare, new, defined, converted
+        return spec, bare, new, defined, converted
 
     try:
-        spec, backups, bare, new, defined, converted = asyncio.run(scenario())
-        _succeeded(*backups, new, defined)
+        spec, bare, new, defined, converted = asyncio.run(scenario())
+        _succeeded(new, defined)
         assert bare.status == "failed" and "'owner', 'offering' and" in bare.error
         assert converted.status == "failed" and "pool" in converted.error
         found = asyncio.run(listed("listVirtualMachines", "virtualmachine"))
