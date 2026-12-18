@@ -155,6 +155,8 @@ class RestoreRequest(BaseModel):
     name: str | None = Field(None, max_length=128, pattern=_NAME)
     owner: RestoreOwner | None = None  # CloudStack; default: the original owner
     offering: CsId | None = None  # CloudStack compute offering; default: as it was
+    # CloudStack template a new VM gets its OS type from; default: as it was.
+    template: CsId | None = None
     # define and new_vm. None: every NIC as it was, with new addresses.
     nics: list[RestoreNic] | None = Field(None, max_length=64)
 
@@ -163,6 +165,7 @@ class RestoreRequest(BaseModel):
             name=self.name,
             owner=self.owner.params() if self.owner else None,
             offering=self.offering,
+            template=self.template,
             pools=self.pools,
             nics=None
             if self.nics is None

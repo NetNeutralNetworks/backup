@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from ..hypervisor import nics
 
 # What CloudStack takes as a VM's name: a host name.
-_HOST_NAME = re.compile(r"^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+HOST_NAME = re.compile(r"^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,7 @@ class Changes:
     name: str | None = None  # of the VM defined or deployed, or its volumes
     owner: dict[str, str] | None = None  # CloudStack: account+domainid, or projectid
     offering: str | None = None  # CloudStack compute offering id
+    template: str | None = None  # CloudStack template id
     pools: dict[str, str] = field(default_factory=dict)  # target dev → pool
     nics: tuple[NicChoice, ...] | None = None  # None: every NIC as it was
 
@@ -47,10 +48,11 @@ def check(changes: Changes, mode: str, *, zone: bool, redefine: bool) -> None:
     only("'name'", changes.name, "define", "new_vm", "volumes")
     only("'owner'", changes.owner, "new_vm", "volumes")
     only("'offering'", changes.offering, "new_vm")
+    only("'template'", changes.template, "new_vm")
     only("'nics'", changes.nics is not None, "define", "new_vm")
     if changes.name and redefine:
         raise ValueError("'redefine' keeps the original name: leave 'name' out")
-    if changes.name and zone and not _HOST_NAME.match(changes.name):
+    if changes.name and zone and not HOST_NAME.match(changes.name):
         raise ValueError(
             "a CloudStack name is letters, digits and hyphens, at most 63, "
             "and starts with a letter"

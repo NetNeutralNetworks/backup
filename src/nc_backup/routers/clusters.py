@@ -134,6 +134,10 @@ class OfferingList(BaseModel):
     offerings: list[lookup.Offering]
 
 
+class TemplateList(BaseModel):
+    templates: list[lookup.Template]
+
+
 class CloudStackRef(BaseModel):
     """The CloudStack VM a domain is: its id is the domain UUID."""
 
@@ -819,6 +823,27 @@ async def _cloudstack(request: Request, cluster: str, ask: Any) -> Any:
 _RESTORE = [Depends(require_perm(Permission.RESTORE_RUN))]
 
 
+def _owner(
+    domain: Annotated[uuidlib.UUID | None, Query()] = None,
+    account: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
+    project: Annotated[uuidlib.UUID | None, Query()] = None,
+) -> dict[str, str]:
+    """An owner as CloudStack takes it: `domain` and `account`, or `project`;
+    without either, the API key's own view."""
+    if project is not None:
+        return {"projectid": str(project)}
+    if domain is not None and account is not None:
+        return {"account": account, "domainid": str(domain)}
+    if domain is not None or account is not None:
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "give 'domain' and 'account', or 'project'"
+        )
+    return {}
+
+
+_Owner = Annotated[dict[str, str], Depends(_owner)]
+
+
 @router.get(
     "/clusters/{cluster}/cloudstack/domains",
     response_model=DomainList,
@@ -848,29 +873,31 @@ async def list_cloudstack_owners(request: Request, cluster: str, domain: _CsId) 
     dependencies=_RESTORE,
 )
 async def list_cloudstack_networks(
-    request: Request,
-    cluster: str,
-    domain: Annotated[uuidlib.UUID | None, Query()] = None,
-    account: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
-    project: Annotated[uuidlib.UUID | None, Query()] = None,
+    request: Request, cluster: str, owner: _Owner
 ) -> Any:
     """The zone's networks an owner can put a NIC on: `domain` and `account`,
     or `project`; without either, all the API key sees. These are the valid
     `network` choices of a restore's `nics`."""
-    if project is not None:
-        owner = {"projectid": str(project)}
-    elif domain is not None and account is not None:
-        owner = {"account": account, "domainid": str(domain)}
-    elif domain is not None or account is not None:
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "give 'domain' and 'account', or 'project'"
-        )
-    else:
-        owner = {}
     found = await _cloudstack(
         request, cluster, lambda api, zone: lookup.networks(api, zone, owner)
     )
     return {"networks": found}
+
+
+@router.get(
+    "/clusters/{cluster}/cloudstack/templates",
+    response_model=TemplateList,
+    dependencies=_RESTORE,
+)
+async def list_cloudstack_templates(
+    request: Request, cluster: str, owner: _Owner
+) -> Any:
+    """The zone's KVM templates an owner can deploy a VM from (`domain` and
+    `account`, or `project`): the valid `template` choices of a restore."""
+    found = await _cloudstack(
+        request, cluster, lambda api, zone: lookup.templates(api, zone, owner)
+    )
+    return {"templates": found}
 
 
 @router.get(

@@ -16,6 +16,7 @@ import pathlib
 import shlex
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 
 import pytest
 from fastapi.testclient import TestClient
@@ -628,3 +629,209 @@ def test_a_new_vm_takes_a_name_and_a_network(tmp_path, cloud, admin):
                     subprocess.run(
                         [RBD, "snap", "rm", "--no-progress", f"{image}@{snap}"]
                     )
+
+
+def _guest_of_a_gib(like: str, name: str, tmp_path: pathlib.Path) -> list[str]:
+    """Define `name`, shut off, like lab guest `like` but on new, empty disks
+    of 1 GiB: the least CloudStack imports. Returns the disks made."""
+    dumped = subprocess.run(
+        ["virsh", "dumpxml", "--inactive", "--security-info", like],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    root = ET.fromstring(dumped)
+    root.find("name").text = name
+    root.remove(root.find("uuid"))
+    made = []
+    for nic in root.iterfind("devices/interface"):
+        nic.remove(nic.find("mac"))
+    for disk in root.iterfind("devices/disk"):
+        source, dev = disk.find("source"), disk.find("target").get("dev")
+        if source.get("protocol") == "rbd":
+            made.append(f"libvirt/{name}-{dev}")
+            subprocess.run([RBD, "create", "--size", "1024", made[-1]], check=True)
+            source.set("name", made[-1])
+        else:
+            path = pathlib.Path(source.get("file")).with_name(f"{name}-{dev}.qcow2")
+            made.append(str(path))
+            create = ["qemu-img", "create", "-q", "-f", "qcow2", made[-1], "1G"]
+            subprocess.run(create, check=True)
+            source.set("file", made[-1])
+    (tmp_path / "guest.xml").write_text(ET.tostring(root, encoding="unicode"))
+    subprocess.run(["virsh", "define", str(tmp_path / "guest.xml")], check=True)
+    return made
+
+
+# Primary storage → the KVM lab guest on storage of that kind, the local pool
+# of that kind and one of the other.
+KVM = {
+    "ceph": ("rbd-twodisk", "libvirt-restore", "lab-restore"),
+    "nfs": ("qcow-twodisk", "lab-restore", "libvirt-restore"),
+}
+
+
+@pytest.mark.parametrize("storage", KVM)
+def test_a_vm_moves_between_a_kvm_cluster_and_the_zone(tmp_path, cloud, admin, storage):
+    """A KVM cluster's VM comes back as a new CloudStack VM, of the owner and
+    on the offering, template and network chosen; a zone's VM as a domain of
+    the KVM cluster on its network. Both start. A pool of the other kind is
+    refused: no disk is converted."""
+    server, vms, _ = cloud
+    vm = vms[VMS[storage][0]]
+    like, kvm_pool, other_pool = KVM[storage]
+    guest, name = f"ncb-source-{storage}", f"ncb-moved-{storage}"
+    for mine, lab in ((qemu_ssh_dir(), LAB_SSH_DIR), (qemu_tls_dir(), LAB_TLS_DIR)):
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.symlink_to(lab)
+
+    def virsh(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["virsh", *args], capture_output=True, text=True)
+
+    disks = _guest_of_a_gib(like, guest, tmp_path)
+    uuid = virsh("domuuid", guest).stdout.strip()
+    local = {"name": "local", "uri": "qemu:///system"}
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]},
+        clusters=[
+            {
+                "name": "kvm",
+                "hypervisors": [local],
+                "vms": [{"uuid": uuid, "name": guest}],
+            },
+            {"name": "zone", "cloudstack": _zone(vm), "protection": {"mode": "all"}},
+        ],
+        virtual_infrastructure=[server],
+    )
+    app = create_api_app(config=cfg, config_path=tmp_path / "c.yaml")
+
+    async def listed(command: str, key: str) -> list[dict]:
+        async with cloudstack.Api(admin, timeout=30) as api:
+            return await api.list(command, key)
+
+    (own,) = [
+        v
+        for v in asyncio.run(listed("listVolumes", "volume"))
+        if v.get("virtualmachineid") == vm.id
+    ]
+
+    async def scenario():
+        async with cloudstack.Api(server, timeout=30) as api:
+            spec = restore.vm_spec(await api.vm(vm.id))
+            templates = await lookup.templates(api, vm.zone, spec.owner)
+            assert spec.template in {t.id for t in templates}
+        await app.state.inventory.refresh()
+        effective = app.state.inventory.effective()
+        kvm, zone = (
+            next(c for c in effective.clusters if c.name == n) for n in ("kvm", "zone")
+        )
+        ours = next(v for v in kvm.vms if v.uuid == uuid)
+        theirs = next(v for v in zone.vms if v.uuid == vm.id)
+        jm = JobManager(lambda: effective)
+
+        async def run(submit, *args, **kwargs):
+            job = await submit(*args, **kwargs)
+            await job.done.wait()
+            return job
+
+        backups = [
+            await run(jm.submit_backup, kvm, ours, None),
+            await run(jm.submit_backup, zone, theirs, None),
+        ]
+        cs_pool = own["storageid"]
+        bare = await run(
+            jm.submit_restore,
+            zone,
+            ours,
+            pool=cs_pool,
+            mode="new_vm",
+            changes=Changes(name=name),
+        )
+        chosen = Changes(
+            name=name,
+            owner=spec.owner,
+            offering=spec.offering,
+            template=spec.template,
+            nics=(NicChoice(0, network=spec.nics[0].network),),
+        )
+        new = await run(
+            jm.submit_restore, zone, ours, pool=cs_pool, mode="new_vm", changes=chosen
+        )
+        onto = (NicChoice(0, network="default"),)
+        defined = await run(
+            jm.submit_restore,
+            kvm,
+            theirs,
+            pool=kvm_pool,
+            mode="define",
+            changes=Changes(name=name, nics=onto),
+        )
+        converted = await run(
+            jm.submit_restore,
+            kvm,
+            theirs,
+            pool=other_pool,
+            mode="define",
+            changes=Changes(name=f"{name}-x", nics=onto),
+        )
+        return spec, backups, bare, new, defined, converted
+
+    try:
+        spec, backups, bare, new, defined, converted = asyncio.run(scenario())
+        _succeeded(*backups, new, defined)
+        assert bare.status == "failed" and "'owner', 'offering' and" in bare.error
+        assert converted.status == "failed" and "pool" in converted.error
+        found = asyncio.run(listed("listVirtualMachines", "virtualmachine"))
+        (made,) = [v for v in found if v["name"] == name]
+        assert (made["state"], made["templateid"]) == ("Stopped", spec.template)
+        assert [n["networkid"] for n in made["nic"]] == [spec.nics[0].network]
+        attached = [
+            v
+            for v in asyncio.run(listed("listVolumes", "volume"))
+            if v.get("virtualmachineid") == made["id"]
+        ]
+        assert sorted((v["deviceid"], v["type"]) for v in attached) == [
+            (0, "ROOT"),
+            (1, "DATADISK"),
+        ]
+        assert {v["storageid"] for v in attached} == {own["storageid"]}
+        started = asyncio.run(_cs(admin, "startVirtualMachine", id=made["id"]))
+        assert started["virtualmachine"]["state"] == "Running"
+        # The zone's VM on the KVM cluster: its one NIC on the network chosen.
+        assert "default" in virsh("domiflist", name).stdout
+        start = virsh("start", name)
+        assert start.returncode == 0, start.stderr
+        assert virsh("domstate", name).stdout.strip() == "running"
+    finally:
+        for made in asyncio.run(listed("listVirtualMachines", "virtualmachine")):
+            if made["name"] == name:
+                asyncio.run(
+                    _cs(admin, "destroyVirtualMachine", id=made["id"], expunge="true")
+                )
+        for volume in asyncio.run(listed("listVolumes", "volume")):
+            if volume["name"].startswith(name) and "vmname" not in volume:
+                asyncio.run(_cs(admin, "deleteVolume", id=volume["id"]))
+        for domain in (name, guest):
+            virsh("destroy", domain)
+            virsh("undefine", domain, "--checkpoints-metadata")
+        if storage == "ceph":
+            # What the zone's VM left in the local pool, and the source guest
+            # in CloudStack's where its import failed.
+            for pool, mine in ((kvm_pool, ""), ("cloudstack", guest)):
+                listing = subprocess.run([RBD, "ls", pool], capture_output=True)
+                for image in listing.stdout.decode().split():
+                    if rbd.RESTORE_TAG in image and image.startswith(mine):
+                        subprocess.run([RBD, "rm", "--no-progress", f"{pool}/{image}"])
+            for image in (*disks, f"cloudstack/{own['path']}"):
+                for snap in _own_snaps(image):
+                    subprocess.run(
+                        [RBD, "snap", "rm", "--no-progress", f"{image}@{snap}"]
+                    )
+            for image in disks:
+                subprocess.run([RBD, "rm", "--no-progress", image])
+        else:
+            path = virsh("pool-dumpxml", kvm_pool).stdout
+            path = path.split("<path>")[1].split("</path>")[0]
+            shutil.rmtree(pathlib.Path(path) / vm.id, ignore_errors=True)
+            for disk in disks:
+                pathlib.Path(disk).unlink(missing_ok=True)

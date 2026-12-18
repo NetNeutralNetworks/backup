@@ -345,6 +345,7 @@ def _restore_args(**kw):
         account=None,
         project=None,
         offering=None,
+        template=None,
         check=False,
         target=None,
         target_cluster=None,
@@ -415,7 +416,7 @@ def test_restore_sends_what_the_new_vm_differs_in(monkeypatch):
         *("--name", "web-copy", "--pool", "a", "--disk-pool", "vdb=fast"),
         *("--nic", "2=network:lab,ip=10.0.0.5", "--nic", "1,keep-mac"),
         *("--mode", "new_vm", "--domain", "d-1", "--account", "acme"),
-        *("--offering", "o-1"),
+        *("--offering", "o-1", "--template", "t-1"),
     )
     assert rc == 0
     assert calls == [
@@ -430,6 +431,7 @@ def test_restore_sends_what_the_new_vm_differs_in(monkeypatch):
                 "name": "web-copy",
                 "owner": {"domain": "d-1", "account": "acme"},
                 "offering": "o-1",
+                "template": "t-1",
                 "nics": [
                     {"nic": 1, "network": "lab", "ip": "10.0.0.5"},
                     {"nic": 0, "keep_mac": True},
@@ -494,6 +496,10 @@ def test_restore_lists_what_a_target_offers(monkeypatch, capsys):
     assert calls == [
         ("GET", "/api/v1/clusters/z/cloudstack/networks", {"project": "p-1"})
     ]
+    rc, calls = _restore_cli(
+        monkeypatch, "u-1", "--list", "templates", "--target-cluster", "z"
+    )
+    assert calls == [("GET", "/api/v1/clusters/z/cloudstack/templates", None)]
     rc, calls = _restore_cli(
         monkeypatch, "u-1", "--list", "source", "--rotation", "r", "--chain", "c"
     )

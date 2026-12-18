@@ -251,6 +251,10 @@ nbctl restore <uuid> --list bridges       # bridges and libvirt networks on the 
 nbctl restore <uuid> --name web-copy --disk-pool vdb=fast \
       --nic 1=bridge:br0,keep-mac --nic 2=network:lab   # a NIC not named is left out
 nbctl restore <uuid> --mode new_vm --project <id> --nic 1=network:<id>,ip=10.0.0.5
+nbctl restore <uuid> --target-cluster <zone> --mode new_vm --pool <pool> \
+      --domain <id> --account <name> --offering <id> --template <id> \
+      --nic 1=network:<id>           # a KVM cluster's VM as a new CloudStack VM
+nbctl restore <uuid> --target-cluster <kvm> --pool <pool> --nic 1=bridge:br0   # a zone's VM on KVM
 nbctl restore <uuid> … --check       # the server's check; nothing starts
 nbctl restore <uuid> <uuid> …        # one queued restore per VM, the same options for each
 nbctl storage                     # per-repository volume + per-VM usage

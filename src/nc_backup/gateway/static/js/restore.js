@@ -38,7 +38,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
       chains, clusters,
       point: "", result: "vm", off: new Set(),
       target: home ? targetOf(home) : "", zone: "", host: "", handover: "volumes",
-      name: "", domain: "", who: "", offering: "",
+      name: "", domain: "", who: "", offering: "", template: "",
       pools: {}, nics: null, check: null,
     };
   }));
@@ -74,6 +74,8 @@ export async function restoreWizard(targets, { onDone } = {}) {
   const named = (v) => ["new_vm", "volumes"].includes(modeOf(v))
     || (modeOf(v) === "define" && v.result !== "replace");
   const owned = (v) => ["new_vm", "volumes"].includes(modeOf(v));
+  /* A new VM of one CloudStack does not describe: every choice is to make. */
+  const unknown = (v) => modeOf(v) === "new_vm" && !v.src?.cloudstack;
   const base = (v) => `/clusters/${enc(clusterOf(v).name)}`;
 
   const poolsOf = (v, host, kind) =>
@@ -153,6 +155,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
     if (named(v) && v.name.trim()) body.name = v.name.trim();
     if (owned(v) && ownerChanged(v)) body.owner = ownerOf(v);
     if (mode === "new_vm" && v.offering) body.offering = v.offering;
+    if (mode === "new_vm" && v.template) body.template = v.template;
     if (v.result === "vm" && v.nics) {
       body.nics = v.nics.map((n, nic) => ({ ...n, nic })).filter((n) => n.to !== "out").map((n) => {
         const entry = { nic: n.nic, keep_mac: n.mac };
@@ -284,10 +287,10 @@ export async function restoreWizard(targets, { onDone } = {}) {
       const who = whoOf(v);
       const tag = (id, is) => (is ? " (original)" : "");
       fields.push(field("Domain", sel(i, "domain",
-        (v.domain || spec?.domain ? "" : opt("", "of the API key", ""))
+        (v.domain || spec?.domain ? "" : unknown(v) ? choose("Choose a domain") : opt("", "of the API key", ""))
         + (v.domains || []).map((d) => opt(d.id, d.path + tag(d.id, d.id === spec?.domain), v.domain || spec?.domain || "")).join(""))));
       fields.push(field("Account or project", sel(i, "who",
-        (!who ? opt("", "of the API key", "") : whoListed(v) ? ""
+        (!who ? (unknown(v) ? choose("Choose an account or project") : opt("", "of the API key", "")) : whoListed(v) ? ""
           : ownerChanged(v) ? choose("Choose an account or project") : opt(who, "As the original", who))
         + (v.owners?.accounts || []).map((a) => opt(`a:${a.name}`,
           `Account: ${a.name}${tag(a.name, !spec?.project && a.name === spec?.account && (v.domain || spec?.domain) === spec?.domain)}`, who)).join("")
@@ -295,10 +298,16 @@ export async function restoreWizard(targets, { onDone } = {}) {
           `Project: ${p.name}${tag(p.id, p.id === spec?.project)}`, who)).join(""))));
       if (modeOf(v) === "new_vm") {
         const size = (o) => (o.custom ? "custom size" : `${o.cpu ?? "?"} vCPU, ${fmtBytes((o.memory || 0) * 1048576)}`);
+        // A custom offering's size is given with the original only.
         fields.push(field("Compute offering", sel(i, "offering",
-          opt("", "As the original", v.offering)
+          (spec ? opt("", "As the original", v.offering) : v.offering ? "" : choose("Choose a compute offering"))
           + (v.offerings || []).filter((o) => o.id !== spec?.offering)
-            .map((o) => opt(o.id, `${o.name} · ${size(o)}`, v.offering)).join(""))));
+            .map((o) => opt(o.id, `${o.name} · ${size(o)}`, v.offering, o.custom)).join(""))));
+        fields.push(field("Template", sel(i, "template",
+          (spec ? opt("", "As the original", v.template)
+            : v.template ? "" : choose(ownerOf(v) ? "Choose a template" : "Choose its owner first"))
+          + (v.templates || []).filter((t) => t.id !== spec?.template)
+            .map((t) => opt(t.id, `${t.name}${t.os ? ` · ${t.os}` : ""}`, v.template)).join(""))));
       }
     }
     return `<div class="wz-vm"><div class="wz-name"><b>${esc(v.label)}</b>
@@ -323,8 +332,21 @@ export async function restoreWizard(targets, { onDone } = {}) {
     } catch (err) {
       v.note = `CloudStack's owners and offerings can't be listed: ${err.message}`;
     }
-    if (modeOf(v) === "new_vm" && !v.src?.cloudstack) {
-      v.note = "Neither CloudStack nor this backup describes the VM: restore its disks only.";
+    v.templates = [];
+    if (modeOf(v) === "new_vm" && (ownerOf(v) || !unknown(v))) {
+      try {
+        const q = new URLSearchParams(ownerOf(v) || {});
+        v.templates = (await ask(v.server, `${lists}/templates?${q}`)).templates;
+      } catch (err) {
+        // The original's template needs no list.
+        if (unknown(v)) v.note = `CloudStack's templates can't be listed: ${err.message}`;
+      }
+    }
+    if (v.note) return;
+    if (unknown(v)) {
+      v.note = v.src
+        ? "CloudStack does not describe this VM: choose its owner, a compute offering and a template. The template gives the new VM its OS type; its disk is not used."
+        : "No VM definition is saved with this backup: restore its disks only.";
     } else if (ownerChanged(v) || clusterOf(v).name !== v.home) {
       v.note = "The network step asks for its networks again. Another owner gets its own security groups and SSH keys.";
     }
@@ -394,7 +416,10 @@ export async function restoreWizard(targets, { onDone } = {}) {
         <td>${sel(i, "pool", poolOptions(v, devs[0]), ` data-dev="${esc(devs[0])}"`)}</td></tr>`;
     }).join("");
   }).join("")}
-    </tbody></table>`;
+    </tbody></table>
+    ${vms.filter((v) => !v.poolList.some((p) => p.active) && restored(v).some((d) => v.pools[d] === undefined))
+    .map((v) => `<div class="form-warning">${esc(v.label)}: host ${esc(v.hostName)} has no ${
+      kindOf(v) === "rbd" ? "Ceph RBD" : "file"} pool for these disks, and a restore does not convert them. Choose another host or target.</div>`).join("")}`;
 
   /* Step 4: what the NICs connect to. */
   const loadNetwork = async (v) => {
@@ -403,13 +428,14 @@ export async function restoreWizard(targets, { onDone } = {}) {
     let targets;
     if (isZone(v)) {
       const spec = v.src?.cloudstack;
-      v.was = spec?.nics?.length ? spec.nics
-        : (spec?.networks || []).map((network) => ({ network }));
+      // Of a VM CloudStack does not describe: its NICs as libvirt had them.
+      v.was = !spec ? v.src?.nics || [] : spec.nics?.length ? spec.nics
+        : (spec.networks || []).map((network) => ({ network }));
       const owner = ownerOf(v);
       const q = owner ? new URLSearchParams(owner) : "";
       v.nets = (await ask(v.server, `${base(v)}/cloudstack/networks?${q}`)).networks
         .map((n) => ({ value: `network:${n.id}`, label: `${n.name}${n.cidr ? ` · ${n.cidr}` : ""}` }));
-      targets = v.was.map((n) => `network:${n.network}`);
+      targets = v.was.map((n) => (spec ? `network:${n.network}` : ""));
     } else {
       v.was = v.src?.nics || [];
       const host = await hostOf(v);
@@ -429,7 +455,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
       return { ...old, to, ip: old.ip === "keep" && to !== targets[k] ? "" : old.ip };
     });
   };
-  const wasLabel = (v, n) => (isZone(v) ? n.network_name || n.network : `${n.kind} ${n.source || ""}`);
+  const wasLabel = (v, n) => (isZone(v) && v.src?.cloudstack ? n.network_name || n.network : `${n.kind} ${n.source || ""}`);
   const nicRow = (v, i, k) => {
     const n = v.nics[k];
     const was = v.was[k];
@@ -516,7 +542,12 @@ export async function restoreWizard(targets, { onDone } = {}) {
     for (const v of vms) {
       if (step === 0 && !restored(v).length) return `${v.label}: select at least one disk`;
       if (step === 1 && !clusterOf(v)) return `${v.label}: choose where it goes`;
-      if (step === 1 && modeOf(v) === "new_vm" && !v.src?.cloudstack) return `${v.label}: ${v.note}`;
+      if (step === 1 && unknown(v)) {
+        const missing = !v.src ? "no VM definition is saved with this backup: restore its disks only"
+          : !ownerOf(v) ? "choose a domain and an account or project"
+            : !v.offering ? "choose a compute offering" : !v.template ? "choose a template" : "";
+        if (missing) return `${v.label}: ${missing}`;
+      }
       if (step === 1 && isZone(v) && owned(v) && !whoListed(v) && ownerChanged(v)) return `${v.label}: choose an account or project`;
       if (step === 2 && restored(v).some((d) => v.pools[d] === undefined)) return `${v.label}: choose a pool for each disk`;
       if (step === 3 && v.nics?.some((n) => !n.to)) return `${v.label}: choose a network for each NIC, or leave it out`;
@@ -556,7 +587,9 @@ export async function restoreWizard(targets, { onDone } = {}) {
   };
 
   /* A choice that changes what the later steps offer drops theirs. */
-  const moved = (v) => { v.host = ""; v.domain = ""; v.who = ""; v.offering = ""; v.pools = {}; v.nics = null; };
+  const moved = (v) => {
+    v.host = ""; v.domain = ""; v.who = ""; v.offering = ""; v.template = ""; v.pools = {}; v.nics = null;
+  };
   const set = (v, f, value, el) => {
     if (f === "pool") {
       (onePool(v) ? restored(v) : [el.dataset.dev]).forEach((d) => { v.pools[d] = value; });
@@ -575,6 +608,8 @@ export async function restoreWizard(targets, { onDone } = {}) {
       if (f === "zone") moved(v);
       if (f === "host") { v.pools = {}; v.nics = null; }
       if (f === "domain") v.who = "";
+      // A template is its owner's to use.
+      if (f === "domain" || f === "who") v.template = "";
       if (f === "point") v.off.clear();
     }
   };

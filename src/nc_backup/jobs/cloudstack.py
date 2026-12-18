@@ -14,11 +14,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TextIO
 
 from ..config import AppConfig, CloudStackServer, Cluster, Hypervisor, Vm
-from ..hypervisor import discovery
+from ..hypervisor import discovery, nics
 from ..repository import catalog
 from ..virtual_infrastructure import lookup, restore
 from ..virtual_infrastructure.cloudstack import Api, CloudStackError
-from .changes import Changes, NicChoice
+from .changes import HOST_NAME, Changes, NicChoice
 from .errors import JobError
 from .rbd import Record, _Cancelled, _failed
 
@@ -107,6 +107,50 @@ async def _check_owner(api: Api, owner: dict[str, str]) -> None:
         raise ValueError(f"CloudStack has no {what}")
 
 
+async def _never_had(
+    api: Api,
+    zone: str,
+    vm: Vm,
+    chain_dir: pathlib.Path,
+    until: str | None,
+    changes: Changes,
+) -> restore.VmSpec:
+    """A VM CloudStack does not describe, as a new VM in zone `zone` takes it:
+    its NICs and firmware from the definition saved with the restore point,
+    the rest from `changes`. Raises ValueError."""
+    if not (changes.owner and changes.offering and changes.template):
+        raise ValueError(
+            "CloudStack does not describe this VM: a new VM takes 'owner', "
+            "'offering' and 'template'"
+        )
+    xml = catalog.saved_definition(chain_dir, until)
+    try:
+        root, saved = ET.fromstring(xml), nics.parse(xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"no usable VM definition saved with this backup: {exc}")
+    zones = {z.get("name"): z.get("id") for z in await api.list("listZones", "zone")}
+    if not isinstance(zones.get(zone), str):
+        raise ValueError(f"CloudStack has no zone '{zone}'")
+    loader = root.find("os/loader")
+    secure = root.find("os/firmware/feature[@name='secure-boot']")
+    uefi = root.find("os[@firmware='efi']") is not None or (
+        loader is not None and loader.get("type") == "pflash"
+    )
+    secure_boot = (loader is not None and loader.get("secure") == "yes") or (
+        secure is not None and secure.get("enabled") == "yes"
+    )
+    return restore.VmSpec(
+        name=vm.name or vm.uuid,
+        zone=zones[zone],
+        zone_name=zone,
+        offering=changes.offering,
+        template=changes.template,
+        nics=[restore.Nic(network="", mac=n.mac) for n in saved],
+        boot_type="UEFI" if uefi else None,
+        boot_mode=("SECURE" if secure_boot else "LEGACY") if uefi else None,
+    )
+
+
 async def _new_vm_changes(
     api: Api, zone: str, spec: restore.VmSpec, changes: Changes, exists: bool
 ) -> restore.Changes | None:
@@ -114,9 +158,13 @@ async def _new_vm_changes(
     CloudStack; None when it does not. `exists`: CloudStack still has the VM,
     which holds its addresses. Raises ValueError."""
     moved = spec.zone_name != zone
-    if not (moved or changes.owner or changes.offering or changes.nics is not None):
+    asked = changes.owner or changes.offering or changes.template
+    if not (moved or asked or changes.nics is not None):
         return None
-    made = restore.Changes(owner=changes.owner, offering=changes.offering)
+    made = restore.Changes(
+        owner=changes.owner, offering=changes.offering, template=changes.template
+    )
+    owner = changes.owner or spec.owner
     if moved:
         zones = {
             z.get("name"): z.get("id") for z in await api.list("listZones", "zone")
@@ -128,11 +176,25 @@ async def _new_vm_changes(
             )
         made.zone = zones[zone]
     if changes.offering:
-        if changes.offering not in {o.id for o in await lookup.offerings(api)}:
+        offering = next(
+            (o for o in await lookup.offerings(api) if o.id == changes.offering), None
+        )
+        if offering is None:
             raise ValueError(f"CloudStack has no compute offering {changes.offering}")
+        if offering.custom and not (offering.id == spec.offering and spec.custom):
+            raise ValueError(
+                f"compute offering '{offering.name}' takes a CPU and memory size: "
+                "a restore gives those of the VM's own offering only"
+            )
+    if changes.template:
+        listed = await lookup.templates(api, zone, owner)
+        if all(t.id != changes.template for t in listed):
+            raise ValueError(
+                f"template {changes.template} is not one its owner can deploy in "
+                f"zone '{zone}'"
+            )
     if not (moved or changes.owner or changes.nics is not None):
         return made
-    owner = changes.owner or spec.owner
     usable = {n.id: n for n in await lookup.networks(api, zone, owner)}
     saved = spec.saved_nics
     chosen = changes.nics
@@ -144,6 +206,8 @@ async def _new_vm_changes(
         if choice.nic >= len(saved):
             raise ValueError(f"the VM has no {label}")
         was = saved[choice.nic]
+        if not (choice.network or was.network):
+            raise ValueError(f"{label}: choose a network")
         network = usable.get(choice.network or was.network)
         if network is None:
             raise ValueError(
@@ -190,11 +254,14 @@ class CloudStackJobsMixin:
         cfg: AppConfig,
         disks: dict[str, tuple[str, str]],
         changes: Changes,
+        until: str | None,
     ) -> CloudStackRestore:
         """Check a hand-over before any disk is written. Raises ValueError."""
         devices = [restore.device_id(dev) for dev in disks]
         if mode == "new_vm" and 0 not in devices:
             raise ValueError("this backup has no first disk for a new VM to boot from")
+        if mode != "volumes" and len(set(devices)) != len(devices):
+            raise ValueError("two disks of this backup take one CloudStack device id")
         server = server_of(cluster, cfg)
         zone = cluster.cloudstack.zone
         stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
@@ -213,9 +280,13 @@ class CloudStackJobsMixin:
                 if changes.owner:
                     await _check_owner(api, changes.owner)
                 if mode == "new_vm":
-                    if spec is None:
+                    if not HOST_NAME.match(name):
                         raise ValueError(
-                            "neither CloudStack nor this backup describes the VM"
+                            f"'{name}' is no CloudStack name: give a 'name'"
+                        )
+                    if spec is None:
+                        spec = await _never_had(
+                            api, zone, vm, chain_dir, until, changes
                         )
                     deploy = await _new_vm_changes(api, zone, spec, changes, exists)
                     if changes.name and any(

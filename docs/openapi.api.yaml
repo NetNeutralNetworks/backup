@@ -512,6 +512,63 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/clusters/{cluster}/cloudstack/templates:
+    get:
+      tags:
+      - clusters
+      summary: List Cloudstack Templates
+      description: 'The zone''s KVM templates an owner can deploy a VM from (`domain` and
+
+        `account`, or `project`): the valid `template` choices of a restore.'
+      operationId: list_cloudstack_templates_api_v1_clusters__cluster__cloudstack_templates_get
+      parameters:
+      - name: cluster
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Cluster
+      - name: domain
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Domain
+      - name: account
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            minLength: 1
+            maxLength: 255
+          - type: 'null'
+          title: Account
+      - name: project
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Project
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateList'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/clusters/{cluster}/discover:
     get:
       tags:
@@ -4505,6 +4562,12 @@ components:
             format: uuid
           - type: 'null'
           title: Offering
+        template:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Template
         nics:
           anyOf:
           - items:
@@ -7578,6 +7641,12 @@ components:
             format: uuid
           - type: 'null'
           title: Offering
+        template:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Template
         nics:
           anyOf:
           - items:
@@ -8189,6 +8258,36 @@ components:
       description: 'How the backup server runs and connects to hypervisors. The dirs it owns
 
         are fixed — see the path functions at the top of this module.'
+    Template:
+      properties:
+        id:
+          type: string
+          title: Id
+        name:
+          type: string
+          title: Name
+        os:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Os
+      type: object
+      required:
+      - id
+      - name
+      - os
+      title: Template
+    TemplateList:
+      properties:
+        templates:
+          items:
+            $ref: '#/components/schemas/Template'
+          type: array
+          title: Templates
+      type: object
+      required:
+      - templates
+      title: TemplateList
     ThroughputSamples:
       properties:
         samples:

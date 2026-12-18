@@ -1613,7 +1613,7 @@ def test_restore_into_a_zone_hands_the_images_to_cloudstack(tmp_path, monkeypatc
     refusal = asyncio.run(
         restore_refusal(jm.submit_restore(zone, zone.vms[0], mode="new_vm"))
     )
-    assert "neither CloudStack nor this backup" in refusal
+    assert "CloudStack does not describe this VM" in refusal
     api.refuse = {"importVolume"}
 
     async def again():
