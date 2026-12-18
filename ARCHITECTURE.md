@@ -230,13 +230,17 @@ Top level — configuration, the app and its history store:
   from the VM's disks, snapshots under one freeze, streams `rbd export-diff`
   into the chain, keeps one anchor snapshot per image, verifies the files,
   and restores a chain into new images with `rbd import-diff`.
-- `jobs/manager.py` — `JobManager`: the per-UUID mutex, live job registry, NBD-port
-  allocation, cancellation handles, and the **progress pub/sub** feeding the
-  persisted log, an in-memory ring buffer, and SSE subscribers. Mixins keep
-  it to that core: `jobs/metrics.py` (resource sampling, the coarse per-job
-  summary, chain sizes and the `vm_state` read-model), `jobs/space.py` (the
-  free-space estimate and guard) and `jobs/rbd.py`. `jobs/errors.py` holds `JobConflict`/`JobError`
-  as a leaf both can raise; both are re-exported from `jobs/manager.py`.
+- `jobs/manager.py` — `JobManager`: runs a job's phases, cancels it, and drives
+  failure recovery and retention. Mixins hold the rest, one concern each:
+  `jobs/submit.py` (taking a job on and planning it), `jobs/gates.py` (the
+  per-UUID mutex, NBD-port allocation and the concurrency slots, whose limits
+  `jobs/slots.py` reads live), `jobs/events.py` (the **progress pub/sub**
+  feeding the persisted log, an in-memory ring buffer, and SSE subscribers),
+  `jobs/history.py` (the history DB and job logs), `jobs/metrics.py` (resource
+  sampling, the coarse per-job summary, chain sizes and the `vm_state`
+  read-model), `jobs/space.py` (the free-space estimate and guard) and
+  `jobs/rbd.py`. `jobs/job.py` holds the `Job` they share; `jobs/errors.py`
+  holds `JobConflict`/`JobError` as a leaf all can raise.
 - `jobs/scheduler.py` — the APScheduler `AsyncIOScheduler`; one cron trigger per
   scheduled VM; reloads on config change; records + alerts on scheduled runs
   that can't even start.

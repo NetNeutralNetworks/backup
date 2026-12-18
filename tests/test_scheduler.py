@@ -1,7 +1,8 @@
 import asyncio
 
 from nc_backup.config import AppConfig
-from nc_backup.jobs.manager import JobConflict, JobManager
+from nc_backup.jobs.errors import JobConflict
+from nc_backup.jobs.manager import JobManager
 from nc_backup.jobs.scheduler import BackupScheduler
 
 

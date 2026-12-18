@@ -40,7 +40,8 @@ from .hypervisor.discovery import (
     PoolNotFound,
     PoolQueryError,
 )
-from .jobs.manager import JobConflict, JobManager
+from .jobs.errors import JobConflict
+from .jobs.manager import JobManager
 from .jobs.scheduler import BackupScheduler
 from .metrics.store import MetricsBus, MetricsStore
 from .repository.cache import DiscoveryCache, HostSampler, RepositoryCache

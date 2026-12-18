@@ -20,7 +20,7 @@ from .engine import BackupSpec, build_backup_argv, parse_log_records
 from .errors import JobError
 
 if TYPE_CHECKING:
-    from .manager import Job
+    from .job import Job
 
 logger = logging.getLogger(__name__)
 

@@ -28,7 +28,9 @@ from apscheduler.triggers.date import DateTrigger
 
 from ..config import AppConfig, Cluster, Vm
 from ..hypervisor.discovery import DomainNotFound
-from .manager import Job, JobConflict, JobManager
+from .errors import JobConflict
+from .job import Job
+from .manager import JobManager
 
 logger = logging.getLogger(__name__)
 
