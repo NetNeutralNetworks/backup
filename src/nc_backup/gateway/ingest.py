@@ -133,7 +133,10 @@ class FleetIngest:
             _API + path, params=params, headers={ASSERTION_HEADER: token}
         )
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        if path == "/metrics/backups":
+            data["next_cursor"] = resp.headers.get("X-Next-Cursor")
+        return data
 
     # -- reconcile streams --------------------------------------------------
 
@@ -172,13 +175,29 @@ class FleetIngest:
         params: dict = {"limit": _PAGE}
         if watermark:
             params["since"] = watermark
-        data = await self._get(server_id, "/metrics/backups", params)
-        samples = data.get("samples", [])
-        if samples:
+        newest = watermark
+        seen = 0
+        while watermark or seen < self._backfill_limit:
+            if not watermark:
+                params["limit"] = min(_PAGE, self._backfill_limit - seen)
+            data = await self._get(server_id, "/metrics/backups", params)
+            samples = data.get("samples", [])
+            if not samples:
+                break
             await asyncio.to_thread(
                 self._cache.upsert_backup_summaries, server_id, samples
             )
-        newest = max((s["ts"] for s in samples if s.get("ts")), default=watermark)
+            if not seen:
+                newest = max(row["ts"] for row in samples)
+            seen += len(samples)
+            if len(samples) < params["limit"]:
+                break
+            cursor = data.get("next_cursor")
+            if not cursor:  # older servers support only one page
+                break
+            if cursor == params.get("until"):
+                raise RuntimeError("backend did not advance backup summary page")
+            params["until"] = cursor
         await asyncio.to_thread(
             self._cache.mark_reconciled, server_id, "backup_summary", newest
         )
@@ -276,29 +295,45 @@ class FleetIngest:
 
     async def _reconcile_loop(self, server_id: str) -> None:
         first = True
-        last_snapshot = 0.0
+        last_snapshot = None
         while True:
             started = asyncio.get_running_loop().time()
+            # Metrics can be disabled independently of jobs, audit and schedules.
+            polls = {
+                "jobs": self._reconcile_jobs(server_id, backfill=first),
+                "backups": self._reconcile_backups(server_id),
+                "audit": self._reconcile_audit(server_id),
+                "schedules": self._reconcile_schedules(server_id),
+            }
+            if (
+                last_snapshot is None
+                or started - last_snapshot >= self._snapshot_interval
+            ):
+                polls["snapshots"] = self._reconcile_snapshots(server_id)
+            errors = []
+            results = await asyncio.gather(*polls.values(), return_exceptions=True)
+            for stream, result in zip(polls, results, strict=True):
+                if isinstance(result, BaseException):
+                    errors.append(f"{stream}: {result}")
+                elif stream == "jobs":
+                    first = False
+                elif stream == "snapshots" and result:
+                    last_snapshot = started
             try:
-                await self._reconcile_jobs(server_id, backfill=first)
-                await self._reconcile_backups(server_id)
-                await self._reconcile_audit(server_id)
-                await self._reconcile_schedules(server_id)
-                if first or (started - last_snapshot) >= self._snapshot_interval:
-                    # An empty snapshot keeps last_snapshot unset → retried
-                    # every poll until the backend has VM state to mirror.
-                    if await self._reconcile_snapshots(server_id):
-                        last_snapshot = started
                 await self._prune()
-                first = False
-                st = self._status[server_id]
+            except Exception as exc:
+                errors.append(f"prune: {exc}")
+            st = self._status[server_id]
+            if errors:
+                st["reconcile_error"] = ", ".join(errors)
+                logger.warning(
+                    "ingest: reconcile failed for %s: %s",
+                    server_id,
+                    st["reconcile_error"],
+                )
+            else:
                 st["reconcile_ok"] = _now()
                 st["reconcile_error"] = None
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — one bad cycle must not kill the loop
-                logger.warning("ingest: reconcile failed for %s: %s", server_id, exc)
-                self._status[server_id]["reconcile_error"] = str(exc)
             await asyncio.sleep(self._interval)
 
     async def _events_loop(self, server_id: str) -> None:

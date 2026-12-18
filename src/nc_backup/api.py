@@ -12,6 +12,7 @@ import asyncio
 import datetime
 import logging
 import pathlib
+import sqlite3
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -67,8 +68,9 @@ peer cert). 403 if the header is absent.
 
 RBAC permissions gate each route (enforced server-side; this document lists \
 transport/identity schemes only). Error bodies follow FastAPI convention \
-`{{"detail": ...}}`. Job conflicts return 409 with \
-`{{"detail":{{"message":str,"running_job":id}}}}`."""
+`{{"detail": ...}}`. Job conflicts return 409. The `detail` object contains \
+`message` and `running_job`. The latter holds the job ID, `"pending"` while \
+a restore or verification is being prepared, or `null` during catalog maintenance."""
 
 _OPENAPI_SERVERS = [
     {
@@ -208,13 +210,13 @@ def create_api_app(
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        await app.state.jobs.start()
         # Start the cron scheduler on the running loop (always enabled).
         scheduler = BackupScheduler(
             app.state.jobs,
             app.state.inventory.effective,
             stopped=app.state.inventory.stopped,
         )
-        scheduler.start()
         app.state.scheduler = scheduler
         # Keep CloudStack's hosts and VMs, and the clusters protected by rule,
         # current; schedules follow what is found.
@@ -239,6 +241,7 @@ def create_api_app(
             await app.state.jobs.resume_queued(app.state.inventory.effective)
         except Exception:  # pragma: no cover - defensive
             logger.exception("resuming queued backups failed")
+        scheduler.start()
         # Daily retention prune of metrics + old job rows.
         prune_task = asyncio.create_task(_prune_loop(app), name="metrics-prune")
         # Reap idle file-restore mounts; also tears every mount down on shutdown.
@@ -246,13 +249,13 @@ def create_api_app(
         try:
             yield
         finally:
+            scheduler.shutdown()
             prune_task.cancel()
             await app.state.inventory.stop()
+            await app.state.jobs.shutdown()
             await app.state.mounts.stop()
             await app.state.host_sampler.stop()
             await app.state.repository_cache.stop()
-            if app.state.scheduler is not None:
-                app.state.scheduler.shutdown()
 
     # `resolve_identity` runs for every route: it authenticates the caller (mTLS
     # cert identity, or trusted in-process) and resolves its permissions. Routes
@@ -299,7 +302,11 @@ def create_api_app(
         with _metrics_lock:
             store = _metrics_box.get("store")
             if store is None:
-                store = MetricsStore(state_dir() / "metrics.db")
+                try:
+                    store = MetricsStore(state_dir() / "metrics.db")
+                except (OSError, sqlite3.Error, RuntimeError) as exc:
+                    logger.error("metrics unavailable: %s", exc)
+                    return None
                 _metrics_box["store"] = store
             return store
 
@@ -338,8 +345,6 @@ def create_api_app(
 
     @app.exception_handler(JobConflict)
     async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:
-        # One place maps "a job is already running for this VM" to a 409 carrying
-        # the running job's id, instead of a try/except per submit route.
         return JSONResponse(
             status_code=HTTPStatus.CONFLICT,
             content={"detail": {"message": str(exc), "running_job": exc.job_id}},

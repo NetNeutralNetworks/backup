@@ -698,6 +698,8 @@ class RbdJobsMixin:
         """The newest restore point of `chain`, or None when the chain can't be
         continued: its disks changed, or an image lost that point's snapshot."""
         meta = catalog.read_chain_meta(chain) or {}
+        if not catalog.rbd_complete(chain):
+            return None
         last = catalog.last_point(chain)
         if last is None or meta.get("disks") != {
             dev: image.spec for dev, image in disks.items()
@@ -745,6 +747,7 @@ class RbdJobsMixin:
         snap, parent = run.snapshots(chain.name)
         created: list[rbd.Image] = []
         partials: dict[pathlib.Path, pathlib.Path] = {}  # partial → final name
+        published: list[pathlib.Path] = []
         try:
             for note in run.notes:
                 self._say(job, log_file, note)
@@ -815,14 +818,20 @@ class RbdJobsMixin:
                 return rc, timed_out
             config = chain / rbd.config_file(run.ident)
             _partial(config, partials).write_text(xml, encoding="utf-8")
-            for partial, final in partials.items():
+            # Publish the data last, once its metadata and checksums are in place.
+            for partial, final in sorted(
+                partials.items(), key=lambda pair: pair[1].suffix == ".data"
+            ):
                 partial.rename(final)
+                published.append(final)
             run.intact = True
         except _Cancelled:
             return -1, False
         finally:
-            if not run.intact:
-                run.intact = await self._rbd_undo(job, snap, created, partials)
+            if not run.intact and not job.stuck:
+                run.intact = await self._rbd_undo(
+                    job, snap, created, [*published, *partials]
+                )
         # The new snapshot is the anchor of the next incremental. A copy keeps
         # none; a differential keeps the one it started from.
         stale = snap if job.level in ("copy", "diff") else parent
@@ -947,7 +956,7 @@ class RbdJobsMixin:
         job: Job,
         snap: str,
         created: list[rbd.Image],
-        partials: dict[pathlib.Path, pathlib.Path],
+        partials: list[pathlib.Path],
     ) -> bool:
         """Take back a run that did not complete. True when nothing is left."""
         assert job.rbd is not None
@@ -1170,8 +1179,14 @@ class RbdJobsMixin:
         }
         # Every disk must end at the same backup, or the VM would be torn.
         tails = {f[-1].name.removeprefix(dev) for dev, f in files.items() if f}
-        if len(tails) != 1:
-            raise ValueError("the chain's disks do not end at the same backup")
+        if len(tails) != 1 or (until is None and not catalog.rbd_complete(chain_dir)):
+            points = catalog.restore_points(backup_dir, uuid, rotation, chain)
+            if until is None and points:
+                raise ValueError(
+                    "incomplete backup — choose an earlier restore point "
+                    f"such as {points[-1]!r}"
+                )
+            raise ValueError("the chain has no complete backup across all disks")
         point = rbd.diff_ident(next(iter(tails))) or point
         # The saved definition names each disk's image and how to reach Ceph.
         try:
@@ -1667,6 +1682,8 @@ class RbdJobsMixin:
                 groups.append(([path], after))
         if not groups or not all(files for files, _ in groups):
             problem: str | None = "the chain has a disk without a full backup"
+        elif not catalog.rbd_complete(chain_dir):
+            problem = "incomplete restore point across RBD disks"
         else:
             problem = await self._rbd_verify(job, groups, log_file)
         if problem is not None:

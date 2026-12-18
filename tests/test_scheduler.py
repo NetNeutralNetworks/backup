@@ -213,3 +213,73 @@ def test_unschedule_oneoff_removes_trigger(tmp_path):
     sched.unschedule_oneoff("off1")
     assert "oneoff:off1" not in {j.id for j in sched._scheduler.get_jobs()}
     sched.unschedule_oneoff("off1")  # idempotent — no error when already gone
+
+
+def test_restart_coalesces_only_missed_runs_within_grace(tmp_path, monkeypatch):
+    import datetime
+
+    cfg = _cfg(tmp_path, "* * * * *")
+    jm = JobManager(lambda: cfg)
+    vm = cfg.clusters[0].vms[0]
+    past = datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=3)
+    jm.store.replace_recurring([(vm.uuid, vm.schedule, past.isoformat())])
+    seen = []
+
+    async def submit(cluster, vm, level, **kw):
+        await jm.record_skipped_backup(cluster, vm, "busy", recurring=kw["recurring"])
+        seen.append(True)
+
+    monkeypatch.setattr(jm, "submit_backup", submit)
+
+    async def scenario():
+        sched = BackupScheduler(jm, lambda: cfg)
+        sched.start()
+        try:
+            async with asyncio.timeout(3):
+                while not seen:
+                    await asyncio.sleep(0.01)
+            assert seen == [True]
+            assert datetime.datetime.fromisoformat(
+                jm.store.recurring()[_U1][1]
+            ) > datetime.datetime.now(datetime.UTC)
+        finally:
+            sched.shutdown()
+
+    asyncio.run(scenario())
+    cfg.config.backup.misfire_grace_time = 0
+    jm.store.replace_recurring([(vm.uuid, vm.schedule, past.isoformat())])
+    sched = BackupScheduler(jm, lambda: cfg)
+    sched.reload()
+    assert datetime.datetime.fromisoformat(
+        jm.store.recurring()[_U1][1]
+    ) >= datetime.datetime.now(datetime.UTC)
+
+
+def test_reload_includes_oneoffs_beyond_api_limit(tmp_path):
+    cfg = _cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+    jm.add_oneoff(
+        *[
+            dict(
+                id=str(i),
+                uuid=_U1,
+                cluster="c1",
+                status="pending",
+                created_at="2026-01-01",
+                run_at="2999-01-01T00:00:00+00:00",
+            )
+            for i in range(1001)
+        ]
+    )
+    sched = BackupScheduler(jm, lambda: cfg)
+    sched.reload()
+    assert len(sched._scheduler.get_jobs()) == 1002
+
+
+def test_scheduled_backup_reports_catalog_conflict(tmp_path):
+    cfg = _cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+    with jm.catalog_write(_U1):
+        asyncio.run(BackupScheduler(jm, lambda: cfg)._fire("c1", _U1))
+    (job,) = jm._jobs.values()
+    assert job.status == "skipped" and "catalog maintenance" in job.error

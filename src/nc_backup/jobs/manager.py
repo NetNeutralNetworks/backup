@@ -43,7 +43,7 @@ from .engine import (
     parse_log_record,
     with_nbd_port,
 )
-from .errors import JobError
+from .errors import JobError, VmReservation
 from .events import JobEventsMixin
 from .gates import JobGatesMixin
 from .history import JobHistoryMixin
@@ -168,6 +168,7 @@ _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
 )
 
 _CANCEL_GRACE_SECONDS = 60.0
+_KILL_WAIT_SECONDS = 10.0
 _MAX_PLANNING = 8  # backups finding their VM at once
 # Finished jobs kept in the live registry for cheap detail/stream replay;
 # older ones are evicted (their record + log live on in the store / on disk).
@@ -195,7 +196,9 @@ class JobManager(
     ) -> None:
         self._config = config_getter
         self._jobs: dict[str, Job] = {}  # live jobs (this process)
-        self._active: dict[str, str] = {}  # uuid -> job_id
+        # Catalog mutations also run in worker threads.
+        self._active_lock = threading.Lock()
+        self._active: dict[str, str | VmReservation] = {}
         # Estimated bytes reserved by non-terminal backups
         # (job_id -> (repository_name, bytes)), summed PER REPOSITORY by the
         # free-space guard so concurrent/queued backups to the same repository
@@ -242,6 +245,12 @@ class JobManager(
             max_workers=1, thread_name_prefix="jobstore"
         )
 
+    async def start(self) -> None:
+        """Bind to the service loop and require durable history for audit and scheduling."""
+        self._loop = asyncio.get_running_loop()
+        if await asyncio.to_thread(self._job_store) is None:
+            raise RuntimeError("history database unavailable, refusing to start")
+
     async def _run_recovery(
         self,
         job: Job,
@@ -268,7 +277,8 @@ class JobManager(
         # socket files aren't namespaced per domain, so clearing it while
         # another job is running would destroy that job's live state. Only
         # clear scratch when this job is the only active one.
-        others_active = any(u != job.uuid for u in self._active)
+        with self._active_lock:
+            others_active = any(u != job.uuid for u in self._active)
         # The per-VM checkpoint store belongs to a *chained* backup. Empty it on
         # recovery so its stale definitions (whose bitmaps we removed) can't fail the
         # next full's redefine. Only for chained backups: a copy owns no shared store,
@@ -472,7 +482,7 @@ class JobManager(
             return -1, False
         command = self._add_command(job, phase, argv)
         phase_t0 = time.monotonic()
-        logger.info("job %s: running %s", job.id, " ".join(argv))
+        logger.info("job %s: running %s", job.id, " ".join(command["argv"]))
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -524,22 +534,53 @@ class JobManager(
             return await proc.wait()
 
         consume_task = asyncio.create_task(consume())
-        timeout = self._config().config.runner.job_timeout
-        timed_out = False
-        if timeout is not None:
-            # asyncio.wait does NOT cancel the task on timeout, so we keep
-            # draining output while SIGTERM (then SIGKILL, via the grace
-            # escalation) brings the process down.
-            finished, _ = await asyncio.wait({consume_task}, timeout=timeout)
-            if not finished:
-                timed_out = True
-                job.error = f"timed out after {timeout:g}s"
-                logger.warning("job %s: %s; terminating", job.id, job.error)
-                self._say(job, log_file, f"[nc-backup] {job.error}; terminating")
-                self._signal(proc, signal.SIGTERM)
-                if job.kill_task is None:
-                    job.kill_task = asyncio.create_task(self._kill_after_grace(job))
-        rc = await consume_task
+        job.readers.add(consume_task)
+        try:
+            timeout = self._config().config.runner.job_timeout
+            timed_out = False
+            if timeout is not None:
+                # asyncio.wait does NOT cancel the task on timeout, so we keep
+                # draining output while SIGTERM (then SIGKILL, via the grace
+                # escalation) brings the process down.
+                finished, _ = await asyncio.wait({consume_task}, timeout=timeout)
+                if not finished:
+                    timed_out = True
+                    job.error = f"timed out after {timeout:g}s"
+                    logger.warning("job %s: %s; terminating", job.id, job.error)
+                    self._say(job, log_file, f"[nc-backup] {job.error}; terminating")
+                    self._signal(proc, signal.SIGTERM)
+                    if job.kill_task is None:
+                        job.kill_task = asyncio.create_task(self._kill_after_grace(job))
+            rc = await consume_task
+        except BaseException:
+            # A failed log write or a cancelled reader must not leave the
+            # process writing to a chain after we release its VM.
+            if job.stuck:
+                raise JobError("process did not exit after SIGKILL") from None
+            consume_task.cancel()
+            await asyncio.gather(consume_task, return_exceptions=True)
+            self._signal(proc, signal.SIGTERM)
+
+            async def drain() -> None:
+                stream = proc.stderr if stdout else proc.stdout
+                assert stream is not None
+                while await stream.read(65536):
+                    pass
+                await proc.wait()
+
+            try:
+                await asyncio.wait_for(drain(), _CANCEL_GRACE_SECONDS)
+            except TimeoutError:
+                self._signal(proc, signal.SIGKILL)
+                await self._docker_kill(job)
+                try:
+                    await asyncio.wait_for(drain(), _KILL_WAIT_SECONDS)
+                except TimeoutError:
+                    job.stuck = True
+                    raise JobError("process did not exit after SIGKILL") from None
+            raise
+        finally:
+            job.readers.discard(consume_task)
         # In-place: job.commands holds this dict, so the phase duration shows
         # up in job detail (persisted on the job's next store write).
         command["duration_seconds"] = round(time.monotonic() - phase_t0, 3)
@@ -680,6 +721,8 @@ class JobManager(
         phase succeeded; the job fails when it raises. A backup or restore
         comes with `plan` instead, which yields those once it has asked the
         hypervisor."""
+        self._loop = asyncio.get_running_loop()
+        preserve_queue = primary_started = False
         log_file = None
         sampler: _ResourceSampler | None = None
         try:
@@ -705,12 +748,9 @@ class JobManager(
                     planned.nbd_host,
                 )
                 extra_phases, finish = planned.extra_phases, planned.finish
-            job.stepwise = primary is not None
             # Only a dir we create this run is safe to delete on failure/cancel;
             # continuing an existing chain must never remove its earlier backups.
             output_target = mkdirs[0] if mkdirs else None
-            if output_target is not None and not output_target.exists():
-                job.cleanup_output = output_target
             # Blocking gates (per-hypervisor, then per-repository) BEFORE the
             # global worker semaphore, so a backup queued on a full hypervisor or
             # a busy repository never holds a worker slot. All backup tasks
@@ -728,9 +768,20 @@ class JobManager(
                 self._emit_event("job.started", job)
                 try:
                     for directory in mkdirs:
-                        directory.mkdir(parents=True, exist_ok=True)
+                        if directory == output_target:
+                            try:
+                                directory.mkdir(parents=True)
+                            except FileExistsError:
+                                if not directory.is_dir():
+                                    raise
+                            else:
+                                job.cleanup_output = directory
+                        else:
+                            directory.mkdir(parents=True, exist_ok=True)
                 except OSError as exc:
                     raise JobError(f"cannot create backup output dir: {exc}") from exc
+                if phase == "backup":
+                    self._check_free_space(job)
                 if phase == "backup" and recover_preflight:
                     logger.info(
                         "job %s: last run for %s was broken; recovering pre-flight",
@@ -738,9 +789,6 @@ class JobManager(
                         job.uuid,
                     )
                     await self._run_recovery(job)  # no output_dir: keep the fresh chain
-                if phase == "backup":
-                    # Checked here (slot acquired), against all live reservations.
-                    self._check_free_space(job)
                 if phase in ("backup", "restore"):
                     # Settle the NBD port now, not at submit: this job may have
                     # been queued for hours, and the hypervisor may have picked up
@@ -755,12 +803,17 @@ class JobManager(
                 # need one too — without a sampler no summary records.
                 if phase in ("backup", "restore", "verify"):
                     sampler = self._start_sampler(job, phase)
-                if primary is not None:
-                    rc, timed_out = await primary(log_file)
-                else:
-                    rc, timed_out = await self._exec_phase(job, argv, phase, log_file)
-                if sampler is not None:
-                    await sampler.stop()
+                try:
+                    if primary is not None:
+                        primary_started = True
+                        rc, timed_out = await primary(log_file)
+                    else:
+                        rc, timed_out = await self._exec_phase(
+                            job, argv, phase, log_file
+                        )
+                finally:
+                    if sampler is not None:
+                        await sampler.stop()
                 # A recoverable backup failure gets one automatic recovery + in-place
                 # retry, so a crashed prior run or a stranded bitmap doesn't make the
                 # operator wait for the next scheduled backup. One retry only — a
@@ -798,6 +851,7 @@ class JobManager(
                         # The chain is fully written, so it is no longer "partial":
                         # drop cleanup_output so a cancel or crash during verify keeps
                         # the good chain instead of deleting it.
+                        job.backup_complete = True
                         job.cleanup_output = None
                         await self._cloudstack_save_spec(job, log_file)
                         if job.verify:
@@ -843,6 +897,7 @@ class JobManager(
             # (the finally would otherwise mark the non-terminal job `failed`).
             # Re-raise anything not from our own cancel path (e.g. loop shutdown).
             if job.status != "cancelling":
+                preserve_queue = job.kind == "backup" and job.status == "queued"
                 raise
             job.status = "cancelled"
         except _Skipped as skipped:
@@ -861,109 +916,143 @@ class JobManager(
                     log_file.close()
                 except OSError:  # pragma: no cover - best effort
                     pass
-            if job.status not in TERMINAL:
+            if preserve_queue:
+                self._release_job(job)
+                self._jobs.pop(job.id, None)
+            else:
+                untouched = plan is not None and (
+                    not job.planned
+                    or (phase == "backup" and not primary_started and not job.procs)
+                )
+                await self._finish_job(job, sampler, untouched)
+
+    def _release_job(self, job: Job) -> None:
+        self._release_vm(job.uuid)
+        self._reservations.pop(job.id, None)
+        if job.nbd_port is not None:
+            self._used_ports.discard(job.nbd_port)
+
+    async def _finish_job(
+        self,
+        job: Job,
+        sampler: _ResourceSampler | None,
+        untouched: bool,
+    ) -> None:
+        if job.status not in TERMINAL:
+            job.status = "failed"
+            job.error = job.error or "job ended in an unknown state"
+        job.ended_at = job.ended_at or _now()
+        # Post-run cleanup / recovery, guarded so a cleanup failure can never leak
+        # the per-VM lock or the nbd port — either would wedge the VM at "already
+        # running" forever. A clean SIGTERM cancel needs only the partial output
+        # removed; a hard failure also recovers the hypervisor and alerts.
+        # SIGKILL-escalated cancels recover in `_kill_after_grace`.
+        try:
+            if job.kill_task is not None:
+                # A SIGKILL-escalated cancel owns hypervisor recovery; wait for it
+                # so the per-VM lock isn't released while that is still in flight.
+                await job.kill_task
+            if job.stuck:
                 job.status = "failed"
-                job.error = job.error or "job ended in an unknown state"
-            job.ended_at = job.ended_at or _now()
-            # Post-run cleanup / recovery, guarded so a cleanup failure can never leak
-            # the per-VM lock or the nbd port — either would wedge the VM at "already
-            # running" forever. A clean SIGTERM cancel needs only the partial output
-            # removed; a hard failure also recovers the hypervisor and alerts.
-            # SIGKILL-escalated cancels recover in `_kill_after_grace`.
-            try:
-                if job.kill_task is not None:
-                    # A SIGKILL-escalated cancel owns hypervisor recovery; wait for it
-                    # so the per-VM lock isn't released while that is still in flight.
-                    await job.kill_task
-                if plan is not None and not job.planned:
-                    # It touched neither the hypervisor nor the chain, which is
-                    # as the previous job left it.
-                    job.chain_intact = not job.last_broken
-                    if job.status == "failed" and job.kind == "backup":
-                        await self._notify_failure(job)
-                elif job.status == "cancelled":
-                    if job.recovered:
-                        # A SIGKILL-escalated cancel already ran full hypervisor
-                        # recovery (chain abandoned) — next backup is a full.
-                        pass
-                    elif job.rbd is not None and job.level in ("inc", "diff"):
-                        # The RBD phase took its snapshot and files back itself.
-                        job.chain_intact = job.rbd.intact
-                    elif job.level in ("inc", "diff") and job.output_dir is not None:
-                        # Clean SIGTERM cancel of a chain-continuing inc/diff:
-                        # surgically revert the interrupted leaf checkpoint so the
-                        # chain stays continuable. If the revert fails, chain_intact
-                        # stays falsey and the next backup's pre-flight recovery
-                        # abandons the chain, falling back to a full (fail closed).
-                        revert = await self._revert_leaf(job)
-                        job.chain_intact = bool(revert and revert.chain_intact)
-                    else:
-                        # Cancel of a fresh full/copy chain: drop the partial dir.
-                        self._remove_partial(job)
-                elif job.verify_failed:
-                    # The backup wrote a complete chain; only its verify failed.
-                    # Keep the data (for inspection / retention) and skip
-                    # hypervisor recovery — the tool exited cleanly. Just alert.
+                job.error = "process did not exit after SIGKILL, VM remains locked"
+                logger.error("job %s: %s", job.id, job.error)
+                if job.kind == "backup":
                     await self._notify_failure(job)
-                elif job.status == "failed" and job.kind == "backup":
-                    if job.rbd is not None and job.level in ("inc", "diff"):
-                        # As for a cancel: the phase undid its own run.
-                        job.chain_intact = job.rbd.intact
-                    if not job.recovered:  # not already done by a SIGKILL escalation
-                        await self._run_recovery(job, output_dir=job.cleanup_output)
+            elif untouched:
+                self._remove_partial(job)
+                # It touched neither the hypervisor nor the chain, which is
+                # as the previous job left it.
+                job.chain_intact = not job.last_broken
+                if job.status == "failed" and job.kind == "backup":
                     await self._notify_failure(job)
-                elif job.status == "failed":
+            elif job.status == "cancelled":
+                if job.backup_complete:
+                    job.chain_intact = True
+                elif job.recovered:
+                    # A SIGKILL-escalated cancel already ran full hypervisor
+                    # recovery (chain abandoned) — next backup is a full.
+                    pass
+                elif job.rbd is not None and job.level in ("inc", "diff"):
+                    # The RBD phase took its snapshot and files back itself.
+                    job.chain_intact = job.rbd.intact
+                elif job.level in ("inc", "diff") and job.output_dir is not None:
+                    # Clean SIGTERM cancel of a chain-continuing inc/diff:
+                    # surgically revert the interrupted leaf checkpoint so the
+                    # chain stays continuable. If the revert fails, chain_intact
+                    # stays falsey and the next backup's pre-flight recovery
+                    # abandons the chain, falling back to a full (fail closed).
+                    revert = await self._revert_leaf(job)
+                    job.chain_intact = bool(revert and revert.chain_intact)
+                else:
+                    # Cancel of a fresh full/copy chain: drop the partial dir.
                     self._remove_partial(job)
-                elif job.status == "succeeded" and job.kind == "backup":
-                    # A clean backup clears the VM's successive-failure streak.
-                    await self._reset_failure_streak(job.uuid)
-                    # A new chain's base (full/copy) records the compression it
-                    # was written with.
-                    # inc/diff continue an existing chain and must not overwrite.
-                    # An RBD chain is marked when its folder is created.
-                    if (
-                        job.level in ("full", "copy")
-                        and job.output_dir is not None
-                        and job.rbd is None
-                    ):
-                        await asyncio.to_thread(
-                            catalog.write_chain_meta,
-                            job.output_dir,
-                            job.compress,
-                            job.compress_level,
-                        )
-                    # Refresh the per-VM last-known identity (any level), so a
-                    # VM later removed from config still shows a name as an
-                    # orphan and finished-job views can label it. deleted_at=None
-                    # because a successful backup proves the VM is live.
-                    if job.repository_dir is not None:
-                        await asyncio.to_thread(
-                            catalog.write_meta,
-                            job.repository_dir,
-                            job.uuid,
-                            name=job.name,
-                            cluster=job.cluster,
-                            raw=job.raw,
-                            deleted_at=None,
-                        )
-                    # Retention runs while the per-VM lock is still held, so
-                    # it can never race another job for this VM.
-                    await asyncio.to_thread(self._apply_retention, job)
+                if job.shutdown_requested and job.kind == "backup":
+                    await self._notify_failure(job)
+            elif job.verify_failed or (job.backup_complete and job.status == "failed"):
+                # The backup wrote a complete chain; only its verify failed.
+                # Keep the data (for inspection / retention) and skip
+                # hypervisor recovery — the tool exited cleanly. Just alert.
+                await self._notify_failure(job)
+            elif job.status == "failed" and job.kind == "backup":
+                if job.rbd is not None and job.level in ("inc", "diff"):
+                    # As for a cancel: the phase undid its own run.
+                    job.chain_intact = job.rbd.intact
+                if not job.recovered:  # not already done by a SIGKILL escalation
+                    await self._run_recovery(job, output_dir=job.cleanup_output)
+                await self._notify_failure(job)
+            elif job.status == "failed":
+                self._remove_partial(job)
+            elif job.status == "succeeded" and job.kind == "backup":
+                # A clean backup clears the VM's successive-failure streak.
+                await self._reset_failure_streak(job.uuid)
+                # A new chain's base (full/copy) records the compression it
+                # was written with.
+                # inc/diff continue an existing chain and must not overwrite.
+                # An RBD chain is marked when its folder is created.
+                if (
+                    job.level in ("full", "copy")
+                    and job.output_dir is not None
+                    and job.rbd is None
+                ):
+                    await asyncio.to_thread(
+                        catalog.write_chain_meta,
+                        job.output_dir,
+                        job.compress,
+                        job.compress_level,
+                    )
+                # Refresh the per-VM last-known identity (any level), so a
+                # VM later removed from config still shows a name as an
+                # orphan and finished-job views can label it. deleted_at=None
+                # because a successful backup proves the VM is live.
+                if job.repository_dir is not None:
+                    await asyncio.to_thread(
+                        catalog.write_meta,
+                        job.repository_dir,
+                        job.uuid,
+                        name=job.name,
+                        cluster=job.cluster,
+                        raw=job.raw,
+                        deleted_at=None,
+                    )
+                # Retention runs while the per-VM lock is still held, so
+                # it can never race another job for this VM.
+                await asyncio.to_thread(self._apply_retention, job)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("job %s: post-run cleanup failed", job.id)
+        finally:
+            # These must happen no matter what, or the VM stays locked.
+            self._publish(job, "status", job.status)
+            try:
+                await self._persist_job(job)
             except Exception:  # pragma: no cover - defensive
-                logger.exception("job %s: post-run cleanup failed", job.id)
+                logger.exception("job %s: could not persist final state", job.id)
             finally:
-                # These must happen no matter what, or the VM stays locked.
-                self._active.pop(job.uuid, None)
-                self._reservations.pop(job.id, None)  # free the space reservation
-                if job.nbd_port is not None:
-                    self._used_ports.discard(job.nbd_port)
-                self._publish(job, "status", job.status)
-                try:
-                    await self._persist_job(job)
-                except Exception:  # pragma: no cover - defensive
-                    logger.exception("job %s: could not persist final state", job.id)
-                self._emit_event("job.finished", job)
+                if not job.stuck:
+                    self._release_job(job)
+            self._emit_event("job.finished", job)
+            try:
                 await self._finalize_job_metrics(job, sampler)
+            finally:
                 job.done.set()
                 self._evict_finished()
 
@@ -989,6 +1078,23 @@ class JobManager(
 
     # ---- cancellation ------------------------------------------------------
 
+    async def shutdown(self) -> None:
+        """Drain active jobs, leaving queued backups for resume_queued."""
+        await asyncio.sleep(0)  # let newly submitted tasks enter _run
+        tasks = []
+        for job in list(self._jobs.values()):
+            task = job.run_task
+            if task is None or task.done():
+                continue
+            if job.kind == "backup" and job.status == "queued":
+                task.cancel()
+            elif job.status not in TERMINAL and job.status != "cancelling":
+                job.shutdown_requested = True
+                job.error = "interrupted by service shutdown"
+                tasks.append(self.cancel(job.id))
+            tasks.append(task)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     async def cancel(self, job_id: str) -> bool | None:
         """None → no such job; False → already finished; True → cancelling."""
         job = self._jobs.get(job_id)
@@ -996,31 +1102,26 @@ class JobManager(
             return None
         if job.status in TERMINAL:
             return False
+        if job.status == "cancelling":
+            return True
         logger.info("job %s: cancellation requested", job_id)
         job.status = "cancelling"
         self._publish(job, "status", "cancelling")
-        await self._persist_job(job)
         live = self._live_procs(job)
         if live:
             for proc in live:
                 self._signal(proc, signal.SIGTERM)
-            job.kill_task = asyncio.create_task(self._kill_after_grace(job))
-        elif (
-            not job.procs
-            and job.status == "cancelling"
-            and job.run_task is not None
-            and not job.run_task.done()
-            # Cancelling the task would abandon a step in flight.
-            and not (job.stepwise and job.started_at is not None)
-        ):
-            # Still parked on a concurrency gate with no process to signal: interrupt
-            # the wait so it resolves to `cancelled` now rather than hanging until a
-            # slot frees (_run's CancelledError handler finalizes it). The
-            # `status == "cancelling"` guard is load-bearing — if the parked task woke
-            # during the persist above and already resolved to `cancelled`, it is in
-            # its `finally`, and cancelling would interrupt that teardown before it
-            # sets `done`, wedging any waiter.
-            job.run_task.cancel()
+            if job.kill_task is None:
+                job.kill_task = asyncio.create_task(self._kill_after_grace(job))
+        elif job.started_at is None and job.run_task is not None:
+            # Give a just-submitted task a chance to enter its try/finally.
+            await asyncio.sleep(0)
+            if job.status == "cancelling" and job.started_at is None:
+                job.run_task.cancel()
+        try:
+            await self._persist_job(job)
+        except Exception:
+            logger.exception("job %s: could not persist cancellation", job.id)
         return True
 
     async def _kill_after_grace(self, job: Job) -> None:
@@ -1050,6 +1151,20 @@ class JobManager(
         for proc in self._live_procs(job):
             self._signal(proc, signal.SIGKILL)
         await self._docker_kill(job)
+        # A task in uninterruptible kernel I/O can survive SIGKILL. Keep
+        # its VM and port reserved and leave the chain alone in that case.
+        pending = set()
+        if job.readers:
+            _, pending = await asyncio.wait(
+                job.readers.copy(), timeout=_KILL_WAIT_SECONDS
+            )
+        if pending or self._live_procs(job):
+            job.stuck = True
+            for reader in pending:
+                reader.cancel()
+            return
+        if job.backup_complete or job.kind == "verify":
+            return
         await self._run_recovery(job, output_dir=job.cleanup_output)
         job.recovered = True  # the post-run handler must not recover again
 
@@ -1071,7 +1186,12 @@ class JobManager(
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await proc.wait()
+            try:
+                await asyncio.wait_for(proc.wait(), _KILL_WAIT_SECONDS)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                logger.error("job %s: docker kill timed out", job.id)
         except OSError as exc:
             # Best-effort, but the container may still be running on the
             # hypervisor side — worth a trace.
@@ -1086,4 +1206,4 @@ class JobManager(
     @staticmethod
     def _signal(proc: asyncio.subprocess.Process, sig: int) -> None:
         with contextlib.suppress(ProcessLookupError):
-            os.killpg(os.getpgid(proc.pid), sig)
+            os.killpg(proc.pid, sig)

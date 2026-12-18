@@ -82,6 +82,12 @@ class MountError(Exception):
     """A mount operation failed (maps to 400/500 at the API)."""
 
 
+class _StuckCommand(MountError):
+    def __init__(self, command: str, proc: asyncio.subprocess.Process):
+        self.proc = proc
+        super().__init__(f"{command} did not exit after SIGKILL")
+
+
 class MountNotFound(MountError):
     """No such mount session, chain, or disk (maps to 404)."""
 
@@ -118,10 +124,12 @@ class MountSession:
     )  # {phase, argv, started_at}
     log: list[str] = field(default_factory=list)  # captured virtnbdmap/mount output
     filesystems: list[_Filesystem] = field(default_factory=list)
+    stuck_helper: asyncio.subprocess.Process | None = None
     released: bool = False  # resources freed → excluded from the device pool
     proc: asyncio.subprocess.Process | None = None  # the live virtnbdmap process
     drain_task: asyncio.Task[None] | None = None  # streams proc output into `log`
     open_task: asyncio.Task[None] | None = None  # the background map+mount task
+    close_task: asyncio.Task[None] | None = None
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     progress: str | None = None  # latest tqdm redraw frame (overwritten, not kept)
     subscribers: set[asyncio.Queue[tuple[str, Any]]] = field(default_factory=set)
@@ -179,14 +187,29 @@ class MountSession:
         }
 
 
+_TEARDOWN_TIMEOUT = 60.0
+_KILL_WAIT_SECONDS = 10.0
+
+
 async def _run(argv: list[str]) -> tuple[int, str]:
     """Run a command to completion, returning (returncode, combined output)."""
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        start_new_session=True,
     )
-    out, _ = await proc.communicate()
+    try:
+        out, _ = await proc.communicate()
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            await asyncio.wait_for(proc.communicate(), _KILL_WAIT_SECONDS)
+        except TimeoutError:
+            logger.error("%s pid %d still active after SIGKILL", argv[0], proc.pid)
+            raise _StuckCommand(argv[0], proc) from None
+        raise
     return proc.returncode or 0, out.decode(errors="replace")
 
 
@@ -256,16 +279,12 @@ class MountManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reaper
             self._reaper = None
-        async with self._lock:
-            for session in list(self._sessions.values()):
-                await self._teardown(session)
-                # The mount is really gone now (device unmapped), so close out its
-                # job row — otherwise a mapping/ready row would look live forever
-                # after the service restarts.
-                if session.status not in ("failed", "closed"):
-                    session.status = "closed"
-                await self._persist(session)
-            self._sessions.clear()
+        results = await asyncio.gather(
+            *(self.close(mid) for mid in list(self._sessions)), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.error("failed to close mount during shutdown: %s", result)
 
     # ---- reads -------------------------------------------------------------
 
@@ -569,7 +588,13 @@ class MountManager:
         # Record it as a job row straight away (status "mapping"), so a mount is a
         # first-class job in `/jobs` from the moment it starts — not only once it
         # finishes. Re-persisted on each transition below.
-        await self._persist(session)
+        try:
+            await self._persist(session)
+        except asyncio.CancelledError:
+            await self.close(session.id)
+            raise
+        if session.close_task is not None:
+            return session.summary()
 
         # Map + mount runs in the background since replaying increments takes a
         # while; the caller gets the mount id immediately and follows the live
@@ -609,7 +634,14 @@ class MountManager:
         except Exception as exc:
             session.status = "failed"
             session.error = str(exc)
-            await self._teardown(session)  # free the device/proc, keep the record
+            if isinstance(exc, _StuckCommand):
+                session.stuck_helper = exc.proc
+            try:
+                await self._teardown(session)
+            except (MountError, OSError) as cleanup:
+                if isinstance(cleanup, _StuckCommand):
+                    session.stuck_helper = cleanup.proc
+                session.error = f"{exc} (teardown failed: {cleanup})"
             logger.warning("mount %s: open failed: %s", session.id, exc)
             self._publish(session, "status", "failed")
             await self._persist(session)  # durable history in /jobs
@@ -667,7 +699,12 @@ class MountManager:
             for opts in ("ro", "ro,norecovery"):
                 argv = ["mount", "-o", opts, dev, str(mp)]
                 self._add_command(session, argv)
-                rc, out = await _run(argv)
+                try:
+                    rc, out = await _run(argv)
+                except asyncio.CancelledError, MountError:
+                    # The kernel may have attached it before the helper stopped.
+                    session.filesystems.append(_Filesystem(dev, fstype, mp, name))
+                    raise
                 if rc == 0:
                     mounted = True
                     break
@@ -823,23 +860,34 @@ class MountManager:
 
     async def close(self, mount_id: str) -> None:
         async with self._lock:
-            session = self._sessions.pop(mount_id, None)
-            if session is None:
-                if any(h.id == mount_id for h in self._history):
-                    return  # already closed/retired — idempotent
-                raise MountNotFound(f"no such mount '{mount_id}'")
-            # Move to history under the same lock as the pop, so the mount is
-            # never absent from both maps during the (multi-second) teardown:
-            # detail/list/stream keep working, and a racing close finds it here
-            # and returns idempotently instead of 404-ing.
-            self._history.appendleft(session)
+            session = self._session_or_404(mount_id)
+            if session.close_task is None:
+                session.close_task = asyncio.create_task(self._close(session))
+        await asyncio.shield(session.close_task)
+
+    async def _close(self, session: MountSession) -> None:
+        mount_id = session.id
         # Cancel an in-flight open (mapping/mounting) before tearing down, so its
         # background task can't keep touching the session we're freeing.
         if session.open_task is not None and not session.open_task.done():
-            session.open_task.cancel()
+            if session.status != "failed":  # failure already owns teardown
+                session.open_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await session.open_task
-        await self._teardown(session)
+        try:
+            await self._teardown(session)
+        except (MountError, OSError) as exc:
+            if isinstance(exc, _StuckCommand):
+                session.stuck_helper = exc.proc
+            session.error = str(exc) or "mount teardown timed out"
+            session.status = "failed"
+            self._publish(session, "status", session.status)
+            await self._persist(session)
+            session.close_task = None  # retryable, still owns the device
+            raise MountError(session.error) from exc
+        async with self._lock:
+            self._sessions.pop(mount_id)
+            self._history.appendleft(session)
         # Finalize the retired session's status now that its device is freed.
         session.status = "failed" if session.error else "closed"
         self._publish(session, "status", session.status)  # end any live stream
@@ -851,17 +899,23 @@ class MountManager:
     def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
         """Signal the process's whole group (virtnbdmap + nbdkit); best-effort."""
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(os.getpgid(proc.pid), sig)
+            os.killpg(proc.pid, sig)
 
     async def _teardown(self, session: MountSession) -> None:
-        """Best-effort, idempotent release of a session's resources. Never raises.
+        """Release resources once. A stuck mapper keeps its device reserved.
 
         Frees the mounts, mapper and device but leaves the record in `_sessions`
         (so a failed session's log stays viewable); `close`/`stop`/the reaper drop
         the record. Marks the session `released` so its device leaves the pool.
         """
+        if session.released:
+            return
+        if session.stuck_helper is not None and session.stuck_helper.returncode is None:
+            raise MountError(f"helper for {session.device} is still running")
         for fs in session.filesystems:
-            rc, out = await _run(["umount", "-l", str(fs.mountpoint)])
+            rc, out = await asyncio.wait_for(
+                _run(["umount", "-l", str(fs.mountpoint)]), _TEARDOWN_TIMEOUT
+            )
             if rc != 0:
                 logger.warning(
                     "mount %s: umount %s failed: %s",
@@ -874,17 +928,25 @@ class MountManager:
         if session.proc is not None and session.proc.returncode is None:
             self._signal_group(session.proc, signal.SIGTERM)
             try:
-                await asyncio.wait_for(session.proc.wait(), timeout=10)
+                await asyncio.wait_for(session.proc.wait(), timeout=_KILL_WAIT_SECONDS)
             except asyncio.TimeoutError:
                 self._signal_group(session.proc, signal.SIGKILL)
+                try:
+                    await asyncio.wait_for(session.proc.wait(), _KILL_WAIT_SECONDS)
+                except TimeoutError:
+                    raise MountError(
+                        f"mapper for {session.device} did not exit after SIGKILL"
+                    ) from None
         if session.drain_task is not None:
             session.drain_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await session.drain_task
         # Belt-and-suspenders: ensure the device is disconnected even if the
         # mapper left it bound (qemu-nbd ships in the image and knows /dev/nbd*).
-        if shutil.which("qemu-nbd"):
-            await _run(["qemu-nbd", "-d", session.device])
+        if session.proc is not None and shutil.which("qemu-nbd"):
+            await asyncio.wait_for(
+                _run(["qemu-nbd", "-d", session.device]), _TEARDOWN_TIMEOUT
+            )
         if session.mount_root.exists():
             with contextlib.suppress(OSError):
                 shutil.rmtree(session.mount_root)

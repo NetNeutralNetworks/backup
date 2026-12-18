@@ -612,3 +612,34 @@ def test_trim_to_size_reaches_later_tiers_when_needed(tmp_path):
 
     assert store_mod.db_live_bytes(conn) <= 64 * 1024
     assert conn.execute("SELECT COUNT(*) FROM b").fetchone()[0] < 500
+
+
+def test_oneoff_recovery_retries_only_unsubmitted_claims(tmp_path):
+    store = JobStore(tmp_path / "jobs.db")
+    for key in ("before", "after"):
+        store.add_oneoff(
+            dict(
+                id=key,
+                uuid="u",
+                cluster="c",
+                status="pending",
+                created_at="2026-01-01",
+                run_at="2026-02-01",
+            )
+        )
+        assert store.claim_oneoff(key)
+    job_id = store.get_oneoff("after")["job_id"]
+    store.upsert(_row(job_id, "u", status="queued"))
+    store.recover_orphans()
+    assert store.get_oneoff("before")["status"] == "pending"
+    assert store.get_oneoff("after")["status"] == "fired"
+    assert store.get_oneoff("after")["job_id"] == job_id
+    assert [row["id"] for row in store.queued_backups()] == [job_id]
+
+
+def test_skips_and_other_jobs_do_not_mask_failed_backup(tmp_path):
+    store = JobStore(tmp_path / "jobs.db")
+    store.upsert(_row("bad", "u", status="failed"))
+    store.upsert(_row("skip", "u", status="skipped", created_at="2024-01-02"))
+    store.upsert(_row("mount", "u", kind="mount", created_at="2024-01-03"))
+    assert store.last_backup("u")["status"] == "failed"

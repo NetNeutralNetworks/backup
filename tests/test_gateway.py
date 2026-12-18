@@ -950,3 +950,37 @@ def test_auth_audit_denies_custom_role_named_admin(monkeypatch):
         gateway_app.create_app(cfg), base_url="https://testserver", client=_LOOPBACK
     ) as c:
         assert c.get("/auth/audit").status_code == 403
+
+
+@pytest.mark.parametrize("change", ["role", "password", "removed"])
+def test_local_session_requires_current_account(monkeypatch, change):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
+        assert _login(client).status_code == 200
+        assert client.get("/auth/me").status_code == 200
+        users = cfg.auth.local.users
+        if change == "removed":
+            users.clear()
+        elif change == "role":
+            users[0].role = "viewer"
+        else:
+            users[0].password = "changed"
+        assert client.get("/auth/me").status_code == 401
+
+
+def test_gateway_db_is_private_on_create_and_reopen(tmp_path):
+    from nc_backup.gateway.store import GatewayStore
+
+    path = tmp_path / "gateway.db"
+    store = GatewayStore(path)
+    store.put_refresh_token("sid", "secret")
+    assert path.stat().st_mode & 0o777 == 0o600
+    store.close()
+    path.chmod(0o644)
+    store = GatewayStore(path)
+    assert store.get_refresh_token("sid") == "secret"
+    assert path.stat().st_mode & 0o777 == 0o600
+    store.close()

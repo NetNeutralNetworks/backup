@@ -672,3 +672,10 @@ def test_last_point(tmp_path):
     (d / "vda.full.data").touch()
     assert catalog.last_point(d) == 0
     assert catalog.last_point(tmp_path / "missing") is None
+
+
+def test_retention_uses_chain_start_across_rotation_changes(tmp_path):
+    old = _seed(tmp_path, "u1", "z", "20240101_000000")
+    new = _seed(tmp_path, "u1", "a", "20240201_000000")
+    catalog.apply_retention_all([("r", tmp_path)], "u1", 1, "rotations")
+    assert new.is_dir() and not old.exists()

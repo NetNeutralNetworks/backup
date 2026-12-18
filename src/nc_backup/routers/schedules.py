@@ -94,7 +94,9 @@ class Oneoff(BaseModel):
     status: str  # pending | fired | missed | skipped | cancelled
     requested_by: str | None
     created_at: str
-    job_id: str | None  # set once the backup job was submitted
+    job_id: str | None = Field(
+        description="Reserved while firing. The job may not exist until submission completes."
+    )
 
 
 class ScheduleList(BaseModel):

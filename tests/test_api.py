@@ -965,6 +965,24 @@ def test_manual_level_override_reaches_command(tmp_path, monkeypatch):
     assert "--level full" in args_file.read_text()
 
 
+def test_conflict_distinguishes_planning_from_catalog_maintenance(tmp_path):
+    from nc_backup.jobs.errors import VmReservation
+
+    app = _catalog_app(tmp_path)
+    jobs = app.state.jobs
+    uuid = app.state.config.clusters[0].vms[0].uuid
+    with TestClient(app) as client:
+        jobs._claim_vm(uuid, VmReservation.PENDING)
+        pending = _start_backup(client, uuid)
+        jobs._release_vm(uuid)
+        with jobs.catalog_write(uuid):
+            maintenance = _start_backup(client, uuid)
+
+    assert pending.status_code == maintenance.status_code == 409
+    assert pending.json()["detail"]["running_job"] == "pending"
+    assert maintenance.json()["detail"]["running_job"] is None
+
+
 def test_one_job_per_vm_and_cancel(tmp_path, monkeypatch):
     slow = _stub(tmp_path, "for i in $(seq 1 200); do sleep 0.1; done\n")
     with _backup_client(tmp_path, slow, monkeypatch) as c:
@@ -1381,7 +1399,11 @@ def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path, monkeypatch)
         assert resp.status_code == 400 and "'pool' is required" in resp.json()["detail"]
         # An RBD chain has its own default; this one saved no VM definition.
         catalog.write_chain_meta(
-            tmp_path / "b" / uuid / "r" / "c", False, None, engine="rbd", disks={}
+            tmp_path / "b" / uuid / "r" / "c",
+            False,
+            None,
+            engine="rbd",
+            disks={"vda": "pool/vda"},
         )
         rows = c.get(f"/api/v1/backups?uuid={uuid}").json()["backups"]
         assert rows[0]["engine"] == "rbd"
@@ -1925,6 +1947,9 @@ def test_delete_vm_409_while_job_active(tmp_path, monkeypatch):
         ).status_code
         == 409
     )
+
+    unknown = "/api/v1/clusters/c1/vms/99999999-9999-9999-9999-999999999999"
+    assert c.delete(unknown).status_code == 404
 
 
 def test_delete_vm_without_backups_creates_no_orphan(tmp_path):

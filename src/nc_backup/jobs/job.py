@@ -149,9 +149,8 @@ class Job:
     # Bytes of the data streams an RBD job has finished (exports written,
     # imports read): the least its I/O totals can be. In memory only.
     streamed_bytes: int = 0
-    # The job's phase is a series of steps (`_run`'s `primary`) that stops
-    # between them when cancelled; its task is never cancelled once started.
-    stepwise: bool = False
+    # Once the backup finished, cancelling its verify must leave it intact.
+    backup_complete: bool = False
     lines: list[str] = field(default_factory=list)
     # Read from the tool's log records as they stream (in-memory only): the
     # newest recognised failure, and whether virtnbdbackup skipped the run.
@@ -167,6 +166,9 @@ class Job:
     # The SIGKILL-escalation task a cancel starts; `_run` awaits it before
     # releasing the per-VM lock so its recovery can't race a new submit.
     kill_task: asyncio.Task[None] | None = None
+    readers: set[asyncio.Task[int]] = field(default_factory=set)
+    stuck: bool = False
+    shutdown_requested: bool = False
     # The `_run` task. Held so a cancel of a not-yet-started job can interrupt
     # its blocking wait on the concurrency gates (it has no proc to signal).
     run_task: asyncio.Task[None] | None = None

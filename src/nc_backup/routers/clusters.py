@@ -8,6 +8,7 @@ Every mutation splices into the current config, re-validates the whole
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import logging
 import uuid as uuidlib
@@ -37,6 +38,7 @@ from ..virtual_infrastructure import lookup
 from ..virtual_infrastructure.cloudstack import Api, CloudStackError
 from ..virtual_infrastructure.inventory import host_pools, zone_hosts
 from .common import (
+    catalog_write,
     VmUuid,
     VmUuidFilter,
     all_vm_uuids,
@@ -55,7 +57,6 @@ from .common import (
     replace_cluster,
     require_backupable,
     require_body_matches,
-    require_idle,
     save_clusters,
     vm_or_404,
 )
@@ -427,39 +428,37 @@ def delete_cluster(
     """Delete a cluster; its VMs' backups are trimmed to the newest chain
     and left on disk as orphans. 409 while any of its VMs has a job."""
     state = request.app.state
-    with state.config_lock:
-        idx, _ = cluster_or_404(state, cluster)
-        c = reached_cluster_or_404(state, cluster)  # with the VMs its rules pick
-        busy = [v.uuid for v in c.vms if state.jobs.is_active(v.uuid)]
-        if busy:
-            raise HTTPException(
-                HTTPStatus.CONFLICT, f"jobs are running for VM(s): {', '.join(busy)}"
+    with contextlib.ExitStack() as claims:
+        with state.config_lock:
+            idx, _ = cluster_or_404(state, cluster)
+            c = reached_cluster_or_404(state, cluster)  # with the VMs its rules pick
+            for vm in c.vms:
+                claims.enter_context(catalog_write(state, vm.uuid))
+            save_clusters(
+                state, [cl for i, cl in enumerate(state.config.clusters) if i != idx]
             )
-        save_clusters(
-            state, [cl for i, cl in enumerate(state.config.clusters) if i != idx]
+        audit(
+            state,
+            ident,
+            "inventory.cluster.delete",
+            target=cluster,
+            detail=f"{len(c.vms)} VM(s) orphaned",
         )
-    audit(
-        state,
-        ident,
-        "inventory.cluster.delete",
-        target=cluster,
-        detail=f"{len(c.vms)} VM(s) orphaned",
-    )
-    logger.info(
-        "cluster %s deleted from config; orphaning backups of %d VM(s)",
-        cluster,
-        len(c.vms),
-    )
-    # Disk phase outside the lock — trimming chains can be slow and must not
-    # block other config writes. Attempt every VM even if one fails; report
-    # the failures together.
-    errors = [e for vm in c.vms if (e := orphan_vm_backups(state, c, vm))]
-    if errors:
-        raise HTTPException(
-            500,
-            "cluster removed from config, but trimming backups failed for: "
-            + "; ".join(errors),
+        logger.info(
+            "cluster %s deleted from config; orphaning backups of %d VM(s)",
+            cluster,
+            len(c.vms),
         )
+        # Disk phase outside the lock — trimming chains can be slow and must not
+        # block other config writes. Attempt every VM even if one fails; report
+        # the failures together.
+        errors = [e for vm in c.vms if (e := orphan_vm_backups(state, c, vm))]
+        if errors:
+            raise HTTPException(
+                500,
+                "cluster removed from config, but trimming backups failed for: "
+                + "; ".join(errors),
+            )
 
 
 @router.get("/clusters/{cluster}", response_model=Cluster)
@@ -987,28 +986,30 @@ def delete_vm(
 ) -> None:
     """Delete a VM from config. Unless a rule still backs it up, its backups
     are trimmed to the newest chain and left on disk as an orphan. 404 if
-    unknown; 409 while a job is running (same accepted check-then-act race as
-    chain deletion)."""
+    unknown; 409 while a job is running."""
     state = request.app.state
-    with state.config_lock:
-        idx, c = cluster_or_404(state, cluster)
-        j, vm = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
-        require_idle(state, uuid)
-        c, vm = find_vm(effective(state), uuid) or (c, vm)  # as it was backed up
-        vms = [v for k, v in enumerate(state.config.clusters[idx].vms) if k != j]
-        replace_cluster(
-            state, idx, state.config.clusters[idx].model_copy(update={"vms": vms})
+    with contextlib.ExitStack() as claims:
+        with state.config_lock:
+            idx, c = cluster_or_404(state, cluster)
+            j, vm = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
+            claims.enter_context(catalog_write(state, uuid))
+            c, vm = find_vm(effective(state), uuid) or (c, vm)  # as it was backed up
+            vms = [v for k, v in enumerate(state.config.clusters[idx].vms) if k != j]
+            replace_cluster(
+                state, idx, state.config.clusters[idx].model_copy(update={"vms": vms})
+            )
+        audit(state, ident, "inventory.vm.delete", target=f"{cluster}/{uuid}")
+        if find_vm(effective(state), uuid) is not None:
+            return  # a rule still backs it up
+        logger.info(
+            "VM %s deleted from cluster %s; orphaning its backups", uuid, cluster
         )
-    audit(state, ident, "inventory.vm.delete", target=f"{cluster}/{uuid}")
-    if find_vm(effective(state), uuid) is not None:
-        return  # a rule still backs it up
-    logger.info("VM %s deleted from cluster %s; orphaning its backups", uuid, cluster)
-    # Disk phase outside the lock (can be slow; see delete_cluster).
-    error = orphan_vm_backups(state, c, vm)
-    if error:
-        raise HTTPException(
-            500, f"VM removed from config, but trimming backups failed: {error}"
-        )
+        # Disk phase outside the lock (can be slow; see delete_cluster).
+        error = orphan_vm_backups(state, c, vm)
+        if error:
+            raise HTTPException(
+                500, f"VM removed from config, but trimming backups failed: {error}"
+            )
 
 
 @router.get("/clusters/{cluster}/vms/{uuid}", response_model=Vm)

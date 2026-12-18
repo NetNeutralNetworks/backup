@@ -29,7 +29,7 @@ import uuid as uuidlib
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from ..ceph import rbddiff
+from ..ceph import rbd, rbddiff
 from ..util import make_runner
 from . import storage
 
@@ -210,7 +210,11 @@ def chain_engine(chain_dir: pathlib.Path | str) -> str:
 def chain_ceph_pools(chain_dir: pathlib.Path | str) -> list[str]:
     """The Ceph pools holding the images an RBD chain backs up; none for any
     other chain."""
-    disks = (read_chain_meta(chain_dir) or {}).get("disks")
+    return _ceph_pools(read_chain_meta(chain_dir) or {})
+
+
+def _ceph_pools(meta: dict[str, Any]) -> list[str]:
+    disks = meta.get("disks")
     specs = disks.values() if isinstance(disks, dict) else []
     return sorted({s.split("/")[0] for s in specs if isinstance(s, str)})
 
@@ -237,6 +241,42 @@ def _parse_data_files(names: Iterable[str]) -> list[re.Match[str]]:
 def _disks_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
     """Target dev names present in a chain (sorted)."""
     return sorted({m.group("disk") for m in matches})
+
+
+def _complete_points(
+    meta: dict[str, Any], matches: list[re.Match[str]]
+) -> list[re.Match[str]]:
+    """Only advertise RBD points present on every disk through that increment."""
+    if meta.get("engine") != "rbd":
+        return matches
+    saved = meta.get("disks")
+    if not isinstance(saved, dict) or not saved:
+        return []
+    disks = set(saved)
+    present: dict[tuple[str, str | None], set[str]] = {}
+    for m in matches:
+        present.setdefault((m["level"], m["cpt"]), set()).add(m["disk"])
+    if not any(present.get((base, None)) == disks for base in ("full", "copy")):
+        return []
+    valid = set()
+    for i in range(1, len(present) + 1):
+        token = f"{rbd.POINT_NAME}.{i}"
+        if present.get(("inc", token)) != disks:
+            break
+        valid.add(token)
+    return [
+        m
+        for m in matches
+        if present[m["level"], m["cpt"]] == disks
+        and (m["level"] != "inc" or m["cpt"] in valid)
+    ]
+
+
+def rbd_complete(path: pathlib.Path) -> bool:
+    matches = _parse_data_files(f.name for f in path.iterdir() if f.is_file())
+    return bool(matches) and len(
+        _complete_points(read_chain_meta(path) or {}, matches)
+    ) == len(matches)
 
 
 def chain_disks(names: Iterable[str]) -> list[str]:
@@ -307,7 +347,9 @@ def rbd_dump(
     return records
 
 
-def _points_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
+def _points_from_matches(
+    matches: Iterable[re.Match[str]], *, incomplete: bool = False
+) -> list[str]:
     """Checkpoint tokens valid as `virtnbdrestore --until`, oldest → newest.
 
     The base full/copy is checkpoint 0 (`<name>.0`); each inc/diff embeds its
@@ -329,12 +371,16 @@ def _points_from_matches(matches: Iterable[re.Match[str]]) -> list[str]:
                 continue
             incs[n] = cpt
             base_name = base_name or cpt.rsplit(".", 1)[0]
+    if has_base and incomplete and not incs:
+        return [f"{rbd.POINT_NAME}.0"]
     if not has_base or not incs:
         return []
     return [f"{base_name}.0"] + [incs[n] for n in sorted(incs)]
 
 
-def _point_times(files: Iterable[tuple[str, float]]) -> dict[str, float]:
+def _point_times(
+    files: Iterable[tuple[str, float]], *, incomplete: bool = False
+) -> dict[str, float]:
     """Map each restore-point token to when it was written (epoch seconds).
 
     A point's data spans one `.data` file per disk, written together; use the
@@ -357,6 +403,8 @@ def _point_times(files: Iterable[tuple[str, float]]) -> dict[str, float]:
             inc_mtime[cpt] = max(inc_mtime.get(cpt, 0.0), mtime)
             base_name = base_name or cpt.rsplit(".", 1)[0]
     times: dict[str, float] = {}
+    if incomplete and not base_name:
+        base_name = rbd.POINT_NAME
     if has_base and base_name is not None:
         times[f"{base_name}.0"] = base_mtime
     times.update(inc_mtime)
@@ -391,9 +439,9 @@ def restore_points(
     cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return []
-    return _points_from_matches(
-        _parse_data_files(f.name for f in cdir.iterdir() if f.is_file())
-    )
+    matches = _parse_data_files(f.name for f in cdir.iterdir() if f.is_file())
+    valid = _complete_points(read_chain_meta(cdir) or {}, matches)
+    return _points_from_matches(valid, incomplete=len(valid) != len(matches))
 
 
 def chain_data_files(
@@ -495,29 +543,37 @@ def list_chains(
                 continue
             files = _scandir_files(chain.path)  # [(name, size, mtime)] — 1 stat each
             names = [name for name, _, _ in files]
-            matches = _parse_data_files(names)  # match .data names once, reuse below
+            meta = read_chain_meta(chain.path) or {}
+            raw = _parse_data_files(names)
+            matches = _complete_points(meta, raw)
+            valid = {m.string for m in matches}
             entry = {
                 "rotation": period.name,
                 "chain": chain.name,
                 "size_bytes": sum(size for _, size, _ in files),
                 "points": _point_count_from_matches(matches),
-                "restore_points": _points_from_matches(matches),
+                "restore_points": _points_from_matches(
+                    matches, incomplete=len(matches) != len(raw)
+                ),
                 "restore_point_times": {
                     tok: _iso(mt)
                     for tok, mt in _point_times(
-                        (name, ftime) for name, _, ftime in files
+                        ((name, ftime) for name, _, ftime in files if name in valid),
+                        incomplete=len(matches) != len(raw),
                     ).items()
                 },
                 "disks": _disks_from_matches(matches),
-                "engine": chain_engine(chain.path),
-                "ceph_pools": chain_ceph_pools(chain.path),
+                "engine": "rbd" if meta.get("engine") == "rbd" else "virtnbd",
+                "ceph_pools": _ceph_pools(meta),
                 "modified": _iso(mtime),
                 "mtime": mtime,  # cache/read-model key (see ChainSizeCache)
             }
             if size_cache is not None:
                 size_cache.put(key, mtime, entry)
             chains.append(entry)
-    chains.sort(key=lambda c: (c["rotation"], c["chain"]), reverse=True)
+    chains.sort(
+        key=lambda c: (_chain_start(c), c["chain"], c["rotation"]), reverse=True
+    )
     return chains
 
 
@@ -535,7 +591,9 @@ def list_chains_all(
     for name, backup_dir in repos:
         for entry in list_chains(backup_dir, uuid, size_cache=size_cache):
             chains.append({**entry, "repository": name})
-    chains.sort(key=lambda c: (c["rotation"], c["chain"]), reverse=True)
+    chains.sort(
+        key=lambda c: (_chain_start(c), c["chain"], c["rotation"]), reverse=True
+    )
     return chains
 
 
@@ -568,7 +626,8 @@ def chain_detail(
         key=lambda f: str(f["name"]),
     )
     dump: list[dict[str, Any]] | None = None
-    engine = chain_engine(cdir)
+    meta = read_chain_meta(cdir) or {}
+    engine = "rbd" if meta.get("engine") == "rbd" else "virtnbd"
     if engine == "rbd":
         dump = rbd_dump(cdir, data_size=False)
     else:
@@ -579,16 +638,21 @@ def chain_detail(
             dump = parse_dump(result.stdout) if result.returncode == 0 else None
         except OSError, subprocess.SubprocessError:
             dump = None
-    matches = _parse_data_files(str(f["name"]) for f in files)  # parse names once
+    raw = _parse_data_files(str(f["name"]) for f in files)
+    matches = _complete_points(meta, raw)
+    valid = {m.string for m in matches}
     return {
         "rotation": rotation,
         "chain": chain,
         "files": files,
-        "restore_points": _points_from_matches(matches),
+        "restore_points": _points_from_matches(
+            matches, incomplete=len(matches) != len(raw)
+        ),
         "restore_point_times": {
             tok: _iso(mt)
             for tok, mt in _point_times(
-                (name, mtime) for name, _, mtime in stats
+                ((name, mtime) for name, _, mtime in stats if name in valid),
+                incomplete=len(matches) != len(raw),
             ).items()
         },
         "disks": _disks_from_matches(matches),

@@ -87,8 +87,11 @@ _SCHEMA = """
       id INTEGER PRIMARY KEY CHECK (id = 1),
       version INTEGER NOT NULL, doc TEXT NOT NULL, updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS recurring (
+      uuid TEXT PRIMARY KEY, schedule TEXT NOT NULL, next_run TEXT NOT NULL
+    );
 """
-_VERSION = 10  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
+_VERSION = 11  # schema version _SCHEMA describes (== _BASELINE + len(_MIGRATIONS))
 _BASELINE = 0  # floor of the retained delta window (see open_versioned)
 
 # Ordered schema deltas for versions _BASELINE.._VERSION. `PRAGMA user_version` is
@@ -160,6 +163,12 @@ _MIGRATIONS: tuple[str, ...] = (
       version INTEGER NOT NULL, doc TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     """,
+    # 11 — next scheduled backups, for coalescing after downtime
+    """
+    CREATE TABLE IF NOT EXISTS recurring (
+      uuid TEXT PRIMARY KEY, schedule TEXT NOT NULL, next_run TEXT NOT NULL
+    );
+    """,
 )
 
 # Non-terminal statuses: a row left in one of these by a crashed process is an
@@ -190,6 +199,15 @@ def upsert_sql(
     return f"{base} ON CONFLICT({', '.join(pk)}) DO NOTHING"  # append-only (audit)
 
 
+def prepare_private_db(path: pathlib.Path) -> None:
+    """Restrict the database and existing SQLite sidecars before opening."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            os.chmod(f"{path}{suffix}", 0o600)
+
+
 def open_db(
     path: pathlib.Path | str,
     *,
@@ -206,19 +224,23 @@ def open_db(
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    for pragma in pragmas:
-        conn.execute(pragma)
-    open_versioned(
-        conn,
-        schema=schema,
-        version=version,
-        migrations=migrations,
-        floor=floor,
-        name=name,
-    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        for pragma in pragmas:
+            conn.execute(pragma)
+        open_versioned(
+            conn,
+            schema=schema,
+            version=version,
+            migrations=migrations,
+            floor=floor,
+            name=name,
+        )
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -406,11 +428,7 @@ class JobStore:
         self.path = pathlib.Path(path)
         self._lock = threading.Lock()
         # Holds the configuration, secrets included: its owner's alone.
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
-        for suffix in ("", "-wal", "-shm"):
-            with contextlib.suppress(FileNotFoundError):
-                os.chmod(f"{self.path}{suffix}", 0o600)
+        prepare_private_db(self.path)
         self._conn = open_db(
             self.path,
             schema=_SCHEMA,
@@ -525,11 +543,18 @@ class JobStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def upsert(self, row: dict[str, Any]) -> None:
+    def upsert(
+        self, row: dict[str, Any], *, recurring: tuple[str, str] | None = None
+    ) -> None:
         values = [row.get(c) for c in _COLUMNS]
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(_UPSERT_SQL, values)
-            self._conn.commit()
+            if recurring is not None:
+                schedule, due = recurring
+                self._conn.execute(
+                    "UPDATE recurring SET next_run = ? WHERE uuid = ? AND schedule = ? AND next_run < ?",
+                    (due, row["uuid"], schedule, due),
+                )
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -586,6 +611,19 @@ class JobStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def last_backup(
+        self, uuid: str, exclude: str | None = None
+    ) -> dict[str, Any] | None:
+        """A skipped run or a read-only job cannot establish chain health."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status, chain_intact FROM jobs WHERE uuid=? AND id IS NOT ? "
+                "AND kind='backup' AND status IN ('succeeded','failed','cancelled','interrupted') "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (uuid, exclude),
+            ).fetchone()
+        return dict(row) if row else None
+
     def bump_backup_failure_streak(self, uuid: str) -> int:
         """Increment a VM's consecutive backup-failure counter; return the new value."""
         with self._lock:
@@ -620,6 +658,16 @@ class JobStore:
             )
             self._conn.commit()
 
+    def recurring(self) -> dict[str, tuple[str, str]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT uuid, schedule, next_run FROM recurring")
+            return {uuid: (schedule, due) for uuid, schedule, due in rows}
+
+    def replace_recurring(self, runs: list[tuple[str, str, str]]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM recurring")
+            self._conn.executemany("INSERT INTO recurring VALUES (?, ?, ?)", runs)
+
     # ---- one-off (future) backups -----------------------------------------
 
     _ONEOFF_COLUMNS = (
@@ -646,13 +694,13 @@ class JobStore:
             )
 
     def list_oneoff(
-        self, *, status: str | None = None, limit: int = 200
+        self, *, status: str | None = None, limit: int | None = 200
     ) -> list[dict[str, Any]]:
         """One-off rows: pending ones soonest first, then the rest newest first,
         so the limit drops the oldest finished ones. Optionally one status."""
         where = " WHERE status = ?" if status is not None else ""
         params: list[Any] = [status] if status is not None else []
-        params.append(max(1, min(limit, 1000)))
+        params.append(-1 if limit is None else max(1, min(limit, 1000)))
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT * FROM oneoff_backups{where} ORDER BY status = 'pending' DESC, "
@@ -675,7 +723,7 @@ class JobStore:
         reload re-registering a trigger that is already firing)."""
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE oneoff_backups SET status = 'firing' "
+                "UPDATE oneoff_backups SET status = 'firing', job_id = lower(hex(randomblob(6))) "
                 "WHERE id = ? AND status = 'pending'",
                 (oneoff_id,),
             )
@@ -687,8 +735,7 @@ class JobStore:
     ) -> None:
         with self._lock:
             self._conn.execute(
-                "UPDATE oneoff_backups SET status = ?, job_id = COALESCE(?, job_id) "
-                "WHERE id = ?",
+                "UPDATE oneoff_backups SET status = ?, job_id = ? WHERE id = ?",
                 (status, job_id, oneoff_id),
             )
             self._conn.commit()
@@ -854,14 +901,25 @@ class JobStore:
         A backup still queued had not started: it stays, to be taken up again
         (`queued_backups`)."""
         placeholders = ", ".join("?" * len(_ACTIVE))
-        with self._lock:
+        with self._lock, self._conn:
+            # Claims reserve the backup id before submission. Only retry
+            # when no job was persisted. Legacy claims have no such proof.
+            self._conn.execute(
+                "UPDATE oneoff_backups SET status = CASE "
+                "WHEN job_id IS NULL THEN 'missed' "
+                "WHEN job_id IN (SELECT id FROM jobs) THEN 'fired' "
+                "ELSE 'pending' END WHERE status = 'firing'"
+            )
+            self._conn.execute(
+                "UPDATE oneoff_backups SET job_id = NULL "
+                "WHERE status = 'pending' AND job_id IS NOT NULL"
+            )
             cur = self._conn.execute(
                 f"UPDATE jobs SET status = 'interrupted', ended_at = ? "
                 f"WHERE status IN ({placeholders}) "
                 "AND NOT (status = 'queued' AND kind = 'backup')",
                 (_now(), *_ACTIVE),
             )
-            self._conn.commit()
             return cur.rowcount
 
     def queued_backups(self) -> list[dict[str, Any]]:

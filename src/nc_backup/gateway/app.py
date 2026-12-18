@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import ipaddress
 import logging
 import math
@@ -494,6 +495,11 @@ def create_app(
         gateway.auth.local and gateway.auth.local.users
     )
 
+    def _local_stamp(user) -> str:
+        # Bind the session to the current account without exposing its password hash.
+        data = (user.username, user.role, user.password, mode.value)
+        return hmac.digest(secret.encode(), repr(data).encode(), "sha256").hex()
+
     def _authed(request: Request) -> bool:
         """Whether the request carries a still-valid session.
 
@@ -504,8 +510,25 @@ def create_app(
         capped by the IdP access token's expiry, whichever comes first.
         """
         if mode == AuthMode.NONE:
+            request.session.clear()
             return _client_is_loopback(request)
-        if not request.session.get("user"):
+        username = request.session.get("user")
+        if not username:
+            return False
+        if request.session.get("mechanism") == "local":
+            local = gateway.auth.local
+            user = (
+                next((u for u in local.users if u.username == username), None)
+                if local
+                else None
+            )
+            if user is None or not secrets.compare_digest(
+                request.session.get("account", ""), _local_stamp(user)
+            ):
+                request.session.clear()
+                return False
+        elif mode != AuthMode.OAUTH or request.session.get("mechanism") != "oidc":
+            request.session.clear()
             return False
         now = int(time.time())
         if mode == AuthMode.OAUTH:
@@ -825,6 +848,8 @@ def create_app(
                 "break-glass login for user '%s' from %s", user.username, client_host
             )
         request.session.clear()
+        request.session["mechanism"] = "local"
+        request.session["account"] = _local_stamp(user)
         request.session["user"] = user.username
         request.session["role"] = user.role
         request.session["last_seen"] = int(time.time())  # start the idle clock
@@ -883,6 +908,8 @@ def create_app(
                 status_code=HTTPStatus.UNAUTHORIZED,
             )
         user = str(claims.get("email") or claims.get("sub") or "user")
+        request.session.clear()
+        request.session["mechanism"] = "oidc"
         request.session["user"] = user
         request.session["role"] = role
         client_host = request.client.host if request.client else "?"

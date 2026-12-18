@@ -6,6 +6,7 @@ the history DB — so browsing/restore/delete keep working if `history.db` is lo
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import logging
 from http import HTTPStatus
@@ -18,7 +19,9 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import RetentionPolicy
 from ..repository import catalog, storage
+from ..jobs.errors import JobConflict
 from .common import (
+    catalog_write,
     ChainComponent,
     VmUuid,
     VmUuidFilter,
@@ -30,7 +33,6 @@ from .common import (
     repositories_for_uuid,
     repositories_or_400,
     repository_or_404,
-    require_idle,
     resolve_chain_repo,
 )
 
@@ -160,18 +162,24 @@ def run_cleanup(
             policy = cfg.retention_for(vm)
             if policy is None:
                 continue  # keep forever
-            if delete and state.jobs.is_active(vm.uuid):
+            guard = (
+                state.jobs.catalog_write(vm.uuid)
+                if delete
+                else contextlib.nullcontext()
+            )
+            try:
+                with guard:
+                    victims = catalog.apply_retention_all(
+                        repos,
+                        vm.uuid,
+                        policy.count,
+                        str(policy.unit),
+                        now=now,
+                        delete=delete,
+                    )
+            except JobConflict:
                 skipped.append(vm.uuid)
                 continue
-            # Retention spans every repository the VM has chains in.
-            victims = catalog.apply_retention_all(
-                repos,
-                vm.uuid,
-                policy.count,
-                str(policy.unit),
-                now=now,
-                delete=delete,
-            )
             if victims:
                 report.append(
                     {
@@ -241,20 +249,20 @@ def prune_vm_backups(
             f"VM '{uuid}' is in the config; delete individual chains or "
             "remove the VM first",
         )
-    require_idle(state, uuid)
-    repos = repositories_or_400(state)
-    if repository is not None:
-        repository_or_404(state, repository)
-    targets = [r for r in repos if repository is None or r.name == repository]
-    for r in targets:
-        for c in catalog.list_chains(r.dir, uuid):
-            drop_chain_anchors(
-                state,
-                uuid,
-                r.dir,
-                catalog.chain_path(r.dir, uuid, c["rotation"], c["chain"]),
-            )
-    pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
+    with catalog_write(state, uuid):
+        repos = repositories_or_400(state)
+        if repository is not None:
+            repository_or_404(state, repository)
+        targets = [r for r in repos if repository is None or r.name == repository]
+        for r in targets:
+            for c in catalog.list_chains(r.dir, uuid):
+                drop_chain_anchors(
+                    state,
+                    uuid,
+                    r.dir,
+                    catalog.chain_path(r.dir, uuid, c["rotation"], c["chain"]),
+                )
+        pruned = [r.name for r in targets if catalog.delete_vm_dir(r.dir, uuid)]
     if not pruned:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"no backups on disk for '{uuid}'")
     logger.info(
@@ -310,22 +318,29 @@ def delete_backup(
         raise HTTPException(
             HTTPStatus.BAD_REQUEST, "deleting a backup requires ?force=true"
         )
-    require_idle(state, uuid)
-    repo_name, backup_dir = resolve_chain_repo(state, uuid, rotation, chain, repository)
-    # Deleting a VM's LAST remaining chain is a purge — counted across repos.
-    if not ident.has(Permission.CATALOG_PURGE):
-        total = len(catalog.list_chains_all(repositories_for_uuid(state, uuid), uuid))
-        if total <= 1:
-            raise HTTPException(
-                403, "catalog.purge required to delete a VM's last backup"
-            )
-    drop_chain_anchors(
-        state, uuid, backup_dir, catalog.chain_path(backup_dir, uuid, rotation, chain)
-    )
-    if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
-        raise HTTPException(
-            HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+    with catalog_write(state, uuid):
+        repo_name, backup_dir = resolve_chain_repo(
+            state, uuid, rotation, chain, repository
         )
+        # Deleting a VM's LAST remaining chain is a purge — counted across repos.
+        if not ident.has(Permission.CATALOG_PURGE):
+            total = len(
+                catalog.list_chains_all(repositories_for_uuid(state, uuid), uuid)
+            )
+            if total <= 1:
+                raise HTTPException(
+                    403, "catalog.purge required to delete a VM's last backup"
+                )
+        drop_chain_anchors(
+            state,
+            uuid,
+            backup_dir,
+            catalog.chain_path(backup_dir, uuid, rotation, chain),
+        )
+        if not catalog.delete_chain(backup_dir, uuid, rotation, chain):
+            raise HTTPException(
+                HTTPStatus.NOT_FOUND, f"no such backup chain {rotation}/{chain}"
+            )
     logger.info(
         "deleted backup chain %s/%s of VM %s in repository %s (forced) by %s",
         rotation,

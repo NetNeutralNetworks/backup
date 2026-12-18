@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 from collections.abc import Callable
 from types import TracebackType
 
@@ -42,7 +43,8 @@ class Slots:
                 self._held -= 1
                 self.wake()
             else:
-                self._waiting.remove(waiter)
+                with contextlib.suppress(ValueError):  # wake may have popped it
+                    self._waiting.remove(waiter)
             raise
 
     async def __aexit__(

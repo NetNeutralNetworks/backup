@@ -71,20 +71,37 @@ class BackupScheduler:
         self._scheduler.remove_all_jobs()
         cfg = self._config()
         grace = cfg.config.backup.misfire_grace_time
+        store = self._jobs.store
+        previous = store.recurring() if store else {}
+        runs = []
+        now = datetime.datetime.now(datetime.UTC)
+        cutoff = now - datetime.timedelta(seconds=grace)
         for cluster in cfg.clusters:
             for vm in cluster.vms:
                 if not vm.schedule:
                     continue
+                trigger = CronTrigger.from_crontab(vm.schedule, timezone="UTC")
+                saved = previous.get(vm.uuid)
+                start = now
+                if saved and saved[0] == vm.schedule:
+                    start = max(cutoff, self._parse_run_at(saved[1]))
+                due = trigger.get_next_fire_time(None, start)
+                if due is None:
+                    continue
+                runs.append((vm.uuid, vm.schedule, due.isoformat()))
                 self._scheduler.add_job(
                     self._fire,
-                    CronTrigger.from_crontab(vm.schedule, timezone="UTC"),
+                    trigger,
+                    next_run_time=due,
                     args=[cluster.name, vm.uuid],
                     id=vm.uuid,
                     replace_existing=True,
                     coalesce=True,
-                    misfire_grace_time=grace,
+                    misfire_grace_time=max(1, grace),
                 )
-        for row in self._jobs.list_oneoff(status="pending", limit=1000):
+        if store:
+            store.replace_recurring(runs)
+        for row in self._jobs.list_oneoff(status="pending", limit=None):
             self._register_oneoff(row["id"], row["run_at"])
 
     # -- one-off (future) backups ------------------------------------------
@@ -146,7 +163,12 @@ class BackupScheduler:
             self._jobs.set_oneoff_status(oneoff_id, "missed")
             return
         outcome, job = await self._submit(
-            cluster, vm, row.get("level"), requested_by, f"one-off backup {oneoff_id}"
+            cluster,
+            vm,
+            row.get("level"),
+            requested_by,
+            f"one-off backup {oneoff_id}",
+            job_id=row["job_id"],
         )
         self._jobs.set_oneoff_status(oneoff_id, outcome, job_id=job.id if job else None)
 
@@ -157,8 +179,18 @@ class BackupScheduler:
         vm = next((v for v in cluster.vms if v.uuid == uuid), None) if cluster else None
         if cluster is None or vm is None:
             return
+        # Commit the next trigger alongside the queued job, even on a crash.
+        scheduled = self._scheduler.get_job(uuid)
+        recurring = None
+        if scheduled and vm.schedule and scheduled.next_run_time:
+            recurring = (vm.schedule, scheduled.next_run_time.isoformat())
         await self._submit(
-            cluster, vm, None, "scheduler", f"scheduled backup for {uuid}"
+            cluster,
+            vm,
+            None,
+            "scheduler",
+            f"scheduled backup for {uuid}",
+            recurring=recurring,
         )
 
     async def _submit(
@@ -168,6 +200,8 @@ class BackupScheduler:
         level: str | None,
         requested_by: str,
         what: str,
+        job_id: str | None = None,
+        recurring: tuple[str, str] | None = None,
     ) -> tuple[str, Job | None]:
         """Queue a scheduled backup. A VM that is busy gets a skipped job. A
         backup that then can't start fails its job, so it shows in history and
@@ -185,26 +219,39 @@ class BackupScheduler:
 
         try:
             job = await self._jobs.submit_backup(
-                cluster, vm, level, requested_by=requested_by, skip_reason=skip_reason
+                cluster,
+                vm,
+                level,
+                requested_by=requested_by,
+                skip_reason=skip_reason,
+                job_id=job_id,
+                recurring=recurring,
             )
             return "fired", job
-        except JobConflict:
+        except JobConflict as exc:
             await self._record_skipped(
                 cluster,
                 vm,
-                "skipped: a backup is already running for this VM",
+                f"skipped: {exc}",
                 requested_by,
                 what,
+                recurring,
             )
             return "skipped", None
 
     async def _record_skipped(
-        self, cluster: Cluster, vm: Vm, reason: str, requested_by: str, what: str
+        self,
+        cluster: Cluster,
+        vm: Vm,
+        reason: str,
+        requested_by: str,
+        what: str,
+        recurring: tuple[str, str] | None,
     ) -> None:
         logger.info("%s %s", what, reason)
         try:
             await self._jobs.record_skipped_backup(
-                cluster, vm, reason, requested_by=requested_by
+                cluster, vm, reason, requested_by=requested_by, recurring=recurring
             )
         except Exception:  # pragma: no cover - defensive
             logger.exception("could not record skipped %s", what)
