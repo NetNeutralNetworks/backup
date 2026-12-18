@@ -8,7 +8,8 @@ only the service reads, and no other ssh of the service uses that directory, so
 a shared connection is always one checked against the managed known_hosts. A
 host that refuses one more session (sshd's MaxSessions) gets a connection of
 its own from ssh. A data stream is not shared: it takes a connection, and its
-cipher thread, for itself."""
+cipher thread, for itself. AES-GCM goes first: with AES instructions it costs
+half the CPU of ssh's default ChaCha20-Poly1305, which stays as the fallback."""
 
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ _PERSIST = 60
 # `%C` and the 17 it adds while it binds.
 _MUX_ROOM = 107 - 58
 _UNSHARED = ["-o", "ControlPath=none"]  # whatever an ssh config says
+_CIPHERS = ["-o", "Ciphers=^aes256-gcm@openssh.com,aes128-gcm@openssh.com"]
 
 
 def _shared() -> list[str]:
@@ -72,6 +74,7 @@ def ssh_prefix(
         "StrictHostKeyChecking=yes",
         "-o",
         "BatchMode=yes",
+        *_CIPHERS,
         *(_shared() if shared else _UNSHARED),
         "--",  # stop option parsing: the destination is never read as a flag
         f"{user}@{host}" if user else host,
