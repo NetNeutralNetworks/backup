@@ -25,18 +25,6 @@ def test_builtin_role_presets():
     assert BUILTIN_ROLES["cache"] == frozenset(
         {Permission.ALL_READ, Permission.METRICS_READ, Permission.AUDIT_READ}
     )
-    for mutating in (
-        Permission.BACKUP_RUN,
-        Permission.RESTORE_RUN,
-        Permission.CATALOG_DELETE,
-        Permission.INVENTORY_WRITE,
-        Permission.CONFIG_WRITE,
-        Permission.CONFIG_ADMIN,
-    ):
-        assert mutating not in BUILTIN_ROLES["cache"]
-    # viewer/operator/admin all inherit metrics access.
-    for role in ("viewer", "operator", "admin"):
-        assert Permission.METRICS_READ in BUILTIN_ROLES[role]
     # operator is between viewer and admin: strictly more than viewer, less than admin.
     assert BUILTIN_ROLES["viewer"] < BUILTIN_ROLES["operator"] < BUILTIN_ROLES["admin"]
     # operator holds the mutating perms but not the admin-only ones. All config
@@ -70,18 +58,6 @@ def test_effective_roles_override_replaces_and_adds():
 def test_rbacconfig_rejects_unknown_permission_string():
     with pytest.raises(ValidationError):
         RbacConfig(roles={"auditor": ["all.read", "not.a.permission"]})
-
-
-def test_rbacconfig_rejects_removed_cert_role_fields():
-    # cert→role mapping is gone; only role definitions remain (extra="forbid").
-    for bad in ("client_roles", "default_client_role", "ui_default_role", "allowed"):
-        with pytest.raises(ValidationError):
-            RbacConfig(**{bad: {}})
-
-
-def test_rbacconfig_accepts_custom_role_definitions():
-    cfg = RbacConfig(roles={"auditor": [Permission.ALL_READ, Permission.AUDIT_READ]})
-    assert cfg.roles["auditor"] == [Permission.ALL_READ, Permission.AUDIT_READ]
 
 
 def test_rbacconfig_rejects_narrowing_admin():

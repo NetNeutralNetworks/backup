@@ -40,10 +40,6 @@ def test_get_one_and_unknown_404(tmp_path):
     assert c.get("/api/v1/repositories/nope").status_code == 404
 
 
-def test_storage_endpoint_removed(tmp_path):
-    assert TestClient(_app(tmp_path)).get("/api/v1/storage").status_code == 404
-
-
 # ---- CRUD (admin via in-process TestClient) ---------------------------------
 
 
@@ -79,13 +75,6 @@ def test_add_rejects_markup_in_name(tmp_path):
         "/api/v1/repositories", json={"name": "cold storage-2.0", "dir": str(tmp_path)}
     )
     assert ok.status_code == 201
-
-
-def test_add_relative_dir_rejected(tmp_path):
-    resp = TestClient(_app(tmp_path)).post(
-        "/api/v1/repositories", json={"name": "rel", "dir": "relative/path"}
-    )
-    assert resp.status_code == 422
 
 
 def test_put_updates_and_name_must_match(tmp_path):

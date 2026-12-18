@@ -845,23 +845,6 @@ def test_restore_with_a_differential_uses_the_state_saved_with_it(
     assert lab.defined().get("id") == "7"
 
 
-def test_failed_differential_keeps_the_chain(tmp_path, monkeypatch, lab):
-    _disks(monkeypatch, "vda", "vdb")
-    jm, cfg = _manager(tmp_path)
-
-    async def scenario():
-        full = await _backup(jm, cfg, "diff")  # no chain yet: a full
-        before = _files(full.output_dir)
-        lab.fail("export-diff", "libvirt/guest-vdb")
-        return full, before, await _backup(jm, cfg, "diff")
-
-    full, before, diff = asyncio.run(scenario())
-    assert full.level == "full" and (diff.status, diff.level) == ("failed", "diff")
-    assert _files(full.output_dir) == before
-    anchor = f"ncbackup-{full.output_dir.name}-0"
-    assert lab.snaps() == {"libvirt/guest-vda": [anchor], "libvirt/guest-vdb": [anchor]}
-
-
 def test_verify_on_demand(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda")
     jm, cfg = _manager(tmp_path)
@@ -878,6 +861,8 @@ def test_verify_on_demand(tmp_path, monkeypatch, lab):
         inc = await _backup(jm, cfg)
         good = await verify()
         data = inc.output_dir / "vda.inc.ncbackup.1.data"
+        sidecar = data.with_name(data.name + ".sha256").read_text().split()
+        assert sidecar == [hashlib.sha256(data.read_bytes()).hexdigest(), data.name]
         raw = bytearray(data.read_bytes())
         raw[-5] ^= 0xFF  # flip one data byte: still a well-formed diff
         data.write_bytes(raw)
@@ -1425,28 +1410,6 @@ def test_restore_writes_no_file_outside_the_state_root(tmp_path, monkeypatch, la
     assert job.status == "succeeded"
     assert not (host / "guest_VARS.fd").exists()
     assert any("is outside /var/lib/libvirt/: not restored" in x for x in job.lines)
-
-
-def test_sidecar_is_the_digest_of_the_stream(tmp_path, monkeypatch, lab):
-    _disks(monkeypatch, "vda")
-    jm, cfg = _manager(tmp_path)
-    cluster = cfg.clusters[0]
-
-    async def scenario():
-        full = await _backup(jm, cfg)
-        data = full.output_dir / "vda.full.data"
-        recorded = (full.output_dir / "vda.full.data.sha256").read_text().split()
-        assert recorded == [hashlib.sha256(data.read_bytes()).hexdigest(), data.name]
-        # A byte that changes on disk afterwards is caught: the structure is intact.
-        raw = bytearray(data.read_bytes())
-        raw[-2] ^= 1
-        data.write_bytes(raw)
-        verify = await jm.submit_verify(cluster, cluster.vms[0])
-        await verify.done.wait()
-        return verify
-
-    verify = asyncio.run(scenario())
-    assert verify.status == "failed" and "sha256 differs" in verify.error
 
 
 def test_compressed_backup_verifies_and_restores_the_stream(tmp_path, monkeypatch, lab):

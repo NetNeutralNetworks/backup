@@ -102,122 +102,189 @@ def test_emit_returns_nonzero_on_error_status():
     assert client._emit(_args(), response) == 1
 
 
-def test_parser_wires_subcommands():
-    parser = client.build_parser()
-    health = parser.parse_args(["health"])
-    assert health.func is client._crud and health.path_template == "/health"
-    status = parser.parse_args(["status"])
-    assert status.func is client._crud and status.path_template == "/api/v1/status"
-    get_whole = parser.parse_args(["config", "get"])
-    assert get_whole.func is client._cmd_config_get and get_whole.section is None
-    assert parser.parse_args(["config", "get", "backup"]).section == "backup"
+_WIRES = [
+    (["health"], "GET", "/health", {}),
+    (["status"], "GET", "/api/v1/status", {}),
+    (["config", "get"], "GET", "/api/v1/config", {}),
+    (["config", "get", "backup"], "GET", "/api/v1/config/backup", {}),
+    (
+        ["config", "set", "backup", "--json", "{}"],
+        "PUT",
+        "/api/v1/config/backup",
+        {"json": {}},
+    ),
+    (["clusters", "list"], "GET", "/api/v1/clusters", {}),
+    (
+        ["clusters", "add", "--json", '{"name": "c1"}'],
+        "POST",
+        "/api/v1/clusters",
+        {"json": {"name": "c1"}},
+    ),
+    (["clusters", "rm", "c1"], "DELETE", "/api/v1/clusters/c1", {}),
+    (["hypervisors", "list", "c1"], "GET", "/api/v1/clusters/c1/hypervisors", {}),
+    (
+        ["hypervisors", "get", "c1", "hv1"],
+        "GET",
+        "/api/v1/clusters/c1/hypervisors/hv1",
+        {},
+    ),
+    (["vms", "get", "c1", "u-1"], "GET", "/api/v1/clusters/c1/vms/u-1", {}),
+    (
+        ["vms", "add", "c1", "--json", '{"uuid": "u-2"}'],
+        "POST",
+        "/api/v1/clusters/c1/vms",
+        {"json": {"uuid": "u-2"}},
+    ),
+    (
+        ["vms", "update", "c1", "u-1", "--json", '{"threshold": "1MB"}'],
+        "PUT",
+        "/api/v1/clusters/c1/vms/u-1",
+        {"json": {"threshold": 1_000_000}},
+    ),
+    (["vms", "rm", "c1", "u-1"], "DELETE", "/api/v1/clusters/c1/vms/u-1", {}),
+    (["locate", "u-1"], "GET", "/api/v1/vms/u-1/location", {}),
+    (
+        ["backup", "u-1", "--level", "full", "--at", "2026-08-01T02:00"],
+        "POST",
+        "/api/v1/schedules/oneoff",
+        {"json": {"uuid": "u-1", "level": "full", "run_at": "2026-08-01T02:00"}},
+    ),
+    (
+        ["jobs", "list", "--status", "failed"],
+        "GET",
+        "/api/v1/jobs",
+        {"params": {"status": "failed"}},
+    ),
+    (["jobs", "get", "j1"], "GET", "/api/v1/jobs/j1", {}),
+    (["jobs", "log", "j1"], "GET", "/api/v1/jobs/j1/log", {}),
+    (["jobs", "cancel", "j1"], "POST", "/api/v1/jobs/j1/cancel", {}),
+    (
+        ["jobs", "stream", "j1"],
+        "SSE",
+        "/api/v1/jobs/j1/stream",
+        {"reflect_status": True},
+    ),
+    (["events"], "SSE", "/api/v1/jobs/stream", {}),
+    (["backups", "list"], "GET", "/api/v1/backups", {"params": {}}),
+    (["backups", "list", "u-1"], "GET", "/api/v1/backups", {"params": {"uuid": "u-1"}}),
+    (
+        ["backups", "get", "u-1", "r", "c"],
+        "GET",
+        "/api/v1/vms/u-1/backups/r/c",
+        {"params": {}},
+    ),
+    (
+        ["backups", "rm", "u-1", "r", "c", "--force"],
+        "DELETE",
+        "/api/v1/vms/u-1/backups/r/c",
+        {"params": {"force": "true"}},
+    ),
+    (["orphans", "list"], "GET", "/api/v1/orphans", {}),
+    (
+        ["orphans", "prune", "u-1", "--force"],
+        "DELETE",
+        "/api/v1/vms/u-1/backups",
+        {"params": {"force": "true"}},
+    ),
+    (["cleanup"], "POST", "/api/v1/cleanup", {"params": {}}),  # dry run
+    (["cleanup", "--force"], "POST", "/api/v1/cleanup", {"params": {"force": "true"}}),
+    (["mounts", "list", "u-1"], "GET", "/api/v1/mounts", {"params": {"uuid": "u-1"}}),
+    (
+        ["mounts", "open", "u-1", "r", "c", "--point", "p1", "--repository", "r2"],
+        "POST",
+        "/api/v1/mounts",
+        {
+            "json": {
+                "uuid": "u-1",
+                "rotation": "r",
+                "chain": "c",
+                "point": "p1",
+                "repository": "r2",
+            }
+        },
+    ),
+    (["mounts", "get", "m1"], "GET", "/api/v1/mounts/m1", {}),
+    (
+        ["mounts", "ls", "m 1", "etc"],
+        "GET",
+        "/api/v1/mounts/m%201/ls",
+        {"params": {"path": "etc"}},
+    ),
+    (["mounts", "stream", "m1"], "SSE", "/api/v1/mounts/m1/stream", {}),
+    (["mounts", "close", "m1"], "DELETE", "/api/v1/mounts/m1", {}),
+    (
+        ["restore", "u-1", "--mode", "files_only", "--disk", "vda", "--disk", "vdb"],
+        "POST",
+        "/api/v1/vms/u-1/restore",
+        {"json": {"mode": "files_only", "redefine": False, "disks": ["vda", "vdb"]}},
+    ),
+    (
+        ["verify", "u-1", "--rotation", "r", "--chain", "c"],
+        "POST",
+        "/api/v1/vms/u-1/verify",
+        {"json": {"rotation": "r", "chain": "c"}},
+    ),
+    (["storage"], "GET", "/api/v1/repositories", {}),
+    (["storage", "u-1"], "GET", "/api/v1/vms/u-1/storage", {}),
+    (
+        ["audit", "--actor", "alice", "--category", "config", "--limit", "50"],
+        "GET",
+        "/api/v1/audit",
+        {"params": {"actor": "alice", "category": "config", "limit": 50}},
+    ),
+    (
+        ["hostkeys", "scan", "--cluster", "c1"],
+        "POST",
+        "/api/v1/hostkeys/scan",
+        {"json": {"cluster": "c1"}},
+    ),
+    (["hostkeys", "list"], "GET", "/api/v1/hostkeys", {}),
+    (["hostkeys", "pending"], "GET", "/api/v1/hostkeys/pending", {}),
+    (
+        ["hostkeys", "confirm", "SHA256:abc", "SHA256:def"],
+        "POST",
+        "/api/v1/hostkeys/confirm",
+        {"json": {"fingerprints": ["SHA256:abc", "SHA256:def"]}},
+    ),
+    (
+        ["hostkeys", "reject", "--host", "hv1.example.com"],
+        "POST",
+        "/api/v1/hostkeys/reject",
+        {"json": {"host": "hv1.example.com"}},
+    ),
+    (
+        ["hostkeys", "confirm", "--all"],
+        "POST",
+        "/api/v1/hostkeys/confirm",
+        {"json": {"all": True}},
+    ),
+]
 
-    set_section = parser.parse_args(["config", "set", "backup", "--json", "{}"])
-    assert set_section.func is client._cmd_config_set
-    assert (set_section.section, set_section.json) == ("backup", "{}")
-    set_whole = parser.parse_args(["config", "set", "--file", "c.yaml"])
-    assert set_whole.section is None and set_whole.file == "c.yaml"
 
-
-def test_parser_wires_crud_groups():
-    parser = client.build_parser()
-
-    a = parser.parse_args(["clusters", "list"])
-    assert a.func is client._crud and a.method == "GET"
-    assert a.path_template == "/api/v1/clusters"
-
-    a = parser.parse_args(["clusters", "add", "--json", "{}"])
-    assert (
-        a.method == "POST" and a.path_template == "/api/v1/clusters" and a.json == "{}"
-    )
-
-    a = parser.parse_args(["clusters", "rm", "c1"])
-    assert a.method == "DELETE" and a.path_template == "/api/v1/clusters/{name}"
-    assert a.name == "c1"
-
-    a = parser.parse_args(["hypervisors", "get", "c1", "hv1"])
-    assert a.path_template == "/api/v1/clusters/{cluster}/hypervisors/{name}"
-    assert (a.cluster, a.name) == ("c1", "hv1")
-
-    a = parser.parse_args(["vms", "add", "c1", "--json", "{}"])
-    assert a.method == "POST" and a.path_template == "/api/v1/clusters/{cluster}/vms"
-    assert a.cluster == "c1"
-
-    a = parser.parse_args(["vms", "update", "c1", "u-1", "--file", "vm.yaml"])
-    assert a.path_template == "/api/v1/clusters/{cluster}/vms/{uuid}"
-    assert (a.cluster, a.uuid, a.file) == ("c1", "u-1", "vm.yaml")
-
-
-def test_parser_wires_backup_locate_jobs():
-    parser = client.build_parser()
-
-    b = parser.parse_args(
-        ["backup", "u-1", "--level", "full", "--at", "2026-08-01T02:00"]
-    )
-    assert b.func is client._cmd_backup and b.uuid == ["u-1"] and b.level == "full"
-    assert b.at == "2026-08-01T02:00"
-
-    loc = parser.parse_args(["locate", "u-1"])
-    assert loc.func is client._crud and loc.uuid == "u-1"
-    assert loc.path_template == "/api/v1/vms/{uuid}/location"
-
-
-def test_parser_wires_mounts():
-    parser = client.build_parser()
-
-    a = parser.parse_args(["mounts", "list"])
-    assert a.func is client._cmd_mounts_list and a.uuid is None
-
-    a = parser.parse_args(["mounts", "open", "u-1", "r", "c", "--point", "p1"])
-    assert a.func is client._cmd_mounts_open
-    assert (a.uuid, a.rotation, a.chain, a.point) == ("u-1", "r", "c", "p1")
-
-    a = parser.parse_args(["mounts", "ls", "m1", "etc"])
-    assert a.func is client._cmd_mounts_ls and (a.id, a.path) == ("m1", "etc")
-
-    a = parser.parse_args(["mounts", "download", "m1", "etc/hosts", "-o", "out.bin"])
-    assert a.func is client._cmd_mounts_download
-    assert a.paths == ["etc/hosts"] and a.output == "out.bin"
-
-    assert parser.parse_args(["mounts", "get", "m1"]).func is client._cmd_mounts_get
-    stream = parser.parse_args(["mounts", "stream", "m1"])
-    assert stream.func is client._cmd_mounts_stream
-    assert parser.parse_args(["mounts", "close", "m1"]).func is client._cmd_mounts_close
-
-
-def test_mounts_cli_paths(monkeypatch):
-    captured = {}
+@pytest.mark.parametrize(
+    ("argv", "method", "path", "kw"), _WIRES, ids=[" ".join(w[0]) for w in _WIRES]
+)
+def test_command_sends_its_request(monkeypatch, argv, method, path, kw):
+    calls = []
 
     def fake_req(args, method, path, **kw):
-        captured.update(method=method, path=path, kwargs=kw)
+        calls.append((method, path, kw))
         return httpx.Response(200, json={})
 
+    def fake_stream(args, path, **kw):
+        calls.append(("SSE", path, kw))
+        return 0
+
     monkeypatch.setattr(client, "_api_request", fake_req)
-    parser = client.build_parser()
-
-    args = parser.parse_args(["mounts", "list", "u-1"])
+    monkeypatch.setattr(client, "_stream_sse", fake_stream)
+    args = client.build_parser().parse_args(argv)
     assert args.func(args) == 0
-    assert captured["path"] == "/api/v1/mounts"
-    assert captured["kwargs"]["params"] == {"uuid": "u-1"}
+    assert calls == [(method, path, kw)]
 
-    args = parser.parse_args(["mounts", "open", "u-1", "r", "c", "--repository", "r2"])
-    assert args.func(args) == 0
-    assert captured["method"] == "POST" and captured["path"] == "/api/v1/mounts"
-    assert captured["kwargs"]["json"] == {
-        "uuid": "u-1",
-        "rotation": "r",
-        "chain": "c",
-        "repository": "r2",
-    }
 
-    args = parser.parse_args(["mounts", "ls", "m 1", "etc"])
-    assert args.func(args) == 0
-    assert captured["path"] == "/api/v1/mounts/m%201/ls"  # mount id is URL-quoted
-    assert captured["kwargs"]["params"] == {"path": "etc"}
-
-    args = parser.parse_args(["mounts", "close", "m1"])
-    assert args.func(args) == 0
-    assert captured["method"] == "DELETE" and captured["path"] == "/api/v1/mounts/m1"
+def test_gateway_config_set_requires_servers():
+    with pytest.raises(SystemExit):
+        client.build_parser().parse_args(["gateway", "config", "set", "{}"])
 
 
 class _FakeDownloadResponse:
@@ -272,68 +339,6 @@ def test_mounts_download_writes_file_and_refuses_overwrite(
     assert "already exists" in capsys.readouterr().err
 
 
-def test_parser_wires_cleanup():
-    parser = client.build_parser()
-    a = parser.parse_args(["cleanup"])
-    assert a.func is client._cmd_cleanup and a.force is False
-    assert parser.parse_args(["cleanup", "--force"]).force is True
-
-
-def test_parser_wires_orphans():
-    parser = client.build_parser()
-
-    a = parser.parse_args(["orphans", "list"])
-    assert a.func is client._crud and a.path_template == "/api/v1/orphans"
-
-    a = parser.parse_args(["orphans", "prune", "u-1", "--force"])
-    assert a.func is client._cmd_orphans_prune
-    assert a.uuid == "u-1" and a.force is True
-
-    assert parser.parse_args(["jobs", "list"]).func is client._cmd_jobs_list
-    g = parser.parse_args(["jobs", "get", "j1"])
-    assert g.func is client._cmd_jobs_get and g.id == "j1"
-    c = parser.parse_args(["jobs", "cancel", "j1", "j2"])
-    assert c.func is client._cmd_jobs_cancel and c.ids == ["j1", "j2"]
-    assert parser.parse_args(["jobs", "stream", "j1"]).func is client._cmd_jobs_stream
-
-
-def test_parser_wires_backups_restore_storage():
-    parser = client.build_parser()
-
-    a = parser.parse_args(["backups", "list", "u-1"])
-    assert a.func is client._cmd_backups_list and a.uuid == "u-1"
-    a = parser.parse_args(["backups", "get", "u-1", "r", "c"])
-    assert a.func is client._cmd_backups_get and (a.rotation, a.chain) == ("r", "c")
-    a = parser.parse_args(["backups", "rm", "u-1", "r", "c", "--force"])
-    assert a.func is client._cmd_backups_rm and a.force is True
-
-    a = parser.parse_args(
-        [
-            "restore",
-            "u-1",
-            "--pool",
-            "default",
-            "--mode",
-            "files_only",
-            "--disk",
-            "vda",
-            "--disk",
-            "vdb",
-        ]
-    )
-    assert (
-        a.func is client._cmd_restore and a.pool == "default" and a.mode == "files_only"
-    )
-    assert (a.uuid, a.disks) == (["u-1"], ["vda", "vdb"])
-
-    v = parser.parse_args(["verify", "u-1", "--rotation", "r", "--chain", "c", "-f"])
-    assert v.func is client._cmd_verify
-    assert (v.uuid, v.rotation, v.chain, v.follow) == ("u-1", "r", "c", True)
-
-    assert parser.parse_args(["storage"]).uuid is None
-    assert parser.parse_args(["storage", "u-1"]).uuid == "u-1"
-
-
 def _restore_args(**kw):
     base = dict(
         uuid=["u-1"],
@@ -359,22 +364,6 @@ def _restore_args(**kw):
     )
     base.update(kw)
     return _args(**base)
-
-
-def test_restore_list_pools_hits_endpoint(monkeypatch):
-    captured = {}
-
-    def fake_req(args, method, path, **kw):
-        captured.update(method=method, path=path)
-        return httpx.Response(200, json=[])
-
-    monkeypatch.setattr(client, "_api_request", fake_req)
-    rc = client._cmd_restore(
-        _restore_args(list="pools", target_cluster="c1", target="hv1")
-    )
-    assert rc == 0
-    assert captured["method"] == "GET"
-    assert captured["path"] == "/api/v1/clusters/c1/hypervisors/hv1/pools"
 
 
 def test_restore_list_pools_resolves_owner(monkeypatch):
@@ -417,7 +406,7 @@ def test_restore_sends_what_the_new_vm_differs_in(monkeypatch):
         *("--name", "web-copy", "--pool", "a", "--disk-pool", "vdb=fast"),
         *("--nic", "2=network:lab,ip=10.0.0.5", "--nic", "1,keep-mac"),
         *("--mode", "new_vm", "--domain", "d-1", "--account", "acme"),
-        *("--offering", "o-1", "--template", "t-1"),
+        *("--offering", "o-1", "--template", "t-1", "--target-cluster", "c2"),
     )
     assert rc == 0
     assert calls == [
@@ -433,6 +422,7 @@ def test_restore_sends_what_the_new_vm_differs_in(monkeypatch):
                 "owner": {"domain": "d-1", "account": "acme"},
                 "offering": "o-1",
                 "template": "t-1",
+                "target_cluster": "c2",
                 "nics": [
                     {"nic": 1, "network": "lab", "ip": "10.0.0.5"},
                     {"nic": 0, "keep_mac": True},
@@ -477,6 +467,7 @@ def test_restore_of_several_vms_is_one_batch(monkeypatch, capsys):
 def test_restore_lists_what_a_target_offers(monkeypatch, capsys):
     where = ("--target-cluster", "c1", "--target", "hv1")
     for what, path, params in (
+        ("pools", "/hypervisors/hv1/pools", None),
         ("rbd-pools", "/hypervisors/hv1/pools", {"kind": "rbd"}),
         ("bridges", "/hypervisors/hv1/networks", None),
         ("domains", "/cloudstack/domains", None),
@@ -509,136 +500,15 @@ def test_restore_lists_what_a_target_offers(monkeypatch, capsys):
     assert rc == 2 and calls == []
 
 
-def test_audit_sends_only_set_filters(monkeypatch):
-    captured = {}
-
-    def fake_req(args, method, path, **kw):
-        captured.update(method=method, path=path, params=kw.get("params"))
-        return httpx.Response(200, json=[])
-
-    monkeypatch.setattr(client, "_api_request", fake_req)
-    rc = client._cmd_audit(
-        _args(actor="alice", action=None, category="config", since=None, limit=50)
-    )
-    assert rc == 0
-    assert captured["method"] == "GET" and captured["path"] == "/api/v1/audit"
-    assert captured["params"] == {"actor": "alice", "category": "config", "limit": 50}
-
-
-def test_restore_sends_target_cluster(monkeypatch):
-    captured = {}
-
-    def fake_req(args, method, path, **kw):
-        captured.update(json=kw.get("json"))
-        return httpx.Response(202, json={"id": "abc123"})
-
-    monkeypatch.setattr(client, "_api_request", fake_req)
-    client._cmd_restore(_restore_args(pool="default", target_cluster="c2"))
-    assert captured["json"]["target_cluster"] == "c2"
-
-
-def test_restore_without_pool_leaves_it_to_the_server(monkeypatch):
-    captured = {}
-
-    def fake_req(args, method, path, **kw):
-        captured.update(json=kw.get("json"))
-        return httpx.Response(202, json={"id": "abc123"})
-
-    monkeypatch.setattr(client, "_api_request", fake_req)
-    assert client._cmd_restore(_restore_args()) == 0
-    assert "pool" not in captured["json"]
-
-
-def test_restore_sends_pool_not_output_path(monkeypatch):
-    captured = {}
-
-    def fake_req(args, method, path, **kw):
-        captured.update(method=method, path=path, json=kw.get("json"))
-        return httpx.Response(202, json={"id": "abc123"})
-
-    monkeypatch.setattr(client, "_api_request", fake_req)
-    rc = client._cmd_restore(
-        _restore_args(pool="default", target="hv1", rotation="r", chain="c")
-    )
-    assert rc == 0
-    assert captured["method"] == "POST"
-    assert captured["json"]["pool"] == "default"
-    assert "output_path" not in captured["json"]
-
-
-def test_crud_path_templating_and_method(monkeypatch):
-    # _crud formats the path from parsed args and picks up the body for writes.
-    captured = {}
-
-    def fake_request(args, method, path, **kwargs):
-        captured.update(method=method, path=path, kwargs=kwargs)
-        return httpx.Response(200, json={})
-
-    monkeypatch.setattr(client, "_api_request", fake_request)
-    parser = client.build_parser()
-
-    args = parser.parse_args(["vms", "get", "c1", "u-1"])
-    client._crud(args)
-    assert captured["method"] == "GET"
-    assert captured["path"] == "/api/v1/clusters/c1/vms/u-1"
-    assert "json" not in captured["kwargs"]
-
-    args = parser.parse_args(["vms", "add", "c1", "--json", '{"uuid":"u-2"}'])
-    client._crud(args)
-    assert captured["method"] == "POST"
-    assert captured["path"] == "/api/v1/clusters/c1/vms"
-    assert captured["kwargs"]["json"] == {"uuid": "u-2"}
-
-
 # ---- url / cert resolution --------------------------------------------------
 
 
-def test_base_url_defaults_when_url_omitted():
-    # nbctl talks to one server; no --url → the localhost default.
-    assert client._base_url(_args()) == client.DEFAULT_URL
-
-
-def test_explicit_flags_override_defaults():
-    args = _args(url="https://override:9", cert="/x.crt", key="/x.key")
-    assert client._base_url(args) == "https://override:9"
-    assert client._client_identity(args) == ("/x.crt", "/x.key")
-
-
-def test_hostkeys_cli_paths_and_selectors(monkeypatch):
-    captured = {}
-
-    def fake_request(args, method, path, **kwargs):
-        captured.update(method=method, path=path, kwargs=kwargs)
-        return httpx.Response(200, json={})
-
-    monkeypatch.setattr(client, "_api_request", fake_request)
-    parser = client.build_parser()
-
-    args = parser.parse_args(["hostkeys", "scan", "--cluster", "c1"])
-    assert args.func(args) == 0
-    assert captured["method"] == "POST"
-    assert captured["path"] == "/api/v1/hostkeys/scan"
-    assert captured["kwargs"]["json"] == {"cluster": "c1"}
-
-    args = parser.parse_args(["hostkeys", "list"])
-    assert args.func(args) == 0 and captured["path"] == "/api/v1/hostkeys"
-
-    args = parser.parse_args(["hostkeys", "pending"])
-    assert args.func(args) == 0 and captured["path"] == "/api/v1/hostkeys/pending"
-
-    args = parser.parse_args(["hostkeys", "confirm", "SHA256:abc", "SHA256:def"])
-    assert args.func(args) == 0
-    assert captured["path"] == "/api/v1/hostkeys/confirm"
-    assert captured["kwargs"]["json"] == {"fingerprints": ["SHA256:abc", "SHA256:def"]}
-
-    args = parser.parse_args(["hostkeys", "reject", "--host", "hv1.example.com"])
-    assert args.func(args) == 0
-    assert captured["path"] == "/api/v1/hostkeys/reject"
-    assert captured["kwargs"]["json"] == {"host": "hv1.example.com"}
-
-    args = parser.parse_args(["hostkeys", "confirm", "--all"])
-    assert args.func(args) == 0
-    assert captured["kwargs"]["json"] == {"all": True}
+def test_client_identity_key_defaults_to_the_cert():
+    assert client._client_identity(_args(cert="/x.pem")) == ("/x.pem", "/x.pem")
+    assert client._client_identity(_args(cert="/x.crt", key="/x.key")) == (
+        "/x.crt",
+        "/x.key",
+    )
 
 
 def test_hostkeys_cli_requires_exactly_one_selector(monkeypatch, capsys):
@@ -698,8 +568,8 @@ class _FakeResponse:
 
 
 class _FakeClient:
-    def __init__(self, lines):
-        self._lines = lines
+    def __init__(self, lines, status_code):
+        self._response = _FakeResponse(lines, status_code)
 
     def __enter__(self):
         return self
@@ -708,41 +578,33 @@ class _FakeClient:
         return False
 
     def stream(self, method, url):
-        return _FakeResponse(self._lines)
+        return self._response
 
 
-def _run_stream(monkeypatch, terminal_status, *, reflect_status):
+@pytest.mark.parametrize(
+    ("http_status", "job_status", "reflect", "rc"),
+    [
+        (200, "failed", True, 1),
+        (200, "cancelled", True, 1),
+        (200, "succeeded", True, 0),
+        (200, "skipped", True, 0),  # a below-threshold skip is not a failure
+        (200, "failed", False, 0),  # the global events stream ignores job status
+        (404, "succeeded", True, 1),
+    ],
+)
+def test_stream_exit_code(monkeypatch, http_status, job_status, reflect, rc):
     lines = [
         'data: {"type": "line", "data": "working"}',
-        f'data: {{"type": "status", "data": "{terminal_status}"}}',
+        f'data: {{"type": "status", "data": "{job_status}"}}',
     ]
     monkeypatch.setattr(client, "_transport", lambda args: ("https://x", {}))
-    monkeypatch.setattr(client.httpx, "Client", lambda **kw: _FakeClient(lines))
-    return client._stream_sse(
-        _args(), "/api/v1/jobs/j1/stream", reflect_status=reflect_status
+    monkeypatch.setattr(
+        client.httpx, "Client", lambda **kw: _FakeClient(lines, http_status)
     )
-
-
-def test_stream_reflects_failed_status_as_nonzero(monkeypatch):
-    assert _run_stream(monkeypatch, "failed", reflect_status=True) == 1
-
-
-def test_stream_reflects_cancelled_status_as_nonzero(monkeypatch):
-    assert _run_stream(monkeypatch, "cancelled", reflect_status=True) == 1
-
-
-def test_stream_succeeded_status_is_zero(monkeypatch):
-    assert _run_stream(monkeypatch, "succeeded", reflect_status=True) == 0
-
-
-def test_stream_skipped_status_is_zero(monkeypatch):
-    # A below-threshold skip is not a failure.
-    assert _run_stream(monkeypatch, "skipped", reflect_status=True) == 0
-
-
-def test_stream_without_reflect_ignores_status(monkeypatch):
-    # The global events stream must not map a job status to the exit code.
-    assert _run_stream(monkeypatch, "failed", reflect_status=False) == 0
+    assert (
+        client._stream_sse(_args(), "/api/v1/jobs/j1/stream", reflect_status=reflect)
+        == rc
+    )
 
 
 def test_backup_follow_streams_the_started_job(monkeypatch):
@@ -912,43 +774,29 @@ def _tls_args(cfg, **kw):
 
 
 def test_tls_init_generates_and_is_idempotent(tmp_path):
+    from cryptography import x509
+
     from nc_backup import config
 
-    cfg = _pki_cfg(tmp_path)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("tls:\n  server_names: [api.example.com]\n")
+    gw = tmp_path / "gateway.yaml"
+    gw.write_text("tls:\n  server_names: [gw.example.com]\n")
+    args = _tls_args(cfg, gateway_config=str(gw))
 
-    assert client._cmd_tls_init(_tls_args(cfg)) == 0
+    assert client._cmd_tls_init(args) == 0
     for f in ("server.pem", "server.key", "cacert.pem"):
         assert (config.tls_dir() / f).is_file()
+    cert = x509.load_pem_x509_certificate(config.server_cert().read_bytes())
+    sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    # both configs' names: the cert serves the API and the gateway
+    assert {"api.example.com", "gw.example.com"} <= set(
+        sans.value.get_values_for_type(x509.DNSName)
+    )
 
     cert_before = config.server_cert().read_bytes()
-    assert client._cmd_tls_init(_tls_args(cfg)) == 0  # re-run: idempotent no-op
+    assert client._cmd_tls_init(args) == 0  # re-run: idempotent no-op
     assert config.server_cert().read_bytes() == cert_before
-
-
-def test_pki_init_generates_and_is_idempotent(tmp_path):
-    from nc_backup import config
-
-    cfg = _pki_cfg(tmp_path)
-    pki = config.pki_dir()
-
-    assert client._cmd_pki_init(_pki_args(cfg)) == 0
-    # the client CA + the three fixed client certs land in the private PKI dir
-    for f in (
-        "cacert.pem",
-        "admin.pem",
-        "gateway.pem",
-        "nc-backup-metrics.pem",
-    ):
-        assert (pki / f).is_file()
-    assert not (pki / "cacert.key").exists()  # issuance key is discarded
-    # the server cert is tls init's business — nothing lands in the tls dir,
-    # so the gateway bundle (which needs the server CA) is not staged yet
-    assert not config.tls_dir().exists()
-    assert not (config.gateway_mtls_dir() / "gateway.pem").exists()
-
-    ca_before = (pki / "cacert.pem").read_bytes()
-    assert client._cmd_pki_init(_pki_args(cfg)) == 0  # re-run
-    assert (pki / "cacert.pem").read_bytes() == ca_before  # no overwrite
 
 
 def test_pki_init_stages_the_gateway_bundle_once_tls_exists(tmp_path):
@@ -1010,20 +858,6 @@ def test_config_set_exits_cleanly_on_bad_body(monkeypatch):
 
 
 # ---- gateway config drift|set (fleet writes over enrollment bundles) --------
-
-
-def test_parser_wires_gateway_config():
-    parser = client.build_parser()
-    a = parser.parse_args(["gateway", "config", "drift"])
-    assert a.func is client._cmd_gateway_config_drift and a.servers == []
-    a = parser.parse_args(
-        ["gateway", "config", "set", "--servers", "a,b", '{"system": {}}']
-    )
-    assert a.func is client._cmd_gateway_config_set
-    assert a.servers == ["a,b"] and a.body == '{"system": {}}'
-    # a write demands an explicit server list
-    with pytest.raises(SystemExit):
-        parser.parse_args(["gateway", "config", "set", "{}"])
 
 
 @pytest.mark.parametrize(

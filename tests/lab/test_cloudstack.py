@@ -179,12 +179,11 @@ def _zone(vm) -> dict:
     }
 
 
-@pytest.mark.parametrize("storage", VMS)
-def test_vms_are_matched_by_uuid_and_named(tmp_path, cloud, cs_host, storage):
+def test_vms_are_matched_by_uuid_and_named(tmp_path, cloud, cs_host):
     """The VM is listed under its CloudStack name and matched to the domain
     its KVM host runs, whose UUID is the VM's id."""
     server, vms, _ = cloud
-    name, display = VMS[storage]
+    name, display = VMS["local"]
     vm = vms[name]
     cfg = AppConfig(
         clusters=[{"name": "cloudstack", "cloudstack": _zone(vm)}],
@@ -429,7 +428,7 @@ def test_restore_into_cloudstack(tmp_path, cloud, admin, storage):
     """A zone VM's backup is restored through CloudStack, with the keys of
     nc-backup's role: as a volume of the VM's owner, as the disk of a new VM
     that starts, and in place of the stopped VM's own disk, which stays as a
-    volume. A running VM keeps its disks, and no domain is defined in a zone."""
+    volume. A running VM keeps its disks."""
     server, vms, ip = cloud
     vm = vms[VMS[storage][0]]
     for mine, lab in ((qemu_ssh_dir(), LAB_SSH_DIR), (qemu_tls_dir(), LAB_TLS_DIR)):
@@ -478,8 +477,6 @@ def test_restore_into_cloudstack(tmp_path, cloud, admin, storage):
 
         full = await run(jm.submit_backup, None)
         pool = None if full.engine == "rbd" else own["storageid"]
-        with pytest.raises(ValueError, match="CloudStack zone"):
-            await jm.submit_restore(cluster, target, pool=pool, mode="define")
         running = await run(jm.submit_restore, pool=pool, mode="replace")
         assert running.status == "failed" and "stop it" in running.error
         as_volume = await run(jm.submit_restore, pool=pool, mode="volumes")

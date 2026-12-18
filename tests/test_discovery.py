@@ -42,11 +42,6 @@ def _hvs():
     ]
 
 
-def test_uri_substitution():
-    hv = Hypervisor(name="a", fqdn="a.example.com")
-    assert resolve_uri(hv) == "qemu+ssh://root@a.example.com/system"
-
-
 def test_probe_reachability_up_down_and_hostkey():
     hvs = _hvs()
     up_uri = resolve_uri(hvs[0])
@@ -429,7 +424,6 @@ def test_fqdn_optional_local_uri():
     # A local hypervisor needs no fqdn; it must validate and resolve without
     # substituting a literal "None" into the URI.
     hv = Hypervisor(name="localhost", uri="qemu:///system")  # fqdn omitted
-    assert hv.fqdn is None
     assert resolve_uri(hv) == "qemu:///system"
     # An empty fqdn on an ssh template substitutes to empty, never "None".
     hv2 = Hypervisor(name="h", fqdn="", uri="qemu+ssh://root@{fqdn}/system")

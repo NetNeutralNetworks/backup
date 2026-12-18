@@ -44,7 +44,7 @@ def _runner(defined_uri, *, checkpoints=(), seen=None):
 
 def test_recover_aborts_job_and_deletes_backup_checkpoints():
     hvs = _hvs()
-    seen = []
+    seen, recorded = [], []
     result = recovery.recover(
         hvs,
         "u-1",
@@ -53,12 +53,14 @@ def test_recover_aborts_job_and_deletes_backup_checkpoints():
             checkpoints=["virtnbdbackup.0", "virtnbdbackup.1", "user-snap"],
             seen=seen,
         ),
+        record=recorded.append,
     )
     assert result.ok
     assert result.domain == "domA"
     assert result.hypervisor == "b"
+    assert recorded == seen  # every host command is attributed to the job
     subs = [a[a.index("-c") + 2] for a in seen]
-    assert "domjobabort" in subs
+    assert "domname" in subs and "domjobabort" in subs
     # Only the two virtnbdbackup.* checkpoints are deleted; user-snap is left.
     deletes = [a for a in seen if a[a.index("-c") + 2] == "checkpoint-delete"]
     assert len(deletes) == 2
@@ -219,31 +221,19 @@ def test_recover_clears_checkpoint_store_when_abandoning(tmp_path):
     assert cpdir.is_dir() and not any(cpdir.iterdir())  # emptied, dir kept
 
 
-def test_recover_keeps_checkpoint_store_for_in_place_retry(tmp_path):
-    """checkpoints=False (lock retry) leaves the checkpoint store intact — the
-    retry continues the same chain."""
+def test_recover_checkpoints_false_aborts_only(tmp_path):
+    """checkpoints=False (the in-place lock-timeout retry) releases the
+    state-change lock but keeps libvirt checkpoints and the checkpoint store:
+    the retry continues the same chain."""
     hvs = _hvs()
     cpdir = tmp_path / "checkpoints"
     cpdir.mkdir()
     (cpdir / "virtnbdbackup.0.xml").write_text("x")
-    recovery.recover(
-        hvs,
-        "u-1",
-        checkpoint_dir=cpdir,
-        checkpoints=False,
-        runner=_runner(resolve_uri(hvs[1])),
-    )
-    assert (cpdir / "virtnbdbackup.0.xml").exists()
-
-
-def test_recover_checkpoints_false_aborts_only():
-    """checkpoints=False releases the state-change lock but keeps checkpoints
-    (used by the in-place lock-timeout retry, which must not break the chain)."""
-    hvs = _hvs()
     seen = []
     result = recovery.recover(
         hvs,
         "u-1",
+        checkpoint_dir=cpdir,
         checkpoints=False,
         runner=_runner(
             resolve_uri(hvs[1]),
@@ -255,6 +245,7 @@ def test_recover_checkpoints_false_aborts_only():
     subs = [a[a.index("-c") + 2] for a in seen]
     assert "domjobabort" in subs
     assert "checkpoint-list" not in subs and "checkpoint-delete" not in subs
+    assert (cpdir / "virtnbdbackup.0.xml").exists()
 
 
 def test_recover_domain_not_found_is_not_an_error():
@@ -286,16 +277,3 @@ def test_recover_removes_partial_output_and_scratch(tmp_path):
     assert not (scratch / "virtnbdbackup.sock").exists()
     assert not (scratch / "virtnbdbackup.tmp").exists()
     assert (scratch / "unrelated.tmp").exists()  # non-matching files untouched
-
-
-def test_recover_records_commands():
-    hvs = _hvs()
-    recorded = []
-    recovery.recover(
-        hvs,
-        "u-1",
-        runner=_runner(resolve_uri(hvs[0]), checkpoints=["virtnbdbackup.0"]),
-        record=recorded.append,
-    )
-    subs = [a[a.index("-c") + 2] for a in recorded]
-    assert "domname" in subs and "domjobabort" in subs and "checkpoint-delete" in subs

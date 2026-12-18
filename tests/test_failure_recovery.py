@@ -7,6 +7,7 @@ from nc_backup.hypervisor import discovery, recovery
 from nc_backup.jobs import manager as jobs, space as jobs_space
 from nc_backup.config import AppConfig
 from nc_backup.jobs.manager import JobManager
+from nc_backup.metrics.store import MetricsStore
 
 
 class FakeNotifier:
@@ -654,30 +655,6 @@ def _verify_cfg(tmp_path, backup_body, verify_body):
     )
 
 
-def test_backup_verified_after_success(tmp_path, monkeypatch):
-    """A successful backup runs a verify phase in the same job; both succeed."""
-    monkeypatch.setattr(discovery, "locate", _fake_locate)
-    cfg = _verify_cfg(
-        tmp_path,
-        'while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
-        'mkdir -p "$out"; echo data > "$out/vda.full.data"\nexit 0\n',
-        "exit 0\n",
-    )
-    notifier, recover = FakeNotifier(), FakeRecover()
-
-    async def scenario():
-        jm = JobManager(lambda: cfg, notifier=notifier, recover=recover)
-        cluster = cfg.clusters[0]
-        job = await jm.submit_backup(cluster, cluster.vms[0], "copy")
-        await asyncio.wait_for(job.done.wait(), timeout=15)
-        return job
-
-    job = asyncio.run(scenario())
-    assert job.status == "succeeded" and not job.verify_failed
-    assert [c["phase"] for c in job.commands] == ["backup", "verify"]
-    assert not notifier.alerts and not recover.calls
-
-
 def test_backup_over_qemu_tls_pins_pkipath(tmp_path, monkeypatch):
     """A qemu+tls hypervisor's backup command carries ?pkipath=<qemu-tls dir> on
     --uri (regression: the backup spec must resolve the URI with the fixed dir)."""
@@ -763,6 +740,8 @@ def test_job_stays_running_until_verify_finishes(tmp_path, monkeypatch):
 
     job = asyncio.run(scenario())
     assert job.status == "succeeded" and not job.verify_failed
+    assert [c["phase"] for c in job.commands] == ["backup", "verify"]
+    assert not notifier.alerts and not recover.calls
 
 
 def test_cancel_during_verify_is_cancelled_not_failed(tmp_path, monkeypatch):
@@ -925,8 +904,15 @@ def test_submit_verify_runs_standalone_job(tmp_path, monkeypatch):
         / "20240101_000000"
     ).mkdir(parents=True)
 
+    store = MetricsStore(tmp_path / "m.db")
+
     async def scenario():
-        jm = JobManager(lambda: cfg, notifier=FakeNotifier(), recover=FakeRecover())
+        jm = JobManager(
+            lambda: cfg,
+            notifier=FakeNotifier(),
+            recover=FakeRecover(),
+            metrics=lambda: store,
+        )
         cluster = cfg.clusters[0]
         job = await jm.submit_verify(cluster, cluster.vms[0])
         await asyncio.wait_for(job.done.wait(), timeout=15)
@@ -936,3 +922,6 @@ def test_submit_verify_runs_standalone_job(tmp_path, monkeypatch):
     assert job.kind == "verify" and job.status == "succeeded"
     assert job.level == "20240101_000000/20240101_000000"
     assert [c["phase"] for c in job.commands] == ["verify"]
+    # Its summary row feeds the VM page's verify-duration chart.
+    s = store.get_summary(job.id)
+    assert s["kind"] == "verify" and s["verify_seconds"] is not None

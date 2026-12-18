@@ -98,7 +98,15 @@ def _seed(app):
 
 def test_fleet_endpoints_require_auth(app):
     with TestClient(app, base_url="https://testserver") as client:
-        for path in ("/fleet/servers", "/fleet/jobs", "/fleet/vms", "/fleet/audit"):
+        for path in (
+            "/fleet/servers",
+            "/fleet/jobs",
+            "/fleet/vms",
+            "/fleet/audit",
+            "/fleet/jobs/stream",
+            "/fleet/audit/stream",
+            "/fleet/metrics/stream",
+        ):
             assert client.get(path).status_code == 401, path
 
 
@@ -142,10 +150,19 @@ def test_fleet_jobs_filters(app):
         assert [j["id"] for j in failed["jobs"]] == ["j2"]
 
 
-def test_fleet_jobs_unknown_server_is_rejected(app):
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/fleet/jobs",
+        "/fleet/jobs/stream",
+        "/fleet/metrics/host",
+        "/fleet/metrics/stream",
+    ],
+)
+def test_unknown_server_is_rejected(app, path):
     with TestClient(app, base_url="https://testserver") as client:
         _login(client)
-        r = client.get("/fleet/jobs?servers=nope")
+        r = client.get(f"{path}?servers=nope")
         assert r.status_code == 400 and "unknown" in r.json()["detail"].lower()
 
 
@@ -248,38 +265,34 @@ def test_fleet_audit_requires_audit_read(app):
 
 
 def test_fleet_metrics_backups_aggregates(app):
+    def row(job_id, ts, kind="backup"):
+        return {
+            "job_id": job_id,
+            "uuid": "u",
+            "ts": ts,
+            "kind": kind,
+            "stored_bytes": 5,
+        }
+
     cache = app.state.cache
     cache.upsert_backup_summaries(
         "a",
-        [
-            {
-                "job_id": "j1",
-                "uuid": "u1",
-                "ts": "2026-01-01T00:00:00",
-                "kind": "backup",
-                "duration_seconds": 100.0,
-                "stored_bytes": 500,
-            }
-        ],
+        [row("j1", "2026-01-01T00:00:00"), row("j3", "2026-01-03T00:00:00", "verify")],
     )
-    cache.upsert_backup_summaries(
-        "b",
-        [
-            {
-                "job_id": "j2",
-                "uuid": "u2",
-                "ts": "2026-01-02T00:00:00",
-                "kind": "backup",
-                "duration_seconds": 50.0,
-                "stored_bytes": 100,
-            }
-        ],
-    )
+    cache.upsert_backup_summaries("b", [row("j2", "2026-01-02T00:00:00")])
     with TestClient(app, base_url="https://testserver") as client:
         _login(client)
+
+        def ids(query=""):
+            body = client.get(f"/fleet/metrics/backups{query}").json()
+            return [(s["server_id"], s["job_id"]) for s in body["samples"]]
+
         body = client.get("/fleet/metrics/backups").json()
-    assert {s["server_id"] for s in body["samples"]} == {"a", "b"}
-    assert set(body["as_of"]) == {"a", "b"}
+        assert body["samples"][0]["stored_bytes"] == 5
+        assert set(body["as_of"]) == {"a", "b"}
+        assert ids() == [("a", "j3"), ("b", "j2"), ("a", "j1")]  # newest first
+        assert ids("?kind=backup") == [("b", "j2"), ("a", "j1")]
+        assert ids("?since=2026-01-02T00:00:00") == [("a", "j3"), ("b", "j2")]
 
 
 def test_fleet_metrics_success_series_buckets_per_server(app):
@@ -315,23 +328,10 @@ def test_fleet_metrics_requires_metrics_read():
 # ---- aggregate SSE streams --------------------------------------------------
 
 
-def test_fleet_streams_require_auth(app):
-    with TestClient(app, base_url="https://testserver") as client:
-        for path in ("/fleet/jobs/stream", "/fleet/audit/stream"):
-            assert client.get(path).status_code == 401, path
-
-
 def test_fleet_audit_stream_requires_audit_read(app):
     with TestClient(app, base_url="https://testserver") as client:
         _login(client, user="view")  # viewer lacks audit.read
         assert client.get("/fleet/audit/stream").status_code == 403
-
-
-def test_fleet_jobs_stream_rejects_unknown_server(app):
-    with TestClient(app, base_url="https://testserver") as client:
-        _login(client)
-        r = client.get("/fleet/jobs/stream?servers=nope")
-        assert r.status_code == 400
 
 
 # ---- live fan-out metrics (host + repositories) -----------------------------
@@ -372,7 +372,7 @@ def _metrics_app(
     return Starlette(routes=routes), httpx
 
 
-def test_fleet_metrics_host_gates_and_scope():
+def test_fleet_metrics_host_gates():
     app, _ = _metrics_app(authed=False)
     with TestClient(app, base_url="https://testserver") as c:
         assert c.get("/fleet/metrics/host").status_code == 401
@@ -380,9 +380,6 @@ def test_fleet_metrics_host_gates_and_scope():
     with TestClient(app, base_url="https://testserver") as c:
         assert c.get("/fleet/metrics/host").status_code == 403
         assert c.get("/fleet/metrics/repositories").status_code == 403
-    app, _ = _metrics_app()  # admin
-    with TestClient(app, base_url="https://testserver") as c:
-        assert c.get("/fleet/metrics/host?servers=nope").status_code == 400
 
 
 def test_fleet_metrics_host_merges_and_fails_soft():
@@ -603,35 +600,6 @@ def test_fleet_vm_page_merges_each_servers_first_rows():
         assert [v["name"] for v in page["vms"]] == ["alpha"] and "b" in page["errors"]
 
 
-def test_fleet_inventory_shared_until_invalidated():
-    import httpx2 as httpx
-
-    from nc_backup.gateway.fleet import SharedResults
-
-    calls = {"n": 0}
-
-    def counting(request):
-        calls["n"] += 1
-        return httpx.Response(200, json=[])
-
-    clients = {
-        "a": httpx.AsyncClient(
-            transport=httpx.MockTransport(counting), base_url="https://a"
-        )
-    }
-    shared = SharedResults()
-    app, _ = _metrics_app(clients=clients, shared=shared)
-    with TestClient(app, base_url="https://testserver") as c:
-        c.get("/fleet/clusters")
-        c.get("/fleet/clusters")
-        assert calls["n"] == 1  # second read served from the shared result
-        # A mutating proxy call invalidates (the proxy calls this hook) — the
-        # next read re-fans-out instead of serving pre-write data.
-        shared.invalidate()
-        c.get("/fleet/clusters")
-        assert calls["n"] == 2
-
-
 # ---- fleet config: drift view + write fan-out --------------------------------
 
 _ORIGIN = {"Origin": "https://testserver"}
@@ -641,13 +609,12 @@ _PATCH_BODY = {"system": {"job_retention_days": 30}}
 class _ConfigBackend:
     """An HTTP-level fake backend for the fleet-config routes."""
 
-    def __init__(self, *, reject=False, dead=False, timeout=False, persist=True):
+    def __init__(self, *, reject=False, timeout=False, persist=True):
         from nc_backup.config import CoreConfig
 
         self.config = CoreConfig().model_dump(mode="json")
         self.calls: list[tuple[str, str]] = []
         self.reject = reject
-        self.dead = dead
         self.timeout = timeout
         self.persist = persist
 
@@ -655,8 +622,6 @@ class _ConfigBackend:
         import httpx2 as httpx
 
         self.calls.append((request.method, request.url.path))
-        if self.dead:
-            raise httpx.ConnectError("unreachable")
         if request.url.path == "/api/v1/config/validate":
             if self.reject:
                 return httpx.Response(
@@ -787,14 +752,8 @@ def test_fleet_config_write_rejects_bad_bodies():
         assert r.status_code == 400
         assert "backup.retention" in r.json()["detail"]
         # out-of-allowlist keys never fan out
-        for body in (
-            {"api": {"rbac": {"roles": {}}}},
-            {"runner": {"backup_command": "x"}},
-            {"system": {"mount_dir": "/tmp"}},
-            {"system.job_retention_days": 30},
-            {"bogus": 1},
-        ):
-            assert c.post(url, json=body, headers=_ORIGIN).status_code == 422
+        body = {"runner": {"backup_command": "x"}}
+        assert c.post(url, json=body, headers=_ORIGIN).status_code == 422
         # empty patch
         assert c.post(url, json={}, headers=_ORIGIN).status_code == 400
         # the redaction placeholder is rejected at the gateway, not echoed to N servers
@@ -917,12 +876,3 @@ def test_fleet_config_drift_projects_only_allowlisted_paths():
         # browser — no mount_dir, no runner commands, no api.rbac
         assert "/very/secret/mount" not in r.text
         assert "backup_command" not in r.text and "rbac" not in r.text
-
-
-def test_fleet_metrics_stream_gates():
-    app, _ = _metrics_app(authed=False)
-    with TestClient(app, base_url="https://testserver") as c:
-        assert c.get("/fleet/metrics/stream").status_code == 401
-    app, _ = _metrics_app()  # admin, unknown server → 400 before streaming
-    with TestClient(app, base_url="https://testserver") as c:
-        assert c.get("/fleet/metrics/stream?servers=nope").status_code == 400

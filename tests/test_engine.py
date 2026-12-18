@@ -15,13 +15,13 @@ from nc_backup.jobs.engine import (
 )
 
 
-def test_build_map_argv_joins_files_and_has_no_until_flag():
+def test_build_map_argv_joins_files():
     files = [
         Path("/b/u/r/c/vda.full.data"),
         Path("/b/u/r/c/vda.inc.virtnbdbackup.1.data"),
     ]
     argv = build_map_argv("virtnbdmap", files, "/dev/nbd8")
-    # virtnbdmap takes the chain as one comma-separated -f value (no -u flag).
+    # virtnbdmap takes the chain as one comma-separated -f value.
     assert argv == [
         "virtnbdmap",
         "--json",
@@ -29,32 +29,6 @@ def test_build_map_argv_joins_files_and_has_no_until_flag():
         "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
         "-d",
         "/dev/nbd8",
-    ]
-    assert "-u" not in argv and "--until" not in argv
-    # A single (full-only) map is just the one file.
-    assert build_map_argv("virtnbdmap", [Path("/x/vda.full.data")], "/dev/nbd9") == [
-        "virtnbdmap",
-        "--json",
-        "-f",
-        "/x/vda.full.data",
-        "-d",
-        "/dev/nbd9",
-    ]
-
-
-def test_redact_argv_masks_password():
-    assert redact_argv(["virtnbdbackup", "--password", "s", "-d", "vm"]) == [
-        "virtnbdbackup",
-        "--password",
-        "***",
-        "-d",
-        "vm",
-    ]
-    assert redact_argv(["x", "--password=s"]) == ["x", "--password=***"]
-    assert redact_argv(["x", "--uri", "qemu:///system"]) == [
-        "x",
-        "--uri",
-        "qemu:///system",
     ]
 
 
@@ -97,7 +71,15 @@ def test_argv_standard_args():
     )
     assert argv[argv.index("--nbd-ip") + 1] == "10.0.0.1"
     assert argv[argv.index("--nbd-port") + 1] == "20001"
-    assert not {"--compress=2", "--tls", "--start-domain"} & set(argv)
+    assert not {
+        "--compress=2",
+        "--tls",
+        "--start-domain",
+        "--raw",
+        "--exclude",
+        "--ssh-private-key",
+        "--ssh-user",
+    } & set(argv)
 
 
 def test_argv_omits_empty_nbd_ip():
@@ -149,18 +131,14 @@ def test_argv_raw_and_disk_selection():
     assert argv[argv.index("--exclude") + 1] == "vdb,vdc"
 
 
-def test_argv_no_disk_filter_by_default():
-    argv = build_backup_argv(_spec())
-    assert "--raw" not in argv and "--exclude" not in argv
-
-
 def test_argv_threshold_for_inc_diff_and_auto():
     # threshold gates runs that can be incremental (auto resolves to inc)...
     for level in ("inc", "diff", "auto"):
         argv = build_backup_argv(_spec(level=level, threshold=3311264))
         assert argv[argv.index("--threshold") + 1] == "3311264"
-    # 0 is a valid explicit threshold (not the same as "unset")
+    # 0 is a valid explicit threshold, unlike unset
     assert "--threshold" in build_backup_argv(_spec(level="inc", threshold=0))
+    assert "--threshold" not in build_backup_argv(_spec(level="inc"))
 
 
 def test_argv_threshold_never_skips_full_or_copy():
@@ -168,10 +146,6 @@ def test_argv_threshold_never_skips_full_or_copy():
     # passed — a full is never skipped for being smaller than the threshold.
     for level in ("full", "copy"):
         assert "--threshold" not in build_backup_argv(_spec(level=level, threshold=10))
-
-
-def test_argv_no_threshold_by_default():
-    assert "--threshold" not in build_backup_argv(_spec(level="inc"))
 
 
 def test_verify_argv():
@@ -220,19 +194,11 @@ def test_argv_ssh_private_key():
     assert argv[argv.index("--ssh-private-key") + 1] == "/ssh/id_ed25519"
 
 
-def test_argv_no_ssh_private_key_by_default():
-    assert "--ssh-private-key" not in build_backup_argv(_spec())
-
-
 def test_argv_ssh_user():
     # virtnbdbackup's own SSH session doesn't read the URI userinfo (a +tls
     # URI's username is a libvirt identity), so the ssh login user is passed.
     argv = build_backup_argv(_spec(ssh_user="root"))
     assert argv[argv.index("--ssh-user") + 1] == "root"
-
-
-def test_argv_no_ssh_user_by_default():
-    assert "--ssh-user" not in build_backup_argv(_spec())
 
 
 def test_argv_docker_template_placeholders():
@@ -287,13 +253,11 @@ def test_restore_argv_single_disk():
     assert argv[argv.index("-d") + 1] == "vdb"
 
 
-def test_restore_argv_ssh_private_key():
-    argv = build_restore_argv(_rspec(ssh_private_key="/ssh/id_ed25519"))
+def test_restore_argv_ssh_flags():
+    argv = build_restore_argv(
+        _rspec(ssh_private_key="/ssh/id_ed25519", ssh_user="root")
+    )
     assert argv[argv.index("--ssh-private-key") + 1] == "/ssh/id_ed25519"
-
-
-def test_restore_argv_ssh_user():
-    argv = build_restore_argv(_rspec(ssh_user="root"))
     assert argv[argv.index("--ssh-user") + 1] == "root"
 
 
@@ -331,28 +295,36 @@ def test_rotation_dir_name_auto_is_cron_period():
 
 def test_rotation_dir_name_copy_is_per_backup():
     now = datetime.datetime(2024, 7, 15, 12, 0, tzinfo=datetime.UTC)
-    vm = Vm(
-        uuid="00000000-0000-0000-0000-000000000000", type="copy"
-    )  # a copy has no rotation
-    assert vm.rotation is None
+    vm = Vm(uuid="00000000-0000-0000-0000-000000000000", type="copy")
     # Each copy gets its own folder → the period is this backup's timestamp.
     assert rotation_dir_name(vm, now) == "20240715_120000"
 
 
 def test_chain_dir_name_is_parseable_timestamp():
     now = datetime.datetime(2024, 7, 5, 9, 8, 7, tzinfo=datetime.UTC)
-    name = chain_dir_name(now)
-    assert name == "20240705_090807"
-    datetime.datetime.strptime(name, "%Y%m%d_%H%M%S")  # round-trips
+    assert chain_dir_name(now) == "20240705_090807"
 
 
-def test_redact_argv_masks_secretish_flags_generically():
-    # Commands are stored/streamed; any secret-looking flag is masked, not
-    # just --password (a custom runner template may carry its own creds).
+def test_redact_argv_masks_secretish_flags():
+    # Commands are stored/streamed; any secret-looking flag is masked (a custom
+    # runner template may carry its own creds).
+    assert redact_argv(["x", "--password", "s", "-d", "vm"]) == [
+        "x",
+        "--password",
+        "***",
+        "-d",
+        "vm",
+    ]
+    assert redact_argv(["x", "--password=s"]) == ["x", "--password=***"]
     assert redact_argv(["x", "--api-key", "k"]) == ["x", "--api-key", "***"]
     assert redact_argv(["x", "--auth-token=t"]) == ["x", "--auth-token=***"]
     assert redact_argv(["x", "--client-secret", "s"]) == ["x", "--client-secret", "***"]
-    # Non-flag tokens containing marker words are left alone.
+    # Other flags and non-flag tokens containing marker words are left alone.
+    assert redact_argv(["x", "--uri", "qemu:///system"]) == [
+        "x",
+        "--uri",
+        "qemu:///system",
+    ]
     assert redact_argv(["backup-password-tool", "-d", "vm"]) == [
         "backup-password-tool",
         "-d",

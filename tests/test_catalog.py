@@ -17,24 +17,6 @@ def _seed(
     return d
 
 
-def test_restore_points_full_plus_increments():
-    # Two disks; a full + two increments → checkpoint tokens 0..2, deduped.
-    names = [
-        "vda.full.data",
-        "vdb.full.data",
-        "vda.inc.virtnbdbackup.1.data",
-        "vdb.inc.virtnbdbackup.1.data",
-        "vda.inc.virtnbdbackup.2.data",
-        "vdb.inc.virtnbdbackup.2.data",
-        "vmconfig.virtnbdbackup.2.xml",  # non-.data ignored
-    ]
-    assert catalog._points_from_matches(catalog._parse_data_files(names)) == [
-        "virtnbdbackup.0",
-        "virtnbdbackup.1",
-        "virtnbdbackup.2",
-    ]
-
-
 def test_chain_disks_from_data_files():
     names = [
         "vda.full.data",
@@ -78,8 +60,6 @@ def test_chain_data_files_ordered_and_point_in_time(tmp_path):
     assert names("virtnbdbackup.1") == ["vda.full.data", "vda.inc.virtnbdbackup.1.data"]
     # The base restore point (…​.0) maps the full alone.
     assert names("virtnbdbackup.0") == ["vda.full.data"]
-    # Only the requested disk's files are included.
-    assert names(None)[0].startswith("vda")
 
 
 def test_chain_data_files_copy_base_and_missing(tmp_path):
@@ -87,22 +67,10 @@ def test_chain_data_files_copy_base_and_missing(tmp_path):
     assert [
         p.name for p in catalog.chain_data_files(tmp_path, "u2", "r", "c", "vda")
     ] == ["vda.copy.data"]
+    assert catalog.restore_points(tmp_path, "u2", "r", "c") == []
     assert (
         catalog.chain_data_files(tmp_path, "u2", "r", "c", "vdz") == []
     )  # no such disk
-
-
-def test_restore_points_single_backup_has_none():
-    # A full-only chain (or copy) has no intermediate point to pick.
-    assert (
-        catalog._points_from_matches(
-            catalog._parse_data_files(["vda.full.data", "vmconfig.full.xml"])
-        )
-        == []
-    )
-    assert (
-        catalog._points_from_matches(catalog._parse_data_files(["vda.copy.data"])) == []
-    )
 
 
 def test_restore_points_in_chain_detail_and_list(tmp_path):
@@ -172,14 +140,6 @@ def test_restore_point_times_map_to_checkpoint_mtimes(tmp_path):
     assert detail["restore_point_times"] == expected
 
 
-def test_restore_point_times_empty_for_single_backup(tmp_path):
-    # No increments → no intermediate point to date (mirrors restore_points == []).
-    _seed(tmp_path, "u1", "r", "c", files=("vda.full.data",))
-    chains = catalog.list_chains(tmp_path, "u1")
-    assert chains[0]["restore_points"] == []
-    assert chains[0]["restore_point_times"] == {}
-
-
 def test_list_chains_newest_first_skips_reserved(tmp_path):
     _seed(tmp_path, "u1", "20240701_000000", "20240701_000000")
     _seed(
@@ -217,6 +177,9 @@ def test_list_chains_points_independent_of_disk_count(tmp_path):
     chains = catalog.list_chains(tmp_path, "u1")
     assert chains[0]["disks"] == ["vda", "vdb"]
     assert chains[0]["points"] == 3
+    assert catalog.restore_points(
+        tmp_path, "u1", "20240701_000000", "20240701_000000"
+    ) == ["virtnbdbackup.0", "virtnbdbackup.1", "virtnbdbackup.2"]
 
 
 def test_list_chains_single_full_is_one_point(tmp_path):
@@ -224,6 +187,7 @@ def test_list_chains_single_full_is_one_point(tmp_path):
     _seed(tmp_path, "u1", "r", "c", files=("vda.full.data", "vdb.full.data"))
     chains = catalog.list_chains(tmp_path, "u1")
     assert chains[0]["restore_points"] == []  # no --until token to pick
+    assert chains[0]["restore_point_times"] == {}
     assert chains[0]["points"] == 1
 
 

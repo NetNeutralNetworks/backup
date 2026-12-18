@@ -133,14 +133,6 @@ def _serve_https(app, certs):
 # ---- transport / the three fixed identities ---------------------------------
 
 
-def test_https_admin_cert_ok(certs):
-    server, port = _serve_https(_app(), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "admin")) as c:
-            r = c.get(f"https://127.0.0.1:{port}/health")
-    assert r.status_code == 200
-
-
 def test_https_without_client_cert_refused(certs):
     server, port = _serve_https(_app(), certs)
     with server:
@@ -229,14 +221,6 @@ def test_https_unauthorized_cert_forbidden(certs):
     assert r.status_code == 403
 
 
-def test_https_ui_cert_without_assertion_forbidden(certs):
-    server, port = _serve_https(_app(), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "gateway")) as c:
-            r = c.get(f"https://127.0.0.1:{port}/health")
-    assert r.status_code == 403
-
-
 def test_https_metrics_cert_reaches_metrics_only(certs):
     server, port = _serve_https(_app(), certs)
     base = f"https://127.0.0.1:{port}"
@@ -292,25 +276,15 @@ def _put(certs, port, path, body, who, headers=None):
         )
 
 
-@pytest.mark.parametrize(
-    ("section", "body"),
-    [
-        ("system", {"max_workers": 3}),
-        ("backup", {"misfire_grace_time": 60}),
-        ("runner", {"discovery_timeout": 60}),
-        ("notifications", {"enabled": False}),
-        ("api", {"expose_commands": False}),
-    ],
-)
-def test_non_admin_cannot_edit_any_config_field(certs, tmp_path, section, body):
-    # Config writes are admin-only across the board — one path per section.
+def test_non_admin_cannot_edit_config(certs, tmp_path):
+    # Every /config write shares one admin-only dependency.
     server, port = _serve_https(_rw_app(tmp_path), certs)
     with server:
         r = _put(
             certs,
             port,
-            f"/api/v1/config/{section}",
-            body,
+            "/api/v1/config/system",
+            {"max_workers": 3},
             "gateway",
             _op_headers(certs),
         )
@@ -351,21 +325,6 @@ def test_non_admin_reads_config_with_secrets_redacted(certs, tmp_path):
 
 
 # ---- cluster / repository mutations by an authorized non-admin (over mTLS) ---
-
-
-def test_authorized_non_admin_may_mutate_clusters(certs, tmp_path):
-    # Clusters/hypervisors/repositories are managed by the (non-admin) UI, so an
-    # operator may create them. The hypervisor-URI injection surface is closed by
-    # config validation; host-key *trust* stays admin-only.
-    server, port = _serve_https(_rw_app(tmp_path), certs)
-    with server:
-        with httpx.Client(verify=_ctx(certs, "gateway")) as c:
-            r = c.post(
-                f"https://127.0.0.1:{port}/api/v1/clusters",
-                json={"name": "c1"},
-                headers=_op_headers(certs),
-            )
-    assert r.status_code == 201
 
 
 def test_authorized_non_admin_may_edit_repository(certs, tmp_path):

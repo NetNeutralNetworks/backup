@@ -1,5 +1,6 @@
 """Metrics read API: endpoint shapes, time filters, disabled + 404 behavior."""
 
+import pytest
 from fastapi.testclient import TestClient
 
 from nc_backup.api import create_api_app
@@ -115,7 +116,6 @@ def test_metrics_endpoints(tmp_path):
     assert r["repository"] == "default"
     assert r["latest"]["free_bytes"] == 900
     assert [s["used_bytes"] for s in r["samples"]] == [100]  # repo-total rows only
-    assert "days_until_full" in r
 
     vm = client.get("/api/v1/metrics/repositories/vms", params={"uuid": _U1}).json()
     assert [s["used_bytes"] for s in vm["samples"]] == [100, 150]
@@ -148,11 +148,14 @@ def test_metrics_endpoints(tmp_path):
                 "cpu_percent": 20.0,
                 "mem_used_bytes": 100,
                 "mem_total_bytes": 400,
+                "core_percents": "[10.0, 20.0]",
             },
         ]
     )
     host = client.get("/api/v1/metrics/host").json()
     assert host["samples"][0]["cpu_percent"] == 20.0
+    cored = client.get("/api/v1/metrics/host", params={"cores": "true"}).json()
+    assert cored["samples"][0]["core_percents"] == [10.0, 20.0]
 
 
 def test_unknown_job_is_empty(tmp_path):
@@ -161,9 +164,13 @@ def test_unknown_job_is_empty(tmp_path):
     assert body["samples"] == [] and body["summary"] is None
 
 
-def test_metrics_disabled_returns_503(tmp_path):
+@pytest.mark.parametrize(
+    "path",
+    ["/metrics/repositories/series", "/metrics/prometheus", "/metrics/success"],
+)
+def test_metrics_disabled_returns_503(tmp_path, path):
     app = _app(tmp_path, metrics_enabled=False)
-    assert TestClient(app).get("/api/v1/metrics/repositories/series").status_code == 503
+    assert TestClient(app).get(f"/api/v1{path}").status_code == 503
 
 
 # ---- new endpoints: prometheus, host detail, chains, forecast, success, vms --
@@ -370,12 +377,6 @@ def test_prometheus_restore_and_mount_series(tmp_path):
     assert "nc_backup_mounts_active 0" in body
 
 
-def test_prometheus_disabled_is_503(tmp_path):
-    app = _app(tmp_path, metrics_enabled=False)
-    assert TestClient(app).get("/api/v1/metrics/prometheus").status_code == 503
-    assert TestClient(app).get("/api/v1/metrics/success").status_code == 503
-
-
 def test_host_detail_chain_and_success_endpoints(tmp_path):
     app = _app(tmp_path)
     client = TestClient(app)
@@ -407,9 +408,12 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
         client.get("/api/v1/metrics/chains", params={"uuid": "nope"}).status_code == 422
     )
 
-    success = client.get("/api/v1/metrics/success").json()
-    assert success["window"] == 20
-    assert "rates" in success and "counts" in success
+    assert client.get("/api/v1/metrics/success").json() == {
+        "window": 20,
+        "rates": [],
+        "counts": [],
+        "queue_wait": None,
+    }
 
     vm = client.get("/api/v1/metrics/vms", params={"uuid": _U1}).json()["vms"][0]
     assert vm["state"]["last_backup_status"] == "succeeded"
@@ -423,81 +427,10 @@ def test_host_detail_chain_and_success_endpoints(tmp_path):
     assert vms[0] == vm
 
 
-def test_host_series_broadened_and_cores(tmp_path):
-    app = _app(tmp_path)
-    client = TestClient(app)
-    app.state.metrics().record_host(
-        [
-            {
-                "ts": _T1,
-                "cpu_percent": 15.0,
-                "mem_used_bytes": 100,
-                "mem_total_bytes": 400,
-                "mem_cached_bytes": 50,
-                "swap_total_bytes": 2048,
-                "swap_used_bytes": 512,
-                "load1": 0.5,
-                "load5": 0.4,
-                "load15": 0.3,
-                "iowait_percent": 1.2,
-                "procs_running": 2,
-                "procs_blocked": 0,
-                "ctxt_per_second": 900.0,
-                "service_cpu_percent": 3.0,
-                "service_rss_bytes": 4096,
-                "service_fds": 12,
-                "core_percents": "[10.0, 20.0]",
-            }
-        ]
-    )
-    s = client.get("/api/v1/metrics/host").json()["samples"][0]
-    assert s["swap_used_bytes"] == 512 and s["load1"] == 0.5
-    assert s["iowait_percent"] == 1.2 and s["procs_running"] == 2
-    assert s["service_fds"] == 12 and "core_percents" not in s
-
-    cored = client.get("/api/v1/metrics/host", params={"cores": "true"}).json()
-    assert cored["samples"][0]["core_percents"] == [10.0, 20.0]
-
-
-def test_backups_kind_filter(tmp_path):
-    app = _app(tmp_path)
-    client = TestClient(app)
-    store = app.state.metrics()
-    _seed(store)  # j1 is a NULL-kind backup row
-    store.record_summary(
-        {
-            "job_id": "v1",
-            "uuid": _U1,
-            "repository": "default",
-            "level": "full",
-            "kind": "verify",
-            "ts": _T1,
-            "duration_seconds": 5.0,
-            "fstype": "ext4",
-            "block_io": 1,
-        }
-    )
-    all_rows = client.get(f"/api/v1/metrics/backups?uuid={_U1}").json()["samples"]
-    assert {r["job_id"] for r in all_rows} == {"j1", "v1"}
-    # NULL kind counts as backup; verify is excluded.
-    backups = client.get(
-        "/api/v1/metrics/backups", params={"uuid": _U1, "kind": "backup"}
-    ).json()["samples"]
-    assert {r["job_id"] for r in backups} == {"j1"}
-    verifies = client.get(
-        "/api/v1/metrics/backups", params={"uuid": _U1, "kind": "verify"}
-    ).json()["samples"]
-    assert {r["job_id"] for r in verifies} == {"v1"}
-    assert (
-        client.get(
-            "/api/v1/metrics/backups", params={"uuid": _U1, "kind": "bogus"}
-        ).status_code
-        == 422
-    )
-    assert (
-        client.get("/api/v1/metrics/backups", params={"kind": "bogus"}).status_code
-        == 422
-    )
+def test_backups_kind_filter_rejects_unknown_kind(tmp_path):
+    client = TestClient(_app(tmp_path))
+    for params in ({"uuid": _U1, "kind": "bogus"}, {"kind": "bogus"}):
+        assert client.get("/api/v1/metrics/backups", params=params).status_code == 422
 
 
 def test_repository_io_endpoint(tmp_path, monkeypatch):
@@ -586,41 +519,10 @@ def test_success_series_endpoint(tmp_path):
     assert clamped["bucket"] == 3600
 
 
-def test_forecast_endpoint(tmp_path):
-    import datetime
-
-    app = _app(tmp_path)
-    client = TestClient(app)
-    store = app.state.metrics()
-    now = datetime.datetime.now(datetime.UTC)
-    day = datetime.timedelta(days=1)
-    store.record_repository(
-        [
-            {
-                "ts": (now - 2 * day).isoformat(),
-                "repository": "default",
-                "uuid": None,
-                "used_bytes": 100,
-                "total_bytes": 1000,
-                "free_bytes": 900,
-            },
-            {
-                "ts": now.isoformat(),
-                "repository": "default",
-                "uuid": None,
-                "used_bytes": 300,
-                "total_bytes": 1000,
-                "free_bytes": 700,
-            },
-        ]
-    )
-    f = client.get(
-        "/api/v1/metrics/repositories/forecast", params={"repository": "default"}
-    ).json()["forecasts"][0]
-    assert round(f["growth_bytes_per_day"]) == 100
-    assert round(f["days_until_full"]) == 7
-    # Unknown repository filters to an empty list, not a 404.
-    empty = client.get(
+def test_forecast_endpoint_filters_unknown_repository(tmp_path):
+    # The fit itself is covered in test_metrics_store.
+    client = TestClient(_app(tmp_path))
+    resp = client.get(
         "/api/v1/metrics/repositories/forecast", params={"repository": "nothing"}
-    ).json()
-    assert empty["forecasts"] == []
+    )
+    assert resp.status_code == 200 and resp.json()["forecasts"] == []

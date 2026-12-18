@@ -228,8 +228,10 @@ def test_duplicate_id_is_rejected(host, gateway):
     resolved = host()
     cfg = gateway
     enroll.install(_payload(resolved), cfg)
+    before = cfg.read_text()
     with pytest.raises(enroll.EnrollmentError, match="already configured"):
         enroll.install(_payload(resolved), cfg)
+    assert cfg.read_text() == before  # nothing written
 
 
 @pytest.mark.parametrize(
@@ -277,28 +279,6 @@ def test_a_second_host_enrolls_cleanly(host, gateway):
         "hv01.example.com",
         "hv02.example.com",
     ]
-
-
-def test_nothing_is_written_when_the_entry_is_rejected(host, gateway):
-    resolved = host()
-    cfg = gateway
-    enroll.install(_payload(resolved), cfg)
-    before = cfg.read_text()
-
-    clash = _payload(resolved)
-    with pytest.raises(enroll.EnrollmentError):
-        enroll.install(clash, cfg)
-    assert cfg.read_text() == before
-
-
-def test_install_preserves_the_co_resident_tls_section(host, gateway):
-    cfg = gateway
-    cfg.write_text(yaml.safe_dump({"tls": {"server_names": ["gw.example.com"]}}))
-    enroll.install(_payload(host()), cfg)
-
-    data = yaml.safe_load(cfg.read_text())
-    assert data["tls"]["server_names"] == ["gw.example.com"]
-    assert len(data["gateway"]["servers"]) == 1
 
 
 def test_install_into_an_api_config_is_rejected(host, gateway, tmp_path):

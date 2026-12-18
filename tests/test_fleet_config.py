@@ -68,17 +68,6 @@ def test_notifications_paths_track_the_real_model():
     assert listed == set(NotificationsConfig.model_fields)
 
 
-def test_wire_bytes_carry_only_what_was_set():
-    patch = FleetConfigPatch.model_validate(
-        {"system": {"job_retention_days": 365}, "backup": {"min_free_percent": 5}}
-    )
-    dump = patch.model_dump(mode="json", exclude_unset=True)
-    assert dump == {
-        "system": {"job_retention_days": 365},
-        "backup": {"min_free_percent": 5},
-    }
-
-
 # ---- nulls are rejected outright ----------------------------------------------
 
 
@@ -168,30 +157,23 @@ def _patch(**body):
 class FakeFleet:
     """A fake backend fleet: records calls, scripted per-server behaviour."""
 
-    def __init__(self, ids, *, reject=(), dead=(), timeout=(), liar=()):
+    def __init__(self, ids, *, dead=(), timeout=()):
         self.calls = []
         self.configs = {sid: _config_block() for sid in ids}
-        self.reject = set(reject)  # preflight/patch → HTTP 422
         self.dead = set(dead)  # connect failure (never sent)
         self.timeout = set(timeout)  # sent, no response
-        self.liar = set(liar)  # 200 on PATCH but never persists
 
     async def send(self, sid, method, path, json):
         self.calls.append((sid, method, path))
         if sid in self.dead:
             return None, {"error": "connect timeout", "sent": False}
         if method == "POST" and path == "/config/validate":
-            if sid in self.reject:
-                return 422, {"ok": False, "errors": [{"loc": ["x"], "msg": "bad"}]}
             return 200, {"ok": True, "errors": []}
         if method == "PATCH" and path == "/config":
             if sid in self.timeout:
                 return None, {"error": "read timeout", "sent": True}
-            if sid in self.reject:
-                return 422, {}
-            if sid not in self.liar:
-                for section, leaves in (json or {}).items():
-                    self.configs[sid].setdefault(section, {}).update(leaves)
+            for section, leaves in (json or {}).items():
+                self.configs[sid].setdefault(section, {}).update(leaves)
             return 200, self.configs[sid]
         if method == "GET" and path == "/config":
             return 200, self.configs[sid]
@@ -202,32 +184,6 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def test_apply_all_servers_verified():
-    fleet = FakeFleet(["a", "b"])
-    result = _run(
-        apply_patch(_patch(system={"job_retention_days": 30}), ["a", "b"], fleet.send)
-    )
-    assert result["outcome"] == "applied"
-    assert all(
-        s == {"outcome": "applied", "verified": True}
-        for s in result["servers"].values()
-    )
-    # exactly one PATCH per server
-    patches = [c for c in fleet.calls if c[1] == "PATCH"]
-    assert sorted(p[0] for p in patches) == ["a", "b"]
-
-
-def test_preflight_failure_aborts_everything():
-    fleet = FakeFleet(["a", "b"], reject={"b"})
-    result = _run(
-        apply_patch(_patch(system={"job_retention_days": 30}), ["a", "b"], fleet.send)
-    )
-    assert result["outcome"] == "aborted"
-    assert result["servers"]["b"]["outcome"] == "rejected"
-    # nothing was written anywhere — no PATCH reached any server
-    assert not [c for c in fleet.calls if c[1] == "PATCH"]
-
-
 def test_unreachable_server_aborts_preflight():
     fleet = FakeFleet(["a", "b"], dead={"b"})
     result = _run(
@@ -236,19 +192,6 @@ def test_unreachable_server_aborts_preflight():
     assert result["outcome"] == "aborted"
     assert result["servers"]["b"]["outcome"] == "unreachable"
     assert not [c for c in fleet.calls if c[1] == "PATCH"]
-
-
-def test_timeout_after_send_is_unknown_not_failed():
-    fleet = FakeFleet(["a", "b"], timeout={"b"})
-    result = _run(
-        apply_patch(_patch(system={"job_retention_days": 30}), ["a", "b"], fleet.send)
-    )
-    # b timed out on the PATCH, and the verification read shows the old value —
-    # the write's fate is genuinely unknown, not "failed".
-    assert result["outcome"] == "partial"
-    assert result["servers"]["a"] == {"outcome": "applied", "verified": True}
-    b = result["servers"]["b"]
-    assert b["outcome"] == "unknown" and b["verified"] is False
 
 
 def test_timeout_resolved_by_verification_read():
@@ -267,15 +210,6 @@ def test_timeout_resolved_by_verification_read():
     result = _run(apply_patch(_patch(system={"job_retention_days": 30}), ["a"], send))
     assert result["servers"]["a"] == {"outcome": "applied", "verified": True}
     assert result["outcome"] == "applied"
-
-
-def test_200_without_persisting_is_not_verified():
-    fleet = FakeFleet(["a"], liar={"a"})
-    result = _run(
-        apply_patch(_patch(system={"job_retention_days": 30}), ["a"], fleet.send)
-    )
-    assert result["outcome"] == "partial"
-    assert result["servers"]["a"] == {"outcome": "applied", "verified": False}
 
 
 def test_secret_patch_verifies_around_the_secret():

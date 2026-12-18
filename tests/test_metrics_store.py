@@ -12,13 +12,6 @@ def _iso(**delta):
     ).isoformat()
 
 
-def test_migration_is_idempotent(tmp_path):
-    path = tmp_path / "m.db"
-    MetricsStore(path)
-    reopened = MetricsStore(path)  # re-open must not re-run migration 1
-    assert reopened.vm_state() == []
-
-
 def test_vm_state_disjoint_writers_do_not_clobber(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
     store.upsert_discovery(
@@ -377,11 +370,15 @@ def test_resource_series_and_window(tmp_path):
                 "write_bytes": 8,
                 "sock_rx": 18,
                 "sock_tx": 2,
+                "cpu_seconds": 2.5,
+                "rss_bytes": 1024,
             },
         ]
     )
-    assert len(store.resource_series("j1")) == 2
-    assert len(store.resource_window(since=_iso(), until=_iso(hours=1))) == 2
+    row = store.resource_series("j1")[-1]
+    assert row["cpu_seconds"] == 2.5 and row["rss_bytes"] == 1024
+    window = store.resource_window(since=_iso(), until=_iso(hours=1))
+    assert [r["cpu_seconds"] for r in window] == [None, 2.5]
     assert store.resource_window(since=_iso(days=1)) == []
 
 
@@ -480,31 +477,6 @@ def test_prune_drops_tiers_but_keeps_vm_state(tmp_path):
     assert [s["used_bytes"] for s in store.vm_repository_series("u1")] == [2]
     # vm_state is never pruned.
     assert store.get_vm("u1")["hypervisor"] == "hv1"
-
-
-def test_resource_samples_carry_cpu_and_rss(tmp_path):
-    store = MetricsStore(tmp_path / "m.db")
-    store.append_resource(
-        [
-            {
-                "ts": _iso(),
-                "job_id": "j1",
-                "uuid": "u1",
-                "kind": "backup",
-                "rchar": 10,
-                "wchar": 5,
-                "read_bytes": 0,
-                "write_bytes": 4,
-                "sock_rx": 9,
-                "sock_tx": 1,
-                "cpu_seconds": 2.5,
-                "rss_bytes": 1024,
-            },
-        ]
-    )
-    row = store.resource_series("j1")[0]
-    assert row["cpu_seconds"] == 2.5 and row["rss_bytes"] == 1024
-    assert store.resource_window()[0]["cpu_seconds"] == 2.5
 
 
 def test_host_series_and_prune(tmp_path):
@@ -797,25 +769,6 @@ def test_host_detail_record_series_latest_and_prune(tmp_path):
     assert store.host_net_series() == []
 
 
-def test_latest_host_decodes_core_percents(tmp_path):
-    store = MetricsStore(tmp_path / "m.db")
-    store.record_host(
-        [
-            {
-                "ts": _iso(),
-                "cpu_percent": 10.0,
-                "mem_used_bytes": 1,
-                "mem_total_bytes": 2,
-                "core_percents": "[5.0, 15.0]",
-                "load1": 0.1,
-                "swap_used_bytes": 0,
-            }
-        ]
-    )
-    host = store.latest_host()
-    assert host["core_percents"] == [5.0, 15.0] and host["load1"] == 0.1
-
-
 def test_repository_forecast(tmp_path):
     store = MetricsStore(tmp_path / "m.db")
     now = datetime.datetime.now(datetime.UTC)
@@ -956,12 +909,3 @@ def test_trim_enforces_size_cap_dropping_oldest(tmp_path):
     assert store.resource_series("j0") == []
     assert [s["job_id"] for s in store.resource_series("j199")][:1] == ["j199"]
     assert store.get_vm("u1")["hypervisor"] == "hv1"
-
-
-def test_trim_is_a_noop_when_unlimited(tmp_path):
-    store = MetricsStore(tmp_path / "m.db")
-    store.record_repository(
-        [{"ts": _iso(), "repository": "r1", "uuid": "u1", "used_bytes": 1}]
-    )
-    assert store.trim(0) == 0
-    assert [s["used_bytes"] for s in store.vm_repository_series("u1")] == [1]

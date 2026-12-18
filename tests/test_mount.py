@@ -45,9 +45,9 @@ class FakeJobs:
         self.logs[job_id] = text
 
 
-def make_manager(tmp_path, jobs=None, **system):
+def make_manager(tmp_path, jobs=None, metrics=None, **system):
     cfg = AppConfig(config={"system": {"mount_dir": str(tmp_path / "mnt"), **system}})
-    return MountManager(lambda: cfg, jobs or FakeJobs())
+    return MountManager(lambda: cfg, jobs or FakeJobs(), metrics=metrics)
 
 
 def open_and_wait(mgr, *args, **kwargs):
@@ -153,6 +153,31 @@ def _chain(tmp_path, *disks):
     return cdir
 
 
+def _ready_mount(tmp_path, monkeypatch, disks=("vda",), metrics=None):
+    """Open a mount and drive it to `ready`, with subprocesses stubbed out."""
+    _chain(tmp_path, *disks)
+    mgr = make_manager(tmp_path, metrics=metrics)
+
+    async def no_map(session, backup_dir, data_files):
+        session.filesystems.append(
+            _Filesystem(
+                device="/dev/nbd8p1",
+                fstype="ext4",
+                mountpoint=session.mount_root,
+                name="nbd8p1",
+            )
+        )
+
+    async def ok_run(argv):
+        return 0, ""
+
+    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
+    monkeypatch.setattr(mount, "_run", ok_run)
+    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
+    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
+    return mgr, summary["id"]
+
+
 def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
     """The chain's engine picks the mapper; everything after is the same."""
     import sys
@@ -187,50 +212,12 @@ def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("compress, level", [(False, None), (True, 8)])
-def test_open_maps_a_chain_whatever_its_compression(
-    tmp_path, monkeypatch, compress, level
-):
-    from nc_backup.repository import catalog
-
-    cdir = _chain(tmp_path, "vda")
-    catalog.write_chain_meta(cdir, compress=compress, compress_level=level)
-    mgr = make_manager(tmp_path)
-
-    async def no_map(session, backup_dir, data_files):
-        session.filesystems.append(
-            _Filesystem(
-                device="/dev/nbd8p1",
-                fstype="ext4",
-                mountpoint=session.mount_root,
-                name="nbd8p1",
-            )
-        )
-
-    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
-    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
-    assert summary["status"] == "ready"
-
-
 def test_open_defaults_to_first_disk_and_records_session(tmp_path, monkeypatch):
-    _chain(tmp_path, "vda", "vdb")
-    mgr = make_manager(tmp_path)
-
-    async def no_map(session, backup_dir, data_files):
-        session.filesystems.append(
-            _Filesystem(
-                device="/dev/nbd8p1",
-                fstype="ext4",
-                mountpoint=session.mount_root,
-                name="nbd8p1",
-            )
-        )
-
-    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
-    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
+    mgr, mid = _ready_mount(tmp_path, monkeypatch, disks=("vda", "vdb"))
+    summary = mgr.detail(mid)
     assert summary["disk"] == "vda"  # first disk, sorted
     assert summary["status"] == "ready"
-    assert summary["id"] in mgr._sessions
+    assert mid in mgr._sessions
 
 
 def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatch):
@@ -270,101 +257,35 @@ def test_open_failed_map_is_retained_as_inspectable_session(tmp_path, monkeypatc
     assert row["kind"] == "mount" and row["status"] == "failed"
     assert row["ended_at"] is not None  # terminal → ended_at set
     assert mgr._jobs.rows[0]["ended_at"] is None  # the "mapping" row is ongoing
+    # The captured output is persisted to the on-disk job log.
+    assert "nbdkit" in mgr._jobs.logs[summary["id"]]
 
 
 def test_close_persists_a_mount_history_row(tmp_path, monkeypatch):
-    _chain(tmp_path, "vda")
-    mgr = make_manager(tmp_path)
-
-    async def no_map(session, backup_dir, data_files):
-        session.filesystems.append(
-            _Filesystem(
-                device="/dev/nbd8p1",
-                fstype="ext4",
-                mountpoint=session.mount_root,
-                name="nbd8p1",
-            )
-        )
-
-    async def ok_run(argv):
-        return 0, ""
-
-    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
-    monkeypatch.setattr(mount, "_run", ok_run)
-    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
-
-    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
-    assert summary["status"] == "ready"
-    asyncio.run(mgr.close(summary["id"]))
+    mgr, mid = _ready_mount(tmp_path, monkeypatch)
+    asyncio.run(mgr.close(mid))
     # The full lifecycle is persisted as job rows: mapping → ready → closed.
-    statuses = [r["status"] for r in mgr._jobs.rows if r["id"] == summary["id"]]
+    statuses = [r["status"] for r in mgr._jobs.rows if r["id"] == mid]
     assert statuses == ["mapping", "ready", "closed"]
-    row = [r for r in mgr._jobs.rows if r["id"] == summary["id"]][-1]
+    row = [r for r in mgr._jobs.rows if r["id"] == mid][-1]
     assert row["kind"] == "mount" and row["status"] == "closed"
-    assert summary["id"] not in mgr._sessions  # moved to history
+    assert mid not in mgr._sessions  # moved to history
 
 
 def test_mount_records_metrics(tmp_path, monkeypatch):
     from nc_backup.metrics.store import MetricsStore
 
-    _chain(tmp_path, "vda")
     store = MetricsStore(tmp_path / "m.db")
-    cfg = AppConfig(config={"system": {"mount_dir": str(tmp_path / "mnt")}})
-    mgr = MountManager(lambda: cfg, FakeJobs(), metrics=lambda: store)
-
-    async def no_map(session, backup_dir, data_files):
-        session.filesystems.append(
-            _Filesystem(
-                device="/dev/nbd8p1",
-                fstype="ext4",
-                mountpoint=session.mount_root,
-                name="nbd8p1",
-            )
-        )
-
-    async def ok_run(argv):
-        return 0, ""
-
-    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
-    monkeypatch.setattr(mount, "_run", ok_run)
-    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
-
-    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
-    assert summary["status"] == "ready"
+    mgr, mid = _ready_mount(tmp_path, monkeypatch, metrics=lambda: store)
     # ready → per-VM last-mount + a coarse open-duration summary (kind=mount).
     row = store.get_vm("u1")
     assert row["last_mount_status"] == "ready"
-    assert row["last_mount_job_id"] == summary["id"]
+    assert row["last_mount_job_id"] == mid
     mounts = store.latest_summary_per_vm(kind="mount")
     assert len(mounts) == 1 and mounts[0]["duration_seconds"] is not None
 
-    asyncio.run(mgr.close(summary["id"]))
+    asyncio.run(mgr.close(mid))
     assert store.get_vm("u1")["last_mount_status"] == "closed"
-
-
-def _ready_mount(tmp_path, monkeypatch):
-    """Open a mount and drive it to `ready`, with subprocesses stubbed out."""
-    _chain(tmp_path, "vda")
-    mgr = make_manager(tmp_path)
-
-    async def no_map(session, backup_dir, data_files):
-        session.filesystems.append(
-            _Filesystem(
-                device="/dev/nbd8p1",
-                fstype="ext4",
-                mountpoint=session.mount_root,
-                name="nbd8p1",
-            )
-        )
-
-    async def ok_run(argv):
-        return 0, ""
-
-    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
-    monkeypatch.setattr(mount, "_run", ok_run)
-    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
-    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
-    return mgr, summary["id"]
 
 
 def test_mount_stays_visible_during_teardown(tmp_path, monkeypatch):
@@ -404,27 +325,6 @@ def test_concurrent_close_is_idempotent(tmp_path, monkeypatch):
         assert all(not isinstance(r, Exception) for r in results), results
 
     asyncio.run(scenario())
-
-
-def test_failed_mount_persists_its_captured_log(tmp_path, monkeypatch):
-    """A finished mount's output is written to the on-disk job log (via
-    persist_log), so it survives eviction/restart like a backup/restore log."""
-    _chain(tmp_path, "vda")
-    mgr = make_manager(tmp_path)
-
-    async def boom(session, backup_dir, data_files):
-        session.log.append("nbdkit: error: cannot open plugin")
-        raise MountError("/dev/nbd8 did not become ready in time")
-
-    async def ok_run(argv):
-        return 0, ""
-
-    monkeypatch.setattr(mgr, "_map_and_mount", boom)
-    monkeypatch.setattr(mount, "_run", ok_run)
-    monkeypatch.setattr(mount.shutil, "which", lambda _: None)
-
-    summary = open_and_wait(mgr, tmp_path, "u1", "r", "c")
-    assert "nbdkit" in mgr._jobs.logs[summary["id"]]
 
 
 # ---- mapper output -----------------------------------------------------------

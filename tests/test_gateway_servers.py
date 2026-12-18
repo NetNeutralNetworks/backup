@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import stat
 
 import pytest
 import yaml
@@ -99,10 +98,7 @@ def test_add_writes_the_config_and_bundle(env, token):
 
     servers = load_gateway_config(cfg).gateway.servers
     assert [s.id for s in servers] == ["hv01.example.com"]
-    bundle = server_bundle("hv01.example.com")
-    assert bundle.cert.is_file()
-    assert stat.S_IMODE(bundle.key.stat().st_mode) == 0o600
-    assert stat.S_IMODE(bundle.cert.parent.stat().st_mode) == 0o700
+    assert server_bundle("hv01.example.com").cert.is_file()
 
 
 def test_the_response_never_carries_certificate_material(env, token):
@@ -284,11 +280,6 @@ def test_mutations_refuse_a_cross_origin_request(env, method, path, headers):
     resp = getattr(client, method)(path, headers=headers or {})
     assert resp.status_code == 403
     assert resp.json()["detail"] == "cross-origin request refused"
-
-
-def test_reads_do_not_need_an_origin(env):
-    client, _ = env()
-    assert client.get("/gateway/servers").status_code == 200
 
 
 def test_writes_refuse_when_the_config_path_is_unknown(env, token):

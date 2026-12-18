@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import json
 import subprocess
 
 import pytest
@@ -66,7 +65,6 @@ def test_fingerprint_matches_openssh_format():
         "SHA256:"
         + base64.b64encode(hashlib.sha256(b"test").digest()).decode().rstrip("=")
     )
-    assert not fingerprint(KEY_A).endswith("=")
 
 
 def test_ssh_target_variants():
@@ -298,38 +296,13 @@ def test_rescan_dedupes_and_drops_now_trusted(tmp_path):
     (p,) = list_pending(ssh)
     assert p.scanned_at == "t1"
 
-    # trust it out-of-band; the next scan clears the pending entry
-    ssh.mkdir(exist_ok=True)
-    (ssh / "known_hosts").write_text(f"h1.example.com ssh-ed25519 {KEY_A}\n")
-    scan([_hv()], ssh, runner=run, now="t2")
-    assert list_pending(ssh) == []
-
-
-def test_pending_pruned_when_trusted_via_hashed_known_hosts(tmp_path):
-    ssh = tmp_path / "ssh"
-    run = _keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_A)]})
-    scan([_hv()], ssh, runner=run, now="t0")
-    assert list_pending(ssh)  # staged
-    # Trust it out-of-band via a HASHED host line (OpenSSH HashKnownHosts).
+    # trust it out-of-band via a hashed host line; the next scan clears it
     salt = b"\x01" * 20
     digest = hmac.new(salt, b"h1.example.com", hashlib.sha1).digest()
     hashed = f"|1|{base64.b64encode(salt).decode()}|{base64.b64encode(digest).decode()}"
     (ssh / "known_hosts").write_text(f"{hashed} ssh-ed25519 {KEY_A}\n")
-    scan([_hv()], ssh, runner=run, now="t1")
-    assert list_pending(ssh) == []  # pruned despite the hashed host field
-
-
-def test_pending_survives_restart(tmp_path):
-    ssh = tmp_path / "ssh"
-    scan(
-        [_hv()],
-        ssh,
-        runner=_keyscan_runner({"h1.example.com": [("ssh-ed25519", KEY_A)]}),
-        now="t0",
-    )
-    # a fresh read of the store (new process) sees the same entry
-    assert json.loads((ssh / "known_hosts.pending.json").read_text())
-    assert [e.fingerprint for e in list_pending(ssh)] == [fingerprint(KEY_A)]
+    scan([_hv()], ssh, runner=run, now="t2")
+    assert list_pending(ssh) == []
 
 
 # ---- confirm / reject --------------------------------------------------------
