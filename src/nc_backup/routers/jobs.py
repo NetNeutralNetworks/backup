@@ -328,8 +328,11 @@ async def trigger_restore(
     in each disk's original Ceph pool or in that of `pool`, a libvirt rbd pool
     from `…/pools?kind=rbd`; an existing image is never written to. `pool` is
     required for any other chain. Either way the target hypervisor must have
-    an active libvirt storage pool for where the images go, or the request is
-    refused.
+    an active libvirt storage pool for where the images go, or the job fails
+    before anything is written.
+
+    Returns once the restore is queued: the hypervisor and CloudStack are asked
+    in the job, which fails with the reason when they refuse it.
 
     A CloudStack zone defines no domain. There `mode` is `files_only`, or the
     disks are handed to CloudStack: `volumes` imports each as a volume of the

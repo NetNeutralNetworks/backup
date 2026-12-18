@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from conftest import FakeCloudStack, fake_locate
+from conftest import FakeCloudStack, fake_locate, restore_refusal
 from nc_backup.config import AppConfig, Hypervisor
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs import cloudstack as cs_jobs
@@ -207,6 +207,12 @@ def _restore(jm, cfg, cluster=1, **request):
     return asyncio.run(scenario())
 
 
+def _refusal(jm, cfg, cluster=1, **request) -> str:
+    target = cfg.clusters[cluster]
+    submit = jm.submit_restore(target, cfg.clusters[1].vms[0], **request)
+    return asyncio.run(restore_refusal(submit))
+
+
 def _writes_disks(tmp_path) -> str:
     """A virtnbdrestore that writes each disk it is asked for."""
     stub = tmp_path / "restore"
@@ -272,8 +278,8 @@ def test_a_new_vm_comes_from_the_description_saved_with_the_chain(
 ):
     api = FakeCloudStack()  # CloudStack no longer has the VM
     jm, cfg, chain, _ = _zone(tmp_path, monkeypatch, api, _writes_disks(tmp_path))
-    with pytest.raises(ValueError, match="neither CloudStack nor this backup"):
-        _restore(jm, cfg, pool=POOL, mode="new_vm")
+    refusal = _refusal(jm, cfg, pool=POOL, mode="new_vm")
+    assert "neither CloudStack nor this backup" in refusal
     (chain / restore.SPEC_FILE).write_text(restore.vm_spec(VM).model_dump_json())
     job = _restore(jm, cfg, pool=POOL, mode="new_vm")
     assert (job.status, job.error) == ("succeeded", None)
@@ -294,18 +300,16 @@ def test_requests_a_zone_does_not_take(tmp_path, monkeypatch):
         ({"mode": "volumes", "disks": ["vdc"]}, "disk 'vdc' is not in this backup"),
         ({"mode": "volumes", "until": "../x"}, "no usable VM definition"),
     ):
-        with pytest.raises(ValueError, match=why):
-            _restore(jm, cfg, pool=POOL, **request)
-    with pytest.raises(ValueError, match="takes a CloudStack zone"):
-        _restore(jm, cfg, cluster=0, pool=POOL, mode="volumes")
+        assert why in _refusal(jm, cfg, pool=POOL, **request)
+    refusal = _refusal(jm, cfg, cluster=0, pool=POOL, mode="volumes")
+    assert "takes a CloudStack zone" in refusal
     # A pool CloudStack does not have Up in this zone is no target.
     api.pools[0]["state"] = "Maintenance"
-    with pytest.raises(ValueError, match="not an Up pool of zone 'dc1'"):
-        _restore(jm, cfg, pool=POOL, mode="volumes")
+    refusal = _refusal(jm, cfg, pool=POOL, mode="volumes")
+    assert "not an Up pool of zone 'dc1'" in refusal
     api.pools[0]["state"] = "Up"
     api._vm = {**VM, "zonename": "dc2"}
-    with pytest.raises(ValueError, match="zone 'dc1' has no VM"):
-        _restore(jm, cfg, pool=POOL, mode="replace")
+    assert "zone 'dc1' has no VM" in _refusal(jm, cfg, pool=POOL, mode="replace")
     # Nothing was restored, asked of CloudStack or left reserved.
     assert api.jobs == [] and not list(pool.iterdir()) and jm._active == {}
 

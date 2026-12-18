@@ -677,8 +677,9 @@ class JobManager(
         """Run a job to its terminal state. Its main phase is the subprocess
         `argv`, or `primary` (given the log file, returning (rc, timed_out))
         when the phase is more than one command. `finish` runs once every
-        phase succeeded; the job fails when it raises. A backup comes with
-        `plan` instead, which yields those once it has found its VM."""
+        phase succeeded; the job fails when it raises. A backup or restore
+        comes with `plan` instead, which yields those once it has asked the
+        hypervisor."""
         log_file = None
         sampler: _ResourceSampler | None = None
         try:
@@ -703,6 +704,7 @@ class JobManager(
                     planned.recover_preflight,
                     planned.nbd_host,
                 )
+                extra_phases, finish = planned.extra_phases, planned.finish
             job.stepwise = primary is not None
             # Only a dir we create this run is safe to delete on failure/cancel;
             # continuing an existing chain must never remove its earlier backups.
@@ -877,7 +879,7 @@ class JobManager(
                     # It touched neither the hypervisor nor the chain, which is
                     # as the previous job left it.
                     job.chain_intact = not job.last_broken
-                    if job.status == "failed":
+                    if job.status == "failed" and job.kind == "backup":
                         await self._notify_failure(job)
                 elif job.status == "cancelled":
                     if job.recovered:

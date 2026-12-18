@@ -17,7 +17,7 @@ from compression import zstd
 
 import pytest
 
-from conftest import FakeCloudStack, fake_locate
+from conftest import FakeCloudStack, fake_locate, restore_refusal
 from nc_backup.repository import catalog
 from nc_backup.hypervisor import discovery, vmstate
 from nc_backup.jobs import cloudstack as cs_jobs
@@ -822,8 +822,8 @@ def test_restore_with_a_differential_uses_the_state_saved_with_it(
         await ok.done.wait()
         # One disk lost its differential: the disks no longer end together.
         (full.output_dir / f"vdb.diff.ncbackup.{diff.rbd.ident}.data").unlink()
-        with pytest.raises(ValueError, match="do not end at the same backup"):
-            await jm.submit_restore(cluster, cluster.vms[0])
+        refusal = await restore_refusal(jm.submit_restore(cluster, cluster.vms[0]))
+        assert "do not end at the same backup" in refusal
         return ok
 
     ok = asyncio.run(scenario())
@@ -1040,8 +1040,8 @@ def test_restore_without_saved_image_parameters_says_so(tmp_path, monkeypatch, l
     # Parameters that are no use in a command refuse the restore.
     for bad in ("[]", '{"object_size": "4M; reboot"}', '{"data_pool": "-x"}'):
         saved.write_text(bad)
-        with pytest.raises(ValueError, match="unusable image parameters"):
-            asyncio.run(scenario())
+        job = asyncio.run(scenario())
+        assert job.status == "failed" and "unusable image parameters" in job.error
     assert lab.images() == [image]
 
 
@@ -1161,19 +1161,24 @@ def test_restore_requests_the_chain_cannot_serve(tmp_path, monkeypatch, lab):
             ({"pool": "scratchpool"}, "Ceph pool 'scratch': rbd pool stats failed"),
         ):
             (lab.path / "fail").write_text("pool" if "stats" in message else "")
-            with pytest.raises(ValueError, match=message):
-                await jm.submit_restore(cluster, cluster.vms[0], **request)
+            refusal = await restore_refusal(
+                jm.submit_restore(cluster, cluster.vms[0], **request)
+            )
+            assert message in refusal
         # `pool` is a libvirt rbd pool on the target, not a Ceph pool name.
-        with pytest.raises(
-            discovery.PoolNotFound, match="Ceph RBD storage pool 'scratch'"
-        ):
-            await jm.submit_restore(cluster, cluster.vms[0], pool="scratch")
+        refusal = await restore_refusal(
+            jm.submit_restore(cluster, cluster.vms[0], pool="scratch")
+        )
+        assert "Ceph RBD storage pool 'scratch'" in refusal
         # A host without a libvirt rbd pool for the images' Ceph pool is no
         # target, nor is one whose pool is not active.
         for listed in ("scratchpool", ""):
             (lab.path / "pools").write_text(listed)
-            with pytest.raises(ValueError, match="no active libvirt rbd pool for"):
-                await jm.submit_restore(cluster, cluster.vms[0])
+            refusal = await restore_refusal(jm.submit_restore(cluster, cluster.vms[0]))
+            assert "no active libvirt rbd pool for" in refusal
+        # A restore that got no further left the chain as it was: the next
+        # backup continues it.
+        assert not jm._last_job_broken(cluster.vms[0].uuid)
 
     asyncio.run(scenario())
     assert lab.images() == [] and jm._active == {}
@@ -1508,8 +1513,10 @@ def test_restore_into_a_zone_hands_the_images_to_cloudstack(tmp_path, monkeypatc
     ]
     assert [c for c, _ in api.jobs][2:] == ["detachVolume"] + ["attachVolume"] * 2
     # No description of the VM to deploy one from: refused before any image.
-    with pytest.raises(ValueError, match="neither CloudStack nor this backup"):
-        asyncio.run(jm.submit_restore(zone, zone.vms[0], mode="new_vm"))
+    refusal = asyncio.run(
+        restore_refusal(jm.submit_restore(zone, zone.vms[0], mode="new_vm"))
+    )
+    assert "neither CloudStack nor this backup" in refusal
     api.refuse = {"importVolume"}
 
     async def again():

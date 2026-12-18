@@ -1413,11 +1413,11 @@ def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path, monkeypatch)
         )
         rows = c.get(f"/api/v1/backups?uuid={uuid}").json()["backups"]
         assert rows[0]["engine"] == "rbd"
-        resp = c.post(f"/api/v1/vms/{uuid}/restore", json=body)
-        assert (
-            resp.status_code == 400
-            and "no usable VM definition" in resp.json()["detail"]
-        )
+        # Read in the job: the restore is queued, then fails on it.
+        job = c.post(f"/api/v1/vms/{uuid}/restore", json=body).json()
+        assert _wait(c, job["id"]) == "failed"
+        error = c.get(f"/api/v1/jobs/{job['id']}").json()["error"]
+        assert "no usable VM definition" in error
 
 
 def test_restore_with_raw_disks_defines_no_vm(tmp_path, monkeypatch):
@@ -1589,8 +1589,9 @@ def test_restore_onto_different_cluster(tmp_path, monkeypatch):
         )
         assert resp.status_code == 202
         job = resp.json()
-        assert job["cluster"] == "c2" and job["hypervisor"] == "hv2"
         assert _wait(c, job["id"]) == "succeeded"
+        job = c.get(f"/api/v1/jobs/{job['id']}").json()
+        assert job["cluster"] == "c2" and job["hypervisor"] == "hv2"
 
 
 def test_restore_per_disk_files_only(tmp_path, monkeypatch):
@@ -1713,7 +1714,11 @@ def test_restore_rejects_unknown_pool(tmp_path, monkeypatch):
                 "target_hypervisor": "hv1",
             },
         )
-        assert resp.status_code == 400 and "bad" in resp.json()["detail"]
+        # The pools are the hypervisor's to tell: asked in the job.
+        assert resp.status_code == 202
+        job = resp.json()
+        assert _wait(c, job["id"]) == "failed"
+        assert "bad" in c.get(f"/api/v1/jobs/{job['id']}").json()["error"]
 
 
 def test_restore_unknown_vm_and_missing_pool(tmp_path):

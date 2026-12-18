@@ -60,13 +60,15 @@ class _Skipped(Exception):
 
 @dataclass
 class _Plan:
-    """What `_run` needs to run a backup, from `_plan_backup`."""
+    """What `_run` needs to run a job, from `_plan_backup` or `_plan_restore`."""
 
     argv: list[str]
     mkdirs: list[pathlib.Path]
     recover_preflight: bool = False
     nbd_host: str | None = None
     primary: "Callable[[TextIO | None], Awaitable[tuple[int, bool]]] | None" = None
+    extra_phases: list[list[str]] = field(default_factory=list)
+    finish: "Callable[[TextIO | None], Awaitable[None]] | None" = None
 
 
 @dataclass
