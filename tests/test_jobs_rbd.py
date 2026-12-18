@@ -190,6 +190,10 @@ elif sub == "pool-dumpxml":
     access = state / "pool-access"
     access = access.read_text() if access.exists() else ""
     print(f"<pool type='rbd'><name>{sys.argv[4]}</name><source><name>{ceph}</name>{access}</source></pool>")
+elif sub == "secret-dumpxml":
+    # state/secrets: the libvirt secrets the host has.
+    secrets = state / "secrets"
+    sys.exit(0 if secrets.exists() and sys.argv[4] in secrets.read_text() else 1)
 elif sub == "dominfo":
     print("Autostart:      " + ("enable" if (state / "autostart").exists() else "disable"))
 elif sub == "domuuid":
@@ -1134,10 +1138,11 @@ def test_a_host_without_the_vms_ceph_client_restores_as_its_pool(
     jm, cfg = _manager(tmp_path, name="web")
     chain = asyncio.run(_backup(jm, cfg)).output_dir
     secret = "5ec2e7e7-0000-4000-8000-000000000001"
-    (lab.path / "pool-access").write_text(
+    access = (
         f"<host name='mon1' port='6789'/><auth type='ceph' username='pools'>"
         f"<secret uuid='{secret}'/></auth>"
     )
+    (lab.path / "pool-access").write_text(access)
     asked = []
 
     def pool_stats(hv, image, args, record):
@@ -1176,6 +1181,31 @@ def test_a_host_without_the_vms_ceph_client_restores_as_its_pool(
             redefine=False,
             disks=[],
         )
+    (lab.path / "pool-access").write_text(access)
+    # A disk left in its own pool: where the host lacks the secret its saved
+    # definition names, the restore is that pool's too.
+    theirs = "5ec2e7e7-0000-4000-8000-000000000002"
+    config = next(chain.glob("vmconfig.*.xml"))
+    auth = f"<auth username='vm'><secret type='ceph' uuid='{theirs}'/></auth>"
+    config.write_text(
+        config.read_text().replace("<target dev='vda'/>", f"{auth}<target dev='vda'/>")
+    )
+    plans = []
+    for known in (theirs, ""):
+        (lab.path / "secrets").write_text(known)
+        plan = jm._rbd_restore_plan(
+            cfg.clusters[0].hypervisors[0],
+            *(chain.parents[2], UUID, chain.parent.name, chain.name),
+            pool=None,
+            pools={"vms": "libvirt", "scratchpool": "scratch"},
+            until=None,
+            name="web",
+            redefine=False,
+            disks=[],
+        )
+        ((image, _),) = plan.disks.values()
+        plans.append((image.pool, image.auth.user))
+    assert plans == [("libvirt", "vm"), ("libvirt", "pools")]
 
 
 def test_restore_never_touches_an_existing_image(tmp_path, monkeypatch, lab):

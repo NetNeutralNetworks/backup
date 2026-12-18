@@ -349,6 +349,61 @@ def test_restore_job(tmp_path, hypervisor, compress):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
+def test_a_host_without_the_vms_ceph_secret_restores_as_its_pool(tmp_path, hypervisor):
+    """A backup whose definition names a libvirt secret this host does not
+    have, as one taken in another cluster does: its disks come back in their
+    own pool as that libvirt pool reaches Ceph, and the copy starts."""
+    cfg = AppConfig(
+        repositories={"repositories": [{"name": "lab", "dir": str(tmp_path / "repo")}]},
+        clusters=[
+            {
+                "name": "lab",
+                "hypervisors": [hypervisor],
+                "vms": [{"uuid": RBD_TWO, "name": "rbd-twodisk"}],
+            }
+        ],
+    )
+    jm = JobManager(lambda: cfg)
+    cluster = cfg.clusters[0]
+    before = set(_virsh("list", "--all", "--name").stdout.split())
+    elsewhere = "0e15e000-0000-4000-8000-000000000001"
+
+    async def scenario():
+        vm = cluster.vms[0]
+        full = await jm.submit_backup(cluster, vm, None)
+        await full.done.wait()
+        (config,) = full.output_dir.glob("vmconfig.*.xml")
+        (theirs,) = {i.auth.secret for i in full.rbd.disks.values()}
+        config.write_text(config.read_text().replace(theirs, elsewhere))
+        restore = await jm.submit_restore(cluster, vm)
+        await restore.done.wait()
+        return full, restore, theirs
+
+    full, restore, theirs = asyncio.run(scenario())
+    copies = set(_virsh("list", "--all", "--name").stdout.split()) - before
+    restored: list[rbd.Image] = []
+    try:
+        for job in (full, restore):
+            assert (job.status, job.error) == ("succeeded", None), job.lines[-5:]
+        (name,) = copies
+        disks = discovery.parse_disks(_virsh("dumpxml", name).stdout)
+        restored = [d.rbd for d in disks if d.rbd is not None]
+        # The pool of the guest's own Ceph pool names the secret the host has.
+        assert {i.auth.secret for i in restored} == {theirs}
+        assert _virsh("start", name).returncode == 0
+        assert _virsh("domstate", name).stdout.strip() == "running"
+    finally:
+        for name in copies:
+            _virsh("destroy", name)
+            _virsh("undefine", name)
+        for image in restored:
+            _rbd(image, rbd.remove(image))
+        for image in full.rbd.disks.values() if full.rbd else ():
+            for snap in rbd.parse_snap_names(_rbd(image, rbd.snap_ls(image)).stdout):
+                if snap.startswith(rbd.SNAP_PREFIX):
+                    _rbd(image, rbd.snap_rm(image, snap))
+
+
 def test_differential_restores_to_its_moment(tmp_path, hypervisor):
     """Full, then two differentials: each exports from the full's snapshot and
     leaves it the only one. The second is taken with the guest paused, next to
