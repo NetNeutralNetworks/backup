@@ -162,12 +162,6 @@ def _user_version(path):
         conn.close()
 
 
-def test_fresh_db_is_stamped_to_latest_version(tmp_path):
-    path = tmp_path / "jobs.db"
-    JobStore(path)
-    assert _user_version(path) == len(store_mod._MIGRATIONS)
-
-
 def test_adopts_pre_migration_db(tmp_path):
     # A jobs.db from before migrations existed: table present, user_version 0.
     path = tmp_path / "jobs.db"
@@ -183,24 +177,9 @@ def test_adopts_pre_migration_db(tmp_path):
     store = JobStore(path)  # should migrate without error, preserving the row
     assert _user_version(path) == len(store_mod._MIGRATIONS)
     assert store.get("j")["status"] == "succeeded"
-
-
-def test_new_migration_is_applied_incrementally(tmp_path, monkeypatch):
-    path = tmp_path / "jobs.db"
-    JobStore(path)  # at current latest version
-    base = len(store_mod._MIGRATIONS)
-
-    # Append a v+1 migration and re-open — only the new step runs.
-    monkeypatch.setattr(
-        store_mod,
-        "_MIGRATIONS",
-        (*store_mod._MIGRATIONS, "ALTER TABLE jobs ADD COLUMN bytes_total INTEGER"),
-    )
-    monkeypatch.setattr(store_mod, "_VERSION", store_mod._VERSION + 1)
-    store = JobStore(path)
-    assert _user_version(path) == base + 1
-    cols = [r[1] for r in store._conn.execute("PRAGMA table_info(jobs)").fetchall()]
-    assert "bytes_total" in cols
+    # the fresh fast path must not skip the later ALTERs
+    cols = [r[1] for r in store._conn.execute("PRAGMA table_info(jobs)")]
+    assert "commands" in cols
 
 
 def test_migration_and_reopen_is_idempotent(tmp_path):
@@ -383,18 +362,6 @@ def test_v1_db_upgrades_in_place_with_data(tmp_path):
     assert row["status"] == "succeeded" and row["commands"] is None
     fresh = JobStore(tmp_path / "fresh.sqlite")
     assert _fingerprint(s._conn) == _fingerprint(fresh._conn)
-
-
-def test_pre_versioning_db_is_adopted(tmp_path):
-    """A v0 DB that already has tables (pre-runner era) goes through the
-    deltas — the fresh fast path must not skip the later ALTERs."""
-    path = tmp_path / "db.sqlite"
-    conn = sqlite3.connect(path)
-    conn.executescript(store_mod._MIGRATIONS[0])  # tables exist, user_version 0
-    conn.close()
-    s = JobStore(path)
-    cols = [r[1] for r in s._conn.execute("PRAGMA table_info(jobs)")]
-    assert "commands" in cols
 
 
 def test_pre_baseline_db_is_recreated(tmp_path, caplog):

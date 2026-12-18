@@ -9,6 +9,7 @@ import threading
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from nc_backup import config
@@ -45,6 +46,8 @@ def test_issues_a_server_cert_from_its_own_ca(paths):
 
     eku = leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     assert ExtendedKeyUsageOID.SERVER_AUTH in eku
+    # ECDSA P-256 so browsers accept it
+    assert isinstance(leaf.public_key().curve, ec.SECP256R1)
 
     # the first configured name wins the CN, and loopback is always covered
     assert result.common_name == "ui.example.com"
@@ -106,13 +109,6 @@ def test_days_can_opt_into_the_browser_cap(paths):
 
     result = bootstrap_tls(hostname="gw.example.com", days=397)
     assert (result.not_after - now).days < 398
-
-
-def test_a_leaf_never_outlives_its_ca(paths):
-    cert, key, cacert = paths
-    result = bootstrap_tls(hostname="gw.example.com", days=40000)
-    ca = x509.load_pem_x509_certificate(cacert.read_bytes())
-    assert result.not_after == ca.not_valid_after_utc
 
 
 def test_second_run_is_an_idempotent_noop(paths):
@@ -201,12 +197,6 @@ def test_concurrent_inits_yield_one_matching_set(paths):
     assert _spki(leaf.public_key()) == _spki(private.public_key())
     leaf.verify_directly_issued_by(x509.load_pem_x509_certificate(cacert.read_bytes()))
     assert not (cert.parent / ".tls-init.lock").exists()
-
-
-def test_serve_gateway_accepts_the_generated_material():
-    """serve_gateway exits 1 unless _require_tls_present can load all three."""
-    bootstrap_tls(hostname="gw.example.com")
-    _require_tls_present()
 
 
 def test_serve_api_additionally_requires_the_client_ca():

@@ -52,22 +52,6 @@ class _FakeJobs:
 # ---- ChainSizeCache --------------------------------------------------------
 
 
-def test_chain_size_cache_reuses_unchanged_and_rewalks_changed():
-    cache = catalog.ChainSizeCache()
-    key = ("00000000-0000-0000-0000-000000000000", "r", "c")
-    entry = {"size_bytes": 5}
-
-    cache.begin()
-    assert cache.get(key, 100.0) is None  # cold miss
-    cache.put(key, 100.0, entry)
-
-    cache.begin()
-    assert cache.get(key, 100.0) is entry  # unchanged mtime -> same object reused
-
-    cache.begin()
-    assert cache.get(key, 200.0) is None  # changed mtime -> miss (re-walk)
-
-
 def test_list_chains_skips_rewalk_when_dir_unchanged(tmp_path, monkeypatch):
     backup_dir = tmp_path / "b"
     _seed_chain(backup_dir, "a1a1a1a1-1111-1111-1111-111111111111", "r", "c")

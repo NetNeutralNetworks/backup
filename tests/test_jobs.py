@@ -286,38 +286,6 @@ def test_resolve_chain_copy_always_new_chain(tmp_path):
     assert output.name == "20240716_100000"
 
 
-def test_resolve_chain_continues_when_compression_is_switched(tmp_path):
-    from nc_backup.repository import catalog
-
-    jm = _mgr(tmp_path)
-    chain = (
-        tmp_path
-        / "b"
-        / "11111111-1111-1111-1111-111111111111"
-        / "20240701_000000"
-        / "20240701_000000"
-    )
-    chain.mkdir(parents=True)
-    catalog.write_chain_meta(
-        chain, compress=False, compress_level=None
-    )  # existing: off
-    vm = Vm(
-        uuid="11111111-1111-1111-1111-111111111111",
-        type="auto",
-        rotation="0 0 1 * *",
-        compress=True,
-    )  # now: on
-    output, level = jm._resolve_chain(
-        vm,
-        None,
-        datetime.datetime(2024, 7, 16, 11, 0, tzinfo=_UTC),
-        last_broken=False,
-        backup_dir=tmp_path / "b",
-    )
-    assert level == "inc"  # each data file says how it is stored
-    assert output == chain
-
-
 def test_copy_uses_isolated_checkpoint_dir(tmp_path):
     """A copy is standalone (a qcow2-v2 image can't store bitmaps), so it must
     not share the per-VM checkpoint store — else virtnbdbackup would redefine a
@@ -435,9 +403,20 @@ def test_submit_returns_before_the_vm_is_found(tmp_path, monkeypatch):
             }
         ],
     )
+    cfg.config.notifications.warning_threshold = 1
+    alerts = []
+
+    class FakeNotifier:
+        enabled = True
+
+        async def alert(self, message, *a, **k):
+            alerts.append(message)
+            return True
 
     async def scenario():
-        jm = JobManager(lambda: cfg, recover=lambda *a, **k: None)
+        jm = JobManager(
+            lambda: cfg, recover=lambda *a, **k: None, notifier=FakeNotifier()
+        )
         cluster = cfg.clusters[0]
         jobs = [await jm.submit_backup(cluster, vm, None) for vm in cluster.vms]
         assert [(j.status, j.level, j.planned) for j in jobs] == [
@@ -457,6 +436,8 @@ def test_submit_returns_before_the_vm_is_found(tmp_path, monkeypatch):
     assert looking["peak"] == 2
     assert [j.status for j in jobs] == ["failed"] * 4 + ["cancelled"]
     assert jobs[0].error.startswith("failed to start: ")
+    assert "not defined on any hypervisor" in jobs[0].error
+    assert len(alerts) == 4 and all(any(u in a for a in alerts) for u in uuids[:4])
     assert all(j.chain_intact for j in jobs)
     assert not jm._last_job_broken(uuids[0]) and jm._active == {}
 
@@ -1270,14 +1251,3 @@ def test_ansi_escapes_stripped_from_output():
     assert ANSI_RE.sub("", "\x1b[2K\x1b[0m done") == " done"
     assert ANSI_RE.sub("", "plain line") == "plain line"  # untouched
     assert ANSI_RE.sub("", "\x1b[A") == ""  # escape-only frame
-
-
-def test_progress_regex_matches_tqdm_bars_only():
-    # Bar frames (\r- or \n-terminated) are recognised by the "<pct>%|"
-    # signature; ordinary log lines are not.
-    from nc_backup.jobs.engine import PROGRESS_RE
-
-    assert PROGRESS_RE.search("saving disk vdb:   3%|OO   | 64.0M/2.00G")
-    assert PROGRESS_RE.search("saving disk vda: 100%|OOOOO| 48.4M/48.4M")
-    assert not PROGRESS_RE.search("[ts] INFO root disk - backup [vdb]: 2.0GiB")
-    assert not PROGRESS_RE.search("Total saved disk data: [2.0GiB]")

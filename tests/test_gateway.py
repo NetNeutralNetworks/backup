@@ -488,12 +488,6 @@ def test_login_works_against_a_hashed_stored_password(monkeypatch):
             ).status_code
             == 401
         )
-        assert (
-            c.post(
-                "/auth/login", json={"username": "admin", "password": "no"}
-            ).status_code
-            == 401
-        )
 
 
 # ---- user assertions minted for the backend ---------------------------------
@@ -565,6 +559,26 @@ def test_proxy_mints_signed_user_assertion(certs, monkeypatch):
     assert claims["aud"] == ASSERTION_AUD
     # The claim names the TLS-verified backend host, not the config entry id.
     assert claims["server"] == "a.example"
+
+
+def test_proxy_write_invalidates_shared_fleet_reads(certs, monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    app = gateway_app.create_app(_cfg_signed(certs))
+    calls = _stub_upstreams(app)
+
+    def sweeps():
+        return calls.count(("a", "/api/v1/clusters"))
+
+    with TestClient(app, base_url="https://testserver") as tc:
+        tc.post("/auth/login", json={"username": "u", "password": "pw"})
+        tc.get("/fleet/clusters")
+        tc.get("/s/a/api/v1/status")  # a proxied read keeps the shared result
+        tc.get("/fleet/clusters")
+        assert sweeps() == 1
+        write = tc.post("/s/a/api/v1/schedules/oneoff", json={}, headers=_ORIGIN)
+        assert write.status_code == 200
+        tc.get("/fleet/clusters")
+        assert sweeps() == 2
 
 
 def test_browser_supplied_assertion_is_stripped(certs, monkeypatch):

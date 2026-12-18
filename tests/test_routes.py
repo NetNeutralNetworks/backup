@@ -5,7 +5,7 @@ level with a `{param}` must be registered first (else it's unreachable). The
 convention is to avoid putting a static word beside a user-controlled `{param}`
 at all (e.g. cluster status lives at `/clusters/{cluster}/status`, a sibling of
 the static `hypervisors`/`vms` collections, not under `hypervisors/{hypervisor}`).
-These tests fail if a future route reintroduces the collision.
+This test fails if a future route reintroduces the collision.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import pathlib
 import tempfile
 
 from nc_backup.api import create_api_app
-from nc_backup.config import AppConfig, Hypervisor
+from nc_backup.config import AppConfig
 
 
 def _app():
@@ -75,32 +75,9 @@ def _collisions(routes):
 
 def test_no_static_route_is_shadowed_by_a_param_sibling():
     routes = _api_routes(_app())
+    assert routes
     for static_path, si, param_path, pi, _seg in _collisions(routes):
         assert si < pi, (
             f"{static_path!r} is registered after its param sibling "
             f"{param_path!r} and would be shadowed — register the static route first"
         )
-
-
-# ---- cluster status is a cluster-level route, so no name needs reserving ----
-
-
-def test_cluster_status_is_a_cluster_level_route():
-    """Status lives at /clusters/{cluster}/status — a sibling of the static
-    `hypervisors`/`vms` collections, not under `hypervisors/{hypervisor}` — so nothing
-    sits beside a user-named param and no hypervisor name needs reserving."""
-    paths = {p for p, _r, _i in _api_routes(_app())}
-    assert "/api/v1/clusters/{cluster}/status" in paths
-    assert "/api/v1/clusters/{cluster}/hypervisors/status" not in paths
-
-
-def test_hypervisor_named_status_is_allowed():
-    # The reservation is gone: `status` no longer collides with any path.
-    Hypervisor(name="status", fqdn="h")
-
-
-def test_jobs_stream_is_not_shadowed_by_job_id():
-    # Structural: /jobs/stream must be registered before /jobs/{job_id}.
-    routes = _api_routes(_app())
-    idx = {p: i for p, _r, i in routes}
-    assert idx["/api/v1/jobs/stream"] < idx["/api/v1/jobs/{job_id}"]

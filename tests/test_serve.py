@@ -1,5 +1,6 @@
 import logging
 import os
+import ssl
 
 import pytest
 
@@ -8,13 +9,7 @@ from nc_backup.serve import _require_config_dir, serve_api
 
 
 def _stub_ui_server(monkeypatch):
-    """Stop serve_gateway from actually binding/serving.
-
-    It now runs `uvicorn.Server(config).run(sockets=_listen_sockets(...))`
-    (like serve_api, for dual-stack IPv6/IPv4). Replace the server with a
-    capture, and _listen_sockets with a no-op so nothing is bound. Returns the
-    captured `{config, sockets}`.
-    """
+    """Stop serve_gateway from binding/serving; returns the captured uvicorn config."""
     import uvicorn
 
     from nc_backup import serve as serve_mod
@@ -26,7 +21,7 @@ def _stub_ui_server(monkeypatch):
             captured["config"] = config
 
         def run(self, sockets=None):
-            captured["sockets"] = sockets
+            pass
 
     monkeypatch.setattr(uvicorn, "Server", _FakeServer)
     monkeypatch.setattr(serve_mod, "_listen_sockets", lambda host, port: [])
@@ -61,9 +56,8 @@ def test_require_config_dir_exits_when_not_writable(tmp_path):
         d.chmod(0o700)  # let pytest clean up
 
 
-def test_serve_api_exits_when_tls_material_missing(tmp_path):
-    # The server does not generate PKI; it must fail fast (with the pki-init
-    # hint) when the fixed cert/key/cacert paths hold nothing.
+def test_serve_api_exits_when_tls_material_missing(tmp_path, caplog):
+    # The server never generates PKI: it fails fast with the init hint.
     config_path = tmp_path / "config.yaml"
     service = cfgmod.ApiServiceConfig()
     import yaml
@@ -72,6 +66,7 @@ def test_serve_api_exits_when_tls_material_missing(tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         serve_api(config_path)
     assert excinfo.value.code == 1
+    assert "nbctl tls init" in caplog.text
 
 
 # ---- gateway (serve-gateway) selection --------------------------------------
@@ -117,101 +112,59 @@ def test_listen_sockets_ipv6_wildcard_is_dual_stack():
             s.close()
 
 
-def test_serve_gateway_without_cert_exits(tmp_path):
-    from nc_backup.serve import serve_gateway
+def test_require_tls_present_rejects_mismatched_key(certs, caplog):
+    import pathlib
 
-    p = _service_file(tmp_path, {})  # HTTPS-only, but no tls cert
+    from nc_backup.serve import _require_tls_present
+
+    _stage_tls(certs)
+    cfgmod.server_key().write_bytes(pathlib.Path(certs["client.key"]).read_bytes())
     with pytest.raises(SystemExit):
-        serve_gateway(p)
+        _require_tls_present()
+    assert "not loadable" in caplog.text
 
 
 def test_serve_gateway_https_uses_shared_cert(tmp_path, monkeypatch, certs):
-    import yaml
-    from nc_backup.config import GatewayServiceConfig
     from nc_backup.serve import serve_gateway
 
-    # the shared tls cert at the fixed paths — real PEM (serve validates it loads)
     _stage_tls(certs)
-    p = tmp_path / "config.yaml"
-    svc = GatewayServiceConfig.model_validate(
-        {"gateway": {"servers": [{"id": "s", "label": "S", "url": "https://x"}]}}
+    p = _service_file(
+        tmp_path, {"servers": [{"id": "s", "label": "S", "url": "https://x"}]}
     )
-    p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
     captured = _stub_ui_server(monkeypatch)
     # avoid building real ssl contexts from absent per-server bundle paths
     from nc_backup.gateway import app as gateway_app
 
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     serve_gateway(p)
-    assert captured["config"].ssl_certfile == str(cfgmod.server_cert())
-    assert captured["config"].ssl_keyfile == str(cfgmod.server_key())
-    assert captured["sockets"] == []  # bound via _listen_sockets, not host
+    cfg = captured["config"]
+    assert cfg.ssl_certfile == str(cfgmod.server_cert())
+    assert cfg.ssl_keyfile == str(cfgmod.server_key())
+    assert cfg.ssl.verify_mode == ssl.CERT_NONE  # browsers: no client cert
 
 
-def test_serve_gateway_hashes_password_and_generates_session_secret(
-    tmp_path, monkeypatch, certs
-):
-    import yaml
+def test_serve_gateway_exits_without_tls_material(tmp_path, monkeypatch, caplog):
+    from nc_backup.serve import serve_gateway
+
+    captured = _stub_ui_server(monkeypatch)
+    with pytest.raises(SystemExit) as excinfo:
+        serve_gateway(_service_file(tmp_path, {}))
+    assert excinfo.value.code == 1 and "nbctl tls init" in caplog.text
+    assert "config" not in captured  # no listener was started
+
+
+def test_serve_gateway_hardens_its_config(tmp_path, monkeypatch, certs):
     from nc_backup.auth import passwords
-    from nc_backup.config import GatewayServiceConfig, load_gateway_config
+    from nc_backup.config import load_gateway_config
     from nc_backup.serve import serve_gateway
 
     _stage_tls(certs)
-    p = tmp_path / "config.yaml"
-    svc = GatewayServiceConfig.model_validate(
-        {
-            "gateway": {  # plaintext pw, no session_secret
-                "auth": {
-                    "mode": "local",
-                    "local": {"users": [{"username": "admin", "password": "changeme"}]},
-                }
-            },
-        }
-    )
-    p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
+    users = [{"username": "admin", "password": "changeme"}]
+    p = _service_file(tmp_path, {"auth": {"mode": "local", "local": {"users": users}}})
     _stub_ui_server(monkeypatch)
     serve_gateway(p)
-
-    reloaded = load_gateway_config(p)
-    stored = reloaded.gateway.auth.local.users[0].password
-    assert passwords.is_hashed(stored)  # plaintext hashed + written back
-    assert passwords.verify_password("changeme", stored)  # still verifies
-    assert reloaded.gateway.session_secret  # generated + persisted
-    secret1 = reloaded.gateway.session_secret
-
-    # Idempotent: a second start doesn't re-hash or regenerate.
-    serve_gateway(p)
-    reloaded2 = load_gateway_config(p)
-    assert reloaded2.gateway.auth.local.users[0].password == stored
-    assert reloaded2.gateway.session_secret == secret1
-
-
-def test_serve_gateway_hardening_preserves_tls(tmp_path, monkeypatch, certs):
-    # serve-gateway hardens (writes) only the `gateway` section; the co-resident
-    # `tls` section in the gateway file is preserved.
-    import yaml
-    from nc_backup.config import GatewayServiceConfig, load_gateway_config
-    from nc_backup.serve import serve_gateway
-
-    _stage_tls(certs)
-    p = tmp_path / "config.yaml"
-    svc = GatewayServiceConfig.model_validate(
-        {
-            "tls": {"server_names": ["keep.example"]},
-            "gateway": {
-                "auth": {
-                    "mode": "local",
-                    "local": {"users": [{"username": "a", "password": "p"}]},
-                }
-            },
-        }
-    )
-    p.write_text(yaml.safe_dump(svc.model_dump(mode="json")))
-    _stub_ui_server(monkeypatch)
-    serve_gateway(p)
-    got = load_gateway_config(p)
-    assert got.tls.server_names == ["keep.example"]  # tls preserved across harden
-    assert got.gateway.session_secret  # gateway section was written
+    stored = load_gateway_config(p).gateway.auth.local.users[0].password
+    assert passwords.is_hashed(stored)
 
 
 def test_shutdown_cancelled_filter_drops_only_shutdown_noise():

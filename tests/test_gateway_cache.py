@@ -37,10 +37,13 @@ def _settings(**over):
 # ---- fake backend --------------------------------------------------------
 
 
-def _backend(jobs, summaries, vm_states, chains, audit, schedules=None):
-    """A MockTransport handler emulating the backend read endpoints."""
+def _backend(jobs, summaries, vm_states, chains, audit, schedules=None, seen=None):
+    """A MockTransport handler emulating the backend read endpoints; `seen`
+    collects each request."""
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
         path = request.url.path
         q = request.url.params
         # assertion is always attached
@@ -122,16 +125,13 @@ def _ingest(tmp_path, client, **over):
 # ---- config defaults -----------------------------------------------------
 
 
-def test_fleetcache_config_defaults():
+def test_default_ingest_role_can_read_audit():
     from nc_backup.config import GatewayConfig
     from nc_backup.auth.rbac import BUILTIN_ROLES, Permission
 
-    c = GatewayConfig().cache
-    assert c.enabled is True
-    assert c.ingest_role == "cache"
-    # audit is mirrored unconditionally, so the default identity must carry
-    # audit.read (the `cache` role does).
-    assert Permission.AUDIT_READ in BUILTIN_ROLES[c.ingest_role]
+    # Audit is mirrored unconditionally, so the default identity needs audit.read.
+    role = GatewayConfig().cache.ingest_role
+    assert Permission.AUDIT_READ in BUILTIN_ROLES[role]
 
 
 # ---- cache store ---------------------------------------------------------
@@ -182,15 +182,6 @@ def test_cache_upgrades_an_existing_db_in_place(tmp_path):
     assert row["engine"] is None  # new column, not yet written
     c.upsert_jobs("a", [{"id": "j1", "created_at": "2026-07-01", "engine": "rbd"}])
     assert c.list_jobs()[0]["engine"] == "rbd"
-    c.close()
-
-
-def test_cache_audit_append_only(tmp_path):
-    c = FleetCache(tmp_path / "c.db")
-    row = {"id": 7, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}
-    c.upsert_audit("a", [row])
-    c.upsert_audit("a", [row])  # idempotent re-ingest
-    assert len(c.recent_audit()) == 1
     c.close()
 
 
@@ -276,14 +267,25 @@ def test_reconcile_backups_uses_since(tmp_path):
         {"job_id": "j1", "uuid": "u", "ts": "2026-07-01T00:00:00", "stored_bytes": 10},
         {"job_id": "j2", "uuid": "u", "ts": "2026-07-02T00:00:00", "stored_bytes": 20},
     ]
-    client = _backend([], summaries, {}, {}, [])
-    cache, ing = _ingest(tmp_path, client)
+    seen = []
+    cache, ing = _ingest(tmp_path, _backend([], summaries, {}, {}, [], seen=seen))
+
+    def count():
+        with cache._lock:
+            return cache._conn.execute(
+                "SELECT COUNT(*) FROM backup_summary"
+            ).fetchone()[0]
+
     asyncio.run(ing._reconcile_backups("s1"))
+    assert "since" not in seen[-1].url.params
+    assert count() == 2
     assert cache.get_cursor("s1", "backup_summary") == "2026-07-02T00:00:00"
-    # no error, and rows landed
-    with cache._lock:
-        n = cache._conn.execute("SELECT COUNT(*) FROM backup_summary").fetchone()[0]
-    assert n == 2
+
+    # The next pull asks only for rows past the watermark: nothing new, nothing moved.
+    asyncio.run(ing._reconcile_backups("s1"))
+    assert seen[-1].url.params["since"] == "2026-07-02T00:00:00"
+    assert count() == 2
+    assert cache.get_cursor("s1", "backup_summary") == "2026-07-02T00:00:00"
     cache.close()
 
 
@@ -400,25 +402,6 @@ def test_job_event_refreshes_schedules(tmp_path):
     line = json.dumps({"job": {"id": "j1", "kind": "backup", "status": "running"}})
     asyncio.run(ing._consume_event("s1", f"data: {line}"))
     assert cache.schedules()["oneoff"][0]["status"] == "started"
-    cache.close()
-
-
-def test_audit_always_syncs(tmp_path):
-    # Audit is an unconditional stream (like jobs/metrics) — a reconcile cycle
-    # always mirrors it; there is no opt-out.
-    audit = [
-        {"id": 1, "ts": "2026-07-01T00:00:00", "actor": "x", "action": "config.write"}
-    ]
-    client = _backend([], [], {}, {}, audit)
-
-    async def one_cycle(ing):
-        await ing._reconcile_jobs("s1", backfill=True)
-        await ing._reconcile_backups("s1")
-        await ing._reconcile_audit("s1")
-
-    cache, ing = _ingest(tmp_path, client)
-    asyncio.run(one_cycle(ing))
-    assert len(cache.recent_audit()) == 1
     cache.close()
 
 

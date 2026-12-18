@@ -1,7 +1,6 @@
 """Discovery failures map to HTTP status via app-level handlers (api.create_api_app).
 
-The per-route try/except ladders these replaced were duplicated across five
-routes; this pins the mapping so a lost handler registration fails loudly.
+Pins the mapping so a lost handler registration fails loudly.
 """
 
 from __future__ import annotations

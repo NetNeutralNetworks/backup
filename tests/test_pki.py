@@ -60,10 +60,7 @@ def test_bootstrap_touches_only_the_pki_dir():
 def test_bootstrap_never_writes_the_ca_key():
     """The issuance key is the one thing that could mint a new admin cert."""
     r = bootstrap()
-
-    assert not (r.pki_dir / "cacert.key").exists()
-    # ...nor under any other name: no file on disk is a private key the CA cert's
-    # public key belongs to.
+    # No file on disk is a private key the CA cert's public key belongs to.
     ca_pub = x509.load_pem_x509_certificate(r.ca_cert.read_bytes()).public_key()
     ca_spki = ca_pub.public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo

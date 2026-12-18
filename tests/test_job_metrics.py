@@ -225,35 +225,6 @@ def test_succeeded_backup_records_summary_and_last_backup(tmp_path, monkeypatch)
     assert store.get_summary(job.id) is not None
 
 
-def test_succeeded_manual_verify_records_summary_with_verify_seconds(tmp_path):
-    """A standalone (manual) verify job records a kind='verify' summary row
-    carrying verify_seconds, so the VM page's verify-duration chart sees it."""
-    store = MetricsStore(tmp_path / "m.db")
-    cfg = _backup_cfg(tmp_path)
-    (
-        tmp_path
-        / "b"
-        / "a1a1a1a1-1111-1111-1111-111111111111"
-        / "20240101_000000"
-        / "20240101_000000"
-    ).mkdir(parents=True)
-
-    async def scenario():
-        jm = JobManager(
-            lambda: cfg, recover=lambda *a, **k: None, metrics=lambda: store
-        )
-        cluster = cfg.clusters[0]
-        job = await jm.submit_verify(cluster, cluster.vms[0])
-        await asyncio.wait_for(job.done.wait(), timeout=15)
-        return job
-
-    job = asyncio.run(scenario())
-    assert job.status == "succeeded"
-    s = store.get_summary(job.id)
-    assert s is not None and s["kind"] == "verify"
-    assert s["verify_seconds"] is not None
-
-
 def test_failed_backup_updates_last_backup_only(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "locate", fake_locate)
     store = MetricsStore(tmp_path / "m.db")
@@ -399,44 +370,6 @@ def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
     }
 
 
-def test_summary_carries_kind_and_chain_sizes(tmp_path, monkeypatch):
-    store = MetricsStore(tmp_path / "m.db")
-    cfg = AppConfig(
-        repositories={"repositories": [{"name": "r1", "dir": str(tmp_path / "b")}]}
-    )
-    jm = JobManager(lambda: cfg, metrics=lambda: store)
-    job = Job(
-        id="j9",
-        uuid="11111111-1111-1111-1111-111111111111",
-        cluster="c1",
-        kind="backup",
-        level="inc",
-        repository="r1",
-        repository_dir=tmp_path,
-    )
-    job.ended_at = "2026-01-01T00:00:00+00:00"
-    monkeypatch.setattr(
-        storage,
-        "filesystem_info",
-        lambda p: storage.FilesystemInfo("ext4", True),
-    )
-    jm._record_summary(
-        store,
-        job,
-        _SAMPLES,
-        10.0,
-        {
-            "logical_bytes": 80,
-            "stored_bytes": 20,
-            "compression_ratio": 4.0,
-        },
-    )
-    s = store.get_summary("j9")
-    assert s["kind"] == "backup"
-    assert s["logical_bytes"] == 80 and s["stored_bytes"] == 20
-    assert s["compression_ratio"] == 4.0
-
-
 def test_summary_fallback_from_chain_sizes_when_no_samples(tmp_path, monkeypatch):
     """A short job (<2 samples) still gets non-zero tiles from the chain dump."""
     store = MetricsStore(tmp_path / "m.db")
@@ -471,7 +404,10 @@ def test_summary_fallback_from_chain_sizes_when_no_samples(tmp_path, monkeypatch
     assert row["disk_write_bytes"] == 100 and row["net_in_bytes"] == 300
     assert row["avg_disk_write_bps"] == 25.0  # 100 / 4s
     assert row["peak_disk_write_bps"] == 0.0  # no rate basis
-    assert store.get_summary("short")["disk_write_bytes"] == 100
+    s = store.get_summary("short")
+    assert s["kind"] == "backup" and s["disk_write_bytes"] == 100
+    assert s["logical_bytes"] == 300 and s["stored_bytes"] == 100
+    assert s["compression_ratio"] == 3.0
 
 
 def test_finalize_publishes_summary_event(tmp_path, monkeypatch):

@@ -134,25 +134,19 @@ _U2 = "a2a2a2a2-2222-2222-2222-222222222222"
 def test_batch_makes_a_pending_oneoff_per_vm(tmp_path):
     client = TestClient(_app(tmp_path))
     r = client.post(
-        "/api/v1/schedules/oneoff/batch", json={"uuids": [_U1, _U2], "level": "full"}
+        "/api/v1/schedules/oneoff/batch",
+        json={"uuids": [_U1, _U2], "level": "full", "run_at": _FUTURE},
     )
     assert r.status_code == 202
     oneoffs = r.json()["oneoffs"]
     assert [o["uuid"] for o in oneoffs] == [_U1, _U2]
     assert {o["status"] for o in oneoffs} == {"pending"}
     assert {o["level"] for o in oneoffs} == {"full"}
+    assert {o["run_at"] for o in oneoffs} == {_FUTURE}
     listed = client.get("/api/v1/schedules").json()["oneoff"]
     assert {o["id"] for o in listed} == {o["id"] for o in oneoffs}
     actions = [r["action"] for r in client.get("/api/v1/audit").json()["audit"]]
     assert actions.count("schedule.oneoff.create") == 2
-
-
-def test_batch_keeps_a_future_run_at(tmp_path):
-    client = TestClient(_app(tmp_path))
-    body = client.post(
-        "/api/v1/schedules/oneoff/batch", json={"uuids": [_U1], "run_at": _FUTURE}
-    ).json()
-    assert body["oneoffs"][0]["run_at"] == _FUTURE
 
 
 def test_batch_with_an_unknown_vm_schedules_nothing(tmp_path):

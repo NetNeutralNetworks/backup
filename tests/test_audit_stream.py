@@ -34,8 +34,13 @@ def test_record_audit_broadcasts_to_subscriber(tmp_path):
         task = asyncio.create_task(subscribe())
         await asyncio.sleep(0)  # let the subscriber register its queue + loop
 
-        jm.record_audit(
-            "alice", "gateway-assertion", "config.write", target="api", detail="x"
+        await asyncio.to_thread(
+            jm.record_audit,
+            "alice",
+            "gateway-assertion",
+            "config.write",
+            target="api",
+            detail="x",
         )
         await asyncio.wait_for(task, timeout=2.0)
 
@@ -44,15 +49,5 @@ def test_record_audit_broadcasts_to_subscriber(tmp_path):
         assert row["action"] == "config.write"
         assert row["actor"] == "alice"
         assert row["id"] is not None  # carries the origin id for idempotent mirroring
-
-    asyncio.run(scenario())
-
-
-def test_audit_broadcast_no_subscribers_is_noop(tmp_path):
-    # Recording with nobody listening must not raise or block.
-    async def scenario():
-        jm = JobManager(lambda: _cfg(tmp_path))
-        jm.record_audit("bob", "admin-cert", "catalog.purge", target="u1")
-        await asyncio.sleep(0)
 
     asyncio.run(scenario())

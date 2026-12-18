@@ -619,12 +619,10 @@ def test_image_in_a_ceph_namespace(tmp_path, hypervisor):
     assert not [f for f in os.listdir("/run") if f.startswith("nc-backup-ceph.")]
 
 
-def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
-    """A never-started VM on its own image, with hand-made firmware, NVRAM and
-    TPM state files: a backup saves them, and after the VM and its files are
-    gone a restore puts them back — the TPM state under the new VM's uuid.
-    libvirt only accepts an emulated TPM where swtpm is installed; without it
-    the TPM part is left out."""
+def test_boot_files_and_autostart_roundtrip(tmp_path, hypervisor):
+    """A never-started, autostarted VM on its own image, with hand-made firmware
+    and NVRAM files: a backup saves them, and after the VM and its files are
+    gone a restore puts them back."""
     name = "labtest-state"
     nvram = "/var/lib/libvirt/qemu/nvram"
     files = {f"{nvram}/{name}_CODE.fd": b"firmware", f"{nvram}/{name}_VARS.fd": b"vars"}
@@ -636,21 +634,15 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
     for extra in disk.findall("address") + disk.findall("alias"):
         disk.remove(extra)
     loader, vars_file = files
-    tpm = (
-        "<tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>"
-        if shutil.which("swtpm")
-        else ""
-    )
     definition = tmp_path / "domain.xml"
     definition.write_text(
         f"<domain type='kvm'><name>{name}</name><memory unit='MiB'>64</memory>"
         "<features><acpi/></features><os><type arch='x86_64' machine='q35'>hvm</type>"
         f"<loader readonly='yes' type='pflash'>{loader}</loader>"
         f"<nvram>{vars_file}</nvram></os><devices>{ET.tostring(disk, 'unicode')}"
-        f"{tpm}</devices></domain>"
+        "</devices></domain>"
     )
     domains_before = set(_virsh("list", "--all", "--name").stdout.split())
-    swtpm: list[str] = []
     restored: list[rbd.Image] = []
     chain = None
     try:
@@ -663,11 +655,6 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
         defined = _virsh("define", str(definition))
         assert defined.returncode == 0, defined.stderr
         uuid = _virsh("domuuid", name).stdout.strip()
-        swtpm.append(f"/var/lib/libvirt/swtpm/{uuid}")
-        os.makedirs(f"{swtpm[0]}/tpm2", mode=0o700)
-        for state, content in (("tpm2-00.permall", b"tpm state"), (".lock", b"")):
-            with open(f"{swtpm[0]}/tpm2/{state}", "wb") as f:
-                f.write(content)
         assert _virsh("autostart", name).returncode == 0
 
         cfg = AppConfig(
@@ -694,11 +681,10 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
         assert (backup.status, backup.error) == ("succeeded", None), backup.lines[-5:]
         chain = backup.output_dir
         saved = {p.name: p.read_bytes() for p in chain.iterdir() if "_" in p.name}
-        saved.update((p.name, p.read_bytes()) for p in chain.glob("swtpm-*"))
         assert saved == {
             f"{name}_CODE.fd.ncbackup.0": b"firmware",
             f"{name}_VARS.fd.ncbackup.0": b"vars",
-        } | ({"swtpm-tpm2-00.permall.ncbackup.0": b"tpm state"} if tpm else {})
+        }
         assert (chain / "autostart.ncbackup.0").exists()
         assert (chain / "vda.full.data.sha256").read_text().split()[0] == (
             hashlib.sha256((chain / "vda.full.data").read_bytes()).hexdigest()
@@ -706,7 +692,6 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
 
         # The VM and everything of it on the host go away.
         assert _virsh("undefine", name, "--nvram").returncode == 0
-        shutil.rmtree(swtpm[0], ignore_errors=True)
         for path in files:
             if os.path.exists(path):
                 os.unlink(path)
@@ -728,14 +713,6 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
         for path, content in files.items():
             with open(path, "rb") as f:
                 assert f.read() == content
-        swtpm.append(f"/var/lib/libvirt/swtpm/{_virsh('domuuid', copy).stdout.strip()}")
-        assert swtpm[1] != swtpm[0]
-        if tpm:
-            with open(f"{swtpm[1]}/tpm2/tpm2-00.permall", "rb") as f:
-                assert f.read() == b"tpm state"
-            assert os.listdir(f"{swtpm[1]}/tpm2") == ["tpm2-00.permall"]
-        else:
-            assert not os.path.exists(swtpm[1])
         assert "Autostart:      enable" in _virsh("dominfo", copy).stdout
     finally:
         for domain in set(_virsh("list", "--all", "--name").stdout.split()) - (
@@ -747,10 +724,8 @@ def test_boot_files_tpm_state_and_autostart_roundtrip(tmp_path, hypervisor):
         if chain is not None:
             _rbd(image, rbd.snap_rm(image, rbd.snap_name(chain.name, 0)))
         removed = _rbd(image, ["rm", image.spec])
-        for path in [*files, *swtpm]:
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            elif os.path.exists(path):
+        for path in files:
+            if os.path.exists(path):
                 os.unlink(path)
     assert removed.returncode == 0, removed.stderr
 

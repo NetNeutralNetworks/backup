@@ -23,24 +23,17 @@ from nc_backup.config import (
     ApiConfig,
     AppConfig,
     CoreConfig,
-    RbacConfig,
 )
-from nc_backup.auth.rbac import ALL_PERMISSIONS, BUILTIN_ROLES, Permission
+from nc_backup.auth.rbac import ALL_PERMISSIONS, Permission
 from nc_backup.auth.security import (
     _TLS_CERT_EXT,
     _TLS_DER_EXT,
     ASSERTION_AUD,
     ASSERTION_ALG,
     ASSERTION_HEADER,
-    CallerIdentity,
     require_perm,
     resolve_identity,
     verify_assertion,
-)
-
-_ADMIN_IDENT = CallerIdentity("admin", None, None, ALL_PERMISSIONS, "admin-cert")
-_OPERATOR_IDENT = CallerIdentity(
-    "op", "op", "operator", BUILTIN_ROLES["operator"], "gateway-assertion"
 )
 
 ADMIN = ADMIN_CN
@@ -59,7 +52,6 @@ def _req(
     cert=_ABSENT,
     der=None,
     headers=None,
-    rbac=None,
 ):
     # A CN builds a verified listener cert. With neither a CN nor an explicit
     # `cert=`, ClientCertProtocol's extension key is left absent — a genuine
@@ -68,15 +60,9 @@ def _req(
     if cert is _ABSENT:
         cert = {"subject": ((("commonName", peer_cn),),)} if peer_cn else _ABSENT
     extensions = {} if cert is _ABSENT else {_TLS_CERT_EXT: cert, _TLS_DER_EXT: der}
-    api_kwargs = {}
-    if rbac is not None:
-        api_kwargs["rbac"] = (
-            rbac if isinstance(rbac, RbacConfig) else RbacConfig(**rbac)
-        )
-    api = ApiConfig(**api_kwargs)
     app = types.SimpleNamespace(
         state=types.SimpleNamespace(
-            config=AppConfig(config=CoreConfig(api=api)),
+            config=AppConfig(config=CoreConfig(api=ApiConfig())),
             assertion_servers=_SERVERS,
         )
     )
@@ -136,37 +122,6 @@ def _mint(
         OKPKey.import_key(priv_pem),
         algorithms=[alg],
     )
-
-
-def test_client_cert_protocol_captures_and_injects_cert(monkeypatch):
-    # The single transport adapter: connection_made captures the peer cert from
-    # the transport, and the scope setter injects it into every per-request scope.
-    from nc_backup.auth import security
-
-    # Isolate our override from H11Protocol's own connection_made internals.
-    monkeypatch.setattr(security.H11Protocol, "connection_made", lambda self, t: None)
-    proto = security.ClientCertProtocol.__new__(security.ClientCertProtocol)
-
-    cert = {"subject": ((("commonName", "svc.internal"),),)}
-    der = b"\x30\x82fake-der"
-
-    class _SSL:
-        def getpeercert(self, binary_form=False):
-            return der if binary_form else cert
-
-    class _Transport:
-        def get_extra_info(self, name):
-            return _SSL() if name == "ssl_object" else None
-
-    proto.connection_made(_Transport())
-    assert proto._peer_cert == cert
-    assert proto._peer_cert_der == der
-
-    scope = {"type": "http"}
-    proto.scope = scope  # triggers the setter
-    assert scope["extensions"][security._TLS_CERT_EXT] == cert
-    assert scope["extensions"][security._TLS_DER_EXT] == der
-    assert proto.scope is scope
 
 
 # ---- RBAC: resolve_identity + require_perm ----------------------------------

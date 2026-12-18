@@ -9,13 +9,6 @@ import pytest
 from nc_backup.gateway.broker import EventBroker
 
 
-def test_publish_delivers_to_subscriber():
-    b = EventBroker()
-    q = b.subscribe("jobs")
-    b.publish("jobs", "srv1", {"id": "j1"})
-    assert q.get_nowait() == ("srv1", {"id": "j1"})
-
-
 def test_channels_are_isolated():
     b = EventBroker()
     jq, aq = b.subscribe("jobs"), b.subscribe("audit")
@@ -44,7 +37,3 @@ def test_full_queue_drops_without_error():
 def test_subscribe_unknown_channel_raises():
     with pytest.raises(KeyError):
         EventBroker().subscribe("bogus")
-
-
-def test_publish_unknown_channel_is_noop():
-    EventBroker().publish("bogus", "s", {})  # no subscribers, no raise

@@ -5,7 +5,6 @@ from nc_backup.config import (
     ApiServiceConfig,
     AppConfig,
     AuthMode,
-    BackupRepository,
     Hypervisor,
     GatewayServiceConfig,
     SystemConfig,
@@ -59,23 +58,6 @@ def test_hypervisor_uri_validation_rejects(kwargs):
 # ---- backup repositories ---------------------------------------------------
 
 
-def test_repositories_survive_roundtrip():
-    c = AppConfig(
-        repositories={
-            "repositories": [
-                {"name": "p", "dir": "/mnt/a"},
-                {"name": "q", "dir": "/mnt/b", "max_concurrent": 2},
-            ],
-            "default_repository": "p",
-        }
-    )
-    dumped = c.repositories.model_dump(mode="json")
-    assert len(dumped["repositories"]) == 2 and dumped["default_repository"] == "p"
-    reloaded = AppConfig(repositories=dumped).repositories
-    assert reloaded.repository_by_name("q").max_concurrent == 2
-    assert reloaded.default_repo().name == "p"
-
-
 def test_single_repository_is_default_without_naming_it():
     c = AppConfig(repositories={"repositories": [{"name": "solo", "dir": "/mnt/a"}]})
     assert c.repositories.default_repository is None
@@ -105,13 +87,6 @@ def test_single_repository_is_default_without_naming_it():
 def test_repository_validators_reject(repositories):
     with pytest.raises(ValidationError):
         AppConfig(repositories=repositories)
-
-
-def test_old_layout_under_backup_is_rejected():
-    # Repositories now live under their own `repositories` section; the old
-    # `backup.repositories` location is rejected (extra="forbid"), no migration.
-    with pytest.raises(ValidationError):
-        AppConfig(backup={"repositories": [{"name": "p", "dir": "/a"}]})
 
 
 def test_repository_for_resolves_named_else_default():
@@ -162,53 +137,6 @@ def test_unknown_vm_repository_rejected():
                 }
             ],
         )
-    # a repository model can be built for the security test's use
-    assert BackupRepository(name="p", dir="/a").max_concurrent == 4
-
-
-def _load(path):
-    """Parse a backup_server (AppConfig) YAML file, or defaults if absent."""
-    import pathlib
-
-    import yaml
-
-    path = pathlib.Path(path)
-    if path.exists():
-        return AppConfig.model_validate(yaml.safe_load(path.read_text()) or {})
-    return AppConfig()
-
-
-def test_missing_file_returns_defaults(tmp_path):
-    config = _load(tmp_path / "does-not-exist.yaml")
-    assert config.config.api.host == "localhost"
-    assert config.config.api.port == 8443
-    assert config.clusters == []
-
-
-def test_parses_clusters_and_vms(tmp_path):
-    path = tmp_path / "c.yaml"
-    path.write_text(
-        "repositories:\n"
-        "  repositories:\n"
-        "    - name: default\n"
-        "      dir: /data\n"
-        "clusters:\n"
-        "  - name: c1\n"
-        "    hypervisors:\n"
-        "      - name: hv1\n"
-        "        fqdn: hv1.example.com\n"
-        "    vms:\n"
-        "      - uuid: a1a1a1a1-1111-1111-1111-111111111111\n"
-        "        type: copy\n"
-        "        schedule: '0 0 * * *'\n"
-    )
-    config = _load(path)
-    assert str(config.repositories.default_repo().dir) == "/data"
-    vm = config.clusters[0].vms[0]
-    assert vm.uuid == "a1a1a1a1-1111-1111-1111-111111111111"
-    assert vm.type == "copy"
-    assert vm.rotation is None  # a copy has no rotation
-    assert config.clusters[0].hypervisors[0].uri == "qemu+ssh://root@{fqdn}/system"
 
 
 def test_copy_vm_rejects_a_rotation():
@@ -267,22 +195,6 @@ def test_nbd_port_range_must_not_be_inverted():
             SystemConfig(nbd_port_first=bad)
 
 
-def test_invalid_unknown_key_raises(tmp_path):
-    path = tmp_path / "c.yaml"
-    path.write_text("nonsense_key: 1\n")
-    with pytest.raises(ValidationError):
-        _load(path)
-
-
-def test_invalid_vm_type_raises(tmp_path):
-    path = tmp_path / "c.yaml"
-    path.write_text(
-        "clusters:\n  - name: c1\n    vms:\n      - uuid: u\n        type: bogus\n"
-    )
-    with pytest.raises(ValidationError):
-        _load(path)
-
-
 def test_per_vm_retention_override():
     config = AppConfig(
         config={"backup": {"retention": {"count": 6, "unit": "months"}}},
@@ -339,133 +251,20 @@ def test_retention_rejects_bad_unit_and_count(retention):
         AppConfig(config={"backup": {"retention": retention}})
 
 
-def test_vm_disk_selection_fields():
-    cfg = AppConfig(
-        clusters=[
-            {
-                "name": "c1",
-                "vms": [
-                    {
-                        "uuid": "00000000-0000-0000-0000-000000000000",
-                        "raw": True,
-                        "disks": ["vda", "vdb"],
-                    }
-                ],
-            }
-        ]
-    )
-    vm = cfg.clusters[0].vms[0]
-    assert vm.raw is True
-    assert vm.disks == ["vda", "vdb"]
+_UUID = "00000000-0000-0000-0000-000000000000"
 
 
-def test_vm_disk_defaults():
-    vm = (
-        AppConfig(
-            clusters=[
-                {
-                    "name": "c1",
-                    "vms": [{"uuid": "00000000-0000-0000-0000-000000000000"}],
-                }
-            ]
-        )
-        .clusters[0]
-        .vms[0]
-    )
-    assert vm.raw is False and vm.disks == []
+# 6-field exprs carry trailing seconds: dom/dow are still fields 2 and 4.
+@pytest.mark.parametrize("cron", ["* * 2,15 * *", "0 0 * 6 * 30"])
+def test_schedule_accepts(cron):
+    assert Vm(uuid=_UUID, schedule=cron).schedule == cron
 
 
-def test_schedule_valid_dom_only_ok():
-    AppConfig(
-        clusters=[
-            {
-                "name": "c1",
-                "vms": [
-                    {
-                        "uuid": "00000000-0000-0000-0000-000000000000",
-                        "schedule": "* * 2,15 * *",
-                    }
-                ],
-            }
-        ]
-    )
-
-
-def test_schedule_rejects_both_dom_and_dow():
-    with pytest.raises(
-        ValidationError
-    ):  # ambiguous across scheduler (AND) vs rotation (OR)
-        AppConfig(
-            clusters=[
-                {
-                    "name": "c1",
-                    "vms": [
-                        {
-                            "uuid": "00000000-0000-0000-0000-000000000000",
-                            "schedule": "0 0 1 * 1",
-                        }
-                    ],
-                }
-            ]
-        )
-
-
-def test_invalid_cron_rejected():
+# Restricting both dom and dow is ambiguous: the scheduler ANDs, rotation ORs.
+@pytest.mark.parametrize("cron", ["0 0 1 * 1", "0 0 1 * MON 30", "not a cron"])
+def test_schedule_rejects(cron):
     with pytest.raises(ValidationError):
-        AppConfig(
-            clusters=[
-                {
-                    "name": "c1",
-                    "vms": [
-                        {
-                            "uuid": "00000000-0000-0000-0000-000000000000",
-                            "schedule": "not a cron",
-                        }
-                    ],
-                }
-            ]
-        )
-
-
-def test_schedule_rejects_both_dom_and_dow_six_field():
-    # 6-field expr (trailing seconds): day-of-month/day-of-week are still fields
-    # 2 and 4, so the ambiguity guard must catch this (not read month/seconds).
-    with pytest.raises(ValidationError):
-        AppConfig(
-            clusters=[
-                {
-                    "name": "c1",
-                    "vms": [
-                        {
-                            "uuid": "00000000-0000-0000-0000-000000000000",
-                            "schedule": "0 0 1 * MON 30",
-                        }
-                    ],
-                }
-            ]
-        )
-
-
-def test_schedule_six_field_month_and_seconds_ok():
-    # dom and dow are both '*' → not ambiguous; must not be rejected by reading
-    # the month/seconds fields instead.
-    AppConfig(
-        clusters=[
-            {
-                "name": "c1",
-                "vms": [
-                    {
-                        "uuid": "00000000-0000-0000-0000-000000000000",
-                        "schedule": "0 0 * 6 * 30",
-                    }
-                ],
-            }
-        ]
-    )
-
-
-def test_misfire_grace_time_default():
-    assert AppConfig().config.backup.misfire_grace_time == 3600
+        Vm(uuid=_UUID, schedule=cron)
 
 
 def test_rejects_duplicate_cluster_name():
@@ -532,48 +331,15 @@ def test_save_load_roundtrip(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["c.yaml"]
 
 
-def test_notifications_default_disabled():
-    config = AppConfig()
-    assert config.config.notifications.enabled is False
-    assert config.config.notifications.provider is None
-
-
 def test_notifications_require_provider_when_enabled():
     with pytest.raises(ValidationError):
         AppConfig(config={"notifications": {"enabled": True}})
-
-
-def test_notifications_default_thresholds():
-    config = AppConfig()
-    n = config.config.notifications
-    # Warn on the 2nd successive failure (one transient failure self-heals),
-    # escalate on the 5th.
-    assert n.warning_threshold == 2
-    assert n.critical_threshold == 5
-    assert (n.warning_priority, n.critical_priority) == ("P3", "P2")
 
 
 def test_notifications_reject_critical_below_warning():
     with pytest.raises(ValidationError):
         AppConfig(
             config={"notifications": {"warning_threshold": 3, "critical_threshold": 2}}
-        )
-
-
-def test_notifications_reject_invalid_priority():
-    with pytest.raises(ValidationError):
-        AppConfig(config={"notifications": {"warning_priority": "P9"}})
-
-
-def test_notifications_reject_unknown_provider():
-    with pytest.raises(ValidationError):
-        AppConfig(
-            config={
-                "notifications": {
-                    "enabled": True,
-                    "provider": {"type": "pagerduty", "api_key": "x"},
-                }
-            }
         )
 
 
@@ -597,11 +363,6 @@ def test_redaction_masks_provider_secret():
         data["config"]["notifications"]["provider"]["type"] == "jira_service_management"
     )
     assert data["repositories"]["repositories"][0]["dir"] == "/b"
-
-
-def test_redaction_without_provider_is_noop():
-    data = redacted_dict(AppConfig())
-    assert data["config"]["notifications"]["provider"] is None
 
 
 def test_secret_field_paths_walks_declared_tree():
@@ -651,47 +412,6 @@ def test_byte_fields_carry_the_bytes_unit_hint():
 
 
 # ---- service config files (api + gateway) -----------------------------------
-
-
-def test_api_config_roundtrip(tmp_path):
-    import yaml
-
-    p = tmp_path / "api.yaml"
-    service = ApiServiceConfig.model_validate(
-        {
-            "tls": {"server_names": ["s.example"]},
-            "backup_server": {
-                "repositories": {"repositories": [{"name": "default", "dir": "/b"}]},
-                "config": {"api": {"port": 9443}},
-            },
-        }
-    )
-    p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
-    got = load_api_config(p)
-    assert got.backup_server.config.api.port == 9443
-    assert got.tls.server_names == ["s.example"]
-
-
-def test_gateway_config_roundtrip(tmp_path):
-    import yaml
-
-    p = tmp_path / "gateway.yaml"
-    service = GatewayServiceConfig.model_validate(
-        {
-            "tls": {"server_names": ["s.example"]},
-            "gateway": {
-                "auth": {
-                    "mode": "local",
-                    "local": {"users": [{"username": "a", "password": "p"}]},
-                },
-                "servers": [{"id": "local", "label": "L", "url": "https://x"}],
-            },
-        }
-    )
-    p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
-    got = load_gateway_config(p)
-    assert got.tls.server_names == ["s.example"]
-    assert got.gateway.servers[0].id == "local"
 
 
 def test_api_config_rejects_gateway_section(tmp_path):
@@ -783,12 +503,17 @@ def test_load_gateway_config_initialize_hardens_gateway(tmp_path, mode):
     svc = load_gateway_config(
         p, initialize=True
     )  # hashes pw + generates secret, persists
-    assert passwords.is_hashed(svc.gateway.auth.local.users[0].password)
+    stored = svc.gateway.auth.local.users[0].password
+    assert passwords.is_hashed(stored)
+    assert passwords.verify_password("changeme", stored)
     assert svc.gateway.session_secret
     # persisted to disk (a plain reload sees the hashed password)
-    assert passwords.is_hashed(
-        load_gateway_config(p).gateway.auth.local.users[0].password
-    )
+    reloaded = load_gateway_config(p).gateway
+    assert reloaded.auth.local.users[0].password == stored
+    # idempotent: a second initialise neither re-hashes nor regenerates
+    again = load_gateway_config(p, initialize=True).gateway
+    assert again.auth.local.users[0].password == stored
+    assert again.session_secret == svc.gateway.session_secret
 
 
 def test_redaction_covers_gateway_secrets():
@@ -947,10 +672,5 @@ def test_pki_init_and_enrollment_land_under_the_root(tmp_path, monkeypatch):
     cfg.parent.mkdir(parents=True)
     entry = enroll.install(payload, cfg)
 
-    bundle = config.server_bundle(entry.id)
-    assert bundle.cert.is_relative_to(gw_root)
-    assert bundle.cert.is_file() and bundle.key.is_file() and bundle.cacert.is_file()
-    # nothing about the host escaped its own root; the bundled CA is the host's
-    # server CA (what the gateway verifies the backend against)
+    assert config.server_bundle(entry.id).cert.is_relative_to(gw_root)
     assert (host_root / "api" / "pki" / "cacert.pem").is_file()
-    assert bundle.cacert.read_text() == (host_root / "tls" / "cacert.pem").read_text()

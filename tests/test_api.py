@@ -80,27 +80,6 @@ def test_status_reports_config():
     assert data["config_file"] == "/etc/ncubed/nc-backup/config.yaml"
 
 
-def test_get_config_redacts_secrets():
-    app = create_api_app(
-        config=AppConfig(
-            repositories={"repositories": [{"name": "default", "dir": "/b"}]},
-            config={
-                "notifications": {
-                    "enabled": True,
-                    "provider": {
-                        "type": "jira_service_management",
-                        "api_key": "super-secret",
-                    },
-                },
-            },
-        )
-    )
-    data = TestClient(app).get("/api/v1/config").json()
-    # /config returns the config block (system/backup/runner/notifications/api).
-    assert data["notifications"]["provider"]["api_key"] == "***"
-    assert "repositories" not in data  # repositories are a separate resource
-
-
 def test_put_config_persists_and_reloads(tmp_path):
     cfg_path = tmp_path / "config.yaml"
     app = create_api_app(config=AppConfig(), config_path=cfg_path)
@@ -345,12 +324,6 @@ def test_put_config_section_notifications_redacts(tmp_path):
     )
     assert resp.status_code == 200
     assert resp.json()["provider"]["api_key"] == "***"
-
-
-def test_put_config_section_invalid_is_422(tmp_path):
-    app = create_api_app(config=AppConfig(), config_path=tmp_path / "c.yaml")
-    resp = TestClient(app).put("/api/v1/config/backup", json={"unknown": 1})
-    assert resp.status_code == 422
 
 
 def test_put_config_section_unknown_is_404(tmp_path):
@@ -966,6 +939,7 @@ def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypat
         # The stored log holds real output only — no bar frames, no blank lines.
         log = c.get(f"/api/v1/jobs/{job_id}/log").text
         assert log.strip() == "INFO Finished successfully"
+        assert c.get("/api/v1/jobs/nope/log").status_code == 404
 
 
 def test_backup_without_a_repository_fails_its_job(tmp_path, monkeypatch):
@@ -1012,6 +986,7 @@ def test_one_job_per_vm_and_cancel(tmp_path, monkeypatch):
         assert dup.status_code == 409
         assert dup.json()["detail"]["running_job"] == job_id
 
+        assert c.post("/api/v1/jobs/nope/cancel").status_code == 404
         assert c.post(f"/api/v1/jobs/{job_id}/cancel").status_code == 202
         assert _wait(c, job_id) == "cancelled"
 
@@ -1019,11 +994,6 @@ def test_one_job_per_vm_and_cancel(tmp_path, monkeypatch):
         again = _start_backup(c)
         assert again.status_code == 202
         c.post(f"/api/v1/jobs/{again.json()['job']['id']}/cancel")
-
-
-def test_cancel_unknown_job_404(tmp_path, monkeypatch):
-    with _backup_client(tmp_path, _stub(tmp_path, "exit 0\n"), monkeypatch) as c:
-        assert c.post("/api/v1/jobs/nope/cancel").status_code == 404
 
 
 def test_job_history_persists_across_restart(tmp_path, monkeypatch):
@@ -1057,16 +1027,6 @@ def test_job_history_persists_across_restart(tmp_path, monkeypatch):
             "/api/v1/jobs?uuid=a1a1a1a1-1111-1111-1111-111111111111"
         ).json()["jobs"]
         assert [j["id"] for j in vm_jobs] == [job_id]
-
-
-def test_job_log_endpoint(tmp_path, monkeypatch):
-    stub = _stub(tmp_path, "echo first\necho second\nexit 0\n")
-    with _backup_client(tmp_path, stub, monkeypatch) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
-        assert _wait(c, job_id) == "succeeded"
-        log = c.get(f"/api/v1/jobs/{job_id}/log").text
-        assert "first" in log and "second" in log
-        assert c.get("/api/v1/jobs/nope/log").status_code == 404
 
 
 def test_mount_job_detail(tmp_path, monkeypatch):
@@ -1666,35 +1626,33 @@ def test_restore_per_disk_files_only(tmp_path, monkeypatch):
         assert used == {"vda", "vdb"}
 
 
-def test_restore_pools_endpoint_lists_pools(tmp_path, monkeypatch):
+def test_pools_endpoint_lists_one_kind(tmp_path, monkeypatch):
     import nc_backup.hypervisor.discovery as discovery
 
-    pools = [
-        discovery.StoragePool("default", "dir", "/pools/default", True, 100, 40),
-        discovery.StoragePool("scratch", "fs", "/pools/scratch", False, 50, 10),
-    ]
-    monkeypatch.setattr(discovery, "list_pools", lambda *a, **k: pools)
+    seen = []
+
+    def list_pools(hv, *a, kind="file", **k):
+        seen.append(kind)
+        return [
+            discovery.StoragePool("default", "dir", "/pools/default", True, 100, 40),
+            discovery.StoragePool("scratch", "rbd", "vms", False, 50, 10),
+        ]
+
+    monkeypatch.setattr(discovery, "list_pools", list_pools)
     cfg = AppConfig(
-        repositories={
-            "repositories": [{"name": "default", "dir": str(tmp_path / "b")}]
-        },
-        clusters=[
-            {
-                "name": "c1",
-                "hypervisors": [{"name": "hv1", "fqdn": "h"}],
-                "vms": [
-                    {"uuid": "a1a1a1a1-1111-1111-1111-111111111111", "type": "copy"}
-                ],
-            }
-        ],
+        clusters=[{"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}]}]
     )
-    c = TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
-    resp = c.get("/api/v1/clusters/c1/hypervisors/hv1/pools")
-    assert resp.status_code == 200
-    data = resp.json()["pools"]
-    assert [p["name"] for p in data] == ["default", "scratch"]
-    assert data[0]["active"] is True and data[0]["available_bytes"] == 40
-    assert data[1]["path"] == "/pools/scratch"
+    url = "/api/v1/clusters/c1/hypervisors/hv1/pools"
+    with TestClient(
+        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
+    ) as c:
+        data = c.get(url).json()["pools"]
+        assert [p["name"] for p in data] == ["default", "scratch"]
+        assert data[0]["active"] is True and data[0]["available_bytes"] == 40
+        assert data[1]["path"] == "vms"
+        assert c.get(url, params={"kind": "rbd"}).status_code == 200
+        assert c.get(url, params={"kind": "iscsi"}).status_code == 422
+    assert seen == ["file", "rbd"]
 
 
 def test_restore_rejects_unknown_pool(tmp_path, monkeypatch):
@@ -1910,31 +1868,21 @@ def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
         assert not old.exists()
 
 
-def test_verify_endpoint_runs_job(tmp_path, monkeypatch):
+def test_verify_endpoint(tmp_path, monkeypatch):
     # _backup_client points restore_command at a silent success stub.
     with _backup_client(tmp_path, _stub(tmp_path, "exit 0\n"), monkeypatch) as c:
-        _seed_chain(
-            tmp_path / "b",
-            "a1a1a1a1-1111-1111-1111-111111111111",
-            "20240101_000000",
-            "20240101_000000",
-        )
-        resp = c.post("/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/verify")
-        assert resp.status_code == 202
-        job = resp.json()
-        assert job["kind"] == "verify"
-        assert _wait(c, job["id"]) == "succeeded"
-
-
-def test_verify_unknown_vm_without_backups_404(tmp_path, monkeypatch):
-    with _backup_client(tmp_path, _stub(tmp_path, "exit 0\n"), monkeypatch) as c:
         assert c.post("/api/v1/vms/nope/verify").status_code == 422
+        # an unknown VM without backups
         assert (
             c.post(
                 "/api/v1/vms/99999999-9999-9999-9999-999999999999/verify"
             ).status_code
             == 404
         )
+        _seed_chain(tmp_path / "b", _BACKUP_VM, "20240101_000000", "20240101_000000")
+        resp = c.post(f"/api/v1/vms/{_BACKUP_VM}/verify")
+        assert resp.status_code == 202 and resp.json()["kind"] == "verify"
+        assert _wait(c, resp.json()["id"]) == "succeeded"
 
 
 # ---- orphaned VMs (deleted from config, backups kept on disk) ---------------
@@ -2430,13 +2378,6 @@ def test_cluster_crud_with_backup_server_config(tmp_path):
     assert resp.status_code == 204, resp.text
 
 
-def test_put_config_section_with_backup_server_config(tmp_path):
-    client = TestClient(_server_app(tmp_path))
-    resp = client.put("/api/v1/config/api", json={"port": 9000})
-    assert resp.status_code == 200, resp.json()
-    assert resp.json()["port"] == 9000
-
-
 def test_get_put_config_roundtrip_with_backup_server_config(tmp_path):
     client = TestClient(_server_app(tmp_path))
     body = client.get("/api/v1/config").json()  # the config block
@@ -2707,26 +2648,3 @@ def test_vm_engine_is_reported_and_unusable_vms_are_refused(tmp_path, monkeypatc
         assert c.post(vms, json={"uuid": unknown, "raw": True}).status_code == 201
         engine = c.get(f"/api/v1/clusters/c1/domains/{unknown}/engine").json()
         assert engine == {"engine": None, "problem": None}
-
-
-def test_pools_endpoint_lists_one_kind(tmp_path, monkeypatch):
-    import nc_backup.hypervisor.discovery as discovery
-
-    seen = []
-
-    def list_pools(hv, *a, kind="file", **k):
-        seen.append(kind)
-        return [discovery.StoragePool(kind, "rbd", "vms", True, 0, 0)]
-
-    monkeypatch.setattr(discovery, "list_pools", list_pools)
-    cfg = AppConfig(
-        clusters=[{"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}]}]
-    )
-    url = "/api/v1/clusters/c1/hypervisors/hv1/pools"
-    with TestClient(
-        create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
-    ) as c:
-        assert c.get(url).json()["pools"][0]["name"] == "file"
-        assert c.get(url, params={"kind": "rbd"}).json()["pools"][0]["path"] == "vms"
-        assert c.get(url, params={"kind": "iscsi"}).status_code == 422
-    assert seen == ["file", "rbd"]

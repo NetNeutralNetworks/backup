@@ -79,10 +79,11 @@ class _FakeStat:
         self.st_rdev = rdev
 
 
-def test_volume_usage_keys(tmp_path):
+def test_volume_usage_falls_back_to_nearest_existing_parent(tmp_path):
     usage = storage.volume_usage(tmp_path)
     assert set(usage) == {"total_bytes", "used_bytes", "free_bytes"}
-    assert usage["total_bytes"] > 0
+    missing = storage.volume_usage(tmp_path / "a" / "b")
+    assert missing["total_bytes"] == usage["total_bytes"] > 0
 
 
 def test_vm_usage_sums_tree(tmp_path):
