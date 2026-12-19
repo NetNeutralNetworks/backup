@@ -729,6 +729,10 @@ def _stub_oauth(monkeypatch, token):
                 raise RuntimeError("refresh failed")
             return self.refresh_result
 
+        async def parse_id_token(self, token, nonce):
+            # "userinfo" stands in for the validated ID token's claims.
+            return token.get("userinfo")
+
     client = _Client()
 
     class _OAuth:
@@ -796,12 +800,13 @@ def test_oauth_refresh_renews_near_expiry(monkeypatch):
     client = _stub_oauth(
         monkeypatch,
         {
-            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 10,  # inside the refresh skew
             "refresh_token": "rt-1",
         },
     )
     client.refresh_result = {
+        "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
         "expires_at": int(time.time()) + 3600,
         "refresh_token": "rt-2",
     }
@@ -813,12 +818,62 @@ def test_oauth_refresh_renews_near_expiry(monkeypatch):
         assert client.refresh_calls[0]["refresh_token"] == "rt-1"
 
 
+def _refreshing_session(monkeypatch, refreshed_claims, groups=("backup-admins",)):
+    """An admin OIDC session whose next request refreshes into `refreshed_claims`
+    (the refreshed ID token's claims; None = no ID token)."""
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(
+        monkeypatch,
+        {
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": list(groups)},
+            "expires_at": int(time.time()) + 10,  # inside the refresh skew
+            "refresh_token": "rt-1",
+        },
+    )
+    client.refresh_result = {"expires_at": int(time.time()) + 3600}
+    if refreshed_claims is not None:
+        client.refresh_result["userinfo"] = refreshed_claims
+    return gateway_app.create_app(_oauth_cfg())
+
+
+def test_oauth_refresh_remaps_role(monkeypatch):
+    app = _refreshing_session(
+        monkeypatch, {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]}
+    )
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        # Demoted at the IdP → the next refresh demotes the session.
+        assert c.get("/auth/me").json()["role"] == "operator"
+
+
+@pytest.mark.parametrize(
+    ("claims", "reason"),
+    [
+        ({"sub": "u1", "groups": ["unmapped"]}, "no group mapped to a role"),
+        (None, "refresh returned no ID token"),
+        ({"sub": "u2", "groups": ["backup-admins"]}, "subject changed"),
+        ({"groups": ["backup-admins"]}, "subject changed"),
+    ],
+)
+def test_oauth_refresh_ends_session_that_no_longer_qualifies(
+    monkeypatch, claims, reason
+):
+    app = _refreshing_session(monkeypatch, claims)
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").status_code == 401
+        rows = app.state.store.list_auth_audit(limit=10)
+        assert any(
+            r["event"] == "session.revoked" and reason in r["detail"] for r in rows
+        )
+
+
 def test_oauth_refresh_failure_forces_relogin(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     client = _stub_oauth(
         monkeypatch,
         {
-            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 10,
             "refresh_token": "rt-1",
         },
@@ -835,7 +890,7 @@ def test_oauth_refresh_keeps_session_when_idp_unreachable(monkeypatch):
     client = _stub_oauth(
         monkeypatch,
         {
-            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 10,
             "refresh_token": "rt-1",
         },

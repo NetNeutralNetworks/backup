@@ -545,14 +545,27 @@ def create_app(
             request.session["last_seen"] = now
         return True
 
+    def _end_session(request: Request, sid: str | None, reason: str) -> bool:
+        """Revoke an OAuth session: drop its refresh token, audit, clear it."""
+        user = request.session.get("user")
+        logger.info("ending OIDC session of '%s': %s", user, reason)
+        store.record_auth(
+            "session.revoked", actor=user, mechanism="oidc", detail=reason
+        )
+        if sid:
+            store.delete_session(sid)
+        request.session.clear()
+        return False
+
     async def _refresh_oauth_token(request: Request) -> bool:
         """Silently renew the OAuth access token when it's near expiry.
 
-        Uses the refresh token captured at login (oauth mode only). Returns False
-        (and clears the session) only when the IdP rejected the refresh — so the
-        caller re-authenticates; a revoked/expired refresh token can't be
-        recovered. True when nothing was due, the refresh succeeded, or the IdP
-        was unreachable (retried after `_IDP_RETRY`).
+        Uses the refresh token captured at login (oauth mode only). Each refresh
+        must carry a valid ID token for the same `sub`; the role is re-mapped
+        from its groups. Returns False (and clears the session) when the IdP
+        rejected the refresh or the identity no longer qualifies. True when
+        nothing was due, the refresh succeeded, or the IdP was unreachable
+        (retried after `_IDP_RETRY`).
         """
         if mode != AuthMode.OAUTH or not request.session.get("user"):
             return True
@@ -578,15 +591,35 @@ def create_app(
             )
             return True
         except Exception as exc:  # invalid_grant / revoked
-            logger.info("oauth token refresh failed, clearing session: %s", exc)
-            store.delete_session(sid)
-            request.session.clear()
-            return False
-        request.session["token_expires_at"] = token.get("expires_at")
+            return _end_session(request, sid, f"refresh rejected: {exc}")
         # Rotate the stored refresh token if the IdP returned a new one.
         new_refresh = token.get("refresh_token")
         if new_refresh:
             store.put_refresh_token(sid, new_refresh)
+        # Re-check who the user is and what they may do, so group removals and
+        # group_roles changes reach live sessions. No nonce: a refreshed ID
+        # token need not carry one; signature, iss, aud and exp are checked.
+        try:
+            claims = await oauth_client.parse_id_token(token, nonce=None)
+        except Exception as exc:
+            return _end_session(request, sid, f"invalid refreshed ID token: {exc}")
+        if not claims:
+            return _end_session(request, sid, "refresh returned no ID token")
+        sub = claims.get("sub")
+        if not sub or sub != request.session.get("sub"):
+            return _end_session(request, sid, "refreshed ID token subject changed")
+        role = _oidc_role(claims)
+        if role is None:
+            return _end_session(request, sid, "no group mapped to a role")
+        if role != request.session.get("role"):
+            logger.info(
+                "OIDC role of '%s' changed: %s → %s",
+                request.session.get("user"),
+                request.session.get("role"),
+                role,
+            )
+            request.session["role"] = role
+        request.session["token_expires_at"] = token.get("expires_at")
         return True
 
     async def _authed_ok(request: Request) -> bool:
@@ -911,6 +944,7 @@ def create_app(
         request.session.clear()
         request.session["mechanism"] = "oidc"
         request.session["user"] = user
+        request.session["sub"] = claims.get("sub")  # refreshes must keep it
         request.session["role"] = role
         client_host = request.client.host if request.client else "?"
         store.record_auth(
