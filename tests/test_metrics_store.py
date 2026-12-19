@@ -625,6 +625,23 @@ def test_chain_rollup_and_reconcile(tmp_path):
     # Ratio recomputed from summed byte totals (NULLs ignored by SUM).
     assert r["compression_ratio"] == 3.0
 
+    # A chain with a stored size but no logical one stays out of the sums.
+    store.upsert_chain_sizes(
+        {
+            "repository": "r1",
+            "uuid": "u1",
+            "rotation": "20260201_000000",
+            "chain": "20260201_000000",
+            "logical_bytes": None,
+            "stored_bytes": 500,
+            "compression_ratio": None,
+            "computed_at": _iso(),
+        }
+    )
+    r = store.chain_rollup()[0]
+    assert (r["logical_bytes"], r["stored_bytes"]) == (900, 300)
+    assert r["compression_ratio"] == 3.0
+
     # Reconcile drops rows the walk no longer sees (chain deleted on disk).
     store.reconcile_chains("r1", {("u1", "20260201_000000", "20260201_000000")})
     chains, truncated = store.chain_stats(uuid="u1")

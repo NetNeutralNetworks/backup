@@ -1759,8 +1759,10 @@ return 503 and nothing records).
   written chain is measured exactly once — `virtnbdrestore -o dump` for the
   logical (`dataSize`) bytes and an `os.stat` of the chain's `.data` files for
   the stored bytes — yielding a true **compression ratio** (a per-run delta on
-  the summary; chain totals in `chain_stats`). Best-effort: a dump-parse
-  failure stores NULL and never affects the job.
+  the summary; chain totals in `chain_stats`). The two are recorded as a pair:
+  when either cannot be measured (a failed dump is logged as a warning) the
+  chain keeps its previous pair and the job is not affected. Per-VM totals and
+  their ratio sum only chains with both.
 - *`chain_stats` read-model:* one row per chain, keyed
   `(repository, uuid, rotation, chain)` — size/points/restore points/disks
   (walk-owned) + logical/stored/compression (finalize-owned; disjoint columns).

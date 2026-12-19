@@ -327,12 +327,27 @@ class JobMetricsMixin:
                 )
                 if result.returncode == 0:
                     dump = catalog.parse_dump(result.stdout)
+                else:
+                    logger.warning(
+                        "job %s: chain dump exited %d: %s",
+                        job.id,
+                        result.returncode,
+                        (result.stderr or "").strip()[-500:],
+                    )
         except OSError, subprocess.SubprocessError:
-            logger.debug("job %s: chain dump failed", job.id, exc_info=True)
+            logger.warning("job %s: chain dump failed", job.id, exc_info=True)
         stats = catalog.parse_dump_stats(dump)
         logical = stats["logical_bytes"] if stats else None
         stored = catalog.chain_stored_bytes(out_dir)
-        if logical is None and stored is None:
+        # Sizes are recorded as a pair: one without the other skews every ratio
+        # and delta computed from the chain's totals.
+        if logical is None or stored is None:
+            logger.warning(
+                "job %s: chain size unknown (logical %s, stored %s); not recorded",
+                job.id,
+                logical,
+                stored,
+            )
             return None
         prev = metrics.get_chain(job.repository, job.uuid, rotation, chain)
         metrics.upsert_chain_sizes(
@@ -348,15 +363,19 @@ class JobMetricsMixin:
             }
         )
 
-        def delta(now: int | None, before: Any) -> int | None:
-            if now is None:
-                return None
-            if isinstance(before, int) and 0 < before <= now:
-                return now - before
-            return now
-
-        job_logical = delta(logical, prev.get("logical_bytes") if prev else None)
-        job_stored = delta(stored, prev.get("stored_bytes") if prev else None)
+        # This run's share: the growth since the previous pair, or the whole
+        # chain when there is no usable previous pair.
+        before_l = prev.get("logical_bytes") if prev else None
+        before_s = prev.get("stored_bytes") if prev else None
+        if (
+            isinstance(before_l, int)
+            and isinstance(before_s, int)
+            and 0 < before_l <= logical
+            and 0 < before_s <= stored
+        ):
+            job_logical, job_stored = logical - before_l, stored - before_s
+        else:
+            job_logical, job_stored = logical, stored
         return {
             "logical_bytes": job_logical,
             "stored_bytes": job_stored,

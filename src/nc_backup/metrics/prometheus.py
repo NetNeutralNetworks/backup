@@ -281,13 +281,13 @@ def render_prometheus(
         (
             "nc_backup_vm_logical_bytes",
             "gauge",
-            "Logical (uncompressed) bytes across the VM's chains.",
+            "Logical (uncompressed) bytes across the VM's measured chains.",
             "logical_bytes",
         ),
         (
             "nc_backup_vm_stored_bytes",
             "gauge",
-            "Stored (on-disk) data bytes across the VM's chains.",
+            "Stored (on-disk) data bytes across the VM's measured chains.",
             "stored_bytes",
         ),
         (

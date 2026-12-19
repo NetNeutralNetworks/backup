@@ -1039,7 +1039,7 @@ class MetricsStore:
 
         `oldest_chain`/`newest_chain` are chain-folder names (the full's start
         timestamp — they sort chronologically); compression is recomputed from
-        the summed byte totals, not averaged.
+        the summed byte totals, not averaged, over the chains that have both.
         """
         where, params = ("WHERE uuid = ?", [uuid]) if uuid else ("", [])
         with self._lock:
@@ -1047,8 +1047,10 @@ class MetricsStore:
                 f"""
                 SELECT repository, uuid, COUNT(*) AS chains,
                        SUM(points) AS points, SUM(size_bytes) AS size_bytes,
-                       SUM(logical_bytes) AS logical_bytes,
-                       SUM(stored_bytes) AS stored_bytes,
+                       SUM(CASE WHEN stored_bytes IS NOT NULL
+                                THEN logical_bytes END) AS logical_bytes,
+                       SUM(CASE WHEN logical_bytes IS NOT NULL
+                                THEN stored_bytes END) AS stored_bytes,
                        MIN(chain) AS oldest_chain, MAX(chain) AS newest_chain,
                        MAX(modified) AS newest_modified
                 FROM chain_stats {where} GROUP BY repository, uuid ORDER BY uuid

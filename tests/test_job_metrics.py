@@ -268,7 +268,7 @@ class _FakeDump:
     """Stands in for subprocess.run: returns a canned `-o dump` output."""
 
     def __init__(self, text, rc=0):
-        self.stdout, self.returncode = text, rc
+        self.stdout, self.returncode, self.stderr = text, rc, "boom"
 
     def __call__(self, argv, **kwargs):
         assert "dump" in argv  # sanity: only the dump probe runs here
@@ -350,7 +350,7 @@ def test_record_chain_sizes_upserts_and_returns_delta(tmp_path, monkeypatch):
     assert row["logical_bytes"] == 380 and row["stored_bytes"] == 120
 
 
-def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
+def test_record_chain_sizes_dump_failure_keeps_pair(tmp_path, monkeypatch):
     from nc_backup.jobs import metrics as jobs_metrics
 
     store = MetricsStore(tmp_path / "m.db")
@@ -360,13 +360,38 @@ def test_record_chain_sizes_dump_failure_still_stats(tmp_path, monkeypatch):
     jm = JobManager(lambda: cfg, metrics=lambda: store)
     job, out = _chain_job(tmp_path)
     (out / "vda.full.data").write_bytes(b"x" * 100)
+    monkeypatch.setattr(
+        jobs_metrics.subprocess,
+        "run",
+        _FakeDump('[{"dataSize": 300, "diskName": "vda", "virtualSize": 1000}]'),
+    )
+    jm._record_chain_sizes(store, job)
+
+    # A failed dump records nothing: the chain keeps its last full pair.
+    (out / "vda.inc.virtnbdbackup.1.data").write_bytes(b"x" * 20)
     monkeypatch.setattr(jobs_metrics.subprocess, "run", _FakeDump("garbage", rc=1))
-    result = jm._record_chain_sizes(store, job)
-    # No logical size, but the stored bytes are still authoritative.
-    assert result == {
-        "logical_bytes": None,
-        "stored_bytes": 100,
-        "compression_ratio": None,
+    job2, _ = _chain_job(tmp_path, job_id="j2")
+    assert jm._record_chain_sizes(store, job2) is None
+    key = ("r1", "11111111-1111-1111-1111-111111111111", "20260101_000000")
+    row = store.get_chain(*key, "20260101_000000")
+    assert row["logical_bytes"] == 300 and row["stored_bytes"] == 100
+
+    # The next good dump measures both from that pair.
+    (out / "vda.inc.virtnbdbackup.2.data").write_bytes(b"x" * 30)
+    monkeypatch.setattr(
+        jobs_metrics.subprocess,
+        "run",
+        _FakeDump(
+            '[{"dataSize": 300, "diskName": "vda", "virtualSize": 1000},'
+            ' {"dataSize": 80, "diskName": "vda", "virtualSize": 1000},'
+            ' {"dataSize": 120, "diskName": "vda", "virtualSize": 1000}]'
+        ),
+    )
+    job3, _ = _chain_job(tmp_path, job_id="j3")
+    assert jm._record_chain_sizes(store, job3) == {
+        "logical_bytes": 200,
+        "stored_bytes": 50,
+        "compression_ratio": 4.0,
     }
 
 
