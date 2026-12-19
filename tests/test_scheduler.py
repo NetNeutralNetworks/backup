@@ -311,3 +311,73 @@ def test_scheduled_backup_reports_catalog_conflict(tmp_path):
         asyncio.run(BackupScheduler(jm, lambda: cfg)._fire("c1", _U1))
     (job,) = jm._jobs.values()
     assert job.status == "skipped" and "catalog maintenance" in job.error
+
+
+def test_schedule_weekdays_match_cron():
+    """Schedules fire on the days croniter, and so rotation, gives."""
+    import datetime
+
+    import pytest
+    from croniter import croniter
+
+    from nc_backup.config import (
+        _validate_cron,
+        _validate_schedule,
+        schedule_crontab,
+        schedule_trigger,
+    )
+
+    start = datetime.datetime(2026, 12, 20, tzinfo=datetime.UTC)
+    for expr in (
+        "0 1 * * 0",
+        "0 1 * * 7",
+        "0 1 * * 1-5",
+        "0 1 * * mon-fri",
+        "0 1 * * */2",
+        "0 1 * * 5-7",
+        "0 1 * * 0,3",
+        "0 1 * * 2/2",
+        "0 1 * * sat",
+        # Ranges ending on Sunday.
+        "0 1 * * fri-sun",
+        "0 1 * * mon-sun",
+        "0 1 * * sat-sun",
+        # Steps.
+        "0 1 * * 1-7/2",
+        "0 1 * * 1/2",
+        "0 1 * * 5/2",
+        "0 1 * * mon/2",
+        "0 1 * * 7/2",
+    ):
+        assert _validate_schedule(_validate_cron(expr)) == expr
+        trigger = schedule_trigger(expr)
+        want = croniter(expr, start)
+        rotation = croniter(schedule_crontab(expr), start)
+        fire = start
+        for _ in range(8):
+            fire = trigger.get_next_fire_time(
+                None, fire + datetime.timedelta(seconds=1)
+            )
+            assert fire == want.get_next(datetime.datetime), expr
+            assert fire == rotation.get_next(datetime.datetime), expr
+    for bad in ("0 1 * * 8", "0 1 * * 5-2", "0 1 * * 1-", "0 1 * * 8/2", "0 1 * * 1/0"):
+        with pytest.raises(ValueError):
+            _validate_schedule(_validate_cron(bad))
+    # Rotation keeps the rest of croniter's syntax.
+    for rotation in ("0 1 * * mon#4", "0 1 * * 1#1", "0 1 * * fri-mon", "0 1 * * 5-2"):
+        assert _validate_cron(rotation) == rotation
+
+
+def test_saved_run_kept_only_while_weekdays_mean_the_same(tmp_path):
+    import datetime
+
+    cfg = _cfg(tmp_path, "0 1 * * 1")
+    jm = JobManager(lambda: cfg)
+    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=30)
+    # A run saved under another reading of "1" is not carried over.
+    jm.store.replace_recurring([(_U1, "0 1 * * 1", later.isoformat())])
+    BackupScheduler(jm, lambda: cfg).reload()
+    expr, due = jm.store.recurring()[_U1]
+    assert expr == "0 1 * * mon"
+    assert datetime.datetime.fromisoformat(due) < later
+    assert datetime.datetime.fromisoformat(due).weekday() == 0  # Monday

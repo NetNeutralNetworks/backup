@@ -23,10 +23,9 @@ from collections.abc import Callable
 
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from ..config import AppConfig, Cluster, Vm
+from ..config import AppConfig, Cluster, Vm, schedule_crontab, schedule_trigger
 from ..hypervisor.discovery import DomainNotFound
 from .errors import JobConflict
 from .job import Job
@@ -80,15 +79,18 @@ class BackupScheduler:
             for vm in cluster.vms:
                 if not vm.schedule:
                     continue
-                trigger = CronTrigger.from_crontab(vm.schedule, timezone="UTC")
+                trigger = schedule_trigger(vm.schedule)
+                # Keyed by the expression as run, so a saved run time only
+                # carries over while it means the same days.
+                expr = schedule_crontab(vm.schedule)
                 saved = previous.get(vm.uuid)
                 start = now
-                if saved and saved[0] == vm.schedule:
+                if saved and saved[0] == expr:
                     start = max(cutoff, self._parse_run_at(saved[1]))
                 due = trigger.get_next_fire_time(None, start)
                 if due is None:
                     continue
-                runs.append((vm.uuid, vm.schedule, due.isoformat()))
+                runs.append((vm.uuid, expr, due.isoformat()))
                 self._scheduler.add_job(
                     self._fire,
                     trigger,
@@ -189,7 +191,10 @@ class BackupScheduler:
         scheduled = self._scheduler.get_job(uuid)
         recurring = None
         if scheduled and vm.schedule and scheduled.next_run_time:
-            recurring = (vm.schedule, scheduled.next_run_time.isoformat())
+            recurring = (
+                schedule_crontab(vm.schedule),
+                scheduled.next_run_time.isoformat(),
+            )
         await self._submit(
             cluster,
             vm,
