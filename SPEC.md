@@ -1002,7 +1002,11 @@ and applies to both `local` and `oauth` sessions (`none` has no session). For
 `oauth`, the gateway **silently refreshes** the IdP access token shortly before
 it expires (using the server-side refresh token), so an active session is no
 longer cut off at the access token's lifetime; a rejected refresh (revoked/
-expired) clears the session. The SPA also pings `/auth/me` on real user activity
+expired) clears the session. Every refresh must return a valid ID token for the
+same `sub`, and the role is re-mapped from its groups, so a group removal at the
+IdP or a `group_roles` change reaches live sessions at their next refresh. A
+refresh without an ID token, with a different `sub`, or whose groups no longer
+map to a role ends the session (audited as `session.revoked`). The SPA also pings `/auth/me` on real user activity
 so genuine presence — not just backend traffic — resets the idle clock. On expiry
 the session is cleared and the next request gets **401** — the SPA maps that to
 the login screen. (Getting a refresh token requires the `offline_access` scope,
@@ -1028,7 +1032,7 @@ without a failure. There is no lockout.
 | `GET /auth/login` | `oauth`: redirects to the provider (503 if the IdP is unreachable). |
 | `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` (`email`/`sub`) + the group-mapped `role` (401 if no group maps and no `default_role`; 503 if the IdP is unreachable). |
 | `GET /audit` (proxied) | the backend audit log; needs `audit.read` |
-| `GET /auth/audit` | gateway sign-in log (login success/failure, logout, role assignment); **admin** session only |
+| `GET /auth/audit` | gateway sign-in log (login success/failure, logout, session revocation, role assignment); **admin** session only |
 | `POST /auth/logout` | clears the session |
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
 | `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped); mutating methods require a same-origin `Origin` header (CSRF) |

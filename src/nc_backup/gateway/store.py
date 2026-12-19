@@ -30,7 +30,7 @@ _SCHEMA = """
     CREATE TABLE IF NOT EXISTS auth_audit (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ts TEXT NOT NULL,
-      event TEXT NOT NULL,      -- login.success | login.failure | logout
+      event TEXT NOT NULL,      -- login.success | login.failure | logout | session.revoked | fleet.config.write
       actor TEXT,               -- username / email (attempted, on failure)
       role TEXT,                -- role assigned on a successful login
       mechanism TEXT NOT NULL,  -- local | oidc
