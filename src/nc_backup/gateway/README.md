@@ -96,13 +96,13 @@ tls:                                  # shared server cert (same as the API pres
 gateway:
   host: "::"
   port: 9443                          # always HTTPS over the shared tls cert
-  session_secret: "<random hex>"      # signs the session cookie
+  session_secret: "<random hex>"      # signs the session cookie (≥ 32 chars)
   auth:
     mode: local                       # none | local | oauth (default: local)
     dev_role: admin                   # role granted in mode=none (localhost dev only)
     local:
       users:                          # each user gets a backend role
-        - { username: admin, password: "changeme", role: admin }   # plaintext or a pbkdf2_sha256$… hash
+        - { username: admin, password: "<set one>", role: admin }   # plaintext or a pbkdf2_sha256$… hash
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role }
   servers:
     # written by enrollment; each server's client bundle is derived from its
@@ -122,7 +122,10 @@ gateway:
   at your provider); `group_roles` maps the user's groups to a backend role.
   Keep at least one `local.users` entry as a **break-glass** account: the login
   page offers it for when the IdP is unreachable (e.g. DNS is down). Signed-in
-  SSO sessions survive an IdP outage until their idle timeout.
+  SSO sessions survive an IdP outage until their access token expires. The
+  provider must return an ID token on every refresh (Keycloak, Entra ID, Okta
+  and Authentik do with the `openid` scope); otherwise users sign in again
+  whenever their access token expires.
 - Backup servers — co-located or remote — are enrolled (below); enrollment
   writes each server's bundle to its derived `<root>/gateway/mtls/<id>/`
   directory. There are no bundle paths to configure.

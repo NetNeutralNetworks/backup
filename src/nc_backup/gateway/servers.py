@@ -73,7 +73,7 @@ def make_server_routes(
     *,
     gateway: GatewayConfig,
     authed_ok: Callable[[Request], Awaitable[bool]],
-    session_role: Callable[[Request], str | None],
+    session_identity: Callable[[Request], tuple[str | None, str | None]],
     same_origin: Callable[[Request], bool],
     config_path: pathlib.Path | str | None = None,
     store: Any = None,
@@ -90,7 +90,7 @@ def make_server_routes(
         """The shared gate. Returns a response to send, or None to proceed."""
         if not await authed_ok(request):
             return unauthorized()
-        if not role_grants(session_role(request), Permission.CONFIG_ADMIN):
+        if not role_grants(session_identity(request)[1], Permission.CONFIG_ADMIN):
             return admin_required()
         if not mutating:
             return None
@@ -126,8 +126,8 @@ def make_server_routes(
             return
         store.record_auth(
             f"servers.{event}",
-            actor=request.session.get("user"),
-            role=session_role(request),
+            actor=session_identity(request)[0],
+            role=session_identity(request)[1],
             mechanism="gateway",
             detail=f"{target}{f' ({detail})' if detail else ''}",
         )
