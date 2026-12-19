@@ -294,6 +294,9 @@ def _load_service(config_path: pathlib.Path, loader: Any) -> Any:
             exc.errors(include_input=False, include_context=False, include_url=False),
         )
         raise SystemExit(1)
+    except ValueError as exc:  # refused while hardening (e.g. example password)
+        logger.error("Invalid configuration in '%s': %s", config_path, exc)
+        raise SystemExit(1)
 
 
 def _run(config: uvicorn.Config, host: str, port: int) -> None:

@@ -483,7 +483,7 @@ backup_server:          # the API service (runs when `serve-api` starts)
 # ---- gateway file: /etc/ncubed/nc-backup/gateway/config.yaml -------------------
 tls: { server_names }   # shared server TLS (same cert as the API)
 gateway:                # the gateway (runs when `serve-gateway` starts)
-  { host, port, session_secret, session_idle_timeout_minutes,
+  { host, port, session_secret, session_idle_timeout_minutes, session_max_hours,
     auth: { mode, dev_role, local, oauth }, servers: [{id, label, url}] }
 ```
 
@@ -638,14 +638,15 @@ tls:                                            # same shared server cert as the
 gateway:
   host: localhost                               # loopback only; "::" = all interfaces
   port: 9443                                    # always HTTPS over the shared tls cert (no plain HTTP)
-  session_secret:                               # unset → generated + written back on first start
+  session_secret:                               # ≥ 32 chars; unset → generated + written back on first start
   session_idle_timeout_minutes: 30              # idle logout (local+oauth); 0 = never
+  session_max_hours: 12                         # absolute session lifetime (1-720)
   auth:
     mode: local                                 # none | local | oauth (default: local)
     dev_role: admin                             # role granted in mode=none (localhost dev only)
     local:
       users:                                    # each user gets a backend role; plaintext hashed on first start
-        - { username: admin, password: "changeme", role: admin }
+        - { username: admin, password: "<set one>", role: admin }
     # oauth: { issuer, client_id, client_secret, redirect_base, scopes: [openid, email, profile],
     #          groups_claim, group_roles, default_role }
   servers:                                      # backends the gateway reaches over mTLS
@@ -1018,7 +1019,9 @@ included in `auth.oauth.scopes` by default.)
 **Local passwords.** Each `local.users[]` password is stored as
 `pbkdf2_sha256$iterations$salt$hash` (PBKDF2-HMAC-SHA256, 200 000 iterations,
 16-byte salt). A plaintext password in the config is accepted and **hashed in
-place on first `serve-gateway` startup**. Verification is constant-time (an unknown
+place on first `serve-gateway` startup**. An empty password, or an example one
+(`changeme`, `password`, `admin`), is a config error; a stored hash of `changeme`
+stops `serve-gateway` at startup. Verification is constant-time (an unknown
 username is checked against a dummy hash, so it can't be distinguished by
 timing) and accepts either a hash or plaintext. After 3 failed logins for a
 username from one source, further attempts get **429** with `Retry-After`,

@@ -5,6 +5,7 @@
 #   mkdir -p ../volumes/{tls,api,gateway,state-api,state-gateway} /mnt/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
 #   cp gateway.config.example.yaml ../volumes/gateway/config.yaml
+#   # then set its auth.local.users passwords (empty ones are refused)
 #   export COMPOSE_PROFILES=api,gateway    # both services are profiled, so a bare
 #                                          # `docker compose up` starts nothing
 #   docker compose up -d --build

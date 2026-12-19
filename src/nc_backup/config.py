@@ -36,7 +36,7 @@ from pydantic import (
     model_validator,
 )
 
-from .auth.passwords import hash_password, is_hashed
+from .auth.passwords import hash_password, is_hashed, verify_password
 from .auth.rbac import ALL_PERMISSIONS, Permission
 
 logger = logging.getLogger(__name__)
@@ -207,11 +207,19 @@ def _validate_http_url(value: str) -> str:
     return value
 
 
+def _validate_https_url(value: str) -> str:
+    """Validate an https URL, kept as a str."""
+    if urlsplit(_validate_http_url(value)).scheme != "https":
+        raise ValueError(f"URL must be https: '{value}'")
+    return value
+
+
 # Reusable validated string types (validate at the field, keep the str runtime
 # type so downstream path/argv/urlsplit use is unchanged).
 CronExpr = Annotated[str, AfterValidator(_validate_cron)]
 IpAddress = Annotated[str, AfterValidator(_validate_ip)]
 HttpUrl = Annotated[str, AfterValidator(_validate_http_url)]
+HttpsUrl = Annotated[str, AfterValidator(_validate_https_url)]
 
 
 class BackupType(enum.StrEnum):
@@ -967,12 +975,23 @@ class AuthMode(enum.StrEnum):
     OAUTH = "oauth"  # OpenID Connect
 
 
+# Example and default passwords a config may not carry (compared case-insensitively).
+_PLACEHOLDER_PASSWORDS = frozenset({"changeme", "change-me", "password", "admin"})
+
+
 class LocalUser(_Model):
     username: str
     password: str  # plaintext (hashed on load) or "pbkdf2_sha256$iters$salt$hash"
     role: str = "viewer"  # backend role; validated (fail closed) at the API, not here
 
     secret_fields: ClassVar[tuple[str, ...]] = ("password",)
+
+    @field_validator("password")
+    @classmethod
+    def _no_placeholder(cls, v: str) -> str:
+        if not v or v.lower() in _PLACEHOLDER_PASSWORDS:
+            raise ValueError("password is empty or a placeholder: set a real one")
+        return v
 
 
 class LocalAuthConfig(_Model):
@@ -989,10 +1008,12 @@ class LocalAuthConfig(_Model):
 
 
 class OAuthConfig(_Model):
-    issuer: HttpUrl  # OIDC discovery base ({issuer}/.well-known/openid-configuration)
+    # Exactly the IdP's `issuer` (discovery must report the same string);
+    # discovery is at {issuer without trailing /}/.well-known/openid-configuration.
+    issuer: HttpsUrl
     client_id: str
     client_secret: str
-    redirect_base: HttpUrl  # + /auth/callback (must be registered at the provider)
+    redirect_base: HttpsUrl  # + /auth/callback (must be registered at the provider)
     # `offline_access` requests a refresh token so the gateway can silently renew;
     # without it the session ends at the access token's expiry.
     scopes: list[str] = Field(
@@ -1036,7 +1057,7 @@ class BackendServer(_Model):
 
     id: str  # used in /s/{id}/... proxy URLs and as the bundle directory name
     label: str  # shown in the UI picker
-    url: HttpUrl  # backend base URL, e.g. https://host:8443
+    url: HttpsUrl  # backend base URL, e.g. https://host:8443
 
     @model_validator(mode="before")
     @classmethod
@@ -1085,10 +1106,13 @@ class GatewayConfig(_Model):
     port: int = Field(default=DEFAULT_GATEWAY_PORT, ge=1, le=65535)
     # Always served over the shared TLS cert — there is no plain-HTTP transport
     # (matching the API). The session cookie is therefore always Secure.
-    session_secret: str | None = None  # signs the session cookie; random if unset
+    # Signs the session cookie; generated (and written back) if unset.
+    session_secret: str | None = Field(default=None, min_length=32)
     # Sliding idle timeout — each request resets the clock; 0 disables it. An
     # `oauth` session is additionally capped by the IdP token's expiry.
     session_idle_timeout_minutes: int = Field(default=30, ge=0)
+    # Absolute session lifetime from sign-in, whatever the activity.
+    session_max_hours: int = Field(default=12, ge=1, le=720)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     servers: list[BackendServer] = Field(default_factory=list)
     cache: FleetCacheConfig = Field(default_factory=FleetCacheConfig)
@@ -1201,6 +1225,12 @@ def _harden_gateway(gateway: GatewayConfig, path: pathlib.Path) -> None:
     if local is not None:  # local users, or break-glass users under oauth
         hashed = 0
         for user in local.users:
+            # A copied example hashed on an earlier start: refuse to serve it.
+            if is_hashed(user.password) and verify_password("changeme", user.password):
+                raise ValueError(
+                    f"gateway user '{user.username}' still has the example "
+                    "password 'changeme': set a real one"
+                )
             if not is_hashed(user.password):
                 user.password = hash_password(user.password)
                 hashed += 1

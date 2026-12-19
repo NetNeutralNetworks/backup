@@ -29,7 +29,7 @@ _LOOPBACK = ("127.0.0.1", 40000)  # mode=none is granted to loopback peers only
 def _cfg(mode="local"):
     return GatewayConfig.model_validate(
         {
-            "session_secret": "test-secret",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             "auth": {
                 "mode": mode,
                 "local": {
@@ -356,7 +356,11 @@ def test_local_mode_with_no_users_rejects_every_login(monkeypatch):
     # authenticate anyone, and must not crash on a missing local block.
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = GatewayConfig.model_validate(
-        {"session_secret": "s", "auth": {"mode": "local"}, "servers": []}
+        {
+            "session_secret": "test-secret-0123456789abcdef0123456789",
+            "auth": {"mode": "local"},
+            "servers": [],
+        }
     )
     assert cfg.auth.local is None
     with TestClient(
@@ -505,7 +509,7 @@ def _cfg_signed(certs, role="operator"):
         dst.write_bytes(pathlib.Path(src).read_bytes())
     return GatewayConfig.model_validate(
         {
-            "session_secret": "test-secret",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             # This key really signs, so leaving the background ingest on would fire
             # real assertion-bearing calls through the mocked clients and perturb
             # these proxy/auth assertions. Ingest has its own tests.
@@ -611,7 +615,7 @@ def test_local_users_each_get_their_role(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = GatewayConfig.model_validate(
         {
-            "session_secret": "s",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             "auth": {
                 "mode": "local",
                 "local": {
@@ -652,7 +656,7 @@ def test_auth_audit_is_admin_only(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     cfg = GatewayConfig.model_validate(
         {
-            "session_secret": "s",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             "auth": {
                 "mode": "local",
                 "local": {
@@ -673,7 +677,7 @@ def test_auth_audit_is_admin_only(monkeypatch):
 def _oauth_cfg(default_role=None, breakglass=False):
     return GatewayConfig.model_validate(
         {
-            "session_secret": "s",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             "auth": {
                 "mode": "oauth",
                 "local": (

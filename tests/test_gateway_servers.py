@@ -45,7 +45,7 @@ def token(tmp_path):
 def _cfg(role="admin", servers=()):
     return GatewayConfig.model_validate(
         {
-            "session_secret": "test-secret",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             "auth": {
                 "mode": "local",
                 "local": {"users": [{"username": "u", "password": "pw", "role": role}]},

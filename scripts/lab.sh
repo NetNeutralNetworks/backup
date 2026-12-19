@@ -518,6 +518,11 @@ step_config() {
   log "Installing the lab configs under ${NCB_ROOT}…"
   install -m 600 "$API_CONFIG_SRC" "$API_CONFIG_OUT"
   install -m 600 "$GATEWAY_CONFIG_SRC" "$GATEWAY_CONFIG_OUT"
+  # The gateway refuses empty and example passwords: give the lab users a random one.
+  local password
+  password="$(head -c 18 /dev/urandom | base64 | tr '+/' '-_')"
+  sed -i "s/password: \"\"/password: \"${password}\"/" "$GATEWAY_CONFIG_OUT"
+  log "Web UI login (admin and operator): ${password} (shown once)"
 
   # tls init: the server cert both listeners present + its CA. pki init: the
   # client CA + client certs, and the gateway's staged mTLS bundle, which holds
