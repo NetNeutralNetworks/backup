@@ -158,7 +158,7 @@ backup: _root _env _configs ## Copy configs, PKI and databases to ../volumes/bac
 	@$(if $(HAS_API),$(COMPOSE) run --rm --no-deps -T nc-backup-api python3 - < deploy/snapshot_state.py)
 	@$(if $(HAS_GATEWAY),$(COMPOSE) run --rm --no-deps -T nc-backup-gateway python3 - < deploy/snapshot_state.py)
 	@f=$(BACKUP_DIR)/nc-backup-$$(date +%Y%m%d-%H%M%S).tar.gz; umask 077; \
-	dirs=$$(cd $(VOLUMES) && ls -d tls api gateway state-api/snapshot state-gateway/snapshot 2>/dev/null); \
+	dirs=$$(cd $(VOLUMES) && ls -d tls $(if $(HAS_API),api state-api/snapshot) $(if $(HAS_GATEWAY),gateway state-gateway/snapshot) 2>/dev/null); \
 	if tar -C $(VOLUMES) -czf $$f $$dirs; then \
 	  echo "Backup: $$f ($$(du -h $$f | cut -f1)). It holds the private keys: keep it safe."; \
 	else rm -f $$f; echo "Backup FAILED"; exit 1; fi; \
