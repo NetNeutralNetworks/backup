@@ -958,7 +958,7 @@ configured `role`, or an OIDC group mapped to a role.
 |---|---|
 | `none` | No login; every request is treated as authenticated with `auth.dev_role` (default `admin`; dev only). Enforced loopback-only — the gateway 401s `none`-mode requests from any non-loopback peer, whatever the bind address. |
 | `local` | A users list: `local.users = [{username, password, role}, …]`. |
-| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). Any `local.users` are **break-glass** accounts: they sign in with a password, for when the IdP is unreachable. |
+| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. `scopes` must include `openid`. Sign-in requires an ID token that authlib validates (signature, `exp`, nonce) with `iss` equal to the discovered issuer, `aud` containing `client_id` and a non-empty `sub`; anything else is a 401, audited as `login.failure`. The session is keyed to that `sub`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). Any `local.users` are **break-glass** accounts: they sign in with a password, for when the IdP is unreachable. |
 
 **IdP outage.** In `oauth` mode a session never outlives its access token
 without a successful refresh. When a refresh fails because the IdP is

@@ -121,6 +121,19 @@ _TOKEN_RETENTION = timedelta(days=1)
 # the access token expires.
 _IDP_RETRY = 15
 
+
+def _id_token_claims_options(issuer: str | None, client_id: str) -> dict:
+    """Claims every ID token must carry: the IdP's issuer, this client in `aud`,
+    and a subject. authlib alone pins only `iss`, never `aud`."""
+    if not issuer:
+        raise ValueError("IdP discovery metadata names no issuer")
+    return {
+        "iss": {"essential": True, "value": issuer},
+        "aud": {"essential": True, "value": client_id},
+        "sub": {"essential": True},
+    }
+
+
 _IDP_DOWN_PAGE = (
     "<!doctype html><title>Sign-in unavailable</title>"
     "<p>The identity provider is unreachable. Use the break-glass login, "
@@ -471,6 +484,12 @@ def create_app(
         )
         oauth_client = oauth.oidc
 
+    async def _claims_options() -> dict:
+        metadata = await oauth_client.load_server_metadata()
+        return _id_token_claims_options(
+            metadata.get("issuer"), gateway.auth.oauth.client_id
+        )
+
     def _oidc_role(claims: dict) -> str | None:
         """Map an OIDC user's groups to a role (first declared match wins).
 
@@ -607,13 +626,14 @@ def create_app(
         # group_roles changes reach live sessions. No nonce: a refreshed ID
         # token need not carry one; signature, iss, aud and exp are checked.
         try:
-            claims = await oauth_client.parse_id_token(token, nonce=None)
+            claims = await oauth_client.parse_id_token(
+                token, nonce=None, claims_options=await _claims_options()
+            )
         except Exception as exc:
             return _end_session(request, sid, f"invalid refreshed ID token: {exc}")
         if not claims:
             return _end_session(request, sid, "refresh returned no ID token")
-        sub = claims.get("sub")
-        if not sub or sub != request.session.get("sub"):
+        if claims.get("sub") != request.session.get("sub"):
             return _end_session(request, sid, "refreshed ID token subject changed")
         role = _oidc_role(claims)
         if role is None:
@@ -924,35 +944,38 @@ def create_app(
             return JSONResponse(
                 {"detail": "auth disabled"}, status_code=HTTPStatus.BAD_REQUEST
             )
+
+        def denied(actor: str, reason: str, detail: str) -> Response:
+            logger.warning("denied OIDC login for '%s': %s", actor, reason)
+            store.record_auth(
+                "login.failure", actor=actor, mechanism="oidc", detail=reason
+            )
+            return JSONResponse({"detail": detail}, status_code=HTTPStatus.UNAUTHORIZED)
+
         try:
-            token = await oauth_client.authorize_access_token(request)
+            token = await oauth_client.authorize_access_token(
+                request, claims_options=await _claims_options()
+            )
         except idp_error as exc:
             logger.warning("OIDC callback failed, IdP unreachable: %s", exc)
             return HTMLResponse(
                 _IDP_DOWN_PAGE, status_code=HTTPStatus.SERVICE_UNAVAILABLE
             )
-        claims = token.get("userinfo") or {}
+        except Exception as exc:  # bad state, IdP error, invalid ID token
+            return denied("?", f"invalid OIDC response: {exc}", "sign-in failed")
+        # authlib validated the ID token into `userinfo`; none means no ID token.
+        claims = token.get("userinfo")
+        if not claims or not claims.get("sub"):
+            return denied("?", "no validated ID token", "sign-in failed")
         role = _oidc_role(claims)
         if role is None:
-            denied = str(claims.get("email") or claims.get("sub") or "?")
-            logger.warning(
-                "denied OIDC login for '%s': no group mapped to a role", denied
-            )
-            store.record_auth(
-                "login.failure",
-                actor=denied,
-                mechanism="oidc",
-                detail="no group mapped to a role",
-            )
-            return JSONResponse(
-                {"detail": "no role for your groups"},
-                status_code=HTTPStatus.UNAUTHORIZED,
-            )
-        user = str(claims.get("email") or claims.get("sub") or "user")
+            actor = str(claims.get("email") or claims["sub"])
+            return denied(actor, "no group mapped to a role", "no role for your groups")
+        user = str(claims.get("email") or claims["sub"])
         request.session.clear()
         request.session["mechanism"] = "oidc"
         request.session["user"] = user
-        request.session["sub"] = claims.get("sub")  # refreshes must keep it
+        request.session["sub"] = claims["sub"]  # refreshes must keep it
         request.session["role"] = role
         client_host = request.client.host if request.client else "?"
         store.record_auth(
