@@ -9,6 +9,7 @@ served at ``/ui/schema`` for the SPA's typed forms.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import hmac
@@ -22,7 +23,6 @@ import ssl
 import sys
 import time
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from urllib.parse import urlsplit
 
@@ -115,8 +115,9 @@ _MINT_SKEW = 30
 
 # Refresh an OAuth access token this many seconds before it expires.
 _TOKEN_REFRESH_SKEW = 60
-# Drop server-side refresh tokens untouched for this long (dead sessions).
-_TOKEN_RETENTION = timedelta(days=1)
+# A session's last_seen is written at most this often (seconds); the idle
+# timeout allows for it, so it may end a session up to this much late, never early.
+_SEEN_GRANULARITY = 15
 # While the IdP is unreachable, retry a due refresh this often (seconds) until
 # the access token expires.
 _IDP_RETRY = 15
@@ -535,8 +536,13 @@ def create_app(
                 return role
         return oa.default_role
 
-    # Idle-session timeout (seconds) for local auth; 0 disables it.
+    # Idle-session timeout (seconds); 0 disables it. Absolute lifetime (seconds).
     idle_timeout = gateway.session_idle_timeout_minutes * 60
+    max_age = gateway.session_max_hours * 3600
+    # Per-session refresh locks with their waiter counts, so concurrent requests
+    # of one session never spend the same (rotating) refresh token twice while
+    # other sessions refresh independently.
+    refresh_locks: dict[str, tuple[asyncio.Lock, list[int]]] = {}
 
     throttle = _LoginThrottle()
     # Local users alongside oauth are break-glass accounts.
@@ -544,140 +550,230 @@ def create_app(
         gateway.auth.local and gateway.auth.local.users
     )
 
+    # Signs the session cookie and the session stamps. A random secret means
+    # sessions drop on restart — warn so operators set a stable one in prod.
+    secret = gateway.session_secret
+    if not secret:
+        secret = secrets.token_hex(32)
+        logger.warning(
+            "gateway.session_secret unset — using a random secret; "
+            "logins will not survive a restart"
+        )
+
+    def _stamp(data: tuple) -> str:
+        return hmac.digest(secret.encode(), repr(data).encode(), "sha256").hex()
+
     def _local_stamp(user) -> str:
         # Bind the session to the current account without exposing its password hash.
-        data = (user.username, user.role, user.password, mode.value)
-        return hmac.digest(secret.encode(), repr(data).encode(), "sha256").hex()
+        return _stamp((user.username, user.role, user.password, mode.value))
+
+    # Bind OIDC sessions to the IdP, client and role mapping they were granted
+    # under: changing any of them ends those sessions (purged below at startup).
+    oa = gateway.auth.oauth
+    oidc_stamp = (
+        _stamp(
+            (
+                oa.issuer,
+                oa.client_id,
+                oa.groups_claim,
+                tuple(oa.group_roles.items()),
+                oa.default_role,
+            )
+        )
+        if mode == AuthMode.OAUTH
+        else ""
+    )
+    # Purge sessions granted under other settings now, so restoring the old
+    # settings later can't bring them back.
+    local = gateway.auth.local
+    valid_accounts = {_local_stamp(u) for u in (local.users if local else [])}
+    if oidc_stamp:
+        valid_accounts.add(oidc_stamp)
+    if dropped := store.retain_sessions(valid_accounts):
+        logger.info("ended %d session(s) granted under changed settings", dropped)
+
+    def _session_problem(sess: dict, now: int, *, token: bool = True) -> str | None:
+        """Why a stored session no longer authenticates, or None. `token=False`
+        skips the access-token expiry (a refresh may still renew it)."""
+        if now - sess["created_at"] >= max_age:
+            return "session lifetime reached"
+        idle_for = now - sess["last_seen"]
+        if idle_timeout > 0 and idle_for > idle_timeout + _SEEN_GRANULARITY:
+            return "idle timeout"
+        if sess["mechanism"] == "local":
+            local = gateway.auth.local
+            user = (
+                next((u for u in local.users if u.username == sess["username"]), None)
+                if local
+                else None
+            )
+            if user is None or not secrets.compare_digest(
+                sess["account"] or "", _local_stamp(user)
+            ):
+                return "local account changed"
+            return None
+        if mode != AuthMode.OAUTH or sess["mechanism"] != "oidc":
+            return "auth mode changed"
+        if not secrets.compare_digest(sess["account"] or "", oidc_stamp):
+            return "OIDC settings changed"
+        if token and now >= sess["token_expires_at"]:
+            return "access token expired"
+        return None
+
+    def _stored_session(request: Request) -> dict | None:
+        sid = request.session.get("sid")
+        return store.get_session(sid) if isinstance(sid, str) else None
+
+    def _start_session(request: Request, **fields) -> None:
+        """Open a server-side session; the cookie carries only its id (a fresh
+        one, so a pre-login cookie can't fixate it)."""
+        now = int(time.time())
+        store.prune_sessions(
+            created_before=now - max_age,
+            seen_before=now - idle_timeout - _SEEN_GRANULARITY if idle_timeout else 0,
+        )
+        if old := request.session.get("sid"):
+            store.delete_session(str(old))
+        sid = secrets.token_urlsafe(32)
+        store.create_session(sid, created_at=now, last_seen=now, **fields)
+        request.session.clear()
+        request.session["sid"] = sid
+
+    def _end_session(request: Request, sess: dict, reason: str) -> bool:
+        """Revoke a session the IdP no longer backs: delete it, audit, clear."""
+        logger.info("ending session of '%s': %s", sess["username"], reason)
+        store.record_auth(
+            "session.revoked",
+            actor=sess["username"],
+            role=sess["role"],
+            mechanism=sess["mechanism"],
+            detail=reason,
+        )
+        store.delete_session(sess["sid"])
+        request.session.pop("sid", None)
+        return False
 
     def _authed(request: Request) -> bool:
         """Whether the request carries a still-valid session.
 
         `none` (dev only) has no session and is authed only for loopback peers,
-        so a wide bind can't expose the unauthenticated UI to the network. Both
-        `local` and `oauth` sessions expire after `idle_timeout` seconds of
-        inactivity (sliding — reset on each request); `oauth` is additionally
-        capped by the IdP access token's expiry, whichever comes first.
+        so a wide bind can't expose the unauthenticated UI to the network.
+        Otherwise the cookie's id must name a stored session within its absolute
+        lifetime and idle timeout; `oauth` sessions are also capped by the IdP
+        access token's expiry. The stored row is authoritative: it is exposed as
+        `request.state.auth_session` for the role and user.
         """
         if mode == AuthMode.NONE:
             request.session.clear()
             return _client_is_loopback(request)
-        username = request.session.get("user")
-        if not username:
-            return False
-        if request.session.get("mechanism") == "local":
-            local = gateway.auth.local
-            user = (
-                next((u for u in local.users if u.username == username), None)
-                if local
-                else None
-            )
-            if user is None or not secrets.compare_digest(
-                request.session.get("account", ""), _local_stamp(user)
-            ):
-                request.session.clear()
-                return False
-        elif mode != AuthMode.OAUTH or request.session.get("mechanism") != "oidc":
-            request.session.clear()
-            return False
+        sess = _stored_session(request)
         now = int(time.time())
-        if mode == AuthMode.OAUTH:
-            exp = request.session.get("token_expires_at")
-            if exp is not None and now >= int(exp):
-                request.session.clear()  # access token expired → re-authenticate
-                return False
-        # Sliding idle timeout (both local and oauth).
-        if idle_timeout > 0:
-            last = request.session.get("last_seen", now)
-            if now - last > idle_timeout:
-                request.session.clear()
-                return False
-            request.session["last_seen"] = now
+        problem = "unknown session" if sess is None else _session_problem(sess, now)
+        if problem is not None:
+            if sess is not None:
+                logger.info("session of '%s' ended: %s", sess["username"], problem)
+                store.delete_session(sess["sid"])
+            # Only the session id: the cookie may also hold a sign-in in progress
+            # (authlib's state, nonce and PKCE verifier) from another tab.
+            request.session.pop("sid", None)
+            return False
+        if now - sess["last_seen"] >= _SEEN_GRANULARITY:
+            store.update_session(sess["sid"], last_seen=now)
+        request.state.auth_session = sess
         return True
 
-    def _end_session(request: Request, sid: str | None, reason: str) -> bool:
-        """Revoke an OAuth session: drop its refresh token, audit, clear it."""
-        user = request.session.get("user")
-        logger.info("ending OIDC session of '%s': %s", user, reason)
-        store.record_auth(
-            "session.revoked", actor=user, mechanism="oidc", detail=reason
-        )
-        if sid:
-            store.delete_session(sid)
-        request.session.clear()
-        return False
-
     async def _refresh_oauth_token(request: Request) -> bool:
-        """Silently renew the OAuth access token when it's near expiry.
+        """Renew the session's OAuth access token when it's near expiry.
 
-        Uses the refresh token captured at login (oauth mode only). Each refresh
-        must carry a valid ID token for the same `sub`; the role is re-mapped
-        from its groups. Returns False (and clears the session) when the IdP
-        rejected the refresh, the identity no longer qualifies, or the IdP was
-        unreachable past the access token's expiry. True when nothing was due,
-        the refresh succeeded, or the IdP was unreachable while the token is
-        still valid (retried after `_IDP_RETRY`).
+        Returns False (and ends the session) when the IdP rejected the refresh,
+        the identity no longer qualifies, or the IdP was unreachable past the
+        access token's expiry; otherwise True and `_authed` decides.
         """
-        if mode != AuthMode.OAUTH or not request.session.get("user"):
+        if mode != AuthMode.OAUTH:
             return True
-        exp = request.session.get("token_expires_at")
-        sid = request.session.get("sid")
-        now = int(time.time())
-        # No expiry to track, or still comfortably fresh → nothing to do.
-        if exp is None or int(exp) - now > _TOKEN_REFRESH_SKEW:
+        sess = _stored_session(request)
+        if sess is None or not _refresh_due(sess, int(time.time())):
             return True
-        # A refresh just failed on an unreachable IdP: wait before the next try.
-        if now < int(exp) and now < request.session.get("refresh_retry_at", 0):
-            return True
-        # The refresh token lives server-side, never in the cookie.
-        refresh = store.get_refresh_token(sid) if sid else None
-        if not refresh:
-            return True  # IdP issued none, or the row is gone → ends at expiry
+        sid = sess["sid"]
+        lock, waiters = refresh_locks.setdefault(sid, (asyncio.Lock(), [0]))
+        waiters[0] += 1
         try:
+            async with lock:
+                # Another request may have refreshed it while this one waited.
+                sess = store.get_session(sid)
+                now = int(time.time())
+                if sess is None or not _refresh_due(sess, now):
+                    return True
+                return await _refresh(request, sess, now)
+        finally:
+            waiters[0] -= 1
+            if not waiters[0]:
+                del refresh_locks[sid]
+
+    def _refresh_due(sess: dict, now: int) -> bool:
+        if sess["mechanism"] != "oidc" or not sess["refresh_token"]:
+            return False  # no refresh token → the session ends at token expiry
+        if _session_problem(sess, now, token=False) is not None:
+            return False  # ends anyway; _authed says why
+        exp = sess["token_expires_at"]
+        if exp - now > _TOKEN_REFRESH_SKEW:
+            return False
+        # After a failed try on an unreachable IdP, wait while the token is valid.
+        return now >= exp or now >= sess["retry_at"]
+
+    async def _refresh(request: Request, sess: dict, now: int) -> bool:
+        exp = sess["token_expires_at"]
+        try:
+            options = await _claims_options()
             token = await oauth_client.fetch_access_token(
-                grant_type="refresh_token", refresh_token=refresh
+                grant_type="refresh_token", refresh_token=sess["refresh_token"]
             )
         except idp_error as exc:
             # IdP unreachable: retry while the access token is still valid, but
             # never extend the session past it. Break-glass covers longer outages.
-            if now >= int(exp):
+            if now >= exp:
                 return _end_session(
-                    request, sid, f"IdP unreachable past token expiry: {exc}"
+                    request, sess, f"IdP unreachable past token expiry: {exc}"
                 )
             logger.warning("oauth token refresh failed, IdP unreachable: %s", exc)
-            request.session["refresh_retry_at"] = now + _IDP_RETRY
+            store.update_session(sess["sid"], retry_at=now + _IDP_RETRY)
             return True
-        except Exception as exc:  # invalid_grant / revoked
-            return _end_session(request, sid, f"refresh rejected: {exc}")
+        except Exception as exc:  # invalid_grant / revoked / bad IdP metadata
+            return _end_session(request, sess, f"refresh rejected: {exc}")
         # Rotate the stored refresh token if the IdP returned a new one.
-        new_refresh = token.get("refresh_token")
-        if new_refresh:
-            store.put_refresh_token(sid, new_refresh)
+        if new_refresh := token.get("refresh_token"):
+            store.update_session(sess["sid"], refresh_token=new_refresh)
         # Re-check who the user is and what they may do, so group removals and
         # group_roles changes reach live sessions. No nonce: a refreshed ID
         # token need not carry one; signature, iss, aud and exp are checked.
         try:
             claims = await oauth_client.parse_id_token(
-                token, nonce=None, claims_options=await _claims_options()
+                token, nonce=None, claims_options=options
             )
         except Exception as exc:
-            return _end_session(request, sid, f"invalid refreshed ID token: {exc}")
+            return _end_session(request, sess, f"invalid refreshed ID token: {exc}")
         if not claims:
-            return _end_session(request, sid, "refresh returned no ID token")
-        if claims.get("sub") != request.session.get("sub"):
-            return _end_session(request, sid, "refreshed ID token subject changed")
+            return _end_session(request, sess, "refresh returned no ID token")
+        if claims.get("sub") != sess["sub"]:
+            return _end_session(request, sess, "refreshed ID token subject changed")
         role = _oidc_role(claims)
         if role is None:
-            return _end_session(request, sid, "no group mapped to a role")
-        if role != request.session.get("role"):
+            return _end_session(request, sess, "no group mapped to a role")
+        if not token.get("expires_at"):
+            return _end_session(request, sess, "refresh returned no token expiry")
+        if role != sess["role"]:
             logger.info(
                 "OIDC role of '%s' changed: %s → %s",
-                request.session.get("user"),
-                request.session.get("role"),
+                sess["username"],
+                sess["role"],
                 role,
             )
-            request.session["role"] = role
-        request.session["token_expires_at"] = token.get("expires_at")
-        request.session.pop("refresh_retry_at", None)
+        store.update_session(
+            sess["sid"],
+            role=role,
+            token_expires_at=int(token["expires_at"]),
+            retry_at=0,
+        )
         return True
 
     async def _authed_ok(request: Request) -> bool:
@@ -686,21 +782,22 @@ def create_app(
             return False
         return _authed(request)
 
-    def _session_role(request: Request) -> str | None:
-        """The session's backend role (dev role under mode=none, matching proxy)."""
-        role = request.session.get("role")
-        if mode == AuthMode.NONE and not role:
-            return dev_role
-        return role
-
     def _session_identity(request: Request) -> tuple[str | None, str | None]:
-        """The session's (user, role) as the proxy would mint it — for fleet
-        fan-out reads that hit each backend as the signed-in user."""
-        user = request.session.get("user")
-        role = request.session.get("role")
-        if mode == AuthMode.NONE and not user:
-            user, role = "dev", dev_role
-        return user, role
+        """The authed session's (user, role) as the proxy mints it (the dev user
+        and role under mode=none). Valid only after `_authed`."""
+        if mode == AuthMode.NONE:
+            return "dev", dev_role
+        sess = getattr(request.state, "auth_session", None)
+        return (sess["username"], sess["role"]) if sess else (None, None)
+
+    def _session_display(request: Request) -> str | None:
+        """The authed session's user as the UI shows it."""
+        sess = getattr(request.state, "auth_session", None)
+        return (sess and sess["display"]) or _session_identity(request)[0]
+
+    def _session_role(request: Request) -> str | None:
+        """The authed session's backend role."""
+        return _session_identity(request)[1]
 
     async def proxy_to(
         client: httpx.AsyncClient, upstream_path: str, request: Request
@@ -873,8 +970,8 @@ def create_app(
             )
         return JSONResponse(
             {
-                "user": request.session.get("user", "dev"),
-                "role": request.session.get("role", dev_role),
+                "user": _session_display(request),
+                "role": _session_role(request),
                 "mode": mode.value,
                 # This gateway's own build, for the UI's footer. Authenticated
                 # only — an unauthenticated caller learns no version from here.
@@ -938,12 +1035,13 @@ def create_app(
             logger.warning(
                 "break-glass login for user '%s' from %s", user.username, client_host
             )
-        request.session.clear()
-        request.session["mechanism"] = "local"
-        request.session["account"] = _local_stamp(user)
-        request.session["user"] = user.username
-        request.session["role"] = user.role
-        request.session["last_seen"] = int(time.time())  # start the idle clock
+        _start_session(
+            request,
+            mechanism="local",
+            username=user.username,
+            role=user.role,
+            account=_local_stamp(user),
+        )
         store.record_auth(
             "login.success",
             actor=user.username,
@@ -1005,20 +1103,41 @@ def create_app(
         claims = token.get("userinfo") if token.get("id_token") else None
         if not claims or not claims.get("sub"):
             return denied("?", "no validated ID token", "sign-in failed")
+        sub = str(claims["sub"])
+        # Shown in the UI: the email unless the IdP says it is unverified, else
+        # the subject. Audited and asserted to backends: that plus the stable
+        # subject, so an entry still names one person if the email is reassigned.
+        email = claims.get("email")
+        display = (
+            str(email) if email and claims.get("email_verified") is not False else sub
+        )
+        user = sub if display == sub else f"{display} (sub {sub})"
         role = _oidc_role(claims)
         if role is None:
-            actor = str(claims.get("email") or claims["sub"])
-            return denied(actor, "no group mapped to a role", "no role for your groups")
-        user = str(claims.get("email") or claims["sub"])
+            return denied(user, "no group mapped to a role", "no role for your groups")
         # The session lives no longer than the access token unless refreshed.
         expires_at = token.get("expires_at")
         if not expires_at:
             return denied(user, "IdP returned no token expiry", "sign-in failed")
-        request.session.clear()
-        request.session["mechanism"] = "oidc"
-        request.session["user"] = user
-        request.session["sub"] = claims["sub"]  # refreshes must keep it
-        request.session["role"] = role
+        refresh = token.get("refresh_token")
+        if not refresh:
+            logger.warning(
+                "OIDC login for '%s' returned no refresh_token; the session will "
+                "end at access-token expiry. Add 'offline_access' to "
+                "auth.oauth.scopes and allow offline access at the provider.",
+                user,
+            )
+        _start_session(
+            request,
+            mechanism="oidc",
+            username=user,
+            display=display,
+            role=role,
+            sub=sub,
+            account=oidc_stamp,
+            refresh_token=refresh,
+            token_expires_at=int(expires_at),
+        )
         client_host = request.client.host if request.client else "?"
         store.record_auth(
             "login.success",
@@ -1027,26 +1146,6 @@ def create_app(
             mechanism="oidc",
             detail=f"from {client_host}",
         )
-        # Bound the session by the access token's lifetime (absolute epoch, if the
-        # IdP provided one); _authed expires the session when it passes, unless a
-        # refresh token lets the gateway renew it first.
-        request.session["token_expires_at"] = token.get("expires_at")
-        # The refresh token is server-side only: mint an opaque sid for the cookie
-        # and stash the token under it, so it is never exposed to the browser.
-        refresh = token.get("refresh_token")
-        if refresh:
-            sid = secrets.token_urlsafe(32)
-            request.session["sid"] = sid
-            store.put_refresh_token(sid, refresh)
-            store.prune_before((datetime.now(UTC) - _TOKEN_RETENTION).isoformat())
-        else:
-            logger.warning(
-                "OIDC login for '%s' returned no refresh_token; the session will "
-                "end at access-token expiry. Add 'offline_access' to "
-                "auth.oauth.scopes and allow offline access at the provider.",
-                user,
-            )
-        request.session["last_seen"] = int(time.time())  # start the idle clock too
         return RedirectResponse("/", status_code=HTTPStatus.FOUND)
 
     async def auth_logout(request: Request) -> Response:
@@ -1054,18 +1153,18 @@ def create_app(
         # routes: without it any site could force a visitor's session closed.
         if not same_origin(request):
             return cross_origin_refused()
-        sid = request.session.get("sid")
-        if sid:
-            store.delete_session(sid)  # invalidate the refresh token server-side
-        user = request.session.get("user")
-        if user:
+        # Deleting the row revokes the session everywhere, copied cookies included.
+        sess = _stored_session(request)
+        if sess is not None:
+            store.delete_session(sess["sid"])
             store.record_auth(
                 "logout",
-                actor=user,
-                role=request.session.get("role"),
-                mechanism=mode.value,
+                actor=sess["username"],
+                role=sess["role"],
+                mechanism=sess["mechanism"],
             )
-        request.session.clear()
+        # Only the session id: a sign-in in progress in another tab survives.
+        request.session.pop("sid", None)
         return JSONResponse({"ok": True})
 
     async def auth_audit(request: Request) -> Response:
@@ -1123,7 +1222,7 @@ def create_app(
         *make_server_routes(
             gateway=gateway,
             authed_ok=_authed_ok,
-            session_role=_session_role,
+            session_identity=_session_identity,
             same_origin=same_origin,
             config_path=config_path,
             store=store,
@@ -1138,15 +1237,6 @@ def create_app(
         Mount("/static/{stamp}", _KeptFiles(directory=STATIC_DIR)),
         Mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static"),
     ]
-    # SessionMiddleware needs itsdangerous. A random secret means sessions drop
-    # on restart — warn so operators set a stable one in prod.
-    secret = gateway.session_secret
-    if not secret:
-        secret = secrets.token_hex(32)
-        logger.warning(
-            "gateway.session_secret unset — using a random secret; "
-            "logins will not survive a restart"
-        )
     # The gateway is HTTPS-only, so the session cookie is always Secure. Security
     # headers go outermost to cover every response (static, auth, proxied), with
     # cookie handling inside them.

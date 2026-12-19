@@ -961,7 +961,7 @@ configured `role`, or an OIDC group mapped to a role.
 |---|---|
 | `none` | No login; every request is treated as authenticated with `auth.dev_role` (default `admin`; dev only). Enforced loopback-only — the gateway 401s `none`-mode requests from any non-loopback peer, whatever the bind address. |
 | `local` | A users list: `local.users = [{username, password, role}, …]`. |
-| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. `scopes` must include `openid`. Sign-in requires an ID token that authlib validates (signature, `exp`, nonce) with `iss` equal to the discovered issuer, `aud` containing `client_id` and a non-empty `sub`; anything else is a 401, audited as `login.failure`. The session is keyed to that `sub`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). Any `local.users` are **break-glass** accounts: they sign in with a password, for when the IdP is unreachable. |
+| `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. `issuer` and `redirect_base` must be `https`, and `scopes` must include `openid`. Discovery (`{issuer}/.well-known/openid-configuration`) must report exactly the configured `issuer` and only `https` endpoints, or sign-in is refused. The code flow uses PKCE (`S256`). Sign-in requires an ID token that authlib validates (signature, `exp`, nonce) with `iss` equal to the issuer, `aud` containing `client_id` and a non-empty `sub`, and a token response with an expiry; anything else is a 401, audited as `login.failure`. The session is keyed to that `sub`. The UI shows the user's `email` unless the ID token marks it unverified, else the `sub`; audit rows and user assertions to the backends name them `<email> (sub <sub>)` (or just the `sub`), so an entry stays unambiguous if an email is reassigned. The gateway's access log shows `/auth/callback` without its query (authorization code, state). The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). Any `local.users` are **break-glass** accounts: they sign in with a password, for when the IdP is unreachable. |
 
 **IdP outage.** In `oauth` mode a session never outlives its access token
 without a successful refresh. When a refresh fails because the IdP is
@@ -986,35 +986,55 @@ minted for one backend is rejected by every other), and honors the
 assertion **only** when that peer identity is `gateway`; from any other peer the
 header is ignored, and the gateway always strips a browser-supplied one. Claims
 are validated with 30 s leeway. Any inbound assertion header is stripped and
-re-minted by the gateway. Caveat: an SSE stream checks the assertion once at
-open, so a long stream can outlive `exp` (same lifetime as its mTLS connection).
+re-minted by the gateway. The backend checks an SSE stream's assertion once at
+open.
 
-**Session.** A signed cookie via Starlette `SessionMiddleware`
-(`same_site=lax`, `https_only=false`), keyed by `gateway.session_secret`. If
-unset, a random secret is generated on startup (logins don't survive a restart)
-and persisted back to the config so they do.
-Authentication state is a `user` + `role` value stored in the session. OAuth
-refresh tokens are **not** kept in the cookie (Starlette signs it but does not
-encrypt it, so the client can read it): they live in a gateway-side SQLite store
-(`{state_dir}/gateway.db`) keyed by an opaque `sid` the cookie
-carries, and are evicted on logout and on a refresh the IdP rejects.
+The `gateway` key can assert any role, `admin` included, to every backend that
+enrolled it: protect and rotate it like an admin credential. Backend URLs in
+`gateway.servers` must be `https`.
+
+**Session.** Server-side: each sign-in is a row in the gateway's SQLite store
+(`{state_dir}/gateway.db`) holding the user, role, mechanism, sign-in time and
+last activity, plus for `oauth` the `sub`, the refresh token and the access
+token's expiry. The cookie (Starlette `SessionMiddleware`, `same_site=lax`,
+`https_only=true`, signed with `gateway.session_secret`, at least 32
+characters) carries only the row's opaque id, fresh at every sign-in. The row
+is authoritative on every request; logout deletes it, so every copy of the
+cookie stops working at once. If `session_secret` is unset, one is generated
+and written back to the config on first start. A `local` session also ends
+when its account's password, role or the auth mode changes; an `oauth` session
+when `issuer`, `client_id`, `groups_claim`, `group_roles` or `default_role`
+changes: the restart that applies the change deletes those sessions, so
+restoring the old settings later doesn't revive them. Ending a session, logout
+included, removes only its id from the cookie, so a sign-in in progress in
+another tab (authlib's state, nonce and PKCE verifier, also in the cookie)
+survives.
+
+**Absolute lifetime.** `gateway.session_max_hours` (default 12, 1-720) ends
+every session that long after sign-in, however active.
 
 **Idle timeout.** `gateway.session_idle_timeout_minutes` (default 30, 0
 disables) expires a session after that many minutes without a request. It is
-*sliding* — each authenticated request stamps `last_seen` and resets the clock —
+*sliding* — each authenticated request resets the clock (stored at most every
+15 s, so a session may end up to 15 s late, never early) —
 and applies to both `local` and `oauth` sessions (`none` has no session). For
 `oauth`, the gateway **silently refreshes** the IdP access token shortly before
 it expires (using the server-side refresh token), so an active session is no
 longer cut off at the access token's lifetime; a rejected refresh (revoked/
 expired) clears the session. Every refresh must return a valid ID token for the
 same `sub`, and the role is re-mapped from its groups, so a group removal at the
-IdP or a `group_roles` change reaches live sessions at their next refresh. A
-refresh without an ID token, with a different `sub`, or whose groups no longer
-map to a role ends the session (audited as `session.revoked`). The SPA also pings `/auth/me` on real user activity
+IdP reaches live sessions at their next refresh. A refresh without an ID token,
+with a different `sub`, or whose groups no longer map to a role ends the session
+(audited as `session.revoked`). **Provider requirement:** OIDC Core lets a
+refresh response omit the ID token; with a provider that does, users sign in
+again whenever their access token expires. The SPA also pings `/auth/me` on real user activity
 so genuine presence — not just backend traffic — resets the idle clock. On expiry
 the session is cleared and the next request gets **401** — the SPA maps that to
 the login screen. (Getting a refresh token requires the `offline_access` scope,
-included in `auth.oauth.scopes` by default.)
+included in `auth.oauth.scopes` by default.) Refreshes are serialized per
+session, so concurrent requests of one session never spend a rotating refresh
+token twice.
+A refresh without a token expiry ends the session.
 
 **Local passwords.** Each `local.users[]` password is stored as
 `pbkdf2_sha256$iterations$salt$hash` (PBKDF2-HMAC-SHA256, 200 000 iterations,

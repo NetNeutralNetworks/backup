@@ -7,6 +7,9 @@ it was handed (proving the `/s/{id}` prefix is stripped).
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import pathlib
 import re
 import time
@@ -15,6 +18,7 @@ import httpx2 as httpx
 import pytest
 from joserfc import jwt
 from joserfc.jwk import OKPKey
+from starlette.responses import RedirectResponse
 from starlette.testclient import TestClient
 
 import nc_backup
@@ -400,7 +404,7 @@ def test_local_timeout_zero_disables_expiry(monkeypatch):
         gateway_app.create_app(cfg), base_url="https://testserver"
     ) as client:
         assert _login(client).status_code == 200
-        clock["now"] += 100 * 3600  # days later
+        clock["now"] += 11 * 3600  # hours later, inside the 12 h lifetime
         assert client.get("/auth/me").status_code == 200
 
 
@@ -714,6 +718,9 @@ def _stub_oauth(monkeypatch, token):
             self.refresh_calls = []
             self.down = False  # True → every IdP call fails like a DNS outage
             self.metadata = {"issuer": "https://idp.example"}
+            self.delay = 0.0  # seconds a token request takes
+            self.login_token = token  # what the next sign-in returns
+            self.registered = {}
             self.claims_options = []  # what each ID-token check was asked to pin
 
         def _check(self):
@@ -726,16 +733,19 @@ def _stub_oauth(monkeypatch, token):
         async def authorize_access_token(self, request, claims_options=None):
             self._check()
             self.claims_options.append(claims_options)
-            if isinstance(token, Exception):
-                raise token
-            return token
+            if isinstance(self.login_token, Exception):
+                raise self.login_token
+            return self.login_token
 
         async def authorize_redirect(self, request, uri):
             self._check()
-            return None
+            # Like authlib: the pending sign-in lives in the session cookie.
+            request.session["_state_oidc_x"] = {"nonce": "n", "code_verifier": "v"}
+            return RedirectResponse("https://idp.example/authorize", status_code=302)
 
         async def fetch_access_token(self, **kwargs):
             self.refresh_calls.append(kwargs)
+            await asyncio.sleep(self.delay)
             self._check()
             if self.refresh_result is None:
                 raise RuntimeError("refresh failed")
@@ -744,7 +754,7 @@ def _stub_oauth(monkeypatch, token):
         async def parse_id_token(self, token, nonce, claims_options=None):
             # "userinfo" stands in for the validated ID token's claims.
             self.claims_options.append(claims_options)
-            return token.get("userinfo")
+            return token.get("userinfo") if "id_token" in token else None
 
     client = _Client()
 
@@ -1200,14 +1210,64 @@ def test_gateway_db_is_private_on_create_and_reopen(tmp_path):
 
     path = tmp_path / "gateway.db"
     store = GatewayStore(path)
-    store.put_refresh_token("sid", "secret")
+    store.create_session(
+        "sid",
+        mechanism="oidc",
+        username="u",
+        role="viewer",
+        refresh_token="secret",
+        created_at=1,
+        last_seen=1,
+    )
     assert path.stat().st_mode & 0o777 == 0o600
     store.close()
     path.chmod(0o644)
     store = GatewayStore(path)
-    assert store.get_refresh_token("sid") == "secret"
+    assert store.get_session("sid")["refresh_token"] == "secret"
     assert path.stat().st_mode & 0o777 == 0o600
     store.close()
+
+
+# ---- server-side sessions ---------------------------------------------------
+
+
+def _session_ids(app) -> list[str]:
+    rows = app.state.store._conn.execute("SELECT sid FROM auth_sessions").fetchall()
+    return [r["sid"] for r in rows]
+
+
+def test_cookie_carries_only_the_session_id(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        assert _login(client).status_code == 200
+        assert list(_cookie_data(client)) == ["sid"]
+        assert client.get("/auth/me").json()["role"] == "admin"
+
+
+def test_logout_revokes_every_copy_of_the_cookie(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        assert _login(client).status_code == 200
+        stolen = client.cookies.get("session")
+        assert client.post("/auth/logout", headers=_ORIGIN).status_code == 200
+        client.cookies.set("session", stolen)
+        assert client.get("/auth/me").status_code == 401
+        assert _session_ids(app) == []
+
+
+def test_session_ends_at_its_absolute_lifetime(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.session_max_hours = 1
+    clock = {"now": 1_000_000}
+    monkeypatch.setattr(gateway_app.time, "time", lambda: clock["now"])
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
+        assert _login(client).status_code == 200
+        for _ in range(2):  # active all along: 50 min
+            clock["now"] += 25 * 60
+            assert client.get("/auth/me").status_code == 200
+        clock["now"] += 10 * 60  # 60 min since sign-in
+        assert client.get("/auth/me").status_code == 401
 
 
 def test_oidc_uses_pkce(monkeypatch):
@@ -1215,6 +1275,46 @@ def test_oidc_uses_pkce(monkeypatch):
     client = _stub_oauth(monkeypatch, {})
     gateway_app.create_app(_oauth_cfg())
     assert client.registered["client_kwargs"]["code_challenge_method"] == "S256"
+
+
+def test_oidc_unverified_email_is_not_the_identity(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {
+            "id_token": "t",
+            "userinfo": {
+                "sub": "u1",
+                "email": "boss@e",
+                "email_verified": False,
+                "groups": ["backup-admins"],
+            },
+            "expires_at": int(time.time()) + 3600,
+        },
+    )
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").json()["user"] == "u1"
+        assert app.state.store.list_auth_audit(limit=1)[0]["actor"] == "u1"
+
+
+def test_oidc_identity_pairs_email_with_sub(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {
+            "id_token": "t",
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-admins"]},
+            "expires_at": int(time.time()) + 3600,
+        },
+    )
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").json()["user"] == "x@e"  # the UI shows the email
+        # Audited (and asserted to backends) with the stable subject.
+        assert app.state.store.list_auth_audit(limit=1)[0]["actor"] == "x@e (sub u1)"
 
 
 @pytest.mark.parametrize(
@@ -1233,3 +1333,165 @@ def test_oidc_login_refuses_bad_idp_metadata(monkeypatch, metadata):
     app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/login").status_code == 502
+
+
+def test_oauth_refresh_without_expiry_ends_session(monkeypatch):
+    client, app = _refreshing_session(
+        monkeypatch, {"sub": "u1", "email": "x@e", "groups": ["backup-admins"]}
+    )
+    del client.refresh_result["expires_at"]
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").status_code == 401
+
+
+def test_concurrent_requests_refresh_once(monkeypatch):
+    client, app = _refreshing_session(
+        monkeypatch, {"sub": "u1", "email": "x@e", "groups": ["backup-admins"]}
+    )
+    client.delay = 0.05  # both requests arrive while the first refresh runs
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+        ) as c:
+            assert (await c.get("/auth/callback")).status_code == 302
+            return await asyncio.gather(c.get("/auth/me"), c.get("/auth/me"))
+
+    first, second = asyncio.run(run())
+    assert first.status_code == second.status_code == 200
+    assert len(client.refresh_calls) == 1
+
+
+def _cookie_data(client) -> dict:
+    payload = client.cookies.get("session").split(".")[0]
+    return json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))
+
+
+def test_pending_oidc_login_survives_another_tab(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, {})
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/login").status_code == 302
+        assert c.get("/auth/me").status_code == 401  # another tab, not signed in
+        assert "_state_oidc_x" in _cookie_data(c)
+
+
+def test_idle_timeout_never_ends_a_session_early(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    cfg = _cfg()
+    cfg.session_idle_timeout_minutes = 1
+    clock = {"now": 1_000_000}
+    monkeypatch.setattr(gateway_app.time, "time", lambda: clock["now"])
+    with TestClient(
+        gateway_app.create_app(cfg), base_url="https://testserver"
+    ) as client:
+        assert _login(client).status_code == 200
+        clock["now"] += 14  # activity not yet written back
+        assert client.get("/auth/me").status_code == 200
+        clock["now"] += 48  # 48 s idle
+        assert client.get("/auth/me").status_code == 200
+        clock["now"] += 61 + gateway_app._SEEN_GRANULARITY
+        assert client.get("/auth/me").status_code == 401
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"client_id": "other-client"},
+        {"issuer": "https://other-idp.example"},
+        {"group_roles": {"backup-admins": "viewer"}},
+        {},  # control: unchanged settings keep the session
+    ],
+)
+def test_oidc_settings_change_ends_sessions(monkeypatch, change):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {
+            "id_token": "t",
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-admins"]},
+            "expires_at": int(time.time()) + 3600,
+        },
+    )
+    before = gateway_app.create_app(_oauth_cfg())
+    with TestClient(before, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        cookie = c.cookies.get("session")
+    cfg = _oauth_cfg()
+    for key, value in change.items():
+        setattr(cfg.auth.oauth, key, value)
+    after = gateway_app.create_app(cfg)  # a restart with edited settings
+    with TestClient(after, base_url="https://testserver") as c:
+        c.cookies.set("session", cookie)
+        assert c.get("/auth/me").status_code == (401 if change else 200)
+
+
+def test_oidc_settings_rollback_does_not_revive_sessions(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {
+            "id_token": "t",
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-admins"]},
+            "expires_at": int(time.time()) + 3600,
+        },
+    )
+    with TestClient(
+        gateway_app.create_app(_oauth_cfg()),
+        base_url="https://testserver",
+        follow_redirects=False,
+    ) as c:
+        assert c.get("/auth/callback").status_code == 302
+        cookie = c.cookies.get("session")
+    changed = _oauth_cfg()
+    changed.auth.oauth.client_id = "other-client"
+    gateway_app.create_app(changed)  # restarted under B, the session unused
+    back = gateway_app.create_app(_oauth_cfg())  # and back to A
+    with TestClient(back, base_url="https://testserver") as c:
+        c.cookies.set("session", cookie)
+        assert c.get("/auth/me").status_code == 401
+
+
+def test_logout_keeps_a_pending_oidc_login(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, {})
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/login").status_code == 302
+        assert c.post("/auth/logout", headers=_ORIGIN).status_code == 200
+        assert "_state_oidc_x" in _cookie_data(c)
+
+
+def test_refresh_of_one_session_does_not_hold_up_another(monkeypatch):
+    client, app = _refreshing_session(
+        monkeypatch, {"sub": "u1", "email": "x@e", "groups": ["backup-admins"]}
+    )
+    fetch = client.fetch_access_token
+
+    async def run():
+        gate = asyncio.Event()  # session A's IdP call hangs until released
+
+        async def slow_for_a(**kwargs):
+            if kwargs["refresh_token"] == "rt-a":
+                await gate.wait()
+            return await fetch(**kwargs)
+
+        client.fetch_access_token = slow_for_a
+        transport = httpx.ASGITransport(app=app)
+        base = "https://testserver"
+        async with (
+            httpx.AsyncClient(transport=transport, base_url=base) as a,
+            httpx.AsyncClient(transport=transport, base_url=base) as b,
+        ):
+            for c, refresh in ((a, "rt-a"), (b, "rt-b")):
+                client.login_token = {**client.login_token, "refresh_token": refresh}
+                assert (await c.get("/auth/callback")).status_code == 302
+            stuck = asyncio.create_task(a.get("/auth/me"))
+            await asyncio.sleep(0.05)  # A now holds its refresh
+            assert (await asyncio.wait_for(b.get("/auth/me"), 2)).status_code == 200
+            gate.set()
+            assert (await stuck).status_code == 200
+
+    asyncio.run(run())
