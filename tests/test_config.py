@@ -264,7 +264,7 @@ def test_trailing_seconds_are_for_rotation_only():
 
 
 # Restricting both dom and dow is ambiguous: the scheduler ANDs, rotation ORs.
-@pytest.mark.parametrize("cron", ["0 0 1 * 1", "0 0 * * 7", "not a cron"])
+@pytest.mark.parametrize("cron", ["0 0 1 * 1", "0 0 * * 8", "not a cron"])
 def test_schedule_rejects(cron):
     with pytest.raises(ValidationError, match="schedule"):
         Vm(uuid=_UUID, schedule=cron)

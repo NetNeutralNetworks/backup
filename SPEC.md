@@ -1726,11 +1726,17 @@ distinct `command` events on the stream; suppressed by
   in-memory and always rebuildable — it never touches `history.db`, keeping the
   catalog filesystem-derived.
 - **Scheduling:** APScheduler `AsyncIOScheduler` in the `serve-api` lifespan —
-  one `CronTrigger.from_crontab(vm.schedule, timezone=UTC)` per scheduled VM
-  calling `submit_backup`, with `misfire_grace_time` + coalescing (a window
-  missed during downtime runs once on restart). The next run is stored in
-  the same transaction as the queued or skipped job. A schedule change
-  discards the old due time. A busy VM or a stopped CloudStack VM under
+  one `CronTrigger` per scheduled VM calling `submit_backup`, with
+  `misfire_grace_time` + coalescing (a window missed during downtime runs once
+  on restart). Weekdays read as croniter reads them for `rotation`: `0` and `7`
+  are Sunday, a range may end on Sunday (`fri-sun`), `N/step` runs to Saturday.
+  APScheduler counts `0` as Monday, so `config.schedule_crontab` rewrites a
+  schedule's day-of-week field to the names it selects; the web UI's preview
+  parses the same way. A schedule takes no wrapping range (`fri-mon`) or `#`;
+  rotation, on croniter alone, does.
+  The next run is stored, keyed by that rewritten expression, in the same
+  transaction as the queued or skipped job. A schedule change, or a stored
+  expression that reads differently, discards the old due time. A busy VM or a stopped CloudStack VM under
   `skip_stopped` produces a `skipped` job without an alert. Other startup
   failures produce a `failed` job and follow the configured alert policy.
   The schedules follow the config as backed up: they are rebuilt when an

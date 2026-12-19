@@ -187,9 +187,67 @@ def _validate_cron(expr: str) -> str:
     return expr
 
 
+_DOW_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+
+
+def _cron_weekdays(field: str) -> str:
+    """A cron day-of-week field as the weekday names it selects, as croniter
+    reads it: 0 and 7 are Sunday; a range may end on Sunday (`fri-sun`); `N/step`
+    runs to Saturday. components.js parses the same way."""
+    if field == "*":
+        return field
+    days: set[int] = set()
+    for part in field.split(","):
+        body, slash, step_s = part.partition("/")
+        step = 1
+        if slash:
+            step = int(step_s) if step_s.isascii() and step_s.isdigit() else 0
+        if step < 1:
+            raise ValueError(f"bad day-of-week step '{part}'")
+        if body == "*":
+            lo, hi = 0, 6
+        else:
+            a, dash, b = body.partition("-")
+            lo = _cron_weekday(a)
+            if dash:
+                hi = _cron_weekday(b)
+                if hi == 0 and lo > 0:  # fri-sun
+                    hi = 7
+            elif slash:
+                lo, hi = lo % 7, 6
+            else:
+                hi = lo
+        if lo > hi:
+            raise ValueError(f"bad day-of-week range '{part}'")
+        days.update(d % 7 for d in range(lo, hi + 1, step))
+    return ",".join(_DOW_NAMES[d] for d in sorted(days))
+
+
+def _cron_weekday(value: str) -> int:
+    v = value.lower()
+    if v in _DOW_NAMES:
+        return _DOW_NAMES.index(v)
+    if v.isascii() and v.isdigit() and int(v) <= 7:
+        return int(v)
+    raise ValueError(f"bad day of week '{value}'")
+
+
+def schedule_crontab(expr: str) -> str:
+    """`expr` with its weekdays as names: APScheduler counts 0 as Monday, but
+    reads names as croniter (rotation) and cron do."""
+    fields = expr.split()
+    if len(fields) == 5:
+        fields[4] = _cron_weekdays(fields[4])
+    return " ".join(fields)
+
+
+def schedule_trigger(expr: str) -> CronTrigger:
+    return CronTrigger.from_crontab(schedule_crontab(expr), timezone="UTC")
+
+
 def _validate_schedule(expr: str) -> str:
     # Rotation uses croniter alone. Schedules must also load into APScheduler.
-    CronTrigger.from_crontab(expr, timezone="UTC")
+    schedule_trigger(expr)
     return expr
 
 

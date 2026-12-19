@@ -1,8 +1,7 @@
 /* ---------------- cron editor ----------------
  * Client-side interpreter for the 5-field cron strings the service uses
  * (schedule = when backups run, rotation = when a new period/chain starts).
- * Classic cron day-of-week numbering (0/7 = Sunday); numeric weekdays get a
- * warning because APScheduler counts 0 = Monday — names are unambiguous. */
+ * Classic cron day-of-week numbering (0/7 = Sunday), as the server reads it. */
 
 import { availableServers, currentServer } from "./state.js";
 import { $, esc, main, toast } from "./core.js";
@@ -23,33 +22,42 @@ export function parseCron(expr) {
   if (fields.length !== 5) {
     throw new Error("needs 5 fields: minute hour day-of-month month day-of-week");
   }
-  const parseField = (field, min, max, names, label) => {
+  // `top` > `max` for day-of-week only: 7 is Sunday too. As config.schedule_crontab.
+  const parseField = (field, min, max, names, label, top = max) => {
+    const wrap = top > max;
     const out = new Set();
     for (const part of field.split(",")) {
       const [rangePart, stepPart, junk] = part.split("/");
       if (junk !== undefined || part === "") throw new Error(`${label}: bad item '${part}'`);
-      const step = stepPart === undefined ? 1 : Number(stepPart);
-      if (!Number.isInteger(step) || step < 1) throw new Error(`${label}: bad step '${part}'`);
+      const step = stepPart === undefined ? 1 : /^\d+$/.test(stepPart) ? Number(stepPart) : 0;
+      if (step < 1) throw new Error(`${label}: bad step '${part}'`);
       let lo = min, hi = max;
       if (rangePart !== "*") {
         const [a, b, extra] = rangePart.split("-");
         if (extra !== undefined) throw new Error(`${label}: bad range '${rangePart}'`);
         const norm = (s) => {
           const named = names?.[String(s).toLowerCase()];
-          const v = named !== undefined ? named : Number(s);
-          if (s === "" || s === undefined || !Number.isInteger(v)) throw new Error(`${label}: bad value '${s}'`);
+          const v = named !== undefined ? named : /^\d+$/.test(s ?? "") ? Number(s) : NaN;
+          if (Number.isNaN(v)) throw new Error(`${label}: bad value '${s}'`);
           return v;
         };
         lo = norm(a);
-        hi = b === undefined ? lo : norm(b);
+        if (b !== undefined) {
+          hi = norm(b);
+          if (wrap && hi === 0 && lo > 0) hi = top; // fri-sun
+        } else if (stepPart !== undefined) {
+          if (wrap && lo === top) lo = 0; // 7/2
+          hi = max;
+        } else {
+          hi = lo;
+        }
       }
-      if (lo < min || hi > max || lo > hi) throw new Error(`${label}: '${part}' out of range ${min}-${max}`);
-      for (let v = lo; v <= hi; v += step) out.add(v);
+      if (lo < min || hi > top || lo > hi) throw new Error(`${label}: '${part}' out of range ${min}-${top}`);
+      for (let v = lo; v <= hi; v += step) out.add(wrap ? v % top : v);
     }
     return out;
   };
-  const dow = parseField(fields[4], 0, 7, CRON_DOW_NAMES, "day-of-week");
-  if (dow.delete(7)) dow.add(0); // 7 = Sunday, as in classic cron
+  const dow = parseField(fields[4], 0, 6, CRON_DOW_NAMES, "day-of-week", 7);
   return {
     minute: parseField(fields[0], 0, 59, null, "minute"),
     hour: parseField(fields[1], 0, 23, null, "hour"),
@@ -61,7 +69,6 @@ export function parseCron(expr) {
     domStar: fields[2] === "*",
     monthStar: fields[3] === "*",
     dowStar: fields[4] === "*",
-    dowNumeric: fields[4] !== "*" && /\d/.test(fields[4]),
   };
 }
 
@@ -192,9 +199,6 @@ function cronPreviewHtml(expr, mode) {
   const warnings = [];
   if (!c.domStar && !c.dowStar) {
     warnings.push("restricts both day-of-month and day-of-week — the server rejects this; restrict only one");
-  }
-  if (c.dowNumeric) {
-    warnings.push("numeric weekdays are ambiguous (cron: 0=Sun, APScheduler: 0=Mon) — use names sun…sat");
   }
   const lines = [];
   if (mode === "rotation") {
@@ -355,9 +359,8 @@ export const SCHEDULE_HELP = `${CRON_FIELDS_HELP}<br><br>
   When the automatic backup fires. All fields must match (AND). Examples:
   <code>0 2 * * *</code> daily 02:00 · <code>30 1 * * sun</code> Sundays 01:30 ·
   <code>0 */6 * * *</code> every 6 h.<br><br>
-  Restrict day-of-month <i>or</i> day-of-week, never both (server rejects it). Prefer weekday
-  <i>names</i>: numeric weekdays mean different days in cron (0=Sun) and APScheduler (0=Mon).
-  Empty = manual backups only.`;
+  Restrict day-of-month <i>or</i> day-of-week, never both (server rejects it). Weekdays: 0 or 7 =
+  Sunday, 1 = Monday, or names. Empty = manual backups only.`;
 
 export const ROTATION_HELP = `${CRON_FIELDS_HELP}<br><br>
   Not a job trigger: it defines <b>period boundaries</b> for organizing backups. The first backup
