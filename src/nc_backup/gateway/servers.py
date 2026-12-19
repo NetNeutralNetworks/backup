@@ -19,6 +19,7 @@ catches CLI and hand edits too.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import pathlib
 from http import HTTPStatus
@@ -32,7 +33,14 @@ from starlette.routing import Route
 from ..cli import enroll
 from ..config import BackendServer, GatewayConfig, load_gateway_config
 from ..auth.rbac import Permission, role_grants
-from .responses import admin_required, cross_origin_refused, error, unauthorized
+from .responses import (
+    admin_required,
+    body_too_large,
+    cross_origin_refused,
+    error,
+    read_body,
+    unauthorized,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +48,7 @@ logger = logging.getLogger(__name__)
 # wraps pydantic's ValidationError, which can echo the input it rejected — and the
 # input is a private key, so decode failures never surface their cause.
 _BAD_TOKEN = "not a valid enrollment string"
+_MAX_BODY = 256 * 1024  # an enrollment string is a few KiB
 
 
 def _entry_key(s: BackendServer) -> tuple:
@@ -141,9 +150,13 @@ def make_server_routes(
             "live": entry.id in live_ids,
         }
 
-    async def _body(request: Request) -> dict:
+    async def _body(request: Request) -> dict | None:
+        """The JSON object sent; None when it is too large to read."""
+        raw = await read_body(request, _MAX_BODY)
+        if raw is None:
+            return None
         try:
-            data = await request.json()
+            data = json.loads(raw)
         except ValueError:
             raise enroll.EnrollmentError("expected a JSON object")
         if not isinstance(data, dict):
@@ -184,6 +197,8 @@ def make_server_routes(
             return denied
         try:
             data = await _body(request)
+            if data is None:
+                return body_too_large()
             payload = _token(data)
             if payload is None:
                 raise enroll.EnrollmentError("an enrollment string is required")
@@ -208,6 +223,8 @@ def make_server_routes(
         server_id = request.path_params["server"]
         try:
             data = await _body(request)
+            if data is None:
+                return body_too_large()
             entry = enroll.update(
                 server_id,
                 config_path,

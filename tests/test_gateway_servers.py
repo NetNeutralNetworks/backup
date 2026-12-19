@@ -286,3 +286,14 @@ def test_writes_refuse_when_the_config_path_is_unknown(env, token):
     client, _ = env(config_path=None)
     assert _add(client, token()).status_code == 503
     assert client.get("/auth/me").json()["restart_required"] is False
+
+
+def test_an_oversize_body_is_refused(env):
+    client, cfg = env()
+    big = b"x" * (256 * 1024 + 1)
+    assert (
+        client.post("/gateway/servers", content=big, headers=ORIGIN).status_code == 413
+    )
+    patch = client.patch("/gateway/servers/hv01", content=big, headers=ORIGIN)
+    assert patch.status_code == 413
+    assert load_gateway_config(cfg).gateway.servers == []

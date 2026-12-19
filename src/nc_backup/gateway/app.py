@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import math
 import pathlib
@@ -69,6 +70,7 @@ from .responses import (
 
 logger = logging.getLogger(__name__)
 _CRON_MAX_BODY = 640 * 1024  # 500 items of cron.MAX_EXPR characters fit
+_LOGIN_MAX_BODY = 16 * 1024  # read before the caller is known
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
 # A relative `src`/`href` of the UI's page: one of its own files.
@@ -1045,8 +1047,11 @@ def create_app(
     async def password_login(request: Request) -> Response:
         """Local username/password login: the `local` mode's login, and the
         break-glass login in `oauth` mode (for when the IdP is unreachable)."""
+        raw = await read_body(request, _LOGIN_MAX_BODY)
+        if raw is None:
+            return body_too_large()
         try:
-            body = await request.json()
+            body = json.loads(raw)
         except ValueError:
             body = None
         if not isinstance(body, dict):
