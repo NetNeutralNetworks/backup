@@ -960,11 +960,12 @@ configured `role`, or an OIDC group mapped to a role.
 | `local` | A users list: `local.users = [{username, password, role}, …]`. |
 | `oauth` | OpenID Connect: `oauth = {issuer, client_id, client_secret, redirect_base, scopes, groups_claim, group_roles, default_role}`. The user's groups (from `groups_claim`) map to a role via `group_roles` (first declared match wins); no match → `default_role`, or login is **denied** when it is null (fail closed). Any `local.users` are **break-glass** accounts: they sign in with a password, for when the IdP is unreachable. |
 
-**IdP outage.** In `oauth` mode the gateway does not depend on the IdP once a
-user is signed in: when a token refresh fails because the IdP is unreachable
-(network error or 5xx), the session is kept and the refresh retried every
-minute; the idle timeout still applies. Only an IdP rejection (e.g.
-`invalid_grant`) ends the session. `GET /auth/login` and `/auth/callback`
+**IdP outage.** In `oauth` mode a session never outlives its access token
+without a successful refresh. When a refresh fails because the IdP is
+unreachable (network error or 5xx), it is retried every 15 s while the access
+token is still valid; once the token has expired, a failed refresh ends the
+session (audited as `session.revoked`). An IdP rejection (e.g. `invalid_grant`)
+ends the session at once. `GET /auth/login` and `/auth/callback`
 answer **503** when the IdP is unreachable, pointing to the break-glass login.
 Break-glass logins are logged at WARNING and audited with mechanism
 `breakglass`.
