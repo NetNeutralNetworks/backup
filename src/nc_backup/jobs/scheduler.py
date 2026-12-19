@@ -2,7 +2,7 @@
 
 Two trigger kinds, both calling `JobManager.submit_backup` on the event loop:
 
-- **recurring** — one `CronTrigger` per VM with a `schedule`. Misfire grace +
+- **recurring** — one `CronSchedule` per VM with a `schedule`. Misfire grace +
   coalescing make a window missed while the service was down fire once on
   restart rather than storming. Rebuilt from config whenever it changes.
 - **one-off** — a `DateTrigger` per pending `oneoff_backups` row. The store is
@@ -11,7 +11,8 @@ Two trigger kinds, both calling `JobManager.submit_backup` on the event loop:
 
 A submit only queues the job, which finds its VM itself (`JobManager`).
 
-`rotation` stays on croniter (folder math); this owns only *when to fire*.
+Schedules and `rotation` (folder math) both read cron through croniter; this
+owns only *when to fire*.
 """
 
 from __future__ import annotations
@@ -23,9 +24,11 @@ from collections.abc import Callable
 
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.base import BaseTrigger
 from apscheduler.triggers.date import DateTrigger
+from croniter import CroniterBadDateError, croniter
 
-from ..config import AppConfig, Cluster, Vm, schedule_crontab, schedule_trigger
+from ..config import AppConfig, Cluster, Vm
 from ..hypervisor.discovery import DomainNotFound
 from .errors import JobConflict
 from .job import Job
@@ -34,6 +37,34 @@ from .manager import JobManager
 logger = logging.getLogger(__name__)
 
 _ONEOFF_PREFIX = "oneoff:"  # APScheduler job-id namespace for one-off triggers
+_SECOND = datetime.timedelta(seconds=1)
+
+
+class CronSchedule(BaseTrigger):
+    """A cron `schedule` in UTC, read by croniter as `rotation` is."""
+
+    def __init__(self, expr: str) -> None:
+        self.expr = expr
+
+    def get_next_fire_time(
+        self,
+        previous_fire_time: datetime.datetime | None,
+        now: datetime.datetime,
+    ) -> datetime.datetime | None:
+        # The first lookup includes `now` (a run due at exactly that second
+        # still fires); later ones start after the last run. croniter only
+        # looks strictly after its start, so start a second earlier.
+        start = previous_fire_time + _SECOND if previous_fire_time else now
+        start = start.astimezone(datetime.UTC)
+        if start.microsecond:
+            start = start.replace(microsecond=0) + _SECOND
+        try:
+            return croniter(self.expr, start - _SECOND).get_next(datetime.datetime)
+        except CroniterBadDateError:  # no such date: never fires again
+            return None
+
+    def __str__(self) -> str:
+        return f"cron[{self.expr}]"
 
 
 class BackupScheduler:
@@ -66,44 +97,49 @@ class BackupScheduler:
 
         The `oneoff_backups` store is the source of truth for one-offs, so
         rebuilding from it here is what makes them survive a config reload (and,
-        via `start`, a restart)."""
-        self._scheduler.remove_all_jobs()
+        via `start`, a restart). Everything is worked out before the current
+        jobs go, so a failure leaves them in place."""
         cfg = self._config()
         grace = cfg.config.backup.misfire_grace_time
         store = self._jobs.store
         previous = store.recurring() if store else {}
-        runs = []
         now = datetime.datetime.now(datetime.UTC)
         cutoff = now - datetime.timedelta(seconds=grace)
+        plans = []
         for cluster in cfg.clusters:
             for vm in cluster.vms:
                 if not vm.schedule:
                     continue
-                trigger = schedule_trigger(vm.schedule)
-                # Keyed by the expression as run, so a saved run time only
-                # carries over while it means the same days.
-                expr = schedule_crontab(vm.schedule)
+                trigger = CronSchedule(vm.schedule)
                 saved = previous.get(vm.uuid)
                 start = now
-                if saved and saved[0] == expr:
-                    start = max(cutoff, self._parse_run_at(saved[1]))
+                # A run saved for this schedule and missed while down is caught
+                # up within the grace. A later one is worked out afresh: it may
+                # have been saved under another reading of the schedule.
+                if saved and saved[0] == vm.schedule:
+                    start = min(now, max(cutoff, self._parse_run_at(saved[1])))
                 due = trigger.get_next_fire_time(None, start)
-                if due is None:
-                    continue
-                runs.append((vm.uuid, expr, due.isoformat()))
-                self._scheduler.add_job(
-                    self._fire,
-                    trigger,
-                    next_run_time=due,
-                    args=[cluster.name, vm.uuid],
-                    id=vm.uuid,
-                    replace_existing=True,
-                    coalesce=True,
-                    misfire_grace_time=max(1, grace),
-                )
+                if due is not None:
+                    plans.append((cluster.name, vm.uuid, vm.schedule, trigger, due))
+        oneoffs = self._jobs.list_oneoff(status="pending", limit=None)
+
+        self._scheduler.remove_all_jobs()
+        for cluster_name, uuid, schedule, trigger, due in plans:
+            self._scheduler.add_job(
+                self._fire,
+                trigger,
+                next_run_time=due,
+                args=[cluster_name, uuid],
+                id=uuid,
+                replace_existing=True,
+                coalesce=True,
+                misfire_grace_time=max(1, grace),
+            )
         if store:
-            store.replace_recurring(runs)
-        for row in self._jobs.list_oneoff(status="pending", limit=None):
+            store.replace_recurring(
+                [(uuid, sched, due.isoformat()) for _, uuid, sched, _, due in plans]
+            )
+        for row in oneoffs:
             self._register_oneoff(row["id"], row["run_at"])
 
     # -- one-off (future) backups ------------------------------------------
@@ -191,10 +227,7 @@ class BackupScheduler:
         scheduled = self._scheduler.get_job(uuid)
         recurring = None
         if scheduled and vm.schedule and scheduled.next_run_time:
-            recurring = (
-                schedule_crontab(vm.schedule),
-                scheduled.next_run_time.isoformat(),
-            )
+            recurring = (vm.schedule, scheduled.next_run_time.isoformat())
         await self._submit(
             cluster,
             vm,

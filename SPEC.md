@@ -1726,17 +1726,19 @@ distinct `command` events on the stream; suppressed by
   in-memory and always rebuildable — it never touches `history.db`, keeping the
   catalog filesystem-derived.
 - **Scheduling:** APScheduler `AsyncIOScheduler` in the `serve-api` lifespan —
-  one `CronTrigger` per scheduled VM calling `submit_backup`, with
-  `misfire_grace_time` + coalescing (a window missed during downtime runs once
-  on restart). Weekdays read as croniter reads them for `rotation`: `0` and `7`
-  are Sunday, a range may end on Sunday (`fri-sun`), `N/step` runs to Saturday.
-  APScheduler counts `0` as Monday, so `config.schedule_crontab` rewrites a
-  schedule's day-of-week field to the names it selects; the web UI's preview
-  parses the same way. A schedule takes no wrapping range (`fri-mon`) or `#`;
-  rotation, on croniter alone, does.
-  The next run is stored, keyed by that rewritten expression, in the same
-  transaction as the queued or skipped job. A schedule change, or a stored
-  expression that reads differently, discards the old due time. A busy VM or a stopped CloudStack VM under
+  one `scheduler.CronSchedule` trigger per scheduled VM calling
+  `submit_backup`, with `misfire_grace_time` + coalescing (a window missed
+  during downtime runs once on restart). The trigger reads the schedule with
+  croniter, as `rotation` is read: its first lookup includes its start time, so
+  a saved run due at that second still fires; later ones start after the last
+  run. The validator refuses a one-value range (`mon-mon`, `5-5`), which
+  croniter reads as every value, a random one (`R`), one with no such date
+  (`0 1 31 2 *`) and a year field, with which the runs end.
+  The next run is stored in the same transaction as the queued or skipped job.
+  On a reload or restart a stored run of the unchanged schedule that is already
+  due is caught up within the grace; any other next run is computed afresh, so
+  one stored under an earlier reading of the schedule never delays it. A reload
+  works out every trigger before it replaces the current ones. A busy VM or a stopped CloudStack VM under
   `skip_stopped` produces a `skipped` job without an alert. Other startup
   failures produce a `failed` job and follow the configured alert policy.
   The schedules follow the config as backed up: they are rebuilt when an

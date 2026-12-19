@@ -21,8 +21,7 @@ from typing import Annotated, Any, ClassVar, Literal, Self, get_args
 from urllib.parse import urlsplit
 
 import yaml
-from apscheduler.triggers.cron import CronTrigger
-from croniter import croniter
+from croniter import CroniterBadDateError, croniter
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -171,83 +170,75 @@ DEFAULT_GATEWAY_PORT = 9443
 REDACTED = "***"
 
 
-def _validate_cron(expr: str) -> str:
-    """Validate a cron expression (croniter syntax + our ambiguity rule)."""
+def validate_cron(expr: str) -> str:
+    """Validate a cron expression: croniter syntax, which schedule and rotation
+    both run, plus our rules."""
     if not croniter.is_valid(expr):
         raise ValueError(f"invalid cron expression '{expr}'")
+    # R picks a random time, anew on each lookup.
+    if re.search(r"(?<![a-z])r(?![a-z])", expr.lower()):
+        raise ValueError(f"'{expr}' is random (R); give the times")
     # day-of-month is field 2, day-of-week field 4 (0-based) in both the 5-field
     # form and the 6-field form (croniter's optional seconds field is appended
     # last), so index from the start — not the end, which would read seconds.
     fields = expr.split()
-    if len(fields) >= 5 and fields[2] != "*" and fields[4] != "*":
+    # With a year the runs end, and a rotation before its first has no period.
+    if len(fields) > 6:
+        raise ValueError(f"'{expr}' has a year field, which is not supported")
+    if len(fields) >= 5 and fields[2] not in ("*", "?") and fields[4] not in ("*", "?"):
         raise ValueError(
-            f"'{expr}' sets both day-of-month and day-of-week — ambiguous "
-            "across the scheduler (ANDs fields) and rotation (ORs them); restrict only one"
+            f"'{expr}' sets both day-of-month and day-of-week, which cron "
+            "matches as either; restrict only one"
         )
+    for i, field in enumerate(fields):
+        for part in field.split(","):
+            a, dash, b = part.split("/")[0].split("#")[0].partition("-")
+            lo, hi = _cron_value(a, i), _cron_value(b, i)
+            if not dash or lo is None or hi is None:
+                continue
+            # croniter reads `mon-mon` (or `5-5`, `7-0`) as all values.
+            if lo == hi or (i == 4 and lo % 7 == hi % 7 and (lo, hi) != (0, 7)):
+                raise ValueError(
+                    f"'{part}' in '{expr}' is a one-value range; give the value"
+                )
+    try:
+        croniter(expr).get_next()
+    except CroniterBadDateError:
+        raise ValueError(f"'{expr}' never fires (no such date)") from None
     return expr
 
 
-_DOW_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+_CRON_NAMES = {
+    3: (
+        "",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "may",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "oct",
+        "nov",
+        "dec",
+    ),
+    4: ("sun", "mon", "tue", "wed", "thu", "fri", "sat"),
+}
 
 
-def _cron_weekdays(field: str) -> str:
-    """A cron day-of-week field as the weekday names it selects, as croniter
-    reads it: 0 and 7 are Sunday; a range may end on Sunday (`fri-sun`); `N/step`
-    runs to Saturday. components.js parses the same way."""
-    if field == "*":
-        return field
-    days: set[int] = set()
-    for part in field.split(","):
-        body, slash, step_s = part.partition("/")
-        step = 1
-        if slash:
-            step = int(step_s) if step_s.isascii() and step_s.isdigit() else 0
-        if step < 1:
-            raise ValueError(f"bad day-of-week step '{part}'")
-        if body == "*":
-            lo, hi = 0, 6
-        else:
-            a, dash, b = body.partition("-")
-            lo = _cron_weekday(a)
-            if dash:
-                hi = _cron_weekday(b)
-                if hi == 0 and lo > 0:  # fri-sun
-                    hi = 7
-            elif slash:
-                lo, hi = lo % 7, 6
-            else:
-                hi = lo
-        if lo > hi:
-            raise ValueError(f"bad day-of-week range '{part}'")
-        days.update(d % 7 for d in range(lo, hi + 1, step))
-    return ",".join(_DOW_NAMES[d] for d in sorted(days))
-
-
-def _cron_weekday(value: str) -> int:
+def _cron_value(value: str, field: int) -> int | None:
     v = value.lower()
-    if v in _DOW_NAMES:
-        return _DOW_NAMES.index(v)
-    if v.isascii() and v.isdigit() and int(v) <= 7:
-        return int(v)
-    raise ValueError(f"bad day of week '{value}'")
+    names = _CRON_NAMES.get(field, ())
+    if v and v in names:
+        return names.index(v)
+    return int(v) if v.isascii() and v.isdigit() else None
 
 
-def schedule_crontab(expr: str) -> str:
-    """`expr` with its weekdays as names: APScheduler counts 0 as Monday, but
-    reads names as croniter (rotation) and cron do."""
-    fields = expr.split()
-    if len(fields) == 5:
-        fields[4] = _cron_weekdays(fields[4])
-    return " ".join(fields)
-
-
-def schedule_trigger(expr: str) -> CronTrigger:
-    return CronTrigger.from_crontab(schedule_crontab(expr), timezone="UTC")
-
-
-def _validate_schedule(expr: str) -> str:
-    # Rotation uses croniter alone. Schedules must also load into APScheduler.
-    schedule_trigger(expr)
+def validate_schedule(expr: str) -> str:
+    if len(expr.split()) != 5:
+        raise ValueError(f"'{expr}' needs 5 fields: minute hour day month weekday")
     return expr
 
 
@@ -274,7 +265,7 @@ def _validate_https_url(value: str) -> str:
 
 # Reusable validated string types (validate at the field, keep the str runtime
 # type so downstream path/argv/urlsplit use is unchanged).
-CronExpr = Annotated[str, AfterValidator(_validate_cron)]
+CronExpr = Annotated[str, AfterValidator(validate_cron)]
 IpAddress = Annotated[str, AfterValidator(_validate_ip)]
 HttpUrl = Annotated[str, AfterValidator(_validate_http_url)]
 HttpsUrl = Annotated[str, AfterValidator(_validate_https_url)]
@@ -358,7 +349,7 @@ class BackupSettings(_Model):
     raw: bool = False  # also back up raw disks (virtnbdbackup --raw): full/copy only
     # Run the post-backup verify phase. False still leaves on-demand verify.
     verify: bool = True
-    schedule: Annotated[CronExpr, AfterValidator(_validate_schedule)] | None = None
+    schedule: Annotated[CronExpr, AfterValidator(validate_schedule)] | None = None
     # When a chained (`auto`) VM starts a new period folder. Must be unset for a
     # `copy` (each is a standalone full in its own folder); defaults to monthly.
     rotation: CronExpr | None = None

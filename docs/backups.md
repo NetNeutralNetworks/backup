@@ -101,9 +101,12 @@ API takes bytes; the web UI and `nbctl` accept sizes like `1MB`.
 ## Scheduling
 
 - **Cron in UTC.** `schedule` and `rotation` are five-field cron expressions,
-  evaluated in UTC. Set day-of-month or day-of-week, not both (refused).
+  evaluated in UTC; `rotation` also takes a sixth field, seconds, at the end. Set day-of-month or day-of-week, not both (refused).
   Weekdays count as in cron: `0` and `7` are Sunday, `1` is Monday; names
-  (`sun`, `mon-fri`) work too.
+  (`sun`, `mon-fri`) work too. A range may wrap (`fri-mon`, `22-2`), and
+  `mon#1` is the first Monday of the month. Refused: a range of one value
+  (`mon-mon`: give the value), random times (`R`), dates that never occur
+  (`0 1 31 2 *`) and a year field.
 - **Missed runs.** A run missed while the API was down fires once when it
   starts again, if it is less than `backup.misfire_grace_time` (default 3600
   s) late; several missed runs coalesce into one. Older runs are dropped and

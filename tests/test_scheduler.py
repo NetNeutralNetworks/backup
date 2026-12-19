@@ -313,71 +313,132 @@ def test_scheduled_backup_reports_catalog_conflict(tmp_path):
     assert job.status == "skipped" and "catalog maintenance" in job.error
 
 
-def test_schedule_weekdays_match_cron():
-    """Schedules fire on the days croniter, and so rotation, gives."""
+def test_schedule_fires_as_croniter_reads_it():
+    """Schedules fire when croniter, and so rotation, says."""
     import datetime
 
     import pytest
     from croniter import croniter
 
-    from nc_backup.config import (
-        _validate_cron,
-        _validate_schedule,
-        schedule_crontab,
-        schedule_trigger,
-    )
+    from nc_backup.config import validate_cron, validate_schedule
+    from nc_backup.jobs.scheduler import CronSchedule
 
-    start = datetime.datetime(2026, 12, 20, tzinfo=datetime.UTC)
+    start = datetime.datetime(2026, 12, 20, 13, 7, 31, tzinfo=datetime.UTC)
     for expr in (
         "0 1 * * 0",
         "0 1 * * 7",
         "0 1 * * 1-5",
-        "0 1 * * mon-fri",
+        "0 1 * * mon-fri/2",
         "0 1 * * */2",
-        "0 1 * * 5-7",
-        "0 1 * * 0,3",
-        "0 1 * * 2/2",
-        "0 1 * * sat",
-        # Ranges ending on Sunday.
         "0 1 * * fri-sun",
-        "0 1 * * mon-sun",
-        "0 1 * * sat-sun",
-        # Steps.
-        "0 1 * * 1-7/2",
-        "0 1 * * 1/2",
-        "0 1 * * 5/2",
-        "0 1 * * mon/2",
-        "0 1 * * 7/2",
+        "0 1 * * fri-mon",
+        "0 1 * * 0-7",
+        "0 1 * * mon#4",
+        "0 22-2 * * *",
+        "0 1 L * *",
+        "*/15 * * * *",
     ):
-        assert _validate_schedule(_validate_cron(expr)) == expr
-        trigger = schedule_trigger(expr)
-        want = croniter(expr, start)
-        rotation = croniter(schedule_crontab(expr), start)
-        fire = start
+        assert validate_schedule(validate_cron(expr)) == expr
+        trigger, want = CronSchedule(expr), croniter(expr, start)
+        fire = None
         for _ in range(8):
-            fire = trigger.get_next_fire_time(
-                None, fire + datetime.timedelta(seconds=1)
-            )
+            fire = trigger.get_next_fire_time(fire, fire or start)
             assert fire == want.get_next(datetime.datetime), expr
-            assert fire == rotation.get_next(datetime.datetime), expr
-    for bad in ("0 1 * * 8", "0 1 * * 5-2", "0 1 * * 1-", "0 1 * * 8/2", "0 1 * * 1/0"):
+    # croniter reads a one-value range as every value.
+    for bad in (
+        "5-5 1 * * *",
+        "0 3-3 * * *",
+        "0 1 5-5 * *",
+        "0 1 * mar-3 *",
+        "0 1 * * mon-mon",
+        "0 1 * * 1-1/2",
+        "0 1 * * 7-0",
+        "0 1 * * sun-sun",
+        "0 1 * * * 5-5",  # seconds, in a rotation
+        "0 1 * * 8",
+        "0 1 * * 1-",
+        # Random: a new time on each lookup.
+        "R 1 * * *",
+        "R(1-5) 1 * * *",
+        "0 1 * * 1 R",
+        # No such date.
+        "0 1 31 2 *",
+        "0 1 31 4,6 *",
+        # A year: the runs end.
+        "0 1 1 1 * 0 2027",
+    ):
         with pytest.raises(ValueError):
-            _validate_schedule(_validate_cron(bad))
-    # Rotation keeps the rest of croniter's syntax.
-    for rotation in ("0 1 * * mon#4", "0 1 * * 1#1", "0 1 * * fri-mon", "0 1 * * 5-2"):
-        assert _validate_cron(rotation) == rotation
+            validate_cron(bad)
+    with pytest.raises(ValueError):
+        validate_schedule("0 1 * * * 30")  # seconds: rotation only
+    assert validate_cron("0 1 * * * 30")
 
 
-def test_saved_run_kept_only_while_weekdays_mean_the_same(tmp_path):
+def test_first_lookup_includes_its_start():
     import datetime
 
-    cfg = _cfg(tmp_path, "0 1 * * 1")
+    from nc_backup.jobs.scheduler import CronSchedule
+
+    monday = datetime.datetime(2027, 1, 4, 1, 0, tzinfo=datetime.UTC)
+    trigger = CronSchedule("0 1 * * mon")
+    assert trigger.get_next_fire_time(None, monday) == monday
+    week = datetime.timedelta(days=7)
+    assert trigger.get_next_fire_time(monday, monday) == monday + week
+    later = monday + datetime.timedelta(microseconds=1)
+    assert trigger.get_next_fire_time(None, later) == monday + week
+
+
+def test_restart_keeps_a_saved_run_still_due(tmp_path):
+    import datetime
+
+    cfg = _cfg(tmp_path, "* * * * *")
     jm = JobManager(lambda: cfg)
-    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=30)
-    # A run saved under another reading of "1" is not carried over.
-    jm.store.replace_recurring([(_U1, "0 1 * * 1", later.isoformat())])
+    now = datetime.datetime.now(datetime.UTC).replace(second=0, microsecond=0)
+    missed = now - datetime.timedelta(minutes=2)  # within the grace
+    jm.store.replace_recurring([(_U1, "* * * * *", missed.isoformat())])
     BackupScheduler(jm, lambda: cfg).reload()
-    expr, due = jm.store.recurring()[_U1]
-    assert expr == "0 1 * * mon"
-    assert datetime.datetime.fromisoformat(due) < later
-    assert datetime.datetime.fromisoformat(due).weekday() == 0  # Monday
+    assert jm.store.recurring()[_U1] == ("* * * * *", missed.isoformat())
+
+
+def test_a_later_saved_run_never_delays_the_next(tmp_path):
+    """A run saved under another reading of the schedule (1-5 once meant Tuesday
+    to Saturday) must not skip an earlier run of the schedule as read now."""
+    import datetime
+
+    from croniter import croniter
+
+    cfg = _cfg(tmp_path, "0 1 * * 1-5")
+    jm = JobManager(lambda: cfg)
+    it = croniter("0 1 * * 1-5", datetime.datetime.now(datetime.UTC))
+    first, second = it.get_next(datetime.datetime), it.get_next(datetime.datetime)
+    jm.store.replace_recurring([(_U1, "0 1 * * 1-5", second.isoformat())])
+    BackupScheduler(jm, lambda: cfg).reload()
+    assert jm.store.recurring()[_U1] == ("0 1 * * 1-5", first.isoformat())
+
+
+def test_never_firing_trigger_is_not_scheduled():
+    import datetime
+
+    from nc_backup.jobs.scheduler import CronSchedule
+
+    now = datetime.datetime.now(datetime.UTC)
+    assert CronSchedule("0 1 31 2 *").get_next_fire_time(None, now) is None
+
+
+def test_failed_reload_keeps_the_current_jobs(tmp_path, monkeypatch):
+    import pytest
+
+    from nc_backup.jobs.scheduler import CronSchedule
+
+    cfg = _cfg(tmp_path)
+    sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)
+    sched.reload()
+    assert [j.id for j in sched._scheduler.get_jobs()] == [_U1]
+
+    def broken(self, previous, now):
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(CronSchedule, "get_next_fire_time", broken)
+    with pytest.raises(RuntimeError):
+        sched.reload()
+    assert [j.id for j in sched._scheduler.get_jobs()] == [_U1]
