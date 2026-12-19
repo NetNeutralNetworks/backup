@@ -130,6 +130,7 @@ def make_fleet_routes(
     gateway: GatewayConfig,
     authed_ok: Callable[[Request], Awaitable[bool]],
     session_role: Callable[[Request], str | None],
+    stream_alive: Callable[[Request], bool],
     ingest,
     broker=None,
     clients: dict | None = None,
@@ -567,13 +568,13 @@ def make_fleet_routes(
         frame: Callable[[Any], str | None],
     ) -> AsyncIterator[bytes]:
         """Yield SSE frames from a subscriber queue; `frame` renders one event
-        (None = skip). A `wait_for` timeout doubles as a keepalive and a
-        disconnect check, so a client that goes away is dropped within one
-        keepalive interval even when no events are flowing."""
+        (None = skip). A `wait_for` timeout doubles as a keepalive, a disconnect
+        check and a session check, so a client that goes away or whose session
+        ends is dropped within one keepalive interval even when no events flow."""
         try:
             yield b": connected\n\n"
             while True:
-                if await request.is_disconnected():
+                if await request.is_disconnected() or not stream_alive(request):
                     break
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=_SSE_KEEPALIVE)

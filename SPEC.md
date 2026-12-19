@@ -987,7 +987,8 @@ assertion **only** when that peer identity is `gateway`; from any other peer the
 header is ignored, and the gateway always strips a browser-supplied one. Claims
 are validated with 30 s leeway. Any inbound assertion header is stripped and
 re-minted by the gateway. The backend checks an SSE stream's assertion once at
-open.
+open; the gateway closes a proxied or fleet stream once the session behind it
+ends or changes role (checked about every 15 s).
 
 The `gateway` key can assert any role, `admin` included, to every backend that
 enrolled it: protect and rotate it like an admin credential. Backend URLs in

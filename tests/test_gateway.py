@@ -24,6 +24,7 @@ from starlette.testclient import TestClient
 import nc_backup
 from nc_backup.config import GatewayConfig, OAuthConfig, server_bundle
 from nc_backup.gateway import app as gateway_app
+from nc_backup.gateway import fleet as fleet_mod
 from nc_backup.auth.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
 
@@ -1361,6 +1362,43 @@ def test_concurrent_requests_refresh_once(monkeypatch):
     first, second = asyncio.run(run())
     assert first.status_code == second.status_code == 200
     assert len(client.refresh_calls) == 1
+
+
+def test_fleet_stream_closes_when_the_session_ends(monkeypatch, app):
+    monkeypatch.setattr(fleet_mod, "_SSE_KEEPALIVE", 0.02)
+    with TestClient(app, base_url="https://testserver") as client:
+        assert _login(client).status_code == 200
+        with client.stream("GET", "/fleet/jobs/stream") as resp:
+            assert resp.status_code == 200
+            lines = resp.iter_lines()
+            assert next(lines) == ": connected"
+            app.state.store.delete_session(_session_ids(app)[0])
+            assert all(line in ("", ": keepalive") for line in lines)  # then ends
+
+
+def test_proxied_event_stream_stops_when_the_session_ends(monkeypatch, app):
+    monkeypatch.setattr(gateway_app, "_STREAM_RECHECK", 0)
+
+    class _Events(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"data: 1\n\n"
+            app.state.store.delete_session(_session_ids(app)[0])  # logout elsewhere
+            yield b"data: 2\n\n"
+
+        async def aclose(self) -> None:
+            pass
+
+    def handler(request):
+        return httpx.Response(
+            200, stream=_Events(), headers={"content-type": "text/event-stream"}
+        )
+
+    app.state.clients["a"] = httpx.AsyncClient(
+        base_url="https://a.example", transport=httpx.MockTransport(handler)
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        assert _login(client).status_code == 200
+        assert client.get("/s/a/api/v1/jobs/stream").text == "data: 1\n\n"
 
 
 def _cookie_data(client) -> dict:
