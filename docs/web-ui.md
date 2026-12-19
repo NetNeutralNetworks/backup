@@ -20,8 +20,39 @@ Each user gets one role on the backup servers:
 | `operator` | Also run and cancel backups and restores, browse files, manage clusters, hypervisors and VMs, delete chains and scan host keys |
 | `admin` | Everything: configuration, secrets, host-key trust, the audit log, purging backups, enrolling backup servers |
 
-Custom roles are defined in the API config under
-`backup_server.config.api.rbac`.
+A role is a set of permissions:
+
+| Permission | Allows | viewer | operator | admin |
+|---|---|:-:|:-:|:-:|
+| `all.read` | Read everything except the audit log | ✓ | ✓ | ✓ |
+| `metrics.read` | Charts and metrics | ✓ | ✓ | ✓ |
+| `backup.run` | Run backups and verifies | | ✓ | ✓ |
+| `restore.run` | Restore | | ✓ | ✓ |
+| `mount.run` | Browse and download files from backups | | ✓ | ✓ |
+| `job.cancel` | Cancel jobs | | ✓ | ✓ |
+| `catalog.delete` | Delete chains, run retention cleanup | | ✓ | ✓ |
+| `inventory.write` | Change clusters, hypervisors, VMs and repositories | | ✓ | ✓ |
+| `hostkey.scan` | Collect hypervisor host keys | | ✓ | ✓ |
+| `hostkey.trust` | Confirm or reject host keys | | | ✓ |
+| `catalog.purge` | Delete a VM's last chain, prune orphaned backups | | | ✓ |
+| `config.admin` | Change the configuration | | | ✓ |
+| `audit.read` | Read the audit log | | | ✓ |
+
+**Custom roles** go in each backup server's API config, and the backup server
+enforces them. A role named like a built-in one replaces it, except `admin`:
+
+```yaml
+backup_server:
+  config:
+    api:
+      rbac:
+        roles:
+          auditor: [all.read, audit.read]
+```
+
+Give the role to users in the gateway: a local user's `role`, or an OIDC group
+in `group_roles`. Define it on every backup server those users reach; a
+server that lacks it refuses them.
 
 ## Local users
 
@@ -41,7 +72,7 @@ gateway:
 - The gateway refuses to start with an empty password, `changeme` or a similar
   placeholder.
 - Changing or removing a user, or their role, ends that user's sessions.
-- Failed sign-ins are throttled and audited.
+- Failed password sign-ins are throttled and audited.
 
 ## OIDC sign-in
 
@@ -67,21 +98,25 @@ At the provider, register a confidential client with the redirect URI
 - `issuer` must match the provider's discovery document exactly, and every
   endpoint must be HTTPS.
 - `scopes` must include `openid`; the provider must return a signed ID token.
-  `offline_access` gives a refresh token, so sessions outlive the access
-  token.
-- The provider must return an ID token on each refresh too (Keycloak, Entra
-  ID, Okta and Authentik do with `openid`). Without one, users sign in again
-  when the access token expires.
+  `offline_access` requests a refresh token, so sessions can outlive the
+  access token. The provider may decline; the gateway then logs a warning and
+  the session ends when the access token expires.
+- The gateway needs an ID token in each refresh response too, to check the
+  user's groups again. OIDC lets a provider leave it out; most return one when
+  `openid` is in the scopes, but check yours. Without one, the session ends at
+  the first refresh and the user signs in again.
 - The role is mapped from `groups_claim` at sign-in and again on every refresh.
   The first group in `group_roles` that matches wins.
-- Users show as their verified email plus their subject id.
+- The web UI shows a user's email, or their subject id when the provider
+  marks the email unverified or sends none. Audit entries and the role
+  assertions to the backup servers carry the subject id as well.
 - The gateway uses PKCE and checks the ID token's issuer, audience, nonce and
   signature.
 
 **Break-glass.** Users under `local.users` stay available with OIDC: the
-sign-in page offers them when the provider is unreachable, for example during
-a DNS outage. Keep one admin there. Their sign-ins are audited as
-`breakglass`.
+sign-in page always offers them under **Break-glass login**, below the
+provider's button. It is the way in when the provider is unreachable, for example during a DNS
+outage. Keep one admin there. Their sign-ins are audited as `breakglass`.
 
 **Provider outages.** A signed-in session keeps working until its access
 token expires; the gateway retries the refresh meanwhile.
@@ -115,7 +150,7 @@ The same from the CLI on the gateway host:
 
 ```bash
 sudo docker exec -i nc-backup-gateway nbctl gateway servers add - --verify   # paste, Ctrl-D
-sudo docker exec nc-backup-gateway nbctl gateway servers list -t
+sudo docker exec nc-backup-gateway nbctl -t gateway servers list
 sudo docker exec nc-backup-gateway nbctl gateway servers rm backup1.example.com
 ```
 
@@ -134,22 +169,45 @@ file with it afterwards.
 
 ## Pages
 
+The **backup server scope** at the top of the sidebar shows one server or all
+of them on every page.
+
 - **Dashboard:** protection, storage, backup success, upcoming runs and recent
-  activity, for one server or all.
-- **Servers:** each backup server's status; pick the active server here or in
-  the sidebar.
-- **Clusters:** hypervisors and VMs per cluster. Add VMs from the cluster's
-  libvirt domains; scan and confirm host keys.
-- **VMs:** each VM's location, backups, manual backup, restore and settings.
-  Orphaned backups (of removed VMs) are listed here too.
-- **Storage:** repository usage and usage per VM.
-- **Jobs:** history, live logs, cancel.
-- **Config:** the backup server's settings. Only admins can change them.
+  activity.
+
+  ![Dashboard](images/dashboard.png)
+
 - **Fleet settings:** set notifications, retention and tunables on many
   servers at once; shows which servers differ. Admins only.
+- **Backup servers:** each server's status. Open one for its overview (SSH
+  key, client certificates, listener) and its configuration; only admins can
+  change it.
+- **Repositories:** usage per repository and per VM, retention cleanup.
+- **Metrics:** backup activity, the backup servers' host and service load,
+  and repository usage over time. A server's own page adds disks, network and
+  backup performance.
+
+  ![Metrics](images/metrics.png)
+
+- **Virtual infrastructure:** KVM clusters and CloudStack zones with their
+  hypervisors and VMs. Protect VMs from the cluster's libvirt domains; scan and
+  confirm host keys.
+
+  ![Virtual infrastructure](images/virtual-infrastructure.png)
+
+- **VMs:** each VM's location, backups, manual backup, restore and settings.
+  Orphaned backups (of removed VMs) are listed here too.
+
+  ![VM detail](images/vm-detail.png)
+
+- **Jobs:** history, live logs, cancel, and active file-restore mounts.
+
+  ![Jobs](images/jobs.png)
+
+- **Scheduled:** each VM's next run and the pending one-off backups.
 - **Audit:** who changed what. Admins only.
 
-The theme follows the OS until you pick light or dark in the sidebar.
+The theme follows the OS until you pick light or dark in the user menu.
 
 ## Development mode
 

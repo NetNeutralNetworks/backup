@@ -4,6 +4,8 @@ Each **backup server** runs the backup API near its hypervisors. One
 **gateway host** runs the web UI and reaches every backup server over mTLS on
 port 8443. A gateway can serve many backup servers.
 
+![One gateway host serving two backup servers, each next to its own hypervisors](images/install-separate-hosts.svg)
+
 This guide uses these example names:
 
 | Host | Role | Name |
@@ -118,8 +120,25 @@ Repeat steps 1, 3 and 4 for each further backup server.
 3. **Give each backup server access to its hypervisors.** Open the server on
    **Backup servers**, show its **SSH key** and add it to root's
    `authorized_keys` on its hypervisors. See [Hypervisors](hypervisors.md).
-4. **Add clusters, hypervisors and VMs** on the **Clusters** page, with that
-   backup server selected.
+4. **Add clusters, hypervisors and VMs** on the **Virtual infrastructure**
+   page, with that backup server selected.
+
+## 6. First backup
+
+Check the setup end to end with one VM before relying on the schedule:
+
+1. On **VMs**, click **Schedule backup** on the VM and run it **Now**.
+2. Follow it on **Jobs**: open the job for its live log. The first backup of a
+   VM is a full. A verify of the new backup follows, unless **Verify after
+   backup** is off.
+3. The VM's page then shows **Last backup** and **Last verify** succeeded, and
+   the storage it uses.
+4. Test a restore: **Restore…** on the VM's page, as a new VM under a new
+   name. Start it, check it, then delete it. Or restore a few files from the
+   backup. See [Restore](restore.md).
+
+Problems at this point are mostly names, ports or host keys; see
+[Troubleshooting](troubleshooting.md).
 
 ## Names and DNS
 
@@ -129,6 +148,7 @@ Repeat steps 1, 3 and 4 for each further backup server.
 | The gateway container | `backup1.example.com` → the backup server | The enrolled URL. The backup server's certificate carries this name, and the gateway checks it. |
 | The gateway container | The OIDC provider's host | Only with OIDC sign-in. |
 | Each API container | Its hypervisors' FQDNs | SSH and the NBD data channel. |
+| Each API container | The name `virsh hostname` reports on each of its hypervisors | virtnbdbackup's own SSH session. Often the same as the FQDN. |
 | Each API container | The CloudStack management server | Only with CloudStack. |
 
 The containers use their host's DNS resolvers. Without DNS, use

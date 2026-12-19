@@ -66,25 +66,27 @@ In Docker the API sees the host's `/mnt/nc-backup` as `/mnt/backup`; a
 repository there uses the container path. For another disk, bind-mount it in
 `compose.override.yaml` and point a repository at its container path.
 
-## virtnbdbackup in a container
+## Notifications
 
-To run virtnbdbackup from its own image instead of the installed one, set the
-runner commands to a `docker run` template. `{backup_dir}`, `{ssh_dir}`,
-`{hostname}` and `{uuid}` are filled in:
+Failed backups, and scheduled backups that cannot start, raise alerts in Jira
+Service Management. In JSM, add an **API** integration to the team that should
+get them and copy its API key. Then, in the API config (or for many servers
+at once on **Fleet settings → notifications**):
 
 ```yaml
-runner:
-  backup_command: >-
-    docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/nc-backup/api/qemu-ssh
-    --hostname {hostname} --network host --name nc-backup-{uuid}
-    ghcr.io/abbbi/virtnbdbackup virtnbdbackup
-  restore_command: >-
-    docker run --rm -v /run:/run -v /var/tmp:/var/tmp
-    -v {backup_dir}:{backup_dir} -v {ssh_dir}:/etc/ncubed/nc-backup/api/qemu-ssh
-    --hostname {hostname} --network host --name nc-backup-{uuid}
-    ghcr.io/abbbi/virtnbdbackup virtnbdrestore
+backup_server:
+  config:
+    notifications:
+      enabled: true
+      provider:
+        type: jira_service_management
+        api_key: "<integration API key>"
+      warning_threshold: 2       # alert from the 2nd failure in a row
+      critical_threshold: 5      # escalate from the 5th; null never escalates
+      warning_priority: P3
+      critical_priority: P2
 ```
 
-This is for installs without Docker; the nc-backup image already contains
-virtnbdbackup.
+Counting is per VM, and a success resets it. Only failures alert; nothing is
+sent when a VM recovers. The API needs `api.atlassian.com` on 443/tcp. The key
+is a secret: API responses mask it.

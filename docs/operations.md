@@ -50,16 +50,50 @@ databases. It is safe while jobs run. **The archive holds private keys**;
 copy it off the host and keep it safe. The backups themselves (the
 repositories) are not in it.
 
-To roll back an update, check out the previous version and restore the
-archive taken before it:
+To roll back an update, restore the archive taken before it, on the version
+it came from:
 
 ```bash
-git checkout v0.3.0
-sudo make restore FILE=nc-backup-20261219-101500.tar.gz CONFIRM=yes
+sudo make restore FILE=nc-backup-20261219-101500.tar.gz REF=v0.3.0 CONFIRM=yes
 ```
 
-`make restore` stops the containers, replaces `../volumes/{tls,api,gateway}`
-and the databases, and starts them again.
+`make restore` refuses while jobs run (`FORCE=1` overrides). It then checks
+the archive: plain files only, and the certificates, configuration and
+databases this host's role needs. With `REF`, it checks out that version; it refuses with
+uncommitted changes in the tree. It then stops the containers and moves the
+current `../volumes/{tls,api,gateway}` and databases to
+`../volumes/pre-restore-<date>/`. It unpacks the archive, builds the image
+from the checkout and starts it. Any failure stops it there; what it moved
+is still in `pre-restore-<date>/`. Delete that directory once the restored
+version runs well: it holds private keys too.
+
+Without `REF`, the checkout stays as it is. Back on the newest version later:
+`git checkout main && sudo make update`.
+
+## Replacing a lost host
+
+With an archive from `make backup` (copied off the host), a replacement host
+takes over without changes elsewhere: the archive holds its certificates,
+so gateways and browsers trust it, and its SSH key, so hypervisors let it in.
+
+1. Give the new host the old host's name. Update DNS, or the `extra_hosts`
+   entries that point at it, if its address changed.
+2. For a backup server, attach the backup storage at `/mnt/nc-backup`. The
+   repositories are not in the archive; without them, only history and
+   configuration come back.
+3. Install with the old role and name, e.g.
+   `sudo make install ROLE=api FQDN=backup1.example.com`.
+4. Copy the archive to `../volumes/backups/` and restore it:
+   `sudo make restore FILE=nc-backup-20261219-101500.tar.gz CONFIRM=yes`.
+5. Check: `sudo make ps` shows the containers healthy, the gateway's
+   **Backup servers** page shows the server reachable, and a backup of one VM
+   succeeds.
+
+Without an archive, install afresh and set the host up as new: enroll it in
+the gateway again, add its new SSH key to the hypervisors, confirm their host
+keys, and add its clusters and VMs. A repository pointed at the old storage
+shows the backups on it: under their VMs once those are added again, as
+orphaned backups until then. Both can be restored; see [Restore](restore.md).
 
 ## Site specifics
 
@@ -73,7 +107,7 @@ with `sudo make up`.
 - `sudo make logs` follows both services.
 - `sudo make ps` shows each container's health. The health checks call
   `/health` on each service.
-- The web UI's **Servers** page shows every backup server's status, and the
+- The web UI's **Backup servers** page shows every backup server's status, and the
   **Jobs** page every job's log.
 - Failed backups raise alerts in Jira Service Management when `notifications`
   is configured in the API config.

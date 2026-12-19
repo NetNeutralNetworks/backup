@@ -22,7 +22,7 @@ nbctl clusters add --json '{"name": "cluster-a"}'
 nbctl hypervisors add cluster-a --json '{"name": "hv1", "fqdn": "hv1.example.com"}'
 nbctl domains cluster-a                       # libvirt domains on the cluster
 nbctl vms add cluster-a --json '{"uuid": "...", "schedule": "0 1 * * *"}'
-nbctl vms list cluster-a -t
+nbctl -t vms list cluster-a
 nbctl repositories                            # backup repositories
 ```
 
@@ -39,7 +39,7 @@ cron entries are needed. A VM without one is backed up only on demand.
 nbctl backup <uuid> [--level full|inc|diff|copy|auto]   # now
 nbctl backup <uuid> <uuid> …                            # one job per VM
 nbctl backup <uuid> --at 2026-12-24T22:00:00Z           # later, once
-nbctl jobs list -t                            # history, newest first
+nbctl -t jobs list                            # history, newest first
 nbctl jobs stream <job-id>                    # live output
 nbctl jobs cancel <job-id>
 nbctl events                                  # every job's events, live

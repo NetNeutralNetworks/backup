@@ -267,10 +267,10 @@ def _reject_removed_path_keys(section: str, data: Any, removed: dict[str, str]) 
 
 
 class RetentionPolicy(_Model):
-    """How much backup history to keep, applied per whole rotation folder.
+    """How much backup history to keep, applied per whole chain.
 
-    `unit=rotations` keeps the newest `count` folders; time units delete folders
-    older than `count` of that unit.
+    `unit=rotations` keeps the newest `count` chains; time units delete chains
+    that started more than `count` of that unit ago.
     """
 
     count: int = Field(ge=1)

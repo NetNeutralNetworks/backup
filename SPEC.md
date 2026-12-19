@@ -243,10 +243,12 @@ virtual_infrastructure:
       chain.meta.json            # engine, compression, RBD disk → image map
     checkpoints/                 # virtnbdbackup --checkpointdir (chained VMs;
                                  # a `copy` uses its own per-backup dir instead)
-    logs/{job_id}.log            # per-job captured output
     meta.json                    # last-known {name,cluster,raw,deleted_at} (orphans)
-  state/history.db               # SQLite job + audit history and the stored config (reserved top-level dir)
 ```
+
+Job logs (`logs/{uuid}/{job_id}.log`) and the databases (`history.db`,
+`metrics.db`) live in the state dir (`NC_BACKUP_STATE_DIR`), not in a
+repository.
 
 - **rotation** — the rotation-cron period folder (`%Y%m%d_%H%M%S` of the period
   start). Groups one or more chains. A `copy` VM has **no rotation** — each copy
@@ -913,7 +915,7 @@ For `qemu+tls://` connections, `resolve_uri` always appends
 same augmentation as `known_hosts=` for `*+ssh`, applied to every discovery,
 backup, restore and recovery URI (virsh + virtnbdbackup both read the client
 certs from there). Populate that dir with `clientcert.pem`/`clientkey.pem`/
-`cacert.pem` (e.g. `cmk issueCertificate provider=root domain=$(hostname -f)`).
+`cacert.pem` (on CloudStack, from `issueCertificate` for a CSR; see below).
 An explicit `pkipath` in the operator's `uri` wins, but a caller-supplied
 `no_verify` is stripped so TLS peer verification is always on.
 
@@ -2042,7 +2044,7 @@ behaviour.
 
 ## 14. Durability invariants
 
-- SQLite (`state/history.db`) holds operational history (job records +
+- SQLite (`history.db` in the state dir) holds operational history (job records +
   the audit log + pending one-off backup requests) and a copy of the
   configuration that the config file can rebuild (§4). Catalog, restore, delete, and
   storage are filesystem-derived — losing/deleting `history.db` still lets you

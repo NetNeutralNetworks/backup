@@ -7,21 +7,23 @@ nc-backup has two certificate sets, each with its own CA:
 | **Server certificate** | `<root>/tls/server.pem`, `server.key`, `cacert.pem` | HTTPS on both listeners: the API (8443) and the web UI (9443) |
 | **Client PKI** | `<root>/api/pki/` | Who may call the API: the admin, the gateway and Prometheus |
 
+![The server CA signs the HTTPS certificate; the client CA signs the admin, gateway and metrics certificates](images/certificates.svg)
+
 `<root>` is `/etc/ncubed/nc-backup`; in Docker that is `../volumes` on the
 host (`../volumes/tls`, `../volumes/api/pki`). On one host, the API and the
 web UI share one server certificate.
 
 ## Generating them
 
-In Docker the containers generate both sets on first start. Without Docker:
+The containers generate both sets on first start, with these commands:
 
 ```bash
 nbctl tls init      # the server certificate and its CA
 nbctl pki init      # the client CA and the three client certificates
 ```
 
-Both commands keep what exists and never overwrite. The services refuse to
-start without their certificates.
+Both keep what exists and never overwrite. The services refuse to start
+without their certificates.
 
 The CA keys are never written to disk: each CA signs its certificates and is
 discarded. There is no renewal; a certificate is replaced by issuing a new set
@@ -104,25 +106,37 @@ an address the gateway connects to:
 1. Edit `tls.server_names` in the config files on that host:
    `../volumes/api/config.yaml` and `../volumes/gateway/config.yaml` in Docker
    (both on a single host).
-2. Reissue the certificate. This creates a new server CA:
+2. On a host with the API, check that no job runs: the restart below ends
+   them. From the repository:
 
    ```bash
-   sudo docker exec nc-backup-api nbctl tls init --force       # host with the API
-   sudo docker exec nc-backup-gateway nbctl tls init --force   # gateway-only host
+   sudo docker exec -i nc-backup-api python3 - < deploy/active_jobs.py
    ```
 
-3. **Single host:** re-enroll the local server, which holds the old CA, then
-   restart:
+3. Reissue the certificate, which creates a new server CA, and restart. Use
+   `docker restart`: `make restart` checks for jobs through the API, and the
+   running API still presents the old certificate.
+
+   **Single host:** reissue, restart the API, re-enroll the local server
+   (its enrollment holds the old CA), then restart the gateway:
 
    ```bash
+   sudo docker exec nc-backup-api nbctl tls init --force
+   sudo docker restart nc-backup-api
    sudo docker exec nc-backup-api sh -c 'nbctl gateway servers rm local &&
      nbctl pki export-gateway --url https://nc-backup-api:8443 --id local --stdout |
      nbctl gateway servers add -'
-   sudo make restart
+   sudo docker restart nc-backup-gateway
    ```
 
-   **Backup server:** `sudo make restart`, then re-enroll it in every gateway.
-   On each gateway host (`nbctl gateway servers list` shows the ids):
+   **Backup server:** reissue and restart, then re-enroll it in every gateway:
+
+   ```bash
+   sudo docker exec nc-backup-api nbctl tls init --force
+   sudo docker restart nc-backup-api
+   ```
+
+   On each gateway host (`nbctl -t gateway servers list` shows the ids):
 
    ```bash
    sudo docker exec nc-backup-gateway nbctl gateway servers rm backup1.example.com
@@ -134,7 +148,63 @@ an address the gateway connects to:
    An admin can instead edit the server on the web UI's **Backup servers**
    page and paste the fresh export.
 
-   **Gateway host:** `sudo make restart`.
+   **Gateway host:**
+
+   ```bash
+   sudo docker exec nc-backup-gateway nbctl tls init --force
+   sudo make restart
+   ```
+
 4. Trust the new `cacert.pem` in browsers, if the host serves the web UI.
    Prometheus and remote `nbctl` keep their client certificates but need the
    new `cacert.pem` too.
+
+## Expiry and replacing the client PKI
+
+Nothing renews a certificate. Check when they end:
+
+```bash
+sudo openssl x509 -noout -enddate -in ../volumes/tls/server.pem
+sudo openssl x509 -noout -enddate -in ../volumes/api/pki/admin.pem
+```
+
+Replace the server certificate as in [Changing names](#changing-names), from
+step 2.
+
+The client PKI is replaced whole, also to revoke a leaked client key: its CA
+key no longer exists, so no single certificate can be reissued.
+
+1. `sudo make backup`.
+2. Check that no job runs: the restart in step 3 ends them. Run this from the
+   repository; it prints the active jobs and fails if there are any:
+
+   ```bash
+   sudo docker exec -i nc-backup-api python3 - < deploy/active_jobs.py
+   ```
+
+3. Move the old set away, create a new one and restart the API. Restart it
+   with `docker restart`: `make restart` would check for jobs with the new
+   admin certificate, which the running API does not accept yet.
+
+   ```bash
+   sudo mv ../volumes/api/pki ../volumes/api/pki.old
+   sudo docker exec nc-backup-api nbctl pki init
+   sudo docker restart nc-backup-api
+   ```
+
+4. Re-enroll the server in every gateway: the gateway's old client
+   certificate is refused now. On a single host:
+
+   ```bash
+   sudo docker exec nc-backup-api sh -c 'nbctl gateway servers rm local &&
+     nbctl pki export-gateway --url https://nc-backup-api:8443 --id local --stdout |
+     nbctl gateway servers add -'
+   sudo docker restart nc-backup-gateway
+   ```
+
+   For a separate backup server, run the gateway-host commands of step 3 in
+   [Changing names](#changing-names) on each gateway.
+5. Copy the new `nc-backup-metrics.pem` and `nc-backup-metrics.key` to
+   Prometheus, and the new `admin.pem` and `admin.key` to hosts that run
+   `nbctl` remotely.
+6. Delete `../volumes/api/pki.old`: it holds the old private keys.
