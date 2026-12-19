@@ -205,6 +205,33 @@ def test_fire_oneoff_unknown_vm_marks_missed(tmp_path):
     assert jm.get_oneoff("off1")["status"] == "missed"
 
 
+def test_fire_oneoff_submit_error_marks_missed(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+
+    async def broken_submit(*_, **__):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(jm, "submit_backup", broken_submit)
+    jm.add_oneoff(
+        {
+            "id": "off1",
+            "uuid": _U1,
+            "cluster": "c1",
+            "name": "vm",
+            "level": None,
+            "run_at": "2026-07-30T00:00:00+00:00",
+            "status": "pending",
+            "requested_by": None,
+            "created_at": "2026-07-30T00:00:00+00:00",
+            "job_id": None,
+        }
+    )
+    sched = BackupScheduler(jm, lambda: cfg)
+    asyncio.run(sched._fire_oneoff("off1"))
+    assert jm.get_oneoff("off1")["status"] == "missed"  # not left `firing`
+
+
 def test_unschedule_oneoff_removes_trigger(tmp_path):
     cfg = _cfg(tmp_path)
     sched = BackupScheduler(JobManager(lambda: cfg), lambda: cfg)

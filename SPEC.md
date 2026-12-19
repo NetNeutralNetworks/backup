@@ -1073,7 +1073,7 @@ without a failure. There is no lockout.
 | `GET /fleet/inventory` | the clusters as they are backed up across all servers, their VMs counted, not listed (each backend's `GET /inventory?vms=false`), **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/repositories` | repository list + usage across all servers, **live fan-out** (same sharing); needs `all.read` |
 | `GET /fleet/orphans` | orphaned backups across all servers, **live fan-out** (same sharing); needs `all.read` |
-| `GET /fleet/schedules` | recurring + one-off schedules across all servers (snapshot-mirrored; a server's job events trigger an immediate re-pull); needs `all.read` |
+| `GET /fleet/schedules` | recurring + pending one-off schedules across all servers (snapshot-mirrored; a server's job events trigger an immediate re-pull); needs `all.read` |
 | `GET /fleet/config` | settings drift across servers: one row per fleet-settable path, projected from the redacted per-server config (secrets reported set/not-set, never compared); needs `config.admin` |
 | `POST /fleet/config` | fleet-wide settings write: a closed allowlist model (notifications, retention, tunables — `api`, `runner.*_command`, paths, TLS and inventory are unreachable), validated on every scoped server before one PATCH per server, then verified by re-read. Explicit `?servers=` required; same-origin + `application/json` only; refused under `auth.mode=none`; nulls rejected; one write in flight per gateway; 200 all-verified / 207 partial / 409 aborted-nothing-written; gateway audit row records paths + per-server outcomes, never values; needs `config.admin` |
 | `GET /fleet/audit` | audit rows across all servers (`servers`,`actions`,`limit`); needs `audit.read` |
@@ -1740,6 +1740,7 @@ distinct `command` events on the stream; suppressed by
   While `firing`, the job may not yet exist. On restart, a matching job
   completes the claim. A reserved ID without a job returns to pending.
   A claim without a reserved ID becomes `missed` to avoid duplicate backups.
+  A submission that fails while the service runs marks the request `missed`.
 
 ### Metrics
 
@@ -1839,7 +1840,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /virtual-infrastructure/{name}/zones?refresh=` | its zones, each with its KVM host and VM counts and the `cluster` that backs it up |
 | `GET /virtual-infrastructure/{name}/vms?refresh=` | its VMs, each with the `cluster`/`hypervisor` running its domain and `configured` (backed up) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
-| `GET /schedules` | recurring cron schedules (with next-run times) + pending/recent one-off backups |
+| `GET /schedules` | recurring cron schedules (with next-run times) + pending one-off backups (started ones are in the job history) |
 | `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |
 | `POST /schedules/oneoff/batch` | a pending one-off for each of several VMs (`{uuids, run_at?, level?}`; all or none); needs `backup.run` |
 | `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |

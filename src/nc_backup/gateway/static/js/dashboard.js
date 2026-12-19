@@ -143,7 +143,7 @@ export async function renderDashboard() {
   // Next scheduled runs: recurring next_run + pending one-off run_at, soonest 10.
   const upcoming = [
     ...(sched.recurring || []).map((r) => ({ server_id: r.server_id, uuid: r.uuid, at: r.next_run })),
-    ...(sched.oneoff || []).filter((o) => o.status !== "cancelled")
+    ...(sched.oneoff || [])
       .map((o) => ({ server_id: o.server_id, uuid: o.uuid, at: o.run_at })),
   ].filter((r) => r.at && Date.parse(r.at) >= Date.now()).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 10);
   const nextEl = $("#next-runs");
@@ -198,7 +198,7 @@ function protectionCardHtml(vmRows) {
 function soonestScheduledRun(sched) {
   const times = [
     ...(sched.recurring || []).map((r) => r.next_run),
-    ...(sched.oneoff || []).filter((o) => o.status !== "cancelled").map((o) => o.run_at),
+    ...(sched.oneoff || []).map((o) => o.run_at),
   ].filter(Boolean).filter((t) => Date.parse(t) >= Date.now());
   return times.length ? times.sort()[0] : null;
 }

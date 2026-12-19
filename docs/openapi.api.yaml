@@ -3142,7 +3142,7 @@ paths:
       tags:
       - schedules
       summary: List Schedules
-      description: Recurring cron schedules (with next-run times) + one-off requests.
+      description: Recurring cron schedules (with next-run times) + pending one-offs.
       operationId: list_schedules_api_v1_schedules_get
       responses:
         '200':
@@ -7935,6 +7935,7 @@ components:
             $ref: '#/components/schemas/Oneoff'
           type: array
           title: Oneoff
+          description: Pending one-off backups, soonest first.
       type: object
       required:
       - recurring

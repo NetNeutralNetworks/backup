@@ -302,12 +302,10 @@ export async function renderSchedules() {
     ctx.innerHTML = isAllScope() ? scopeContextHtml(d.asOf) : serverCtxHtml();
     const recurring = d.recurring.slice().sort((a, b) =>
       (a.next_run || "9999").localeCompare(b.next_run || "9999"));  // soonest first, nulls last
-    const rank = (s) => (s === "pending" ? 0 : 1);  // pending one-offs first
-    const oneoff = d.oneoff.slice().sort((a, b) =>
-      rank(a.status) - rank(b.status) || (a.run_at || "").localeCompare(b.run_at || ""));
+    const oneoff = d.oneoff.slice().sort((a, b) => (a.run_at || "").localeCompare(b.run_at || ""));
     $("#sched-body").innerHTML = schedulesBody(recurring, oneoff, d);
     $("#sched-count").textContent =
-      `${oneoff.filter((o) => o.status === "pending").length} pending · ${recurring.length} recurring`;
+      `${oneoff.length} pending · ${recurring.length} recurring`;
     $("#sched-body").querySelectorAll("[data-cancel-oneoff]").forEach((btn) => {
       btn.onclick = () => cancelOneoff(btn.dataset.server, btn.dataset.cancelOneoff, refresh);
     });
@@ -343,25 +341,20 @@ function schedulesBody(recurring, oneoff, d) {
       </tr>`).join("")}</tbody></table>`
     : `<div class="empty">no recurring schedules — set a VM's schedule in its configuration</div>`;
   const oneRows = oneoff.length ? `<table>
-      <thead><tr>${srvCol}<th>VM</th><th>Run at</th><th>Level</th><th>Status</th><th>Requested by</th><th></th></tr></thead>
+      <thead><tr>${srvCol}<th>VM</th><th>Run at</th><th>Level</th><th>Requested by</th><th></th></tr></thead>
       <tbody>${oneoff.map((o) => `<tr>
         ${srvCell(o)}
         <td>${vmCell(o.name || vmNames[o.uuid], o.uuid)}</td>
         <td class="small">${fmtTime(o.run_at)}</td>
         <td>${esc(o.level || "VM default")}</td>
-        <td>${o.job_id
-          ? `<span class="clickable" onclick="openJob('${escJs(o.server_id)}','${escJs(o.job_id)}')">${pill(o.status)}</span>`
-          : pill(o.status)}</td>
         <td class="small mono">${esc(o.requested_by || "—")}</td>
-        <td>${o.status === "pending"
-          ? `<button class="slim danger" data-perm="backup.run" data-server="${esc(o.server_id)}" data-cancel-oneoff="${esc(o.id)}">Cancel</button>`
-          : ""}</td>
+        <td><button class="slim danger" data-perm="backup.run" data-server="${esc(o.server_id)}" data-cancel-oneoff="${esc(o.id)}">Cancel</button></td>
       </tr>`).join("")}</tbody></table>`
-    : `<div class="empty">no one-off backups</div>`;
+    : `<div class="empty">no pending one-off backups</div>`;
   return `${errs}
     <div class="panel">
       <h3>One-off backups</h3>
-      <div class="panel-sub">pending and recent scheduled / immediate runs</div>
+      <div class="panel-sub">pending; started ones are in the job history</div>
       <div class="table-wrap">${oneRows}</div>
     </div>
     <div class="panel">

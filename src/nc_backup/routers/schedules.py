@@ -101,7 +101,7 @@ class Oneoff(BaseModel):
 
 class ScheduleList(BaseModel):
     recurring: list[RecurringSchedule]
-    oneoff: list[Oneoff]
+    oneoff: list[Oneoff] = Field(description="Pending one-off backups, soonest first.")
 
 
 class OneoffBatch(BaseModel):
@@ -177,7 +177,7 @@ def _schedule(
 
 @router.get("/schedules", response_model=ScheduleList)
 def list_schedules(request: Request) -> dict[str, Any]:
-    """Recurring cron schedules (with next-run times) + one-off requests."""
+    """Recurring cron schedules (with next-run times) + pending one-offs."""
     state = request.app.state
     next_runs = state.scheduler.next_runs() if state.scheduler is not None else {}
     recurring = [
@@ -193,7 +193,8 @@ def list_schedules(request: Request) -> dict[str, Any]:
         for vm in cluster.vms
         if vm.schedule
     ]
-    return {"recurring": recurring, "oneoff": state.jobs.list_oneoff(limit=1000)}
+    pending = state.jobs.list_oneoff(status="pending", limit=1000)
+    return {"recurring": recurring, "oneoff": pending}
 
 
 # exclude_unset: the outcome carries `job` or `oneoff`, never a null other half.

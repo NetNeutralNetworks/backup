@@ -100,7 +100,7 @@ def test_oneoff_future_is_persisted_and_cancellable(tmp_path):
 
     # Cancel it; a second cancel is a 409 (no longer pending).
     assert client.delete(f"/api/v1/schedules/oneoff/{oneoff_id}").status_code == 204
-    assert client.get("/api/v1/schedules").json()["oneoff"][0]["status"] == "cancelled"
+    assert client.get("/api/v1/schedules").json()["oneoff"] == []  # pending only
     again = client.delete(f"/api/v1/schedules/oneoff/{oneoff_id}")
     assert again.status_code == 409
 

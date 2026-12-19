@@ -162,14 +162,20 @@ class BackupScheduler:
             )
             self._jobs.set_oneoff_status(oneoff_id, "missed")
             return
-        outcome, job = await self._submit(
-            cluster,
-            vm,
-            row.get("level"),
-            requested_by,
-            f"one-off backup {oneoff_id}",
-            job_id=row["job_id"],
-        )
+        try:
+            outcome, job = await self._submit(
+                cluster,
+                vm,
+                row.get("level"),
+                requested_by,
+                f"one-off backup {oneoff_id}",
+                job_id=row["job_id"],
+            )
+        except Exception:
+            # Not left `firing`: nothing would resolve it before a restart.
+            logger.exception("one-off backup %s could not be submitted", oneoff_id)
+            self._jobs.set_oneoff_status(oneoff_id, "missed")
+            return
         self._jobs.set_oneoff_status(oneoff_id, outcome, job_id=job.id if job else None)
 
     async def _fire(self, cluster_name: str, uuid: str) -> None:

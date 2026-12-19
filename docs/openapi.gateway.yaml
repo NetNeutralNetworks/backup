@@ -540,7 +540,7 @@ paths:
   /fleet/schedules:
     get:
       tags: [fleet]
-      summary: Cross-server recurring + one-off schedules (cached)
+      summary: Cross-server recurring + pending one-off schedules (cached)
       description: >
         Snapshot-mirrored from each backend's /schedules; a server's backup job
         events trigger an immediate re-pull, so a one-off firing is visible
