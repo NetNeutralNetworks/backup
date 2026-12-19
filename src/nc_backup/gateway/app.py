@@ -118,6 +118,8 @@ _TOKEN_REFRESH_SKEW = 60
 # A session's last_seen is written at most this often (seconds); the idle
 # timeout allows for it, so it may end a session up to this much late, never early.
 _SEEN_GRANULARITY = 15
+# A proxied event stream re-checks its session at most this often (seconds).
+_STREAM_RECHECK = 15
 # While the IdP is unreachable, retry a due refresh this often (seconds) until
 # the access token expires.
 _IDP_RETRY = 15
@@ -682,6 +684,19 @@ def create_app(
         request.state.auth_session = sess
         return True
 
+    def _stream_alive(request: Request) -> bool:
+        """For a long-lived stream: the session it opened with still
+        authenticates, with the same role. Refreshes happen on other requests."""
+        if mode == AuthMode.NONE:
+            return True
+        opened = getattr(request.state, "auth_session", None)
+        sess = store.get_session(opened["sid"]) if opened else None
+        return (
+            sess is not None
+            and sess["role"] == opened["role"]
+            and _session_problem(sess, int(time.time())) is None
+        )
+
     async def _refresh_oauth_token(request: Request) -> bool:
         """Renew the session's OAuth access token when it's near expiry.
 
@@ -858,8 +873,13 @@ def create_app(
             # repositories) — drop shared fan-out results so the next
             # cross-server read reflects it.
             shared_results.invalidate()
+        body = upstream_response.aiter_raw()
+        if upstream_response.headers.get("content-type", "").startswith(
+            "text/event-stream"
+        ):
+            body = _while_session_alive(request, body)
         return StreamingResponse(
-            upstream_response.aiter_raw(),
+            body,
             status_code=upstream_response.status_code,
             headers={
                 k: v
@@ -868,6 +888,19 @@ def create_app(
             },
             background=BackgroundTask(upstream_response.aclose),
         )
+
+    async def _while_session_alive(
+        request: Request, chunks: AsyncIterator[bytes]
+    ) -> AsyncIterator[bytes]:
+        """Relay an event stream only while its session stays valid (checked as
+        chunks arrive; the backend's pings keep them coming)."""
+        checked = time.monotonic()
+        async for chunk in chunks:
+            if time.monotonic() - checked >= _STREAM_RECHECK:
+                if not _stream_alive(request):
+                    return
+                checked = time.monotonic()
+            yield chunk
 
     def _bad_gateway(
         client: httpx.AsyncClient, request: Request, upstream_path: str, exc: Exception
@@ -1209,6 +1242,7 @@ def create_app(
             gateway=gateway,
             authed_ok=_authed_ok,
             session_role=_session_role,
+            stream_alive=_stream_alive,
             ingest=ingest,
             broker=broker,
             clients=clients,

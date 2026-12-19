@@ -359,6 +359,7 @@ def _metrics_app(
         gateway=gateway or _cfg(),
         authed_ok=_authed_ok,
         session_role=lambda _r: role,
+        stream_alive=lambda _r: authed,
         ingest=None,
         broker=None,
         clients=clients or {},
