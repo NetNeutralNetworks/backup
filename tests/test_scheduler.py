@@ -119,6 +119,7 @@ def test_oneoff_reload_registers_pending(tmp_path):
     sched.reload()
     ids = {j.id for j in sched._scheduler.get_jobs()}
     assert _U1 in ids and "oneoff:off1" in ids  # cron VM + the pending one-off
+    assert set(sched.next_runs()) == {_U1}  # VM uuids only
 
 
 def test_fire_oneoff_submits_and_marks_fired(tmp_path, monkeypatch):

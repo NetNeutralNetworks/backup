@@ -615,19 +615,19 @@ export async function renderVmDetail(uuid) {
           <dt>Deleted</dt><dd>${fmtTime(orphan.deleted_at)}</dd>` : `
           <dt>Cluster</dt><dd>${esc(vm?.cluster || "not in config")}</dd>
           <dt>Protection</dt><dd>${esc(protectionText(row)) || "—"}</dd>`}
-          <dt>Storage used</dt><dd>${fmtBytes(storage?.used_bytes)}</dd>
+          <dt>Storage used</dt><dd>${fmtBytes(storage?.total_used_bytes)}</dd>
           <dt>Last backup</dt><dd id="vm-last-backup" class="muted">—</dd>
           <dt>Last verify</dt><dd id="vm-last-verify" class="muted">—</dd>
           <dt>Success rate</dt><dd id="vm-success" class="muted">—</dd>
           <dt>Compression</dt><dd id="vm-compression" class="muted">—</dd>
-          ${orphan ? "" : `<dt>Location</dt><dd id="vm-location" class="muted">unknown — <a href="#" id="locate-link">locate</a></dd>`}
+          ${orphan ? "" : `<dt>Location</dt><dd id="vm-location" class="muted">unknown — <button type="button" class="link" id="locate-link">locate</button></dd>`}
         </dl>
         <div class="actions" style="align-self:flex-start">
-          <button class="primary" data-backup="${esc(uuid)}" ${vm ? "" : "disabled"}>Schedule backup</button>
-          <button id="restore-btn" ${canRestore ? "" : "disabled"}>Restore…</button>
-          <button data-edit-vm="${esc(uuid)}" ${vm ? "" : "disabled"}>Edit…</button>
-          ${vm ? `<button class="danger" data-rm-vm="${esc(uuid)}">Remove…</button>` : ""}
-          ${orphan ? `<button class="danger" id="prune-btn">Prune all backups…</button>` : ""}
+          <button class="primary" data-perm="backup.run" data-backup="${esc(uuid)}" ${vm ? "" : "disabled"}>Schedule backup</button>
+          <button data-perm="restore.run" id="restore-btn" ${canRestore ? "" : "disabled"}>Restore…</button>
+          <button data-perm="inventory.write" data-edit-vm="${esc(uuid)}" ${vm ? "" : "disabled"}>Edit…</button>
+          ${vm ? `<button class="danger" data-perm="inventory.write" data-rm-vm="${esc(uuid)}">Remove…</button>` : ""}
+          ${orphan ? `<button class="danger" data-perm="catalog.purge" id="prune-btn">Prune all backups…</button>` : ""}
         </div>
       </div>
     </div>
@@ -649,7 +649,7 @@ export async function renderVmDetail(uuid) {
 
     <h2>Backups (${chains.length} chain${chains.length === 1 ? "" : "s"})</h2>
     <div class="panel" id="chains-panel">
-      ${chains.length ? chains.map((c) => chainRow(uuid, c)).join("") : `<div class="empty">no backups on disk</div>`}
+      ${chains.length ? chains.map((c) => chainRow(uuid, c, !orphan)).join("") : `<div class="empty">no backups on disk</div>`}
     </div>
 
     <h2>Trends</h2>
@@ -661,8 +661,7 @@ export async function renderVmDetail(uuid) {
   loadVmCharts(uuid);
   loadVmHealth(uuid, vm?.schedule);
   wireBackupButtons();
-  $("#locate-link")?.addEventListener("click", async (e) => {
-    e.preventDefault();
+  $("#locate-link")?.addEventListener("click", async () => {
     const target = $("#vm-location");
     target.textContent = "locating…";
     try {
@@ -744,7 +743,7 @@ export async function renderVmDetail(uuid) {
   });
 }
 
-function chainRow(uuid, chain) {
+function chainRow(uuid, chain, browsable) {
   return `<details class="chain" data-rotation="${esc(chain.rotation)}" data-chain="${esc(chain.chain)}">
     <summary>
       <span class="mono">${esc(chain.rotation)} / <b>${esc(chain.chain)}</b></span>
@@ -753,9 +752,9 @@ function chainRow(uuid, chain) {
       <span class="muted small">${fmtBytes(chain.size_bytes)}</span>
       <span class="muted small">modified ${fmtTime(chain.modified)}</span>
       <span style="flex:1"></span>
-      <button class="slim" data-browse-chain>Browse files…</button>
-      <button class="slim" data-verify-chain>Verify</button>
-      <button class="slim danger" data-del-chain>Delete…</button>
+      ${browsable ? `<button class="slim" data-perm="mount.run" data-browse-chain>Browse files…</button>` : ""}
+      <button class="slim" data-perm="backup.run" data-verify-chain>Verify</button>
+      <button class="slim danger" data-perm="catalog.delete" data-del-chain>Delete…</button>
     </summary>
     <div class="chain-body"><span class="muted small">loading…</span></div>
   </details>`;

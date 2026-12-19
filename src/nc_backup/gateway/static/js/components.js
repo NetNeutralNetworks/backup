@@ -362,7 +362,7 @@ export const SCHEDULE_HELP = `${CRON_FIELDS_HELP}<br><br>
 export const ROTATION_HELP = `${CRON_FIELDS_HELP}<br><br>
   Not a job trigger: it defines <b>period boundaries</b> for organizing backups. The first backup
   after a boundary starts a new rotation folder with a fresh full-backup chain; retention with
-  unit <code>rotations</code> keeps the newest N periods. Example: <code>0 0 1 * *</code> =
+  unit <code>rotations</code> keeps the newest N chains. Example: <code>0 0 1 * *</code> =
   monthly periods.`;
 
 /* Simple modal; returns the backdrop node. `render` fills the .modal div. */

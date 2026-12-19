@@ -265,6 +265,8 @@ class BackupScheduler:
     def next_runs(self) -> dict[str, str | None]:
         runs: dict[str, str | None] = {}
         for job in self._scheduler.get_jobs():
+            if job.id.startswith(_ONEOFF_PREFIX):  # keyed by VM uuid only
+                continue
             nr = getattr(job, "next_run_time", None)  # absent while pending (pre-start)
             runs[job.id] = nr.isoformat() if isinstance(nr, datetime.datetime) else None
         return runs

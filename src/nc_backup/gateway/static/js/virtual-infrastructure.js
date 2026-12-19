@@ -227,7 +227,8 @@ function serverDialog(on, s) {
       <input type="text" id="i-url" class="mono" placeholder="https://cloud.example/client/api" value="${esc(s?.url || "")}"></label>
     <p class="muted small">The Read-Only Admin role is enough to back up. To restore into CloudStack, use an Admin-type role that allows
       <span class="mono">listVirtualMachines, listSystemVms, listRouters, listHosts, listStoragePools, listZones, listVolumes,
-      queryAsyncJobResult, importVolume, detachVolume, attachVolume, deployVirtualMachine, deleteVolume</span>
+      queryAsyncJobResult, importVolume, detachVolume, attachVolume, deployVirtualMachine, deleteVolume, listDomains,
+      listAccounts, listProjects, listNetworks, listServiceOfferings, listTemplates</span>
       and ends with a rule that denies <span class="mono">*</span>.</p>
     <label class="field"><span>API key</span>
       <input type="password" id="i-api" class="mono" autocomplete="off"${keep}></label>
