@@ -17,7 +17,7 @@ info:
     only). Error bodies follow FastAPI convention `{"detail": ...}`. Job conflicts return 409. The `detail`
     object contains `message` and `running_job`. The latter holds the job ID, `"pending"` while a restore
     or verification is being prepared, or `null` during catalog maintenance.'
-  version: 0.3.0
+  version: 0.3.1
 paths:
   /api/v1/audit:
     get:
