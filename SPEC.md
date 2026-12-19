@@ -898,6 +898,13 @@ SSH (paramiko) session ignores it — so nc-backup also passes
 **`--ssh-private-key`** (auto-resolved from `<root>/api/qemu-ssh` as
 `id_ed25519`/`id_ecdsa`/`id_rsa`) for `*+ssh` backups and restores.
 
+`nbctl ssh-key init` generates `id_ed25519` (+ `.pub`, key `0600`, dir `0700`)
+when that dir holds none of the three; an existing key is never replaced. The
+image's entrypoint runs it in `api`/`both` mode before serving.
+`GET /ssh-key` (`nbctl ssh-key show`, **SSH key** on the backup server's
+Overview in the web UI) returns the public key, derived from the private key, to
+add to root's `authorized_keys` on each hypervisor.
+
 For `qemu+tls://` connections, `resolve_uri` always appends
 `?pkipath=<root>/api/qemu-tls` — the
 same augmentation as `known_hosts=` for `*+ssh`, applied to every discovery,
@@ -1826,6 +1833,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `POST /jobs/{id}/cancel` | cancel a queued or running job (202; 404 unknown, 409 finished); needs `job.cancel` |
 | `POST /cleanup?force=` | apply retention (dry-run default) |
 | `GET /hostkeys`, `GET /hostkeys/pending`, `POST /hostkeys/scan`, `POST /hostkeys/confirm|reject` | SSH host-key trust |
+| `GET /ssh-key` | public key nc-backup logs in to hypervisors with (`null` when none) |
 
 Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
 `DELETE` → 204 (404 if absent); missing parent → 404; post-splice validation
@@ -1845,6 +1853,7 @@ works); default target: local API, admin bundle auto-loaded. Global flags:
 `/etc/ncubed/nc-backup/api/config.yaml`; used only by `pki`/`tls` commands).
 
 Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
+`ssh-key init` (local), `ssh-key show`,
 `clusters|hypervisors|vms list/get/add/update/rm`, `domains`, `backup`
 (`--level`, `--follow`), `verify` (`--rotation`, `--chain`, `--follow`),
 `locate`, `hostkeys scan/list/pending/confirm/reject`,

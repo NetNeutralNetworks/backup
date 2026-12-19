@@ -79,6 +79,14 @@ init_certs() {  # $1: the mode
     esac
 }
 
+# The key the API logs in to hypervisors with, generated when api/qemu-ssh holds
+# none (an operator's id_ed25519/id_ecdsa/id_rsa is kept). Its public key goes in
+# root's authorized_keys on every hypervisor: `nbctl ssh-key show`.
+init_ssh_key() {
+    nbctl ssh-key init ||
+        echo "docker-entrypoint: no usable SSH key: ssh connections will fail" >&2
+}
+
 mode="${1:-both}"
 if [ "$#" -gt 0 ]; then
     shift
@@ -87,6 +95,7 @@ fi
 case "$mode" in
 api)
     init_certs api
+    init_ssh_key
     exec nc-backup serve-api --config-file "$api_config" "$@"
     ;;
 gateway)
@@ -95,6 +104,7 @@ gateway)
     ;;
 both)
     init_certs both
+    init_ssh_key
     # Both servers handle SIGTERM/SIGINT themselves (graceful shutdown with an
     # SSE-stream ceiling); this shell only has to forward the signal and
     # collect both. If either server dies on its own, take the other down too

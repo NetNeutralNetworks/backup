@@ -49,8 +49,11 @@ printed once; for OIDC logins set `auth.mode: oauth` in the gateway config (see
 `gateway.config.example.yaml`). With `ROLE=all` the local API is enrolled in the
 gateway as server `local` while the gateway has no servers yet.
 
-Then put the SSH key that logs in to the hypervisors as root in
-`../volumes/api/qemu-ssh/` (`id_ed25519`) and add clusters in the web UI or with
+The API generates the SSH key it logs in to the hypervisors with on first start
+(`../volumes/api/qemu-ssh/id_ed25519`); to use your own, put it there before.
+Add its public key to root's `authorized_keys` on every hypervisor: **SSH key**
+on the server's page in the web UI (Backup servers → Open), or `docker exec
+nc-backup-api nbctl ssh-key show`. Then add clusters in the web UI or with
 `nbctl` in the API container (`docker exec -it nc-backup-api nbctl clusters add
 …`). Host keys are managed by the service — see **SSH host keys** below.
 

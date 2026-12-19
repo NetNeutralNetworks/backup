@@ -2418,6 +2418,20 @@ def _hostkeys_client(tmp_path, clusters=None):
     return client, qemu_ssh_dir()
 
 
+def test_ssh_key_endpoint(tmp_path):
+    from nc_backup.hypervisor import clientkey
+
+    client, ssh = _hostkeys_client(tmp_path)
+    assert client.get("/api/v1/ssh-key").json() == {
+        "public_key": None,
+        "fingerprint": None,
+    }
+    clientkey.ensure(ssh)
+    body = client.get("/api/v1/ssh-key").json()
+    assert body["public_key"] == (ssh / "id_ed25519.pub").read_text().strip()
+    assert body["fingerprint"].startswith("SHA256:")
+
+
 def _cluster_with_hv():
     return [
         {

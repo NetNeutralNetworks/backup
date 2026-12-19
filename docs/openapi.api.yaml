@@ -3239,6 +3239,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/ssh-key:
+    get:
+      tags:
+      - clusters
+      summary: Client Key
+      description: Public half of the key nc-backup logs in to hypervisors with.
+      operationId: client_key_api_v1_ssh_key_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientKey'
   /api/v1/status:
     get:
       tags:
@@ -4993,6 +5007,24 @@ components:
       - policy
       - chains
       title: CleanupVictim
+    ClientKey:
+      properties:
+        public_key:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Public Key
+        fingerprint:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Fingerprint
+      type: object
+      required:
+      - public_key
+      - fingerprint
+      title: ClientKey
+      description: Both None when no key is there.
     CloudStackRef:
       properties:
         server:

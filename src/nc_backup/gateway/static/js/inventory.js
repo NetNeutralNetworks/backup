@@ -180,6 +180,24 @@ function serverRemoveDialog(server) {
   });
 }
 
+const COPY_ICON = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+  stroke-width="1.5" aria-hidden="true" style="display:block"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
+  <path d="M10.5 3.5v-.5a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 3v5A1.5 1.5 0 0 0 4 9.5h.5"/></svg>`;
+
+/* The key the server logs in to hypervisors with: {public_key} or {error}. */
+function sshKeyHtml(key) {
+  if (key.error) return `<span class="status-err small">${esc(key.error)}</span>`;
+  if (!key.public_key) {
+    return `<span class="muted small">none: restart the container, or run
+      <span class="mono">nbctl ssh-key init</span> on the server</span>`;
+  }
+  return `<div style="display:flex;align-items:center;gap:6px">
+      <span class="mono small" style="word-break:break-all">${esc(key.public_key)}</span>
+      <button class="icon" id="sd-key-copy" title="Copy" aria-label="Copy public key">${COPY_ICON}</button></div>
+    <div class="muted small">Add to <span class="mono">/root/.ssh/authorized_keys</span>
+      on every hypervisor this server reaches over SSH</div>`;
+}
+
 /* Per-server detail: Overview (from /status) + a Configuration tab that embeds
  * the schema-driven config editor, scoped to this server. Opening a server
  * makes it the active server (per-server data/permissions target it). */
@@ -206,9 +224,11 @@ export async function renderServerDetail(id) {
   async function showOverview() {
     const body = $("#sd-body");
     if (!body) return;
-    let st;
-    try { st = await api("/status"); }
-    catch (err) { body.innerHTML = `<div class="panel empty">${esc(err.message)}</div>`; return; }
+    let st, key;
+    try {
+      [st, key] = await Promise.all([
+        api("/status"), api("/ssh-key").catch((err) => ({ error: err.message }))]);
+    } catch (err) { body.innerHTML = `<div class="panel empty">${esc(err.message)}</div>`; return; }
     const nextRuns = Object.keys(st.scheduler?.next_runs || {}).length;
     const certs = st.listeners?.client_identities;
     body.innerHTML = `<div class="panel"><dl class="kv">
@@ -221,7 +241,10 @@ export async function renderServerDetail(id) {
       <dt>Notifications</dt><dd>${st.notifications?.enabled ? "enabled" : "off"}</dd>
       <dt>mTLS listener</dt><dd class="mono small">${esc(st.listeners?.https?.host || "?")}:${esc(st.listeners?.https?.port || "?")}</dd>
       <dt>Client certs</dt><dd class="mono small">${certs ? Object.values(certs).map(esc).join(", ") : "—"}</dd>
+      <dt>SSH key</dt><dd>${sshKeyHtml(key)}</dd>
     </dl></div>`;
+    $("#sd-key-copy", body)?.addEventListener("click", () => navigator.clipboard.writeText(key.public_key)
+      .then(() => toast("public key copied", "success"), (err) => toast(err.message, "error")));
   }
 
   function showTab(t) {

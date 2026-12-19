@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Hypervisor, qemu_ssh_dir
-from ..hypervisor import hostkeys
+from ..hypervisor import clientkey, hostkeys
 from .common import audit, child_or_404, reached_cluster_or_404, effective
 
 router = APIRouter(
@@ -62,6 +62,13 @@ class TrustedList(BaseModel):
 
 class PendingList(BaseModel):
     pending: list[hostkeys.PendingEntry]
+
+
+class ClientKey(BaseModel):
+    """Both None when no key is there."""
+
+    public_key: str | None  # OpenSSH line for the hypervisors' authorized_keys
+    fingerprint: str | None
 
 
 class ScanReport(BaseModel):
@@ -107,6 +114,17 @@ def list_trusted() -> Any:
             for k in hostkeys.list_trusted(ssh_dir)
         ]
     }
+
+
+@router.get("/ssh-key", response_model=ClientKey)
+def client_key() -> Any:
+    """Public half of the key nc-backup logs in to hypervisors with."""
+    try:
+        found = clientkey.public_key(qemu_ssh_dir())
+    except (ValueError, OSError) as exc:
+        raise HTTPException(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+    line, fp = found or (None, None)
+    return {"public_key": line, "fingerprint": fp}
 
 
 @router.get("/hostkeys/pending", response_model=PendingList)

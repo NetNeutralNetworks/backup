@@ -455,6 +455,34 @@ def _cmd_tls_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ssh_key_init(args: argparse.Namespace) -> int:
+    """Generate the hypervisor login key when there is none."""
+    from ..hypervisor import clientkey  # lazy: pulls in cryptography
+
+    ssh_dir = config.qemu_ssh_dir()
+    try:
+        created = clientkey.ensure(ssh_dir)
+        line, fp = clientkey.public_key(ssh_dir) or ("", "")
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"{'generated' if created else 'already present'}: {fp}", file=sys.stderr)
+    print(line)
+    return 0
+
+
+def _cmd_ssh_key_show(args: argparse.Namespace) -> int:
+    response = _api_request(args, "GET", "/api/v1/ssh-key")
+    if args.raw or args.table or not response.is_success:
+        return _emit(args, response)
+    key = response.json()["public_key"]
+    if key is None:
+        print("no SSH key: run `nbctl ssh-key init` on the server", file=sys.stderr)
+        return 1
+    print(key)
+    return 0
+
+
 def _fleet_scope(args: argparse.Namespace, *, required: bool) -> list[Any]:
     """The gateway's configured servers, narrowed by --servers.
 
@@ -1524,6 +1552,19 @@ def _add_tls_commands(subparsers: Any) -> None:
         help="replace an existing certificate (mints a new CA to trust)",
     )
     tls_init.set_defaults(func=_cmd_tls_init)
+
+    key_p = subparsers.add_parser(
+        "ssh-key", help="the SSH key this server logs in to hypervisors with"
+    )
+    key_sub = key_p.add_subparsers(dest="ssh_key_command", required=True)
+    key_sub.add_parser(
+        "init",
+        help=f"generate {config.qemu_ssh_dir()}/id_ed25519 when no key is there "
+        "(idempotent; never overwrites) and print its public key",
+    ).set_defaults(func=_cmd_ssh_key_init)
+    key_sub.add_parser(
+        "show", help="print the public key to add to the hypervisors' authorized_keys"
+    ).set_defaults(func=_cmd_ssh_key_show)
 
 
 def _add_inventory_commands(subparsers: Any) -> None:

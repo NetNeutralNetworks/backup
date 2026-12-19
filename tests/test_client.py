@@ -549,6 +549,20 @@ def test_hostkeys_cli_warns_on_changed_keys(monkeypatch, capsys):
     assert "CHANGED" in err and "SHA256:old" in err and "MITM" in err
 
 
+def test_ssh_key_show_prints_the_key_line(monkeypatch, capsys):
+    body = {"public_key": "ssh-ed25519 AAAA nc-backup", "fingerprint": "SHA256:x"}
+    monkeypatch.setattr(
+        client, "_api_request", lambda *a, **k: httpx.Response(200, json=body)
+    )
+    args = client.build_parser().parse_args(["ssh-key", "show"])
+    assert args.func(args) == 0
+    assert capsys.readouterr().out == "ssh-ed25519 AAAA nc-backup\n"
+
+    body = {"public_key": None, "fingerprint": None}
+    assert args.func(args) == 1
+    assert "ssh-key init" in capsys.readouterr().err
+
+
 class _FakeResponse:
     def __init__(self, lines, status_code=200):
         self.status_code = status_code
