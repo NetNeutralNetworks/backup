@@ -11,15 +11,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import pathlib
+import queue
 import re
 import shlex
 import signal
 import subprocess
+import threading
 import time
 import uuid as uuidlib
 import xml.etree.ElementTree as ET
@@ -49,6 +52,10 @@ _RETRY_SECONDS = 2.0
 _TIMED_OUT = 124
 _SSH_FAILED = 255
 _HASH_CHUNK = 1 << 20
+_TEE_BUFFERS = 8  # chunks between _tee's reading and writing thread
+# An export's pipe: while _tee compresses, the default 64 KiB fills at once and
+# stalls ssh. 1 MiB is the most an unprivileged process may set by default.
+_PIPE_SIZE = 1 << 20
 _PROGRESS_SECONDS = 1.0  # between two progress frames of an import or verify
 # A VM's disks exported or imported at once, each over its own hypervisor
 # session (below sshd's default MaxStartups of 10).
@@ -222,25 +229,54 @@ def _tee(
 ) -> tuple[str, rbddiff.Diff | None, int]:
     """Copy a pipe into a file, compressed at zstd `level` unless that is None;
     returns the SHA-256 of what came through, its parsed Diff (None when it
-    does not parse: the verify reports that) and its length. The pipe is closed
-    on the way out, so its writer never blocks on a dead reader."""
+    does not parse: the verify reports that) and its length. This thread reads,
+    hashes and parses; a second one compresses and writes, so the two overlap.
+    They pass a fixed set of buffers: nothing is allocated per read. The pipe
+    is closed on the way out, so its writer never blocks on a dead reader."""
     digest = hashlib.sha256()
     indexer: rbddiff.Indexer | None = rbddiff.Indexer()
     packer = None if level is None else rbddiff.Compressor(out, level)
     write = out.write if packer is None else packer.write
-    size = 0
-    buffer = memoryview(bytearray(_HASH_CHUNK))  # reused: no allocation per read
-    with open(pipe, "rb", buffering=0) as source:
-        while n := source.readinto(buffer):
-            chunk = buffer[:n]
-            digest.update(chunk)
-            write(chunk)
-            size += n
-            if indexer is not None:
+    free: queue.SimpleQueue[memoryview] = queue.SimpleQueue()
+    for _ in range(_TEE_BUFFERS):
+        free.put(memoryview(bytearray(_HASH_CHUNK)))
+    filled: queue.SimpleQueue[tuple[memoryview, int] | None] = queue.SimpleQueue()
+    failed: list[BaseException] = []
+
+    def store() -> None:
+        while (item := filled.get()) is not None:
+            buffer, n = item
+            if not failed:
                 try:
-                    indexer.feed(chunk)
-                except rbddiff.DiffError:
-                    indexer = None
+                    write(buffer[:n])
+                except BaseException as exc:  # raised in the reading thread
+                    failed.append(exc)
+            free.put(buffer)
+
+    writer = threading.Thread(target=store, name="rbd-tee-write")
+    writer.start()
+    size = 0
+    try:
+        with open(pipe, "rb", buffering=0) as source:
+            while not failed:
+                buffer = free.get()
+                n = source.readinto(buffer)
+                if not n:
+                    break
+                filled.put((buffer, n))
+                chunk = buffer[:n]  # read here while the writer reads it too
+                digest.update(chunk)
+                size += n
+                if indexer is not None:
+                    try:
+                        indexer.feed(chunk)
+                    except rbddiff.DiffError:
+                        indexer = None
+    finally:
+        filled.put(None)
+        writer.join()
+    if failed:
+        raise failed[0]
     frames = () if packer is None else packer.finish()
     out.flush()
     try:
@@ -914,6 +950,10 @@ class RbdJobsMixin:
         level = (job.compress_level or DEFAULT_COMPRESS_LEVEL) if job.compress else None
         with partial.open("wb") as out:
             read_end, write_end = os.pipe()
+            try:
+                fcntl.fcntl(read_end, fcntl.F_SETPIPE_SZ, _PIPE_SIZE)
+            except OSError:  # over the host's limit: the default size works
+                pass
             tee = asyncio.ensure_future(asyncio.to_thread(_tee, read_end, out, level))
             try:
                 with open(write_end, "wb") as sink:

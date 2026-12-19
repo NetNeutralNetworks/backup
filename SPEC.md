@@ -35,8 +35,9 @@ and configuration.
   uses; ≥ 2.47 for `--ssh-private-key`, ≥ 2.30 for broken-chain
   auto-fallback-to-full).
 - `libvirt-clients` (`virsh`) for discovery and recovery.
-- For Ceph RBD VMs: `rbd` (`ceph-common`) **on the hypervisor**, reachable as
-  root over SSH. The backup server needs no Ceph packages, key or network.
+- For Ceph RBD VMs: `rbd` (`ceph-common`, Ceph 12.1 Luminous or later: restore
+  passes `import-diff --sparse-size`) **on the hypervisor**, reachable as root
+  over SSH. The backup server needs no Ceph packages, key or network.
   Browsing a compressed RBD chain needs `nbdkit`'s Python to be ≥ 3.14 too
   (`compression.zstd`).
 - Python ≥ 3.14. Runtime deps: `fastapi`, `uvicorn` (+ `uvloop` for the event
@@ -98,7 +99,7 @@ clusters:
 # backup settings, with the value that applies when no level sets one
 type: auto | copy                # auto
 compress: false                  # lz4; zstd for Ceph RBD disks
-compress_level: <1-16>           # with compress only; 2 when left out
+compress_level: <1-16>           # with compress only; 1 when left out
 raw: false                       # also back up raw (non-qcow2) disks: full/copy only
 verify: true                     # post-backup verify phase
 schedule: "<5-field cron>"       # unset: manual only
@@ -1267,7 +1268,7 @@ longer has the chain's newest snapshot.
   left by a crashed process are acted on at startup and before the VM's next
   RBD backup.
 - **Compression:** the backup server compresses, at zstd level
-  `compress_level` (2 when left out); the stream crosses the network as Ceph
+  `compress_level` (1 when left out); the stream crosses the network as Ceph
   sends it. A compressed file has the name of a plain one and is told apart
   by its first bytes. It is a standard zstd file of independent frames of
   equal size, each holding 128 KiB of the stream (the last one the rest) with a
@@ -1303,9 +1304,10 @@ longer has the chain's newest snapshot.
   libvirt rbd pool for the Ceph pool an image goes into, or the job fails
   before any image is created; those pools are refreshed afterwards. On the target hypervisor: `rbd create`
   for every disk first — it fails on a taken name, so an existing image is
-  never written — then `rbd import-diff -` per chain file in order, fed from
-  the repository over SSH, then the imported `ncbackup-*` snapshots are
-  removed. The disks import side by side, as they export (at most 4 at once);
+  never written — then `rbd import-diff --sparse-size 64K -` per chain file in
+  order, fed from the repository over SSH, then the imported `ncbackup-*`
+  snapshots are removed. Zero runs of 64 KiB blocks are left unallocated;
+  shorter ones are written as data. The disks import side by side, as they export (at most 4 at once);
   one that fails stops the others. Each image is created with the parameters saved in its
   `.rbd.json`: object size, features, striping and — in its original pool
   only — the data pool. A backup without that file gets the pool's defaults

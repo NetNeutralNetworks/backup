@@ -7,11 +7,14 @@ The stand-ins are on PATH, so the real wrapper script and argv run; their state
 import asyncio
 import datetime
 import hashlib
+import io
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from compression import zstd
@@ -1686,3 +1689,57 @@ def test_verify_keeps_the_index_of_a_file_with_1_mib_frames(tmp_path, monkeypatc
     assert walked.frame == 1 << 20 and len(walked.frames) == 4
     digest, diff = jobs_rbd._scan(path, lambda: False, lambda _: None)
     assert digest == hashlib.sha256(stream).hexdigest() and diff == walked
+
+
+def _feed(stream: bytes) -> tuple[int, threading.Thread, list[BaseException]]:
+    """A pipe's read end, and the thread writing `stream` into it."""
+    read_end, write_end = os.pipe()
+    errors: list[BaseException] = []
+
+    def write():
+        try:
+            with open(write_end, "wb") as sink:
+                sink.write(stream)
+        except BrokenPipeError as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    return read_end, writer, errors
+
+
+@pytest.mark.parametrize("level", [None, 1])
+def test_tee_copies_a_stream_longer_than_its_buffers(tmp_path, level):
+    data = os.urandom(1 << 20) * 12  # past the eight 1 MiB buffers
+    stream = (
+        rbddiff.MAGIC
+        + b"s"
+        + struct.pack("<Q", 16 << 20)
+        + b"w"
+        + struct.pack("<QQ", 0, len(data))
+        + data
+        + b"e"
+    )
+    read_end, writer, _ = _feed(stream)
+    path = tmp_path / "vda.full.data"
+    with path.open("wb") as out:
+        digest, diff, size = jobs_rbd._tee(read_end, out, level)
+    writer.join()
+    stored = path.read_bytes()
+    assert (stored if level is None else zstd.decompress(stored)) == stream
+    assert (digest, size) == (hashlib.sha256(stream).hexdigest(), len(stream))
+    assert diff == rbddiff.read(path)
+
+
+def test_tee_raises_a_write_error_and_closes_the_pipe(tmp_path):
+    class Full(io.BytesIO):
+        def write(self, chunk):
+            if self.tell() > 3 << 20:
+                raise OSError(28, "No space left on device")
+            return super().write(chunk)
+
+    read_end, writer, errors = _feed(os.urandom(1 << 20) * 64)
+    with pytest.raises(OSError, match="No space"):
+        jobs_rbd._tee(read_end, Full(), None)
+    writer.join(timeout=10)
+    assert not writer.is_alive() and errors  # the writer saw the pipe close
