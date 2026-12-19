@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 460" width="1040" height="460" role="img" aria-label="nc-backup on separate hosts"><title>nc-backup on separate hosts</title>
+<style>
+  svg { --bg:#f6f8fa; --box:#ffffff; --grp:#eef2f7; --bd:#d0d7de; --tx:#1f2328; --mu:#59636e;
+        --ac:#2563eb; --acs:#dbe7fd; --ln:#57606a; --opt:#8c959f; }
+  @media (prefers-color-scheme: dark) {
+    svg { --bg:#0d1117; --box:#161b22; --grp:#111821; --bd:#30363d; --tx:#e6edf3; --mu:#9198a1;
+          --ac:#4da3ff; --acs:#132a44; --ln:#8b949e; --opt:#6e7681; }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: var(--tx); }
+  .bg { fill: var(--bg); stroke: var(--bd); }
+  .box { fill: var(--box); stroke: var(--bd); stroke-width: 1.2; }
+  .key { fill: var(--acs); stroke: var(--ac); stroke-width: 1.2; }
+  .grp { fill: var(--grp); stroke: var(--bd); stroke-dasharray: 5 4; }
+  .t { font-size: 14px; font-weight: 600; }
+  .s { font-size: 11.5px; fill: var(--mu); }
+  .g { font-size: 12px; font-weight: 600; fill: var(--mu); letter-spacing: .04em; }
+  .l { font-size: 11.5px; font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+       paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
+  .lo { fill: var(--mu); }
+  .e { fill: none; stroke: var(--ln); stroke-width: 1.5; }
+  .eo { fill: none; stroke: var(--opt); stroke-width: 1.4; stroke-dasharray: 6 4; }
+  .ah { fill: var(--ln); }
+  .aho { fill: var(--opt); }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+  <marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="aho"/></marker>
+</defs>
+<rect class="bg" x="0.5" y="0.5" width="1039" height="459" rx="12"/><rect class="box" x="20" y="200" width="140" height="60" rx="8"/><text class="t" x="90.0" y="235.0" text-anchor="middle">Users' browsers</text>
+<rect class="grp" x="200" y="150" width="210" height="160" rx="10"/><text class="g" x="214" y="172">backup-ui.example.com</text>
+<rect class="key" x="225" y="198" width="160" height="64" rx="8"/><text class="t" x="305.0" y="227.0" text-anchor="middle">Gateway</text><text class="s" x="305.0" y="243.0" text-anchor="middle">web UI</text>
+<path class="e" d="M160,230 L225,230" marker-end="url(#a)"/>
+<text class="l" x="192" y="222" text-anchor="middle">9443</text>
+<rect class="grp" x="500" y="30" width="230" height="190" rx="10"/><text class="g" x="514" y="52">backup1.example.com</text>
+<rect class="key" x="525" y="70" width="180" height="60" rx="8"/><text class="t" x="615.0" y="97.0" text-anchor="middle">Backup API</text><text class="s" x="615.0" y="113.0" text-anchor="middle">ROLE=api</text>
+<rect class="box" x="525" y="152" width="180" height="48" rx="8"/><text class="t" x="615.0" y="173.0" text-anchor="middle">/mnt/nc-backup</text><text class="s" x="615.0" y="189.0" text-anchor="middle">repositories</text>
+<path class="e" d="M615,130 L615,152" marker-end="url(#a)"/>
+<rect class="grp" x="840" y="30" width="180" height="190" rx="10"/><text class="g" x="854" y="52">Cluster ams-prod</text>
+<rect class="box" x="858" y="70" width="144" height="56" rx="8"/><text class="t" x="930.0" y="95.0" text-anchor="middle">hv01.example.com</text><text class="s" x="930.0" y="111.0" text-anchor="middle">libvirt · qemu</text>
+<rect class="box" x="858" y="142" width="144" height="56" rx="8"/><text class="t" x="930.0" y="167.0" text-anchor="middle">hv02.example.com</text><text class="s" x="930.0" y="183.0" text-anchor="middle">libvirt · qemu</text>
+<path class="e" d="M705,90 L840,90" marker-end="url(#a)"/>
+<text class="l" x="772" y="82" text-anchor="middle">22 SSH</text>
+<path class="e" d="M705,110 L840,110" marker-end="url(#a)"/>
+<text class="l" x="772" y="128" text-anchor="middle">20000-20099 NBD</text>
+<path class="e" d="M385,220 L440,220 L440,100 L525,100" marker-end="url(#a)"/>
+<rect class="grp" x="500" y="250" width="230" height="190" rx="10"/><text class="g" x="514" y="272">backup2.example.com</text>
+<rect class="key" x="525" y="290" width="180" height="60" rx="8"/><text class="t" x="615.0" y="317.0" text-anchor="middle">Backup API</text><text class="s" x="615.0" y="333.0" text-anchor="middle">ROLE=api</text>
+<rect class="box" x="525" y="372" width="180" height="48" rx="8"/><text class="t" x="615.0" y="393.0" text-anchor="middle">/mnt/nc-backup</text><text class="s" x="615.0" y="409.0" text-anchor="middle">repositories</text>
+<path class="e" d="M615,350 L615,372" marker-end="url(#a)"/>
+<rect class="grp" x="840" y="250" width="180" height="190" rx="10"/><text class="g" x="854" y="272">Cluster rtm-prod</text>
+<rect class="box" x="858" y="290" width="144" height="56" rx="8"/><text class="t" x="930.0" y="315.0" text-anchor="middle">hv11.example.com</text><text class="s" x="930.0" y="331.0" text-anchor="middle">libvirt · qemu</text>
+<rect class="box" x="858" y="362" width="144" height="56" rx="8"/><text class="t" x="930.0" y="387.0" text-anchor="middle">hv12.example.com</text><text class="s" x="930.0" y="403.0" text-anchor="middle">libvirt · qemu</text>
+<path class="e" d="M705,310 L840,310" marker-end="url(#a)"/>
+<text class="l" x="772" y="302" text-anchor="middle">22 SSH</text>
+<path class="e" d="M705,330 L840,330" marker-end="url(#a)"/>
+<text class="l" x="772" y="348" text-anchor="middle">20000-20099 NBD</text>
+<path class="e" d="M385,240 L440,240 L440,320 L525,320" marker-end="url(#a)"/>
+<text class="l" x="430" y="102" text-anchor="end">8443 mTLS</text>
+<text class="s" x="430" y="118" text-anchor="end">to each backup</text>
+<text class="s" x="430" y="132" text-anchor="end">server's FQDN</text></svg>

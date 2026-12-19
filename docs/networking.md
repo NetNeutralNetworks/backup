@@ -2,14 +2,16 @@
 
 ## Connections
 
+![Every connection nc-backup makes; optional ones dashed](images/networking.svg)
+
 | From | To | Port | Purpose |
 |---|---|---|---|
 | Users' browsers | Gateway | 9443/tcp | Web UI (HTTPS) |
 | Gateway | Each backup API | 8443/tcp | mTLS, proxied API calls and the fleet cache |
 | Gateway | OIDC provider | 443/tcp | Only with OIDC sign-in: discovery, token exchange and refresh |
-| Backup API | Each hypervisor | 22/tcp | SSH: libvirt (`qemu+ssh://`), `rbd`, `qemu-img` |
+| Backup API | Each hypervisor | 22/tcp | SSH: libvirt (`qemu+ssh://`), `rbd`, `qemu-img`, and virtnbdbackup's own session. Needed with `qemu+tls://` too |
 | Backup API | Each hypervisor | 20000-20099/tcp | NBD data channel, one port per running backup or restore |
-| Backup API | Each hypervisor | 16514/tcp | Only for `qemu+tls://` URIs instead of SSH |
+| Backup API | Each hypervisor | 16514/tcp | Only for `qemu+tls://` URIs: libvirt over TLS |
 | Backup API | CloudStack management server | its `url` (HTTPS) | Only for CloudStack zones |
 | Backup API | `api.atlassian.com` | 443/tcp | Only with Jira Service Management alerts |
 | `nbctl` on another host | Backup API | 8443/tcp | Optional remote admin |
@@ -38,7 +40,8 @@ Every connection above uses a name, and two kinds of check depend on it:
 | A backup server's FQDN | The gateway | `FQDN=` at install on that server; the enrolled URL uses it |
 | `nc-backup-api` | The gateway, on one host | Docker's network; nothing to set up |
 | Each hypervisor's FQDN | The backup API | The hypervisor's `fqdn` in the cluster, used in its libvirt URI |
-| CloudStack host names | The backup API | Reported by CloudStack; set the cluster's `address: ip` to use addresses instead |
+| The name `virsh hostname` reports on each hypervisor | The backup API | The hypervisor's own host name: virtnbdbackup opens its own SSH session to it. Needed even when the cluster connects by address |
+| CloudStack host names | The backup API | Reported by CloudStack; set the cluster's `address: ip` to connect by address instead |
 | The CloudStack management server | The backup API | Its `url` in `virtual_infrastructure` |
 | The OIDC issuer's host | The gateway | `auth.oauth.issuer` |
 
@@ -72,10 +75,36 @@ services:
       - "idp.example.com:192.0.2.30"
 ```
 
-List only the services the host runs. Apply with `sudo make up`; it recreates the changed containers, which ends running
-backups and restores, so do it while none run.
+List only the services the host runs. Apply with `sudo make up`; it
+recreates the changed containers, which ends running backups and restores, so
+do it while none run.
 
 Browsers need their own entry, in DNS or in the workstation's hosts file.
+
+## Encryption
+
+| Connection | Protected by |
+|---|---|
+| Browser → gateway | HTTPS, the [server certificate](certificates.md#the-server-certificate) |
+| Gateway, `nbctl`, Prometheus → backup API | Mutual TLS, always; see [Certificates](certificates.md) |
+| Backup API → hypervisor, management | SSH, or libvirt's TLS for `qemu+tls://` |
+| Backup API → hypervisor, NBD disk data | **Unencrypted by default**; TLS with `nbd_tls: true` |
+
+The NBD channel carries the disks' contents. Keep it on a trusted network, or
+set `nbd_tls: true` on the hypervisor in its cluster:
+
+- **On the hypervisor**, qemu serves NBD with the certificate in
+  `/etc/pki/qemu`: `ca-cert.pem`, `server-cert.pem` and `server-key.pem`,
+  libvirt's defaults. The certificate must name the address NBD connects to:
+  the hypervisor's `nbd_ip`, else its `fqdn`.
+- **On the backup server**, the client certificate goes in
+  `<root>/api/qemu-tls/` (`clientcert.pem`, `clientkey.pem`, `cacert.pem`),
+  issued by a CA the hypervisor trusts. These are the files `qemu+tls://` uses,
+  and the image points libnbd at the same directory.
+
+On CloudStack KVM hosts, link `/etc/pki/qemu` to the host certificate the
+agent keeps, and issue the client certificate from CloudStack's CA: see
+[Host requirements](cloudstack.md#host-requirements).
 
 ## Prometheus
 

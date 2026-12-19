@@ -4,6 +4,8 @@ The backup API and the web UI (gateway) run as two containers on one host. The
 gateway reaches the API over the Docker network; users reach the web UI on
 port 9443.
 
+![The gateway and the backup API on one host, reaching the hypervisors over SSH and NBD](images/install-single-host.svg)
+
 For backup servers and the web UI on different hosts, see
 [Quick install: separate hosts](install-separate-hosts.md).
 
@@ -53,9 +55,26 @@ It prints the web UI's `admin` password **once**. Note it.
    `docker exec nc-backup-api nbctl ssh-key show`, and add it to root's
    `authorized_keys` on every hypervisor. See [Hypervisors](hypervisors.md)
    for the firewall ports and host keys.
-4. **Add a cluster and its hypervisors** on the **Clusters** page. Confirm each
-   hypervisor's host key when the page asks.
+4. **Add a cluster and its hypervisors** on the **Virtual infrastructure**
+   page. Confirm each hypervisor's host key when the page asks.
 5. **Add VMs** with **Add VMs** on the cluster, and give them a schedule.
+
+## First backup
+
+Check the setup end to end with one VM before relying on the schedule:
+
+1. On **VMs**, click **Schedule backup** on the VM and run it **Now**.
+2. Follow it on **Jobs**: open the job for its live log. The first backup of a
+   VM is a full. A verify of the new backup follows, unless **Verify after
+   backup** is off.
+3. The VM's page then shows **Last backup** and **Last verify** succeeded, and
+   the storage it uses.
+4. Test a restore: **Restore…** on the VM's page, as a new VM under a new
+   name. Start it, check it, then delete it. Or restore a few files from the
+   backup. See [Restore](restore.md).
+
+Problems at this point are mostly names, ports or host keys; see
+[Troubleshooting](troubleshooting.md).
 
 ## Names and DNS
 
@@ -63,6 +82,7 @@ It prints the web UI's `admin` password **once**. Note it.
 |---|---|---|
 | Users' browsers | `backup.example.com` → this host | The web UI. Use the name given at install: the certificate carries it. |
 | The API container | Each hypervisor's FQDN | SSH and the NBD data channel. |
+| The API container | The name `virsh hostname` reports on each hypervisor | virtnbdbackup's own SSH session. Often the same as the FQDN. |
 | The API container | The CloudStack management server | Only with CloudStack. |
 | The gateway container | The OIDC provider's host | Only with OIDC sign-in. |
 | The gateway container | `nc-backup-api` | Docker's network does this; nothing to set up. |

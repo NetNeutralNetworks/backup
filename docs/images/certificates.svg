@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 400" width="980" height="400" role="img" aria-label="nc-backup certificate sets"><title>nc-backup certificate sets</title>
+<style>
+  svg { --bg:#f6f8fa; --box:#ffffff; --grp:#eef2f7; --bd:#d0d7de; --tx:#1f2328; --mu:#59636e;
+        --ac:#2563eb; --acs:#dbe7fd; --ln:#57606a; --opt:#8c959f; }
+  @media (prefers-color-scheme: dark) {
+    svg { --bg:#0d1117; --box:#161b22; --grp:#111821; --bd:#30363d; --tx:#e6edf3; --mu:#9198a1;
+          --ac:#4da3ff; --acs:#132a44; --ln:#8b949e; --opt:#6e7681; }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: var(--tx); }
+  .bg { fill: var(--bg); stroke: var(--bd); }
+  .box { fill: var(--box); stroke: var(--bd); stroke-width: 1.2; }
+  .key { fill: var(--acs); stroke: var(--ac); stroke-width: 1.2; }
+  .grp { fill: var(--grp); stroke: var(--bd); stroke-dasharray: 5 4; }
+  .t { font-size: 14px; font-weight: 600; }
+  .s { font-size: 11.5px; fill: var(--mu); }
+  .g { font-size: 12px; font-weight: 600; fill: var(--mu); letter-spacing: .04em; }
+  .l { font-size: 11.5px; font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+       paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
+  .lo { fill: var(--mu); }
+  .e { fill: none; stroke: var(--ln); stroke-width: 1.5; }
+  .eo { fill: none; stroke: var(--opt); stroke-width: 1.4; stroke-dasharray: 6 4; }
+  .ah { fill: var(--ln); }
+  .aho { fill: var(--opt); }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+  <marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="aho"/></marker>
+</defs>
+<rect class="bg" x="0.5" y="0.5" width="979" height="399" rx="12"/><rect class="grp" x="20" y="20" width="430" height="360" rx="10"/><text class="g" x="34" y="42">SERVER CERTIFICATE · &lt;root&gt;/tls/</text>
+<rect class="key" x="45" y="70" width="180" height="60" rx="8"/><text class="t" x="135.0" y="97.0" text-anchor="middle">cacert.pem</text><text class="s" x="135.0" y="113.0" text-anchor="middle">server CA</text>
+<rect class="box" x="45" y="200" width="180" height="60" rx="8"/><text class="t" x="135.0" y="227.0" text-anchor="middle">server.pem</text><text class="s" x="135.0" y="243.0" text-anchor="middle">+ server.key</text>
+<path class="e" d="M135,130 L135,200" marker-end="url(#a)"/>
+<text class="l" x="145" y="170" text-anchor="start">signs</text>
+<rect class="box" x="270" y="160" width="160" height="48" rx="8"/><text class="t" x="350.0" y="181.0" text-anchor="middle">API</text><text class="s" x="350.0" y="197.0" text-anchor="middle">HTTPS on 8443</text>
+<rect class="box" x="270" y="240" width="160" height="48" rx="8"/><text class="t" x="350.0" y="261.0" text-anchor="middle">Web UI</text><text class="s" x="350.0" y="277.0" text-anchor="middle">HTTPS on 9443</text>
+<path class="e" d="M225,222 L250,222 L250,184 L270,184" marker-end="url(#a)"/>
+<path class="e" d="M225,238 L250,238 L250,264 L270,264" marker-end="url(#a)"/>
+<text class="s" x="45" y="310" text-anchor="start">Names: tls.server_names, --name, the host name, localhost.</text>
+<text class="s" x="45" y="330" text-anchor="start">Browsers import cacert.pem; a gateway gets the API's CA</text>
+<text class="s" x="45" y="346" text-anchor="start">through enrollment.</text>
+<rect class="grp" x="480" y="20" width="480" height="360" rx="10"/><text class="g" x="494" y="42">CLIENT PKI · &lt;root&gt;/api/pki/</text>
+<rect class="key" x="505" y="170" width="150" height="60" rx="8"/><text class="t" x="580.0" y="197.0" text-anchor="middle">client CA</text><text class="s" x="580.0" y="213.0" text-anchor="middle">in the API's trust</text>
+<rect class="box" x="730" y="60" width="210" height="60" rx="8"/><text class="t" x="835.0" y="87.0" text-anchor="middle">admin.pem</text><text class="s" x="835.0" y="103.0" text-anchor="middle">nbctl · full access</text>
+<path class="e" d="M655,200 L700,200 L700,90 L730,90" marker-end="url(#a)"/>
+<rect class="box" x="730" y="170" width="210" height="60" rx="8"/><text class="t" x="835.0" y="197.0" text-anchor="middle">gateway.pem</text><text class="s" x="835.0" y="213.0" text-anchor="middle">web UI · the user's role</text>
+<path class="e" d="M655,200 L700,200 L700,200 L730,200" marker-end="url(#a)"/>
+<rect class="box" x="730" y="280" width="210" height="60" rx="8"/><text class="t" x="835.0" y="307.0" text-anchor="middle">nc-backup-metrics.pem</text><text class="s" x="835.0" y="323.0" text-anchor="middle">Prometheus · metrics only</text>
+<path class="e" d="M655,200 L700,200 L700,310 L730,310" marker-end="url(#a)"/>
+<text class="l" x="677" y="192" text-anchor="middle">signs</text>
+<text class="s" x="505" y="300" text-anchor="start">The API accepts these three</text>
+<text class="s" x="505" y="316" text-anchor="start">certificates and nothing else.</text>
+<text class="s" x="505" y="346" text-anchor="start">Each CA signs once; its key</text>
+<text class="s" x="505" y="362" text-anchor="start">is never written to disk.</text></svg>

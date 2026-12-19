@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 470" width="1040" height="470" role="img" aria-label="nc-backup network connections"><title>nc-backup network connections</title>
+<style>
+  svg { --bg:#f6f8fa; --box:#ffffff; --grp:#eef2f7; --bd:#d0d7de; --tx:#1f2328; --mu:#59636e;
+        --ac:#2563eb; --acs:#dbe7fd; --ln:#57606a; --opt:#8c959f; }
+  @media (prefers-color-scheme: dark) {
+    svg { --bg:#0d1117; --box:#161b22; --grp:#111821; --bd:#30363d; --tx:#e6edf3; --mu:#9198a1;
+          --ac:#4da3ff; --acs:#132a44; --ln:#8b949e; --opt:#6e7681; }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: var(--tx); }
+  .bg { fill: var(--bg); stroke: var(--bd); }
+  .box { fill: var(--box); stroke: var(--bd); stroke-width: 1.2; }
+  .key { fill: var(--acs); stroke: var(--ac); stroke-width: 1.2; }
+  .grp { fill: var(--grp); stroke: var(--bd); stroke-dasharray: 5 4; }
+  .t { font-size: 14px; font-weight: 600; }
+  .s { font-size: 11.5px; fill: var(--mu); }
+  .g { font-size: 12px; font-weight: 600; fill: var(--mu); letter-spacing: .04em; }
+  .l { font-size: 11.5px; font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+       paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
+  .lo { fill: var(--mu); }
+  .e { fill: none; stroke: var(--ln); stroke-width: 1.5; }
+  .eo { fill: none; stroke: var(--opt); stroke-width: 1.4; stroke-dasharray: 6 4; }
+  .ah { fill: var(--ln); }
+  .aho { fill: var(--opt); }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+  <marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="aho"/></marker>
+</defs>
+<rect class="bg" x="0.5" y="0.5" width="1039" height="469" rx="12"/><rect class="box" x="20" y="160" width="150" height="60" rx="8"/><text class="t" x="95.0" y="195.0" text-anchor="middle">Users' browsers</text>
+<rect class="box" x="20" y="330" width="150" height="52" rx="8"/><text class="t" x="95.0" y="353.0" text-anchor="middle">OIDC provider</text><text class="s" x="95.0" y="369.0" text-anchor="middle">only with OIDC</text>
+<rect class="key" x="220" y="158" width="160" height="64" rx="8"/><text class="t" x="300.0" y="187.0" text-anchor="middle">Gateway</text><text class="s" x="300.0" y="203.0" text-anchor="middle">web UI</text>
+<rect class="key" x="500" y="158" width="180" height="64" rx="8"/><text class="t" x="590.0" y="187.0" text-anchor="middle">Backup API</text><text class="s" x="590.0" y="203.0" text-anchor="middle">one per backup server</text>
+<rect class="box" x="430" y="30" width="150" height="52" rx="8"/><text class="t" x="505.0" y="53.0" text-anchor="middle">nbctl</text><text class="s" x="505.0" y="69.0" text-anchor="middle">from another host</text>
+<rect class="box" x="600" y="30" width="150" height="52" rx="8"/><text class="t" x="675.0" y="53.0" text-anchor="middle">Prometheus</text><text class="s" x="675.0" y="69.0" text-anchor="middle">metrics scrape</text>
+<rect class="box" x="820" y="140" width="200" height="100" rx="8"/><text class="t" x="920.0" y="179.0" text-anchor="middle">Hypervisor</text><text class="s" x="920.0" y="195.0" text-anchor="middle">sshd · libvirt</text><text class="s" x="920.0" y="212.0" text-anchor="middle">qemu NBD export</text>
+<rect class="box" x="450" y="340" width="170" height="52" rx="8"/><text class="t" x="535.0" y="363.0" text-anchor="middle">CloudStack</text><text class="s" x="535.0" y="379.0" text-anchor="middle">management server</text>
+<rect class="box" x="660" y="340" width="170" height="52" rx="8"/><text class="t" x="745.0" y="363.0" text-anchor="middle">Jira Service Mgmt</text><text class="s" x="745.0" y="379.0" text-anchor="middle">api.atlassian.com</text>
+<path class="e" d="M170,190 L220,190" marker-end="url(#a)"/>
+<text class="l" x="195" y="182" text-anchor="middle">9443</text>
+<path class="e" d="M380,190 L500,190" marker-end="url(#a)"/>
+<text class="l" x="440" y="182" text-anchor="middle">8443 mTLS</text>
+<path class="eo" d="M300,222 L300,356 L170,356" marker-end="url(#ao)"/>
+<text class="l lo" x="235" y="348" text-anchor="middle">443</text>
+<path class="eo" d="M505,82 L545,158" marker-end="url(#ao)"/>
+<text class="l lo" x="500" y="122" text-anchor="end">8443</text>
+<path class="eo" d="M675,82 L635,158" marker-end="url(#ao)"/>
+<text class="l lo" x="680" y="122" text-anchor="start">8443</text>
+<path class="e" d="M680,168 L820,168" marker-end="url(#a)"/>
+<text class="l" x="750" y="160" text-anchor="middle">22 SSH</text>
+<path class="e" d="M680,190 L820,190" marker-end="url(#a)"/>
+<text class="l" x="750" y="205" text-anchor="middle">20000-20099 NBD</text>
+<path class="eo" d="M680,214 L820,214" marker-end="url(#ao)"/>
+<text class="l lo" x="750" y="232" text-anchor="middle">16514 TLS</text>
+<path class="eo" d="M560,222 L560,340" marker-end="url(#ao)"/>
+<text class="l lo" x="553" y="300" text-anchor="end">HTTPS</text>
+<path class="eo" d="M620,222 L620,300 L745,300 L745,340" marker-end="url(#ao)"/>
+<text class="l lo" x="690" y="292" text-anchor="middle">443</text>
+<text class="s" x="920" y="264" text-anchor="middle">16514 only for qemu+tls://;</text>
+<text class="s" x="920" y="280" text-anchor="middle">SSH is needed either way</text>
+<path class="e" d="M20,30 L54,30"/><text class="s" x="62" y="34">required</text><path class="eo" d="M130,30 L164,30"/><text class="s" x="172" y="34">optional</text>
+<text class="s" x="20" y="440" text-anchor="start">Every connection to a hypervisor starts at the backup API. NBD is unencrypted unless nbd_tls is on.</text></svg>
