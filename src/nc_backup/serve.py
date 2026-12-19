@@ -355,6 +355,21 @@ def serve_api(
     _run(https_config(app, bind_host, bind_port, log_level), bind_host, bind_port)
 
 
+class _RedactCallbackQuery(logging.Filter):
+    """Keep the OIDC callback's authorization code and state out of the access log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        # uvicorn.access args: (client, method, path with query, http version, status)
+        if (
+            isinstance(args, tuple)
+            and len(args) > 2
+            and str(args[2]).startswith("/auth/callback?")
+        ):
+            record.args = (*args[:2], "/auth/callback?<redacted>", *args[3:])
+        return True
+
+
 def serve_gateway(
     config_path: pathlib.Path | str,
     host: str | None = None,
@@ -379,8 +394,7 @@ def serve_gateway(
         bind_port,
         ca_cert(),
     )
-    _run(
-        https_config(app, bind_host, bind_port, log_level, mtls=False),
-        bind_host,
-        bind_port,
-    )
+    server_config = https_config(app, bind_host, bind_port, log_level, mtls=False)
+    # After https_config: uvicorn configures its loggers when the Config is built.
+    logging.getLogger("uvicorn.access").addFilter(_RedactCallbackQuery())
+    _run(server_config, bind_host, bind_port)

@@ -721,8 +721,7 @@ def _stub_oauth(monkeypatch, token):
                 raise sys.modules["httpx"].ConnectError("name resolution failed")
 
         async def load_server_metadata(self):
-            self._check()
-            return self.metadata
+            return self.metadata  # authlib caches it after the first load
 
         async def authorize_access_token(self, request, claims_options=None):
             self._check()
@@ -753,7 +752,7 @@ def _stub_oauth(monkeypatch, token):
         oidc = client
 
         def register(self, **kwargs):
-            return None
+            client.registered = kwargs
 
     fake = types.ModuleType("authlib.integrations.starlette_client")
     fake.OAuth = lambda: _OAuth()
@@ -765,7 +764,11 @@ def test_oidc_group_maps_to_role(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(
         monkeypatch,
-        {"userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]}},
+        {
+            "id_token": "t",
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
+            "expires_at": int(time.time()) + 3600,
+        },
     )
     app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
@@ -776,7 +779,12 @@ def test_oidc_group_maps_to_role(monkeypatch):
 def test_oidc_no_group_match_denies_when_no_default(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(
-        monkeypatch, {"userinfo": {"sub": "u1", "email": "x@e", "groups": ["unmapped"]}}
+        monkeypatch,
+        {
+            "id_token": "t",
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["unmapped"]},
+            "expires_at": int(time.time()) + 3600,
+        },
     )
     app = gateway_app.create_app(_oauth_cfg(default_role=None))
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
@@ -787,7 +795,12 @@ def test_oidc_no_group_match_denies_when_no_default(monkeypatch):
 def test_oidc_no_group_match_uses_default_role(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(
-        monkeypatch, {"userinfo": {"sub": "u1", "email": "x@e", "groups": ["unmapped"]}}
+        monkeypatch,
+        {
+            "id_token": "t",
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["unmapped"]},
+            "expires_at": int(time.time()) + 3600,
+        },
     )
     app = gateway_app.create_app(_oauth_cfg(default_role="viewer"))
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
@@ -806,6 +819,17 @@ _PINNED = {
     ("token", "reason"),
     [
         ({"access_token": "a"}, "no validated ID token"),  # no ID token
+        (  # the provider's own `userinfo`, not one authlib validated
+            {
+                "userinfo": {"sub": "u1", "groups": ["backup-admins"]},
+                "expires_at": int(time.time()) + 3600,
+            },
+            "no validated ID token",
+        ),
+        (
+            {"id_token": "t", "userinfo": {"sub": "u1", "groups": ["backup-admins"]}},
+            "no token expiry",
+        ),
         ({"userinfo": {"email": "x@e", "groups": ["backup-admins"]}}, "no validated"),
         (RuntimeError("bad_signature"), "invalid OIDC response"),
     ],
@@ -835,7 +859,8 @@ def test_oidc_id_token_pins_issuer_audience_subject(monkeypatch):
 def test_oidc_login_denied_without_discovered_issuer(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     client = _stub_oauth(
-        monkeypatch, {"userinfo": {"sub": "u1", "groups": ["backup-admins"]}}
+        monkeypatch,
+        {"id_token": "t", "userinfo": {"sub": "u1", "groups": ["backup-admins"]}},
     )
     client.metadata = {}
     app = gateway_app.create_app(_oauth_cfg())
@@ -896,6 +921,7 @@ def test_oauth_refresh_token_never_in_cookie(monkeypatch):
     _stub_oauth(
         monkeypatch,
         {
+            "id_token": "t",
             "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 3600,
             "refresh_token": "rt-secret-abc",
@@ -914,12 +940,14 @@ def test_oauth_refresh_renews_near_expiry(monkeypatch):
     client = _stub_oauth(
         monkeypatch,
         {
+            "id_token": "t",
             "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 10,  # inside the refresh skew
             "refresh_token": "rt-1",
         },
     )
     client.refresh_result = {
+        "id_token": "t",
         "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
         "expires_at": int(time.time()) + 3600,
         "refresh_token": "rt-2",
@@ -939,6 +967,7 @@ def _refreshing_session(monkeypatch, refreshed_claims, groups=("backup-admins",)
     client = _stub_oauth(
         monkeypatch,
         {
+            "id_token": "t",
             "userinfo": {"sub": "u1", "email": "x@e", "groups": list(groups)},
             "expires_at": int(time.time()) + 10,  # inside the refresh skew
             "refresh_token": "rt-1",
@@ -946,7 +975,7 @@ def _refreshing_session(monkeypatch, refreshed_claims, groups=("backup-admins",)
     )
     client.refresh_result = {"expires_at": int(time.time()) + 3600}
     if refreshed_claims is not None:
-        client.refresh_result["userinfo"] = refreshed_claims
+        client.refresh_result |= {"id_token": "t", "userinfo": refreshed_claims}
     return client, gateway_app.create_app(_oauth_cfg())
 
 
@@ -987,6 +1016,7 @@ def test_oauth_refresh_failure_forces_relogin(monkeypatch):
     client = _stub_oauth(
         monkeypatch,
         {
+            "id_token": "t",
             "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 10,
             "refresh_token": "rt-1",
@@ -1005,6 +1035,7 @@ def _expiring_session(monkeypatch):
     client = _stub_oauth(
         monkeypatch,
         {
+            "id_token": "t",
             "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 10,
             "refresh_token": "rt-1",
@@ -1044,7 +1075,9 @@ def test_oauth_session_ends_when_idp_down_past_expiry(monkeypatch):
 @pytest.mark.parametrize("path", ["/auth/login", "/auth/callback"])
 def test_oidc_idp_unreachable_is_503(monkeypatch, path):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
-    client = _stub_oauth(monkeypatch, {"userinfo": {"sub": "u1", "email": "x@e"}})
+    client = _stub_oauth(
+        monkeypatch, {"id_token": "t", "userinfo": {"sub": "u1", "email": "x@e"}}
+    )
     client.down = True
     app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
@@ -1175,3 +1208,28 @@ def test_gateway_db_is_private_on_create_and_reopen(tmp_path):
     assert store.get_refresh_token("sid") == "secret"
     assert path.stat().st_mode & 0o777 == 0o600
     store.close()
+
+
+def test_oidc_uses_pkce(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(monkeypatch, {})
+    gateway_app.create_app(_oauth_cfg())
+    assert client.registered["client_kwargs"]["code_challenge_method"] == "S256"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"issuer": "https://idp.example/"},  # not exactly the configured issuer
+        {"issuer": "https://evil.example"},
+        {"issuer": "https://idp.example", "token_endpoint": "http://idp.example/t"},
+        {"issuer": "https://idp.example", "jwks_uri": "http://idp.example/k"},
+    ],
+)
+def test_oidc_login_refuses_bad_idp_metadata(monkeypatch, metadata):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(monkeypatch, {})
+    client.metadata = metadata
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/login").status_code == 502

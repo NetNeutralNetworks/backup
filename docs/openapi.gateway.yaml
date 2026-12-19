@@ -82,6 +82,7 @@ paths:
       security: []
       responses:
         "302": { description: Redirect to OIDC provider (oauth mode) }
+        "502": { description: IdP discovery rejected (issuer mismatch or non-https endpoint) }
         "503": { description: IdP unreachable; use the break-glass login }
     post:
       tags: [auth]

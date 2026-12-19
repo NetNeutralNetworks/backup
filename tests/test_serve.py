@@ -263,3 +263,25 @@ def test_health_probe_lines_survive_at_debug_level():
         assert len(log.filters) == len(before) + 1
     finally:
         log.filters = before
+
+
+def test_access_log_redacts_the_oidc_callback_query():
+    from nc_backup.serve import _RedactCallbackQuery
+
+    def record(path):
+        return logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            __file__,
+            1,
+            '%s - "%s %s HTTP/%s" %d',
+            ("1.2.3.4:5", "GET", path, "1.1", 302),
+            None,
+        )
+
+    callback = record("/auth/callback?code=secret-code&state=s")
+    assert _RedactCallbackQuery().filter(callback)
+    assert "secret-code" not in callback.getMessage()
+    other = record("/s/a/api/v1/jobs?limit=5")
+    _RedactCallbackQuery().filter(other)
+    assert "limit=5" in other.getMessage()

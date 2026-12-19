@@ -122,6 +122,30 @@ _TOKEN_RETENTION = timedelta(days=1)
 _IDP_RETRY = 15
 
 
+# Discovery endpoints the gateway may contact or send the browser to.
+_IDP_ENDPOINTS = (
+    "authorization_endpoint",
+    "token_endpoint",
+    "jwks_uri",
+    "userinfo_endpoint",
+    "end_session_endpoint",
+)
+
+
+def _check_idp_metadata(metadata: dict, issuer: str) -> None:
+    """Fail closed on discovery metadata that isn't exactly the configured
+    issuer's, or that points at a non-https endpoint (OIDC Discovery §4.3)."""
+    if metadata.get("issuer") != issuer:
+        raise ValueError(
+            f"IdP discovery reports issuer {metadata.get('issuer')!r}, "
+            f"configured {issuer!r}"
+        )
+    for key in _IDP_ENDPOINTS:
+        url = metadata.get(key)
+        if url is not None and urlsplit(str(url)).scheme != "https":
+            raise ValueError(f"IdP discovery {key} is not https: {url!r}")
+
+
 def _id_token_claims_options(issuer: str | None, client_id: str) -> dict:
     """Claims every ID token must carry: the IdP's issuer, this client in `aud`,
     and a subject. authlib alone pins only `iss`, never `aud`."""
@@ -480,12 +504,18 @@ def create_app(
             server_metadata_url=f"{oa.issuer.rstrip('/')}/.well-known/openid-configuration",
             client_id=oa.client_id,
             client_secret=oa.client_secret,
-            client_kwargs={"scope": " ".join(oa.scopes)},
+            client_kwargs={
+                "scope": " ".join(oa.scopes),
+                "code_challenge_method": "S256",
+            },
         )
         oauth_client = oauth.oidc
 
     async def _claims_options() -> dict:
+        """Checked IdP metadata → the claims every ID token must carry. Also the
+        gate before any IdP endpoint from discovery is used."""
         metadata = await oauth_client.load_server_metadata()
+        _check_idp_metadata(metadata, gateway.auth.oauth.issuer)
         return _id_token_claims_options(
             metadata.get("issuer"), gateway.auth.oauth.client_id
         )
@@ -932,11 +962,18 @@ def create_app(
             return await password_login(request)
         redirect_uri = gateway.auth.oauth.redirect_base.rstrip("/") + "/auth/callback"
         try:
+            await _claims_options()  # check the IdP before sending the browser there
             return await oauth_client.authorize_redirect(request, redirect_uri)
         except idp_error as exc:
             logger.warning("OIDC login failed, IdP unreachable: %s", exc)
             return HTMLResponse(
                 _IDP_DOWN_PAGE, status_code=HTTPStatus.SERVICE_UNAVAILABLE
+            )
+        except ValueError as exc:
+            logger.error("OIDC login refused, IdP metadata rejected: %s", exc)
+            return JSONResponse(
+                {"detail": "identity provider misconfigured"},
+                status_code=HTTPStatus.BAD_GATEWAY,
             )
 
     async def auth_callback(request: Request) -> Response:
@@ -963,8 +1000,9 @@ def create_app(
             )
         except Exception as exc:  # bad state, IdP error, invalid ID token
             return denied("?", f"invalid OIDC response: {exc}", "sign-in failed")
-        # authlib validated the ID token into `userinfo`; none means no ID token.
-        claims = token.get("userinfo")
+        # authlib validates an ID token into `userinfo`; without an `id_token` a
+        # `userinfo` would be the provider's unvalidated response.
+        claims = token.get("userinfo") if token.get("id_token") else None
         if not claims or not claims.get("sub"):
             return denied("?", "no validated ID token", "sign-in failed")
         role = _oidc_role(claims)
@@ -972,6 +1010,10 @@ def create_app(
             actor = str(claims.get("email") or claims["sub"])
             return denied(actor, "no group mapped to a role", "no role for your groups")
         user = str(claims.get("email") or claims["sub"])
+        # The session lives no longer than the access token unless refreshed.
+        expires_at = token.get("expires_at")
+        if not expires_at:
+            return denied(user, "IdP returned no token expiry", "sign-in failed")
         request.session.clear()
         request.session["mechanism"] = "oidc"
         request.session["user"] = user
