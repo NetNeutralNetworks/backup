@@ -514,7 +514,7 @@ also writes that server's client bundle to
 `<root>/gateway/mtls/<id>/{client.pem,client.key,cacert.pem}` (dir 0700, key
 0600) — one directory per enrolled server, derived from the id, alongside the
 flat bundle `nbctl pki init` stages. The string comes from
-`nbctl pki export-gateway` on the backup server. See `src/nc_backup/gateway/README.md`.
+`nbctl pki export-gateway` on the backup server. See [docs/web-ui.md](docs/web-ui.md#backup-servers).
 
 `nbctl tls init` issues the server cert both listeners present, from a
 throwaway CA, into the fixed tls paths — 10 years by default, matching the CA

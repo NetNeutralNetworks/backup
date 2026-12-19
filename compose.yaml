@@ -2,6 +2,9 @@
 #   nc-backup-api     : control-plane API + scheduler (does the backups)  :8443
 #   nc-backup-gateway : web UI + reverse proxy to the API                 :9443
 #
+# `sudo make install` does all of this (docs/install-single-host.md,
+# docs/install-separate-hosts.md). By hand:
+#
 #   mkdir -p ../volumes/{tls,api,gateway,state-api,state-gateway} /mnt/nc-backup
 #   cp api.config.example.yaml ../volumes/api/config.yaml
 #   cp gateway.config.example.yaml ../volumes/gateway/config.yaml
@@ -18,7 +21,7 @@
 #   gateway   config.yaml + the gateway's mTLS bundle (API writes, gateway reads)
 # Only `tls` is shared; each service reads its own config.yaml. Each also gets its
 # own SQLite volume at /var/lib/nc-backup (state-api: job/audit/metrics history;
-# state-gateway: OAuth refresh tokens + sign-in audit) so both survive a recreate.
+# state-gateway: sign-in sessions + audit) so both survive a recreate.
 #
 # The gateway reaches the API over mTLS with the non-admin `gateway` cert. The API
 # owns the CA and stages only that bundle into the `gateway` volume, so the gateway
@@ -143,7 +146,7 @@ services:
     volumes:
       - tls:/etc/ncubed/nc-backup/tls # server cert (https) + cacert.pem
       - gateway:/etc/ncubed/nc-backup/gateway # config.yaml (writes pw hash / session_secret) + mTLS bundle
-      - state-gateway:/var/lib/nc-backup # SQLite: OAuth refresh tokens + gateway sign-in audit
+      - state-gateway:/var/lib/nc-backup # SQLite: sign-in sessions + audit
     healthcheck:
       # The gateway's own /health, not a proxy hop: this covers this container only.
       # No client certs are verified, so no identity — just the CA that signed the
