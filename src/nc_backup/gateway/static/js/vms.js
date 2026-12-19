@@ -35,7 +35,7 @@ import {
   vmCell,
 } from "./core.js";
 import { C_GOLD, C_GREEN, C_TERRA, backupBarLabel, fmtSecs, ncChart } from "./charts.js";
-import { cronNextFires, cronShort, logView, openModal, parseCron, segmentedHtml, wireForm, wireTypedConfirm, wireViewToggle } from "./components.js";
+import { cronMissed, cronShort, logView, openModal, primeCron, segmentedHtml, wireForm, wireTypedConfirm, wireViewToggle } from "./components.js";
 import { jobsTable, scheduleDialog } from "./jobs.js";
 import { restoreWizard } from "./restore.js";
 import { excludeDialog } from "./protection-editor.js";
@@ -317,19 +317,22 @@ export async function vmAddDialog(clusterName, opts = {}) {
  * `last_backup_at` moves on every terminal job, so age alone can't see a VM
  * failing nightly; anchoring on the last succeeded/skipped run can. No
  * schedule → no cadence to miss → no color. */
-function backupStrikes(vm) {
+function backupStrikes(vm) {  // null: the schedule's runs are unknown
   if (!vm.schedule) return 0;
   if (!vm.last_backup_ok_at) return 3;  // scheduled, never a good backup
-  let c;
-  try { c = parseCron(vm.schedule); } catch { return 0; }
-  const now = Date.now();
-  return cronNextFires(c, 3, new Date(vm.last_backup_ok_at))
-    .filter((t) => t.getTime() <= now).length;
+  return cronMissed(vm.schedule, vm.last_backup_ok_at);
 }
+
+/* What backupStrikes and the schedule labels read, for these VMs. */
+const vmCron = (vms) => primeCron(vms.flatMap((vm) =>
+  [{ expr: vm.schedule }, { expr: vm.schedule, after: vm.last_backup_ok_at }]));
 const STRIKE_CLASS = ["", "status-warn", "status-alert", "status-err"];
+/* Shown beside the time when the strikes are unknown, so it isn't read as none. */
+const strikeUnknown = (n) => (n == null ? ` <span class="muted small">?</span>` : "");
 
 /* Plain-text explanation of the color; empty when there is nothing to explain. */
 function strikeLabel(vm, n) {
+  if (n == null) return "missed backups unknown: the schedule could not be read";
   if (!n) return "";
   const since = vm.last_backup_ok_at
     ? `since the last good backup (${fmtTime(vm.last_backup_ok_at)})`
@@ -344,8 +347,9 @@ function lastBackupCell(vm) {
   const at = job.ended_at || job.started_at;
   const n = backupStrikes(vm);
   const cls = STRIKE_CLASS[n] || "muted";
-  const title = n ? ` title="${esc(strikeLabel(vm, n))}"` : "";
-  return `${pill(job.status)} <span class="${cls} small"${title}>${fmtTime(at)}</span>`;
+  const label = strikeLabel(vm, n);
+  const title = label ? ` title="${esc(label)}"` : "";
+  return `${pill(job.status)} <span class="${cls} small"${title}>${fmtTime(at)}${strikeUnknown(n)}</span>`;
 }
 
 /* The VMs page's data for the current scope. `page(q, first)` gives
@@ -507,6 +511,7 @@ export async function renderVms() {
       if (mine === seq) table.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
       return;
     }
+    await vmCron(found.vms);
     if (mine !== seq || !table.isConnected) return;
     rows = found.vms;
     const { total } = found;
@@ -587,8 +592,9 @@ export async function renderVmDetail(uuid) {
     api(`/vms?uuid=${encodeURIComponent(uuid)}`).then((d) => { indexVmNames(d.vms); return d.vms[0]; }),
     backedClusters(),
   ]);
-  const [storage, chains, jobs, orphans, backupCfg, row] = await Promise.all([
+  const [storage, , chains, jobs, orphans, backupCfg, row] = await Promise.all([
     api(`/vms/${encodeURIComponent(uuid)}/storage`).catch(() => null),
+    vm ? primeCron([{ expr: vm.schedule }, { expr: vm.rotation }]) : null,
     api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
     api(`/jobs?uuid=${encodeURIComponent(uuid)}&limit=15`).then((d) => d.jobs || []).catch(() => []),
     vm ? Promise.resolve([]) : api("/orphans").then((d) => d.orphans || []).catch(() => []),
@@ -1281,10 +1287,11 @@ async function loadVmHealth(uuid, schedule) {
   const backupEl = document.getElementById("vm-last-backup");
   if (backupEl && s.last_backup_at) {
     const vm = { schedule, last_backup_ok_at: s.last_backup_ok_at };
+    await vmCron([vm]);
     const n = backupStrikes(vm);
-    backupEl.className = STRIKE_CLASS[n];
+    backupEl.className = STRIKE_CLASS[n] || "";
     backupEl.title = strikeLabel(vm, n);
-    backupEl.innerHTML = `${pill(s.last_backup_status || "?")} ${fmtTime(s.last_backup_at)}
+    backupEl.innerHTML = `${pill(s.last_backup_status || "?")} ${fmtTime(s.last_backup_at)}${strikeUnknown(n)}
       <span class="muted small">${esc(s.last_backup_level || "")}</span>`;
   }
   const verifyEl = document.getElementById("vm-last-verify");

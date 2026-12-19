@@ -1064,6 +1064,7 @@ without a failure. There is no lockout.
 | `GET /auth/audit` | gateway sign-in log (login success/failure, logout, session revocation, role assignment); **admin** session only |
 | `POST /auth/logout` | clears the session |
 | `GET /ui/schema` | `AppConfig` JSON Schema (drives the config forms) |
+| `POST /gateway/cron` | `{items: [{expr, kind?, after?, count?, prev?}]}` (≤ 500 items, `expr` ≤ 1024 characters, body ≤ 640 KiB) → per item `{error}` or `{short, description, next, prev?, picker}`; a bad item is its own `{error}`: the web UI's cron checks, run times and labels, from `nc_backup.cron` with the validators and croniter the backup servers schedule with; the browser has no cron parser. Any session, same-origin |
 | `GET|…/s/{server}/api/{path}` | reverse-proxy to the selected backend API over mTLS (prefix stripped); mutating methods require a same-origin `Origin` header (CSRF) |
 | `GET /s/{server}/openapi.json` | proxy to the backend's OpenAPI schema |
 | `GET /s/{server}/docs` | API reference for that backend (vendored ReDoc rendering the proxied schema; linked from the user menu) |
@@ -1733,7 +1734,8 @@ distinct `command` events on the stream; suppressed by
   a saved run due at that second still fires; later ones start after the last
   run. The validator refuses a one-value range (`mon-mon`, `5-5`), which
   croniter reads as every value, a random one (`R`), one with no such date
-  (`0 1 31 2 *`) and a year field, with which the runs end.
+  (`0 1 31 2 *`) and a year field, with which the runs end. The web UI shows what the gateway reads (`POST
+  /gateway/cron`): the same validators and croniter.
   The next run is stored in the same transaction as the queued or skipped job.
   On a reload or restart a stored run of the unchanged schedule that is already
   due is caught up within the grace; any other next run is computed afresh, so

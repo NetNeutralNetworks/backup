@@ -18,6 +18,7 @@ import httpx2 as httpx
 import pytest
 from joserfc import jwt
 from joserfc.jwk import OKPKey
+from starlette.requests import Request
 from starlette.responses import RedirectResponse
 from starlette.testclient import TestClient
 
@@ -25,6 +26,7 @@ import nc_backup
 from nc_backup.config import GatewayConfig, OAuthConfig, server_bundle
 from nc_backup.gateway import app as gateway_app
 from nc_backup.gateway import fleet as fleet_mod
+from nc_backup.gateway.responses import read_body
 from nc_backup.auth.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
 
@@ -1533,3 +1535,47 @@ def test_refresh_of_one_session_does_not_hold_up_another(monkeypatch):
             assert (await stuck).status_code == 200
 
     asyncio.run(run())
+
+
+def test_cron_preview_needs_a_same_origin_session(app):
+    body = {"items": [{"expr": "0 1 * * mon#4"}, {"expr": "0 1 * * mon-mon"}]}
+    with TestClient(app, base_url="https://testserver") as client:
+        assert (
+            client.post("/gateway/cron", json=body, headers=_ORIGIN).status_code == 401
+        )
+        _login(client)
+        assert client.post("/gateway/cron", json=body).status_code == 403
+        r = client.post("/gateway/cron", json=body, headers=_ORIGIN)
+        assert r.status_code == 200
+        first, second = r.json()["items"]
+        assert first["short"] == "every 4th Mon" and len(first["next"]) == 3
+        assert "one-value range" in second["error"]
+        too_many = {"items": [{"expr": "0 1 * * *"}] * 501}
+        assert (
+            client.post("/gateway/cron", json=too_many, headers=_ORIGIN).status_code
+            == 422
+        )
+        # One unreadable item leaves the others their answers.
+        long = "0 1 * * " + "mon," * 300 + "mon"
+        mixed = {"items": [{"expr": long}, {"expr": "0 1 * * *"}]}
+        first, second = client.post(
+            "/gateway/cron", json=mixed, headers=_ORIGIN
+        ).json()["items"]
+        assert "error" in first and second["short"] == "daily"
+        big = b"x" * (640 * 1024 + 1)
+        assert (
+            client.post("/gateway/cron", content=big, headers=_ORIGIN).status_code
+            == 413
+        )
+
+
+def test_read_body_stops_at_the_limit():
+    reads = []
+
+    async def receive():
+        reads.append(1)
+        return {"type": "http.request", "body": b"x" * 10, "more_body": True}
+
+    request = Request({"type": "http", "method": "POST", "headers": []}, receive)
+    assert asyncio.run(read_body(request, 25)) is None
+    assert len(reads) == 3
