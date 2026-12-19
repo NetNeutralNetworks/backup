@@ -234,6 +234,19 @@ To start a new chain now:
 sudo docker exec nc-backup-api nbctl backup <uuid> --level full
 ```
 
+## A `schedule` or `rotation` is refused
+
+A config with a refused cron expression does not load; the error names the
+expression. [Scheduling](backups.md#scheduling) lists what is refused. Write it
+another way:
+
+| Refused | Write |
+|---|---|
+| A range of one value (`mon-mon`, `5-5`) | The value (`mon`, `5`) |
+| A year field (`0 0 1 1 * 0 2027`) | Five fields, or six with seconds for a `rotation` |
+| Day-of-month and day-of-week together | One of them, the other `*` |
+| A random time (`R`) | The time |
+
 ## Backup errors
 
 nc-backup recognises these in a job's log and puts the fix in its `error`:
