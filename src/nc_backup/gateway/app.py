@@ -117,9 +117,9 @@ _MINT_SKEW = 30
 _TOKEN_REFRESH_SKEW = 60
 # Drop server-side refresh tokens untouched for this long (dead sessions).
 _TOKEN_RETENTION = timedelta(days=1)
-# While the IdP is unreachable, keep an OAuth session and retry the refresh
-# this often instead of logging the user out.
-_IDP_RETRY = 60
+# While the IdP is unreachable, retry a due refresh this often (seconds) until
+# the access token expires.
+_IDP_RETRY = 15
 
 _IDP_DOWN_PAGE = (
     "<!doctype html><title>Sign-in unavailable</title>"
@@ -563,32 +563,39 @@ def create_app(
         Uses the refresh token captured at login (oauth mode only). Each refresh
         must carry a valid ID token for the same `sub`; the role is re-mapped
         from its groups. Returns False (and clears the session) when the IdP
-        rejected the refresh or the identity no longer qualifies. True when
-        nothing was due, the refresh succeeded, or the IdP was unreachable
-        (retried after `_IDP_RETRY`).
+        rejected the refresh, the identity no longer qualifies, or the IdP was
+        unreachable past the access token's expiry. True when nothing was due,
+        the refresh succeeded, or the IdP was unreachable while the token is
+        still valid (retried after `_IDP_RETRY`).
         """
         if mode != AuthMode.OAUTH or not request.session.get("user"):
             return True
         exp = request.session.get("token_expires_at")
         sid = request.session.get("sid")
+        now = int(time.time())
         # No expiry to track, or still comfortably fresh → nothing to do.
-        if exp is None or int(exp) - int(time.time()) > _TOKEN_REFRESH_SKEW:
+        if exp is None or int(exp) - now > _TOKEN_REFRESH_SKEW:
+            return True
+        # A refresh just failed on an unreachable IdP: wait before the next try.
+        if now < int(exp) and now < request.session.get("refresh_retry_at", 0):
             return True
         # The refresh token lives server-side, never in the cookie.
         refresh = store.get_refresh_token(sid) if sid else None
         if not refresh:
-            return True  # IdP issued none, or the row is gone → idle timeout governs
+            return True  # IdP issued none, or the row is gone → ends at expiry
         try:
             token = await oauth_client.fetch_access_token(
                 grant_type="refresh_token", refresh_token=refresh
             )
         except idp_error as exc:
-            # IdP unreachable: keep the session (idle timeout still applies) and
-            # retry later, so an IdP or DNS outage doesn't log everyone out.
+            # IdP unreachable: retry while the access token is still valid, but
+            # never extend the session past it. Break-glass covers longer outages.
+            if now >= int(exp):
+                return _end_session(
+                    request, sid, f"IdP unreachable past token expiry: {exc}"
+                )
             logger.warning("oauth token refresh failed, IdP unreachable: %s", exc)
-            request.session["token_expires_at"] = (
-                int(time.time()) + _TOKEN_REFRESH_SKEW + _IDP_RETRY
-            )
+            request.session["refresh_retry_at"] = now + _IDP_RETRY
             return True
         except Exception as exc:  # invalid_grant / revoked
             return _end_session(request, sid, f"refresh rejected: {exc}")
@@ -620,6 +627,7 @@ def create_app(
             )
             request.session["role"] = role
         request.session["token_expires_at"] = token.get("expires_at")
+        request.session.pop("refresh_retry_at", None)
         return True
 
     async def _authed_ok(request: Request) -> bool:

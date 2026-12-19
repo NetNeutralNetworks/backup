@@ -885,7 +885,8 @@ def test_oauth_refresh_failure_forces_relogin(monkeypatch):
         assert c.get("/auth/me").status_code == 401
 
 
-def test_oauth_refresh_keeps_session_when_idp_unreachable(monkeypatch):
+def _expiring_session(monkeypatch):
+    """An operator OIDC session whose access token expires in 10 s."""
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     client = _stub_oauth(
         monkeypatch,
@@ -895,7 +896,11 @@ def test_oauth_refresh_keeps_session_when_idp_unreachable(monkeypatch):
             "refresh_token": "rt-1",
         },
     )
-    app = gateway_app.create_app(_oauth_cfg())
+    return client, gateway_app.create_app(_oauth_cfg())
+
+
+def test_oauth_refresh_retries_while_token_valid(monkeypatch):
+    client, app = _expiring_session(monkeypatch)
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         client.down = True
@@ -903,6 +908,23 @@ def test_oauth_refresh_keeps_session_when_idp_unreachable(monkeypatch):
         # Retried later, not on every request.
         assert c.get("/auth/me").status_code == 200
         assert len(client.refresh_calls) == 1
+
+
+def test_oauth_session_ends_when_idp_down_past_expiry(monkeypatch):
+    client, app = _expiring_session(monkeypatch)
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        client.down = True
+        assert c.get("/auth/me").status_code == 200  # token still valid
+        later = time.time() + 30  # past expiry and the retry delay
+        monkeypatch.setattr(time, "time", lambda: later)
+        assert c.get("/auth/me").status_code == 401
+        assert len(client.refresh_calls) == 2
+        rows = app.state.store.list_auth_audit(limit=10)
+        assert any(
+            r["event"] == "session.revoked" and "past token expiry" in r["detail"]
+            for r in rows
+        )
 
 
 @pytest.mark.parametrize("path", ["/auth/login", "/auth/callback"])
