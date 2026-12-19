@@ -90,7 +90,7 @@ export function settingsFormHtml(p, ctx, { own }) {
   const has = (k) => k in own;
   const levels = Array.from({ length: 16 }, (_, i) => {
     const v = i + 1;
-    const label = v === 1 ? "1 (fastest)" : v === 2 ? "2 (default)" : v === 16 ? "16 (smallest)" : String(v);
+    const label = v === 1 ? "1 (fastest, default)" : v === 16 ? "16 (smallest)" : String(v);
     return `<option value="${v}">${label}</option>`;
   }).join("");
   return `<div class="settings-form" id="${p}-settings">
