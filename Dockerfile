@@ -44,10 +44,12 @@ ARG VIRTNBDBACKUP_VERSION=2.55
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb
 
 # TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/326 is
-# open: with both set (the Makefile does), the .deb is built from that commit
-# of a fork instead. Revert this once the pull request is merged or declined.
-ARG VIRTNBDBACKUP_REPO=
-ARG VIRTNBDBACKUP_REF=
+# open: the .deb is built from this commit of our fork instead (2.55 with the
+# pull request's virtnbdmap: incremental backups read in place, not replayed).
+# Both set empty: the release above. Empty them once the pull request is
+# merged or declined.
+ARG VIRTNBDBACKUP_REPO=NetNeutralNetworks/virtnbdbackup
+ARG VIRTNBDBACKUP_REF=893ba3a53474dcaf7ec71fe5916174b385913596
 RUN [ -z "${VIRTNBDBACKUP_REPO}${VIRTNBDBACKUP_REF}" ] || { \
         # a full commit hash: a branch or tag could move
         echo "$VIRTNBDBACKUP_REF" | grep -Eqx '[0-9a-f]{40}' \
