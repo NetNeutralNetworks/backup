@@ -18,7 +18,7 @@ from joserfc.jwk import OKPKey
 from starlette.testclient import TestClient
 
 import nc_backup
-from nc_backup.config import GatewayConfig, server_bundle
+from nc_backup.config import GatewayConfig, OAuthConfig, server_bundle
 from nc_backup.gateway import app as gateway_app
 from nc_backup.auth.security import ASSERTION_ALG, ASSERTION_AUD, ASSERTION_HEADER
 
@@ -709,13 +709,22 @@ def _stub_oauth(monkeypatch, token):
             self.refresh_result = None  # dict → success; None → raise
             self.refresh_calls = []
             self.down = False  # True → every IdP call fails like a DNS outage
+            self.metadata = {"issuer": "https://idp.example"}
+            self.claims_options = []  # what each ID-token check was asked to pin
 
         def _check(self):
             if self.down:
                 raise sys.modules["httpx"].ConnectError("name resolution failed")
 
-        async def authorize_access_token(self, request):
+        async def load_server_metadata(self):
             self._check()
+            return self.metadata
+
+        async def authorize_access_token(self, request, claims_options=None):
+            self._check()
+            self.claims_options.append(claims_options)
+            if isinstance(token, Exception):
+                raise token
             return token
 
         async def authorize_redirect(self, request, uri):
@@ -729,8 +738,9 @@ def _stub_oauth(monkeypatch, token):
                 raise RuntimeError("refresh failed")
             return self.refresh_result
 
-        async def parse_id_token(self, token, nonce):
+        async def parse_id_token(self, token, nonce, claims_options=None):
             # "userinfo" stands in for the validated ID token's claims.
+            self.claims_options.append(claims_options)
             return token.get("userinfo")
 
     client = _Client()
@@ -751,7 +761,7 @@ def test_oidc_group_maps_to_role(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(
         monkeypatch,
-        {"userinfo": {"email": "x@e", "groups": ["backup-operators"]}},
+        {"userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]}},
     )
     app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
@@ -761,7 +771,9 @@ def test_oidc_group_maps_to_role(monkeypatch):
 
 def test_oidc_no_group_match_denies_when_no_default(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
-    _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
+    _stub_oauth(
+        monkeypatch, {"userinfo": {"sub": "u1", "email": "x@e", "groups": ["unmapped"]}}
+    )
     app = gateway_app.create_app(_oauth_cfg(default_role=None))
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 401
@@ -770,11 +782,109 @@ def test_oidc_no_group_match_denies_when_no_default(monkeypatch):
 
 def test_oidc_no_group_match_uses_default_role(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
-    _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e", "groups": ["unmapped"]}})
+    _stub_oauth(
+        monkeypatch, {"userinfo": {"sub": "u1", "email": "x@e", "groups": ["unmapped"]}}
+    )
     app = gateway_app.create_app(_oauth_cfg(default_role="viewer"))
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").json()["role"] == "viewer"
+
+
+_PINNED = {
+    "iss": {"essential": True, "value": "https://idp.example"},
+    "aud": {"essential": True, "value": "c"},
+    "sub": {"essential": True},
+}
+
+
+@pytest.mark.parametrize(
+    ("token", "reason"),
+    [
+        ({"access_token": "a"}, "no validated ID token"),  # no ID token
+        ({"userinfo": {"email": "x@e", "groups": ["backup-admins"]}}, "no validated"),
+        (RuntimeError("bad_signature"), "invalid OIDC response"),
+    ],
+)
+def test_oidc_login_requires_validated_id_token(monkeypatch, token, reason):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(monkeypatch, token)
+    app = gateway_app.create_app(_oauth_cfg(default_role="viewer"))
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 401
+        assert c.get("/auth/me").status_code == 401
+        rows = app.state.store.list_auth_audit(limit=10)
+        assert rows[0]["event"] == "login.failure"
+        assert reason in rows[0]["detail"]
+
+
+def test_oidc_id_token_pins_issuer_audience_subject(monkeypatch):
+    client, app = _refreshing_session(
+        monkeypatch, {"sub": "u1", "email": "x@e", "groups": ["backup-admins"]}
+    )
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").status_code == 200  # refreshes
+    assert client.claims_options == [_PINNED, _PINNED]  # login, then refresh
+
+
+def test_oidc_login_denied_without_discovered_issuer(monkeypatch):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    client = _stub_oauth(
+        monkeypatch, {"userinfo": {"sub": "u1", "groups": ["backup-admins"]}}
+    )
+    client.metadata = {}
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 401
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"aud": "other", "azp": "c"},  # authlib's default would let azp through
+        {"iss": "https://evil.example"},
+        {"sub": ""},
+        {"sub": None},
+    ],
+)
+def test_id_token_claims_options_reject(bad):
+    from authlib.oidc.core import CodeIDToken
+    from joserfc.errors import JoseError
+
+    now = int(time.time())
+    claims = {"iss": "https://idp.example", "aud": "c", "sub": "u1"}
+    claims |= {"exp": now + 60, "iat": now}
+    good = CodeIDToken(
+        claims,
+        {},
+        gateway_app._id_token_claims_options("https://idp.example", "c"),
+        {"client_id": "c"},
+    )
+    good.validate()
+    claims |= bad
+    claims = {k: v for k, v in claims.items() if v is not None}
+    token = CodeIDToken(
+        claims,
+        {},
+        gateway_app._id_token_claims_options("https://idp.example", "c"),
+        {"client_id": "c"},
+    )
+    with pytest.raises(JoseError):
+        token.validate()
+
+
+def test_oauth_config_requires_openid_scope():
+    with pytest.raises(ValueError, match="openid"):
+        OAuthConfig.model_validate(
+            {
+                "issuer": "https://idp.example",
+                "client_id": "c",
+                "client_secret": "x",
+                "redirect_base": "https://ui.example",
+                "scopes": ["email"],
+            }
+        )
 
 
 def test_oauth_refresh_token_never_in_cookie(monkeypatch):
@@ -782,7 +892,7 @@ def test_oauth_refresh_token_never_in_cookie(monkeypatch):
     _stub_oauth(
         monkeypatch,
         {
-            "userinfo": {"email": "x@e", "groups": ["backup-operators"]},
+            "userinfo": {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]},
             "expires_at": int(time.time()) + 3600,
             "refresh_token": "rt-secret-abc",
         },
@@ -833,11 +943,11 @@ def _refreshing_session(monkeypatch, refreshed_claims, groups=("backup-admins",)
     client.refresh_result = {"expires_at": int(time.time()) + 3600}
     if refreshed_claims is not None:
         client.refresh_result["userinfo"] = refreshed_claims
-    return gateway_app.create_app(_oauth_cfg())
+    return client, gateway_app.create_app(_oauth_cfg())
 
 
 def test_oauth_refresh_remaps_role(monkeypatch):
-    app = _refreshing_session(
+    _, app = _refreshing_session(
         monkeypatch, {"sub": "u1", "email": "x@e", "groups": ["backup-operators"]}
     )
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
@@ -858,7 +968,7 @@ def test_oauth_refresh_remaps_role(monkeypatch):
 def test_oauth_refresh_ends_session_that_no_longer_qualifies(
     monkeypatch, claims, reason
 ):
-    app = _refreshing_session(monkeypatch, claims)
+    _, app = _refreshing_session(monkeypatch, claims)
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
         assert c.get("/auth/callback").status_code == 302
         assert c.get("/auth/me").status_code == 401
@@ -930,7 +1040,7 @@ def test_oauth_session_ends_when_idp_down_past_expiry(monkeypatch):
 @pytest.mark.parametrize("path", ["/auth/login", "/auth/callback"])
 def test_oidc_idp_unreachable_is_503(monkeypatch, path):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
-    client = _stub_oauth(monkeypatch, {"userinfo": {"email": "x@e"}})
+    client = _stub_oauth(monkeypatch, {"userinfo": {"sub": "u1", "email": "x@e"}})
     client.down = True
     app = gateway_app.create_app(_oauth_cfg())
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:

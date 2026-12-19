@@ -31,6 +31,7 @@ from pydantic import (
     GetJsonSchemaHandler,
     PlainSerializer,
     SerializerFunctionWrapHandler,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -1004,6 +1005,13 @@ class OAuthConfig(_Model):
     default_role: str | None = None
 
     secret_fields: ClassVar[tuple[str, ...]] = ("client_secret",)
+
+    @field_validator("scopes")
+    @classmethod
+    def _require_openid(cls, v: list[str]) -> list[str]:
+        if "openid" not in v:
+            raise ValueError("auth.oauth.scopes must include 'openid'")
+        return v
 
 
 class AuthConfig(_Model):
