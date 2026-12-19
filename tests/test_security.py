@@ -25,6 +25,7 @@ from nc_backup.config import (
     CoreConfig,
 )
 from nc_backup.auth.rbac import ALL_PERMISSIONS, Permission
+from nc_backup.auth import security
 from nc_backup.auth.security import (
     _TLS_CERT_EXT,
     _TLS_DER_EXT,
@@ -126,7 +127,6 @@ def _mint(
 
 @pytest.mark.parametrize("with_cert", [True, False])
 def test_listener_marks_every_request_with_peer_credentials(monkeypatch, with_cert):
-    from nc_backup.auth import security
 
     monkeypatch.setattr(security.H11Protocol, "connection_made", lambda self, t: None)
     proto = security.ClientCertProtocol.__new__(security.ClientCertProtocol)
@@ -172,9 +172,36 @@ def test_resolve_admin_cert_is_superuser_and_ignores_header():
     assert ident.permissions == ALL_PERMISSIONS  # header never consulted
 
 
+def test_resolve_in_process_rejected_by_default(monkeypatch):
+    monkeypatch.setattr(security, "trust_in_process", False)
+    with pytest.raises(HTTPException) as e:
+        resolve_identity(_req(peer_cn=None))
+    assert e.value.status_code == 403
+
+
 def test_resolve_no_cert_identity_is_403():
     with pytest.raises(HTTPException) as e:
         resolve_identity(_req(cert=None))
+    assert e.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "cert",
+    [
+        # A SAN naming the admin identity on a cert with another CN.
+        {
+            "subject": ((("commonName", "someone"),),),
+            "subjectAltName": (("DNS", ADMIN),),
+        },
+        # The admin CN plus a SAN: not the shape `pki` issues.
+        {"subject": ((("commonName", ADMIN),),), "subjectAltName": (("DNS", "x"),)},
+        # Two CNs.
+        {"subject": ((("commonName", ADMIN),), (("commonName", GATEWAY_CN),))},
+    ],
+)
+def test_resolve_ambiguous_cert_identity_is_403(cert):
+    with pytest.raises(HTTPException) as e:
+        resolve_identity(_req(cert=cert))
     assert e.value.status_code == 403
 
 

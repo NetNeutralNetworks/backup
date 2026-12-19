@@ -743,8 +743,10 @@ Identity → permissions resolution order (fail closed). Each identity's role is
 **fixed by its cert** (or, for the gateway, carried in a signed assertion) — there is
 no configurable cert→role table:
 
-1. **In-process** (Starlette `TestClient`, no listener) → superuser.
-2. No cert identity → **403**.
+1. **In-process** (no listener, e.g. Starlette `TestClient`) → **403**; tests
+   opt in to a superuser with `security.trust_in_process`.
+2. No unambiguous cert identity → **403**. A client cert must carry exactly one
+   CN and no SANs, the shape `nbctl pki` issues; the CN is the identity.
 3. **`admin` cert** (`nc-backup-admin`) → superuser (all permissions); the user
    assertion header is never read for it (break-glass).
 4. **`gateway` cert** (`nc-backup-gateway`) → the role named in a valid signed
