@@ -1057,7 +1057,7 @@ without a failure. There is no lockout.
 |---|---|
 | `GET /health` | gateway liveness, unauthenticated: `{"status":"ok"}`. Nothing about the session or the backends (that is `/fleet/servers`) |
 | `GET /auth/me` | current user + `role` + `mode` + this gateway's `version` (the UI's footer build tag) + configured `servers`; 401 if not authenticated, with `mode` and `breakglass` (whether break-glass users exist) |
-| `POST /auth/login` | `{username, password}` → sets the session with the user's role (401 on bad creds, 429 while backing off). In `oauth` mode this is the break-glass login. |
+| `POST /auth/login` | `{username, password}` → sets the session with the user's role (401 on bad creds, 429 while backing off, 413 for a body over 16 KiB). In `oauth` mode this is the break-glass login. |
 | `GET /auth/login` | `oauth`: redirects to the provider (503 if the IdP is unreachable). |
 | `GET /auth/callback` | OIDC redirect target; exchanges the code, sets `user` (`email`/`sub`) + the group-mapped `role` (401 if no group maps and no `default_role`; 503 if the IdP is unreachable). |
 | `GET /audit` (proxied) | the backend audit log; needs `audit.read` |

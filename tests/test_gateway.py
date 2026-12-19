@@ -127,6 +127,13 @@ def test_auth_gate_blocks_before_login(app):
         assert client.get("/s/a/docs").status_code == 401
 
 
+def test_login_refuses_an_oversize_body(app):
+    with TestClient(app, base_url="https://testserver") as client:
+        big = b" " * (16 * 1024) + b"{}"
+        assert client.post("/auth/login", content=big).status_code == 413
+        assert client.post("/auth/login", content=b"not json").status_code == 400
+
+
 def test_local_login_logout_flow(app):
     with TestClient(app, base_url="https://testserver") as client:
         assert (

@@ -31,7 +31,13 @@ from ..util import iso_to_epoch
 from ..auth.rbac import Permission, role_grants
 from ..auth.security import ASSERTION_HEADER
 from . import fleet_config
-from .responses import cross_origin_refused, error, unauthorized
+from .responses import (
+    body_too_large,
+    cross_origin_refused,
+    error,
+    read_body,
+    unauthorized,
+)
 
 _MAX_LIMIT = 1000
 _DEFAULT_LIMIT = 100
@@ -693,9 +699,9 @@ def make_fleet_routes(
                 "an explicit ?servers= list is required for a fleet write",
                 HTTPStatus.BAD_REQUEST,
             )
-        body_bytes = await request.body()
-        if len(body_bytes) > _MAX_CONFIG_BODY:
-            return error("request body too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        body_bytes = await read_body(request, _MAX_CONFIG_BODY)
+        if body_bytes is None:
+            return body_too_large()
         try:
             raw = json.loads(body_bytes)
         except ValueError:
