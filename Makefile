@@ -165,15 +165,12 @@ backup: _root _env _configs ## Copy configs, PKI and databases to ../volumes/bac
 	rm -rf $(VOLUMES)/state-api/snapshot $(VOLUMES)/state-gateway/snapshot
 
 .PHONY: restore
-restore: _root _env ## Restore a backup: make restore FILE=<name in ../volumes/backups> CONFIRM=yes
-	@[ -n "$(FILE)" ] || { echo "Usage: make restore FILE=<file in $(BACKUP_DIR)> CONFIRM=yes"; ls -1t $(BACKUP_DIR) 2>/dev/null | head; exit 1; }
+restore: _root _env _idle ## Restore a backup: make restore FILE=<name in ../volumes/backups> [REF=<version>] CONFIRM=yes
+	@[ -n "$(FILE)" ] || { echo "Usage: make restore FILE=<file in $(BACKUP_DIR)> [REF=<version>] CONFIRM=yes"; ls -1t $(BACKUP_DIR) 2>/dev/null | head; exit 1; }
 	@[ "$(CONFIRM)" = yes ] || { echo "This replaces the configs, certificates and databases. Add CONFIRM=yes."; exit 1; }
 	@[ -f "$(BACKUP_DIR)/$(notdir $(FILE))" ] || { echo "No such backup: $(BACKUP_DIR)/$(notdir $(FILE))"; exit 1; }
-	$(COMPOSE) stop
-	tar -C $(VOLUMES) -xzf $(BACKUP_DIR)/$(notdir $(FILE))
-	@for s in state-api state-gateway; do d=$(VOLUMES)/$$s; [ -d $$d/snapshot ] || continue; \
-	  rm -f $$d/*.db-wal $$d/*.db-shm && mv $$d/snapshot/*.db $$d/ && rmdir $$d/snapshot; done
-	$(COMPOSE) up -d --wait
+	@VOLUMES=$(VOLUMES) ARCHIVE=$(BACKUP_DIR)/$(notdir $(FILE)) ROLE=$(ROLE_NOW) COMPOSE="$(COMPOSE)" \
+	  MAIN_SERVICE=$(MAIN_SERVICE) REF="$(REF)" bash deploy/restore.sh
 
 ## Info
 
