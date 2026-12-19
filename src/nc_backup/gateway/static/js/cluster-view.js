@@ -2,7 +2,7 @@
 
 import { clusterView } from "./state.js";
 import { $, api, esc, fmtTime, gatePerms, hvCells, hvStatusPill, hypervisorUriError, pill, toast, vmCell } from "./core.js";
-import { cronShort, openModal, wireForm, wireTypedConfirm } from "./components.js";
+import { cronShort, openModal, primeCron, wireForm, wireTypedConfirm } from "./components.js";
 import { scanHostkeys } from "./hostkeys.js";
 import { addToRuleDialog, editProtection, excludeDialog, protectionTab, ruleEditor } from "./protection-editor.js";
 import { vmAddDialog, vmEditDialog, vmRemoveDialog, wireBackupButtons } from "./vms.js";
@@ -21,6 +21,9 @@ export async function renderCluster(root, name, tab, { refresh, setTab }) {
     api(`${base}/inventory${refresh ? "?refresh=true" : ""}`)
       .catch((err) => ({ vms: [], hosts: [], as_of: null, errors: [err.message] })),
   ]);
+  const p = cluster.protection;
+  await primeCron([p?.settings, ...(p?.rules || []).map((r) => r.settings), ...view.vms.map((v) => v.settings)]
+    .flatMap((s) => [{ expr: s?.schedule }, { expr: s?.rotation }]));
   const zone = cluster.cloudstack;
   const hosts = zone ? view.hosts.length : cluster.hypervisors.length;
   const counts = { vms: ` (${view.vms.length})`, hosts: ` (${hosts})` };

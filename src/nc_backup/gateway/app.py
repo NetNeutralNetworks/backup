@@ -46,7 +46,7 @@ from starlette.staticfiles import StaticFiles
 
 from joserfc.jwk import OKPKey
 
-from .. import __version__
+from .. import __version__, cron
 from ..config import AuthMode, CoreConfig, GatewayConfig, server_bundle, state_dir
 from ..auth.passwords import hash_password, verify_password
 from ..auth.rbac import Permission, role_grants
@@ -59,9 +59,16 @@ from .servers import make_server_routes, restart_required
 from .ingest import FleetIngest
 from .metrics_relay import MetricsRelay
 from .store import GatewayStore
-from .responses import admin_required, cross_origin_refused, unauthorized
+from .responses import (
+    admin_required,
+    body_too_large,
+    cross_origin_refused,
+    read_body,
+    unauthorized,
+)
 
 logger = logging.getLogger(__name__)
+_CRON_MAX_BODY = 640 * 1024  # 500 items of cron.MAX_EXPR characters fit
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
 # A relative `src`/`href` of the UI's page: one of its own files.
@@ -986,6 +993,25 @@ def create_app(
             return unauthorized()
         return JSONResponse(config_schema)
 
+    async def cron_preview(request: Request) -> Response:
+        """Cron checks, run times and labels for the web UI, from the code the
+        backup servers schedule with: the browser keeps no parser of its own."""
+        if not await _authed_ok(request):
+            return unauthorized()
+        if not same_origin(request):
+            return cross_origin_refused()
+        body = await read_body(request, _CRON_MAX_BODY)
+        if body is None:
+            return body_too_large()
+        try:
+            req = cron.CronRequest.model_validate_json(body)
+        except ValueError as exc:
+            return JSONResponse(
+                {"detail": str(exc)}, status_code=HTTPStatus.UNPROCESSABLE_ENTITY
+            )
+        items = await asyncio.to_thread(lambda: [cron.preview(i) for i in req.items])
+        return JSONResponse({"items": items})
+
     # ---- /auth ----
 
     async def auth_me(request: Request) -> Response:
@@ -1236,6 +1262,7 @@ def create_app(
         Route("/auth/logout", auth_logout, methods=["POST"]),
         Route("/auth/audit", auth_audit, methods=["GET"]),
         Route("/ui/schema", schema, methods=["GET"]),
+        Route("/gateway/cron", cron_preview, methods=["POST"]),
         # Cross-server views served from the local aggregation cache.
         *make_fleet_routes(
             cache=cache,

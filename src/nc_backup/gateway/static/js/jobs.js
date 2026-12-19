@@ -30,7 +30,7 @@ import {
   vmCell,
 } from "./core.js";
 import { C_BLUE, C_GOLD, C_GREEN, C_TERRA, ncChart, ratePoints } from "./charts.js";
-import { describeCron, logView, openModal, parseCron, serverOptionsHtml, wireForm } from "./components.js";
+import { cronDescribe, logView, openModal, primeCron, serverOptionsHtml, wireForm } from "./components.js";
 import { addLiveChart, openFleetStream, upsertJobEvent } from "./live.js";
 import { renderMountJob } from "./vms.js";
 import { onCleanup } from "./main.js";
@@ -240,10 +240,8 @@ const VM_PICKS = 50;  // VMs the schedule dialog lists at once
 
 /* ---------------- scheduled jobs ---------------- */
 
-/* Humanize a raw cron string; fall back to the literal on a parse error. */
 function cronText(expr) {
-  if (!expr) return "—";
-  try { return describeCron(parseCron(expr)); } catch { return expr; }
+  return expr ? cronDescribe(expr) : "—";
 }
 
 /* Tag one server's /schedules payload with the server id, so the all-scope
@@ -296,7 +294,8 @@ export async function renderSchedules() {
     let d;
     try { d = await load(); }
     catch (err) { const b = $("#sched-body"); if (b) b.innerHTML = `<div class="empty">${esc(err.message)}</div>`; return; }
-    await nameVms([...d.recurring, ...d.oneoff]);
+    await Promise.all([nameVms([...d.recurring, ...d.oneoff]),
+      primeCron(d.recurring.map((r) => ({ expr: r.schedule })))]);
     const ctx = $("#sched-ctx");
     if (!ctx) return;  // navigated away mid-fetch
     ctx.innerHTML = isAllScope() ? scopeContextHtml(d.asOf) : serverCtxHtml();
