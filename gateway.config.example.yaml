@@ -17,8 +17,8 @@ tls:
 gateway:
   host: localhost                 # loopback only (safe default); "::" = all interfaces (remote access)
   port: 9443                      # always HTTPS over the shared `tls` cert (no plain HTTP)
-  # Signs the session cookie. Leave unset and one is generated + written back on
-  # first start (so sessions survive restarts).
+  # Signs the session cookie (at least 32 characters). Leave unset and one is
+  # generated + written back on first start (so sessions survive restarts).
   session_secret:
   # Idle-session timeout (minutes): a login with no activity for this long must
   # re-authenticate; sliding, so each request resets it. 0 = never. Applies to
@@ -26,6 +26,9 @@ gateway:
   # refreshes the IdP access token before it expires, so an active session isn't
   # cut off at the token's lifetime (needs the offline_access scope, set below).
   session_idle_timeout_minutes: 30
+  # Absolute session lifetime (hours, 1-720): sign in again after this long,
+  # however active the session.
+  session_max_hours: 12
 
   auth:
     mode: local                   # none | local | oauth (default: local)
@@ -39,17 +42,17 @@ gateway:
       # their logins are audited as `breakglass`.
       users:
         - username: admin
-          password: "changeme"
+          password: ""                # required: set one ("changeme" is refused)
           role: admin
         - username: operator
-          password: "changeme"
+          password: ""                # required: set one
           role: operator
     # oauth:
-    #   issuer: "https://accounts.example.com"       # OIDC discovery base
+    #   issuer: "https://accounts.example.com"       # exactly the IdP's issuer (https)
     #   client_id: "<client-id>"
     #   client_secret: "<client-secret>"
-    #   redirect_base: "https://backups.example.com" # + /auth/callback (register at the provider)
-    #   scopes: [openid, email, profile, offline_access]  # offline_access → refresh token
+    #   redirect_base: "https://backups.example.com" # https; + /auth/callback (register at the provider)
+    #   scopes: [openid, email, profile, offline_access]  # openid required; offline_access → refresh token
     #   groups_claim: groups                         # claim holding the user's groups
     #   group_roles: {backup-admins: admin, backup-operators: operator}
     #   default_role: viewer                         # no group match; omit to deny login

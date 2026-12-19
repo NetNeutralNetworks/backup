@@ -161,7 +161,7 @@ def test_serve_gateway_hardens_its_config(tmp_path, monkeypatch, certs):
     from nc_backup.serve import serve_gateway
 
     _stage_tls(certs)
-    users = [{"username": "admin", "password": "changeme"}]
+    users = [{"username": "admin", "password": "s3cret-pass"}]
     p = _service_file(tmp_path, {"auth": {"mode": "local", "local": {"users": users}}})
     _stub_ui_server(monkeypatch)
     serve_gateway(p)

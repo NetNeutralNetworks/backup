@@ -19,10 +19,10 @@ gateway:
     local:
       users:
         - username: admin
-          password: "changeme"        # hashed on first 'serve-gateway'
+          password: ""                # set by the config target, shown once
           role: admin
         - username: operator
-          password: "changeme"        # hashed on first 'serve-gateway'
+          password: ""                # set by the config target, shown once
           role: operator
   # This lab host, twice, so the multi-server picker is exercised. Bundle paths
   # are derived from the id (<root>/gateway/mtls/<id>/); the config target

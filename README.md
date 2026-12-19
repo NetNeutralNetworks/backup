@@ -100,7 +100,9 @@ then `sudo make restart`.
    ```
 
    Fill in at least one `backup_server.repositories.repositories` entry and one
-   cluster in the API file.
+   cluster in the API file. In the gateway file, set a password for each
+   `auth.local.users` entry or remove the entry: the gateway refuses to start
+   with an empty or example password.
 
 4. Run the services:
 

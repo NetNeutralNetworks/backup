@@ -495,7 +495,7 @@ def test_load_gateway_config_initialize_hardens_gateway(tmp_path, mode):
                         "auth": {
                             "mode": mode,
                             "local": {
-                                "users": [{"username": "a", "password": "changeme"}]
+                                "users": [{"username": "a", "password": "s3cret-pass"}]
                             },
                             "oauth": _OIDC if mode == "oauth" else None,
                         }
@@ -509,7 +509,7 @@ def test_load_gateway_config_initialize_hardens_gateway(tmp_path, mode):
     )  # hashes pw + generates secret, persists
     stored = svc.gateway.auth.local.users[0].password
     assert passwords.is_hashed(stored)
-    assert passwords.verify_password("changeme", stored)
+    assert passwords.verify_password("s3cret-pass", stored)
     assert svc.gateway.session_secret
     # persisted to disk (a plain reload sees the hashed password)
     reloaded = load_gateway_config(p)
@@ -525,7 +525,7 @@ def test_redaction_covers_gateway_secrets():
     # Generic: every model's secret_fields is honored, wherever it nests.
     service = GatewayServiceConfig(
         gateway={
-            "session_secret": "top-secret",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             "auth": {
                 "mode": "local",
                 "local": {"users": [{"username": "admin", "password": "pw"}]},
@@ -657,3 +657,60 @@ def test_nc_backup_root_moves_the_whole_tree(tmp_path, monkeypatch):
     assert b.cert == root / "gateway" / "mtls" / "hv01" / "client.pem"
     assert b.key == root / "gateway" / "mtls" / "hv01" / "client.key"
     assert b.cacert == root / "gateway" / "mtls" / "hv01" / "cacert.pem"
+
+
+# ---- gateway auth hardening -------------------------------------------------
+
+
+def _gateway(**over):
+    gateway = {
+        "session_secret": "test-secret-0123456789abcdef0123456789",
+        "auth": {
+            "mode": "oauth",
+            "local": {"users": [{"username": "a", "password": "s3cret-pass"}]},
+            "oauth": dict(_OIDC),
+        },
+        "servers": [{"id": "s", "label": "s", "url": "https://s.example:8443"}],
+    }
+    for path, value in over.items():
+        *parents, leaf = path.split(".")
+        node = gateway
+        for key in parents:
+            node = node[key] if not key.isdigit() else node[int(key)]
+        node[int(leaf) if leaf.isdigit() else leaf] = value
+    return GatewayServiceConfig.model_validate({"gateway": gateway})
+
+
+def test_gateway_hardening_accepts_the_baseline():
+    _gateway()
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("auth.oauth.issuer", "http://idp.example"),
+        ("auth.oauth.redirect_base", "http://ui.example"),
+        ("servers.0.url", "http://s.example:8443"),
+        ("auth.local.users.0.password", "changeme"),
+        ("auth.local.users.0.password", "ChangeMe"),
+        ("auth.local.users.0.password", ""),
+        ("session_secret", "short"),
+        ("session_max_hours", 0),
+    ],
+)
+def test_gateway_hardening_rejects(path, value):
+    with pytest.raises(ValidationError):
+        _gateway(**{path: value})
+
+
+def test_initialize_refuses_a_hashed_example_password(tmp_path):
+    import yaml
+    from nc_backup.auth import passwords
+
+    service = _gateway(
+        **{"auth.local.users.0.password": passwords.hash_password("changeme")}
+    )
+    p = tmp_path / "gateway.yaml"
+    p.write_text(yaml.safe_dump(service.model_dump(mode="json")))
+    with pytest.raises(ValueError, match="changeme"):
+        load_gateway_config(p, initialize=True)

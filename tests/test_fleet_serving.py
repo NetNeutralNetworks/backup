@@ -18,7 +18,7 @@ from nc_backup.gateway import app as gateway_app
 def _cfg():
     return GatewayConfig.model_validate(
         {
-            "session_secret": "test-secret",
+            "session_secret": "test-secret-0123456789abcdef0123456789",
             # No live backends here — seed the cache directly and keep the tests
             # deterministic (no background reconcile racing the assertions).
             "cache": {"enabled": False},
