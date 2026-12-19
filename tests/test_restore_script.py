@@ -1,13 +1,16 @@
 """deploy/restore.sh (`make restore`) checks an archive before it changes anything."""
 
 import os
+import sqlite3
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).parent.parent / "deploy" / "restore.sh"
+REPO = Path(__file__).parent.parent
+SCRIPT = REPO / "deploy" / "restore.sh"
 API_FILES = (
     "tls/server.pem",
     "tls/server.key",
@@ -87,7 +90,6 @@ def test_restores_a_complete_archive(tmp_path):
         (API_FILES, None, "gateway"),  # another role's backup
         (API_FILES, "api/evil", "api"),  # a link
         ([*API_FILES, "other/x"], None, "api"),  # outside the backed-up trees
-        ([*API_FILES, "gateway/config.yaml"], None, "api"),  # not this role's
         ([*API_FILES, "state-api/history.db"], None, "api"),  # not a snapshot
         ([*API_FILES, "state-api/snapshot/x/y.db"], None, "api"),
     ],
@@ -96,3 +98,73 @@ def test_rejects_before_changing_anything(tmp_path, files, link, role):
     rc, config = _restore(tmp_path, _archive(tmp_path, files, link), role)
     assert (rc, config) == (1, "current")
     assert not list((tmp_path / "volumes").glob("pre-restore-*"))
+
+
+def test_leaves_another_roles_trees_alone(tmp_path):
+    # Older archives from an API host hold the gateway bundle `pki init` stages.
+    files = [*API_FILES, "gateway/mtls/gateway.pem"]
+    rc, config = _restore(tmp_path, _archive(tmp_path, files))
+    assert (rc, config) == (0, "backup")
+    assert not (tmp_path / "volumes" / "gateway").exists()
+
+
+# `make backup` then `make restore`, as root with Docker: both stubbed.
+_FAKE_COMPOSE = """#!/bin/sh
+case "$1" in run) ;; *) exit 0 ;; esac
+case "$*" in *nc-backup-api*) d=state-api ;; *) d=state-gateway ;; esac
+export NC_BACKUP_STATE_DIR="$VOLS/$d"
+exec "$PY" -
+"""
+
+
+@pytest.mark.parametrize("role", ["api", "gateway", "all"])
+def test_make_backup_restores_on_the_same_role(tmp_path, role):
+    vols = tmp_path / "volumes"
+    for d in ("tls", "api", "gateway", "state-api", "state-gateway", "backups"):
+        (vols / d).mkdir(parents=True)  # as `make install` lays them out
+    files = ["tls/server.pem", "tls/server.key", "tls/cacert.pem"]
+    dbs = []
+    if role in ("api", "all"):
+        files += [f for f in API_FILES if f.startswith("api/")]
+        files.append("gateway/mtls/gateway.pem")  # staged by `pki init`
+        dbs.append("state-api/history.db")
+    if role in ("gateway", "all"):
+        files.append("gateway/config.yaml")
+        dbs.append("state-gateway/gateway.db")
+    for f in files:
+        (vols / f).parent.mkdir(parents=True, exist_ok=True)
+        (vols / f).write_text("backup")
+    for db in dbs:
+        with sqlite3.connect(vols / db) as conn:
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t VALUES ('backup')")
+        conn.close()
+    compose = tmp_path / "compose"
+    compose.write_text(_FAKE_COMPOSE)
+    compose.chmod(0o755)
+    stubs = tmp_path / "stubs.mk"
+    stubs.write_text("_root:\n\t@:\n_idle:\n\t@:\n")
+    env = {**os.environ, "VOLS": str(vols), "PY": sys.executable}
+
+    def make(*args: str) -> None:
+        cmd = ["make", "-s", "-f", "Makefile", "-f", str(stubs), *args]
+        cmd += [f"ROLE={role}", f"VOLUMES={vols}", f"COMPOSE={compose}"]
+        cmd.append(f"ENV_FILE={tmp_path / 'env' / '.env'}")
+        run = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+        assert run.returncode == 0, run.stderr
+
+    make("backup")
+    (archive,) = (vols / "backups").iterdir()
+    for f in files:
+        (vols / f).write_text("changed")
+    for db in dbs:
+        (vols / db).unlink()
+    make("restore", f"FILE={archive.name}", "CONFIRM=yes")
+    for f in files:
+        # An API host leaves the gateway's tree out, and so alone.
+        kept = role == "api" and f.startswith("gateway/")
+        assert (vols / f).read_text() == ("changed" if kept else "backup"), f
+    for db in dbs:
+        with sqlite3.connect(vols / db) as conn:
+            assert conn.execute("SELECT v FROM t").fetchall() == [("backup",)]
+        conn.close()

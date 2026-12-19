@@ -10,7 +10,8 @@ main() {
   trap 'rm -f "$list"' EXIT
 
   # Validate the archive before touching anything: only plain files and
-  # folders, in the trees `make backup` writes for this role, with what it needs.
+  # folders, in the trees `make backup` writes, with what this role needs.
+  # Another role's trees, which older archives hold, are not restored.
   case "$ROLE" in
     api) trees="tls api state-api" ;;
     gateway) trees="tls gateway state-gateway" ;;
@@ -22,7 +23,8 @@ main() {
   tar -tzf "$ARCHIVE" >"$list" || die "cannot read $ARCHIVE"
   while IFS= read -r x; do
     case "$x" in /* | ../* | */../* | */..) die "unsafe path in the archive: $x" ;; esac
-    case " $trees " in *" ${x%%/*} "*) ;; *) die "not part of a $ROLE backup: $x" ;; esac
+    case "${x%%/*}" in tls | api | gateway | state-api | state-gateway) ;; *) die "unexpected entry in the archive: $x" ;; esac
+    case " $trees " in *" ${x%%/*} "*) ;; *) continue ;; esac
     case "$x" in state-*)
       case "${x#*/}" in */*/*) die "unexpected entry in the archive: $x" ;; "" | snapshot/ | snapshot/*.db) ;;
         *) die "unexpected entry in the archive: $x" ;; esac ;;
@@ -37,7 +39,10 @@ main() {
   for x in $need; do
     grep -qxF "$x" "$list" || die "$ARCHIVE is not a backup of this $ROLE host: no $x"
   done
-  top=$(cut -d/ -f1 "$list" | sort -u)
+  top=""
+  for d in $trees; do
+    if grep -q "^$d/" "$list"; then top+=" $d"; fi
+  done
 
   if [ -n "${REF:-}" ]; then
     git diff --quiet && git diff --cached --quiet || die "uncommitted changes in the tree: commit or stash them first"
@@ -70,7 +75,8 @@ main() {
     esac
   done
 
-  tar -C "$VOLUMES" -xzf "$ARCHIVE"
+  # shellcheck disable=SC2086 # one tree per word
+  tar -C "$VOLUMES" -xzf "$ARCHIVE" $top
   for d in $top; do
     case "$d" in state-api | state-gateway)
       for x in "$VOLUMES/$d/snapshot"/*.db; do
