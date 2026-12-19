@@ -94,6 +94,15 @@ def _stub_tools(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _trust_in_process(monkeypatch):
+    """In-process TestClient calls to the API act as a superuser; a test that
+    checks the production default sets `trust_in_process` back to False."""
+    from nc_backup.auth import security
+
+    monkeypatch.setattr(security, "trust_in_process", True)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_hypervisors(request, monkeypatch, _stub_tools):
     """Keep inventory and NBD probes local. Per-test virsh stubs take precedence."""
     if request.node.path.parent.name == "lab":

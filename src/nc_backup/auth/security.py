@@ -85,8 +85,8 @@ class ClientCertProtocol(H11Protocol):
 
     Because the setter runs for *every* request on the connection, the key is always
     present on a real listener request. Its absence therefore means the request never
-    went through this protocol — i.e. an in-process Starlette TestClient call, which
-    no network listener can produce and which is trusted on that basis.
+    went through this protocol (e.g. an in-process Starlette TestClient call): it is
+    rejected unless `trust_in_process` is set.
     """
 
     def connection_made(self, transport: Any) -> None:  # type: ignore[override]
@@ -120,23 +120,27 @@ class ClientCertProtocol(H11Protocol):
         self._scope = value
 
 
-def cert_identities(peer_cert: dict[str, Any] | None) -> list[str]:
-    """Identities a client cert presents: its CN plus every DNS/URI/IP SAN.
+# Requests that never went through the mTLS listener are rejected unless this is
+# set. Only tests set it (tests/conftest.py), for in-process TestClient calls.
+trust_in_process = False
 
-    ``getpeercert()`` shapes: subject is a tuple of RDN tuples
-    ``((('commonName', 'x'),), ...)``; subjectAltName ``(('DNS', 'x'), ...)``.
+
+def cert_identity(peer_cert: dict[str, Any] | None) -> str | None:
+    """The identity a client cert presents: its one CN.
+
+    `pki` issues client certs with a single CN and no SANs; anything else is
+    ambiguous and yields None. ``getpeercert()`` shapes: subject is a tuple of
+    RDN tuples ``((('commonName', 'x'),), ...)``.
     """
-    if not peer_cert:
-        return []
-    identities: list[str] = []
-    for rdn in peer_cert.get("subject", ()):
-        for attr, value in rdn:
-            if attr == "commonName":
-                identities.append(value)
-    for san_type, value in peer_cert.get("subjectAltName", ()):
-        if san_type in ("DNS", "URI", "IP Address"):
-            identities.append(value)
-    return identities
+    if not peer_cert or peer_cert.get("subjectAltName"):
+        return None
+    cns = [
+        value
+        for rdn in peer_cert.get("subject", ())
+        for attr, value in rdn
+        if attr == "commonName"
+    ]
+    return cns[0] if len(cns) == 1 else None
 
 
 def peer_cert_from_scope(request: Request) -> dict[str, Any] | None:
@@ -279,9 +283,9 @@ def resolve_identity(request: Request) -> CallerIdentity:
     """Authenticate the caller and resolve its role → permissions.
 
     Order (fail closed):
-      1. In-process (no mTLS listener) → superuser. No network caller can forge
-         this (mTLS is mandatory).
-      2. No cert identity → 403.
+      1. In-process (no mTLS listener) → 403, or superuser when a test set
+         `trust_in_process`.
+      2. No unambiguous cert identity (exactly one CN, no SANs) → 403.
       3. `admin` cert → superuser; the assertion header is never read for it
          (break-glass).
       4. `gateway` cert → the role named in a valid signed assertion; **rejected (403)
@@ -291,6 +295,11 @@ def resolve_identity(request: Request) -> CallerIdentity:
       6. Otherwise → 403.
     """
     if not _came_through_listener(request):
+        if not trust_in_process:
+            logger.error("rejected a request that bypassed the mTLS listener")
+            raise HTTPException(
+                status_code=HTTPStatus.FORBIDDEN, detail="client certificate required"
+            )
         return CallerIdentity(
             subject="in-process",
             user=None,
@@ -299,14 +308,14 @@ def resolve_identity(request: Request) -> CallerIdentity:
             mechanism="in-process",
         )
 
-    identities = cert_identities(peer_cert_from_scope(request))
-    if not identities:
-        logger.warning("rejected mTLS request presenting no client-cert identity")
+    identity = cert_identity(peer_cert_from_scope(request))
+    if identity is None:
+        logger.warning("rejected mTLS request presenting no unambiguous identity")
         raise HTTPException(
             status_code=HTTPStatus.FORBIDDEN, detail="client certificate required"
         )
 
-    if ADMIN_CN in identities:
+    if identity == ADMIN_CN:
         return CallerIdentity(
             subject=ADMIN_CN,
             user=None,
@@ -317,7 +326,7 @@ def resolve_identity(request: Request) -> CallerIdentity:
 
     roles = effective_roles(request.app.state.config.config.api.rbac.roles)
 
-    if GATEWAY_CN in identities:
+    if identity == GATEWAY_CN:
         token = request.headers.get(ASSERTION_HEADER)
         if not token:
             logger.warning("rejected gateway cert presenting no user assertion")
@@ -340,7 +349,7 @@ def resolve_identity(request: Request) -> CallerIdentity:
             mechanism="gateway-assertion",
         )
 
-    if METRICS_CN in identities:
+    if identity == METRICS_CN:
         return CallerIdentity(
             subject=METRICS_CN,
             user=None,
@@ -349,10 +358,10 @@ def resolve_identity(request: Request) -> CallerIdentity:
             mechanism="metrics-cert",
         )
 
-    logger.warning("rejected client cert %s: not a built-in identity", identities)
+    logger.warning("rejected client cert %r: not a built-in identity", identity)
     raise HTTPException(
         status_code=HTTPStatus.FORBIDDEN,
-        detail=f"client certificate {identities} is not authorized",
+        detail=f"client certificate {identity!r} is not authorized",
     )
 
 
