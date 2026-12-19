@@ -42,8 +42,9 @@ _INDEX_V1 = b"ncbackup rbd index v1\n"  # no frame size: frames of 1 MiB
 _INDEX_EXTENT = struct.Struct("<QQq")  # offset, length, data position or -1
 _INDEX_FRAME = struct.Struct("<Q")  # file offset of a zstd frame
 
-# Stream bytes per zstd frame written. A random read unpacks a whole frame, so
-# small frames serve random reads faster; 128 KiB compresses as well as 1 MiB.
+# Stream bytes per zstd frame written. A random read unpacks a whole frame:
+# 128 KiB serves random reads about 3x faster than 1 MiB, for files about 7%
+# bigger.
 FRAME = 128 << 10
 _MAX_FRAME = 1 << 20  # largest frame read
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"

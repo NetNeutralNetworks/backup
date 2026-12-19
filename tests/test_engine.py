@@ -74,7 +74,7 @@ def test_argv_standard_args():
     assert argv[argv.index("--nbd-ip") + 1] == "10.0.0.1"
     assert argv[argv.index("--nbd-port") + 1] == "20001"
     assert not {
-        "--compress=2",
+        "--compress=1",
         "--tls",
         "--start-domain",
         "--raw",
@@ -97,13 +97,13 @@ def test_argv_omits_empty_nbd_ip():
 
 def test_argv_optional_flags():
     argv = build_backup_argv(_spec(compress=True, nbd_tls=True, start_domain=True))
-    assert "--compress=2" in argv and "--tls" in argv and "--start-domain" in argv
+    assert "--compress=1" in argv and "--tls" in argv and "--start-domain" in argv
 
 
 def test_argv_compress_level():
     # An explicit per-VM level overrides the default...
     argv = build_backup_argv(_spec(compress=True, compress_level=3))
-    assert "--compress=3" in argv and "--compress=2" not in argv
+    assert "--compress=3" in argv and "--compress=1" not in argv
     # ...and a level with compress off emits nothing.
     assert not any(
         a.startswith("--compress") for a in build_backup_argv(_spec(compress_level=3))

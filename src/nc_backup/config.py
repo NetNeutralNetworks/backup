@@ -285,7 +285,7 @@ class BackupSettings(_Model):
     type: BackupType = BackupType.AUTO
     compress: bool = False
     # lz4 level (virtnbdbackup --compress=<level>), zstd level for Ceph RBD
-    # disks; None = the default 2. Rejected when compress is false so a stale
+    # disks; None = the default 1. Rejected when compress is false so a stale
     # setting can't linger silently.
     compress_level: int | None = Field(default=None, ge=1, le=16)
     raw: bool = False  # also back up raw disks (virtnbdbackup --raw): full/copy only

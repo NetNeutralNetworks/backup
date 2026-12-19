@@ -54,7 +54,7 @@ export function settingsSummary(s) {
   if ("retention" in s && s.retention) parts.push(fmtRetention(s.retention));
   if ("repository" in s) parts.push(`→ ${s.repository || "default repository"}`);
   if ("threshold" in s && s.threshold != null) parts.push(`threshold ${s.threshold}`);
-  if ("compress" in s) parts.push(s.compress ? `compress ${s.compress_level || 2}` : "no compress");
+  if ("compress" in s) parts.push(s.compress ? `compress ${s.compress_level || 1}` : "no compress");
   if ("raw" in s) parts.push(s.raw ? "raw disks" : "no raw disks");
   if ("verify" in s) parts.push(s.verify ? "verify" : "no verify");
   return parts.join(" · ");
@@ -71,7 +71,7 @@ export function settingRows(s, backupCfg) {
     ["threshold", "Incremental threshold", s.threshold != null ? fmtBytes(s.threshold) : "none"],
     ["retention", "Retention", s.retention ? fmtRetention(s.retention)
       : `server default${backupCfg ? ` (${fmtRetention(backupCfg.retention)})` : ""}`],
-    ["compress", "Compress", s.compress ? `on, level ${s.compress_level || 2}` : "off"],
+    ["compress", "Compress", s.compress ? `on, level ${s.compress_level || 1}` : "off"],
     ["raw", "Raw disks", onOff(s.raw)],
     ["verify", "Verify after backup", onOff(s.verify)],
   ];
@@ -140,7 +140,7 @@ export function wireSettingsForm(root, p, ctx, { own, inherited, from, level }) 
     },
     compress: (v) => {
       q("compress").checked = !!v.compress;
-      q("clevel").value = String(v.compress_level || 2);
+      q("clevel").value = String(v.compress_level || 1);
       fire(q("compress"), "change");
     },
     raw: (v) => { q("raw").checked = !!v.raw; },

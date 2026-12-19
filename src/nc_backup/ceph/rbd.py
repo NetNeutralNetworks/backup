@@ -249,8 +249,11 @@ def create(image: Image, options: Sequence[str] = ()) -> list[str]:
 
 
 def import_diff(image: Image) -> list[str]:
-    """Apply one diff file, read from stdin, to the image."""
-    return ["import-diff", "-", image.spec]
+    """Apply one diff file, read from stdin, to the image. Zero runs are found
+    in 64 KiB blocks, not rbd's default 4 KiB: every zero block found splits
+    a write into smaller Ceph operations, which made restores ~3.5x slower;
+    zero runs shorter than that are written as data."""
+    return ["import-diff", "--sparse-size", "64K", "-", image.spec]
 
 
 def remove(image: Image) -> list[str]:
