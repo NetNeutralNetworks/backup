@@ -12,7 +12,7 @@ import pathlib
 import platform
 import uuid as uuidlib
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from typing import Any, TextIO
 from urllib.parse import urlsplit
@@ -42,17 +42,89 @@ from .engine import (
     chain_dir_name,
     rotation_dir_name,
 )
-from .errors import JobConflict, JobError, VmReservation
+from .errors import JobError, RestoreRefused, VmReservation
 from .job import Job, _Plan, _Skipped
 from .rbd import RbdRestore, RbdRun, _Cancelled, rbd_disks
 
 logger = logging.getLogger(__name__)
 
 
+def _restore_parts(
+    *,
+    pool: str | None = None,
+    rotation: str | None = None,
+    chain: str | None = None,
+    repository: str | None = None,
+    until: str | None = None,
+    target_hypervisor: str | None = None,
+    mode: str = "define",
+    redefine: bool = False,
+    disks: list[str] | None = None,
+    changes: Changes | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A restore request as (where its chain is, what the plan takes)."""
+    where = {"rotation": rotation, "chain": chain, "repository": repository}
+    plan = {
+        "pool": pool,
+        "until": until,
+        "target_hypervisor": target_hypervisor,
+        "mode": mode,
+        "redefine": redefine,
+        "disks": disks or [],
+        "changes": changes or Changes(),
+    }
+    return where, plan
+
+
+def _restore_job(
+    cluster: Cluster,
+    vm: Vm,
+    mode: str,
+    src_repo: BackupRepository,
+    is_rbd: bool,
+    requested_by: str | None,
+) -> Job:
+    return Job(
+        id=uuidlib.uuid4().hex[:12],
+        uuid=vm.uuid,
+        name=vm.name,
+        cluster=cluster.name,
+        kind="restore",
+        level=mode,
+        engine="rbd" if is_rbd else "virtnbd",
+        requested_by=requested_by,
+        repository=src_repo.name,
+        repository_dir=src_repo.dir,
+    )
+
+
 class JobSubmitMixin:
     """`JobManager`'s submits and their planning. Not usable on its own."""
 
     # ---- submission --------------------------------------------------------
+
+    async def _accept(
+        self,
+        work: Coroutine[Any, Any, Any],
+        accepted: Callable[[Any], None] | None,
+    ) -> Any:
+        """Await `work`, a store write and the start of the jobs it stored,
+        shielded. The write cannot be recalled once its thread has it, so
+        `work` runs to its end though the caller is cancelled, and `shutdown`
+        waits for it. `accepted` is told of what started: the caller, who may
+        be gone by then, records it there."""
+
+        async def to_the_end() -> Any:
+            started = await work
+            if accepted is not None:
+                accepted(started)
+            return started
+
+        task = asyncio.ensure_future(to_the_end())
+        self._submissions.add(task)
+        task.add_done_callback(self._submissions.discard)
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # never unread
+        return await asyncio.shield(task)
 
     async def submit_backup(
         self,
@@ -65,6 +137,7 @@ class JobSubmitMixin:
         resumed: dict[str, Any] | None = None,
         job_id: str | None = None,
         recurring: tuple[str, str] | None = None,
+        accepted: Callable[[Job], None] | None = None,
     ) -> Job:
         """Queue a backup and return at once. The job itself finds its VM,
         lists its disks and picks its chain (`_plan_backup`): what keeps it
@@ -94,24 +167,30 @@ class JobSubmitMixin:
         # Taken before the first await, so a second submit for the VM is refused.
         self._claim_vm(vm.uuid, job.id)
         self._jobs[job.id] = job
-        try:
-            # Read before this job is recorded as more than queued, so it
-            # tells of the previous one. Off the loop: it's a SQLite read.
-            job.last_broken = await asyncio.to_thread(
-                self._last_job_broken, vm.uuid, job.id
+
+        async def store_and_start() -> Job:
+            try:
+                # Read before this job is recorded as more than queued, so it
+                # tells of the previous one. Off the loop: it's a SQLite read.
+                job.last_broken = await asyncio.to_thread(
+                    self._last_job_broken, vm.uuid, job.id
+                )
+                await self._persist_job(job, recurring=recurring)
+            except BaseException:
+                # Whatever stops it must release the VM, or it wedges as "busy".
+                self._release_vm(vm.uuid)
+                self._jobs.pop(job.id, None)
+                raise
+            self._emit_event("job.queued", job)
+            plan = functools.partial(
+                self._plan_backup, job, cluster, vm, level, skip_reason
             )
-            await self._persist_job(job, recurring=recurring)
-        except BaseException:
-            # Even a cancellation must release the VM, or it wedges as "busy".
-            self._release_vm(vm.uuid)
-            self._jobs.pop(job.id, None)
-            raise
-        self._emit_event("job.queued", job)
-        plan = functools.partial(
-            self._plan_backup, job, cluster, vm, level, skip_reason
-        )
-        job.run_task = asyncio.create_task(self._run(job, [], [], "backup", plan=plan))
-        return job
+            job.run_task = asyncio.create_task(
+                self._run(job, [], [], "backup", plan=plan)
+            )
+            return job
+
+        return await self._accept(store_and_start(), accepted)
 
     async def _plan_backup(
         self,
@@ -394,103 +473,101 @@ class JobSubmitMixin:
                 files = cs_jobs.restored_files(chain_dir, until, disks)
         return src_repo, rot, ch, is_rbd, files
 
-    async def check_restore_request(
-        self, cluster: Cluster, vm: Vm, **request: Any
-    ) -> None:
-        """What `submit_restore` refuses at once, with nothing queued. Raises
-        JobConflict for a busy VM, ValueError otherwise."""
-        with self._active_lock:
-            if vm.uuid in self._active:
-                raise JobConflict(vm.uuid, self._active[vm.uuid])
-        await asyncio.to_thread(
-            functools.partial(self._restore_request, cluster, vm, **request)
-        )
-
     async def submit_restore(
         self,
         cluster: Cluster,
         vm: Vm,
         *,
-        pool: str | None = None,
-        rotation: str | None = None,
-        chain: str | None = None,
-        repository: str | None = None,
-        until: str | None = None,
-        target_hypervisor: str | None = None,
-        mode: str = "define",
-        redefine: bool = False,
-        disks: list[str] | None = None,
-        changes: Changes | None = None,
         requested_by: str | None = None,
         dry_run: bool = False,
+        accepted: Callable[[Job], None] | None = None,
+        **request: Any,
     ) -> Job:
-        """Queue a restore and return at once. What the request and the
-        repository show is checked here (ValueError); the hypervisor and
-        CloudStack are asked in the job, by `_plan_restore`. With `dry_run`
-        nothing is queued: the plan is made at once, its refusal raised
-        (ValueError, JobError), and the job returned is not kept."""
-        request: dict[str, Any] = {
-            "pool": pool,
-            "until": until,
-            "target_hypervisor": target_hypervisor,
-            "mode": mode,
-            "redefine": redefine,
-            "disks": disks or [],
-            "changes": changes or Changes(),
-        }
-        checked = functools.partial(
-            self._restore_request,
-            cluster,
-            vm,
-            rotation=rotation,
-            chain=chain,
-            repository=repository,
-            **request,
-        )
-
-        def new_job(src_repo: BackupRepository, is_rbd: bool) -> Job:
-            return Job(
-                id=uuidlib.uuid4().hex[:12],
-                uuid=vm.uuid,
-                name=vm.name,
-                cluster=cluster.name,
-                kind="restore",
-                level=mode,
-                engine="rbd" if is_rbd else "virtnbd",
-                requested_by=requested_by,
-                repository=src_repo.name,
-                repository_dir=src_repo.dir,
-            )
-
-        if dry_run:
-            src_repo, rot, ch, is_rbd, files = await asyncio.to_thread(checked)
-            job = new_job(src_repo, is_rbd)
-            await self._plan_restore(
-                job, cluster, vm, (rot, ch), files=files, dry_run=True, **request
+        """Queue a restore and return at once; `request` is what
+        `_restore_parts` reads. What the request and the repository show is
+        checked here (ValueError); the hypervisor and CloudStack are asked in
+        the job, by `_plan_restore`. With `dry_run` nothing is queued: the plan
+        is made at once, its refusal raised (ValueError, JobError), and the job
+        returned is not kept."""
+        if not dry_run:
+            (job,) = await self.submit_restores(
+                [(cluster, vm, request)],
+                requested_by,
+                accepted and (lambda jobs: accepted(jobs[0])),
             )
             return job
-        self._claim_vm(vm.uuid, VmReservation.PENDING)
-        try:
-            src_repo, rot, ch, is_rbd, files = await asyncio.to_thread(checked)
-            job = new_job(src_repo, is_rbd)
-            self._jobs[job.id] = job
-            self._active[vm.uuid] = job.id
-            # As for a backup: tells of the job before this one.
-            job.last_broken = await asyncio.to_thread(
-                self._last_job_broken, vm.uuid, job.id
-            )
-            await self._persist_job(job)
-        except BaseException:
-            # See submit_backup: release the VM even on cancellation.
-            held = self._release_vm(vm.uuid)
-            self._jobs.pop(held, None)
-            raise
-        self._emit_event("job.queued", job)
-        plan = functools.partial(
-            self._plan_restore, job, cluster, vm, (rot, ch), files=files, **request
+        where, plan = _restore_parts(**request)
+        src_repo, rot, ch, is_rbd, files = await asyncio.to_thread(
+            functools.partial(self._restore_request, cluster, vm, **where, **plan)
         )
-        job.run_task = asyncio.create_task(self._run(job, [], [], "restore", plan=plan))
+        job = _restore_job(cluster, vm, plan["mode"], src_repo, is_rbd, requested_by)
+        await self._plan_restore(
+            job, cluster, vm, (rot, ch), files=files, dry_run=True, **plan
+        )
         return job
+
+    async def submit_restores(
+        self,
+        requests: list[tuple[Cluster, Vm, dict[str, Any]]],
+        requested_by: str | None = None,
+        accepted: Callable[[list[Job]], None] | None = None,
+    ) -> list[Job]:
+        """Queue one restore per (cluster, VM, request), all or none. Every VM
+        is reserved (JobConflict) and every request checked (RestoreRefused)
+        before the jobs are stored in one write; only then do they start. A
+        failure before that frees every VM and leaves no job."""
+        claimed: list[str] = []
+        ready: list[tuple[Job, functools.partial]] = []
+        try:
+            for _, vm, _ in requests:
+                self._claim_vm(vm.uuid, VmReservation.PENDING)
+                claimed.append(vm.uuid)
+            for cluster, vm, request in requests:
+                where, plan = _restore_parts(**request)
+                try:
+                    src_repo, rot, ch, is_rbd, files = await asyncio.to_thread(
+                        functools.partial(
+                            self._restore_request, cluster, vm, **where, **plan
+                        )
+                    )
+                except ValueError as exc:
+                    raise RestoreRefused(vm.uuid, str(exc)) from exc
+                job = _restore_job(
+                    cluster, vm, plan["mode"], src_repo, is_rbd, requested_by
+                )
+                # As for a backup: tells of the job before this one.
+                job.last_broken = await asyncio.to_thread(
+                    self._last_job_broken, vm.uuid, job.id
+                )
+                planned = functools.partial(
+                    self._plan_restore, job, cluster, vm, (rot, ch), files=files, **plan
+                )
+                ready.append((job, planned))
+        except BaseException:
+            # See submit_backup: release the VMs even on cancellation.
+            for uuid in claimed:
+                self._release_vm(uuid)
+            raise
+        return await self._accept(self._store_and_start_restores(ready), accepted)
+
+    async def _store_and_start_restores(
+        self, ready: list[tuple[Job, functools.partial]]
+    ) -> list[Job]:
+        jobs = [job for job, _ in ready]
+        try:
+            await self._persist_jobs(jobs)
+        except BaseException:
+            for job in jobs:
+                self._release_vm(job.uuid)
+            raise
+        for job, planned in ready:
+            self._jobs[job.id] = job
+            self._active[job.uuid] = job.id
+            self._emit_event("job.queued", job)
+            job.run_task = asyncio.create_task(
+                self._run(job, [], [], "restore", plan=planned)
+            )
+        return jobs
 
     async def _plan_restore(
         self,
@@ -759,6 +836,7 @@ class JobSubmitMixin:
         chain: str | None = None,
         repository: str | None = None,
         requested_by: str | None = None,
+        accepted: Callable[[Job], None] | None = None,
     ) -> Job:
         """Verify a backup chain on demand (`virtnbdrestore -o verify`; an RBD
         chain's files are checked in-process).
@@ -795,23 +873,31 @@ class JobSubmitMixin:
                 repository_dir=src_repo.dir,
                 level=f"{rot}/{ch}",  # which chain, for display
             )
-            self._jobs[job.id] = job
-            self._active[vm.uuid] = job.id
-            await self._persist_job(job)
         except BaseException:
-            held = self._release_vm(vm.uuid)
-            self._jobs.pop(held, None)
+            self._release_vm(vm.uuid)
             raise
-        self._emit_event("job.queued", job)
-        primary = None
-        if is_rbd:
-            primary = functools.partial(
-                self._rbd_verify_chain, job, src_repo.dir, rot, ch
+        self._jobs[job.id] = job
+        self._active[vm.uuid] = job.id
+
+        async def store_and_start() -> Job:
+            try:
+                await self._persist_job(job)
+            except BaseException:
+                self._release_vm(vm.uuid)
+                self._jobs.pop(job.id, None)
+                raise
+            self._emit_event("job.queued", job)
+            primary = None
+            if is_rbd:
+                primary = functools.partial(
+                    self._rbd_verify_chain, job, src_repo.dir, rot, ch
+                )
+            job.run_task = asyncio.create_task(
+                self._run(job, argv, [], "verify", primary=primary)
             )
-        job.run_task = asyncio.create_task(
-            self._run(job, argv, [], "verify", primary=primary)
-        )
-        return job
+            return job
+
+        return await self._accept(store_and_start(), accepted)
 
     async def list_pools(
         self, hv: Hypervisor, kind: str = "file"

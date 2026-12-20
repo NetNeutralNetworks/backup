@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -20,6 +23,7 @@ from nc_backup.hypervisor import console, discovery, nics
 from nc_backup.jobs.changes import Changes, NicChoice, check
 from nc_backup.jobs.manager import JobManager
 from nc_backup.routers import cloudstack as cloudstack_router
+from nc_backup.store import JobStore
 from nc_backup.virtual_infrastructure import lookup
 
 UUID = "a1a1a1a1-1111-4111-8111-111111111111"
@@ -225,6 +229,7 @@ def _writes_disks(tmp_path) -> str:
         '#!/bin/bash\necho "$@" >>"$FAKE_STATE/restores"\n'
         'while [ $# -gt 0 ]; do case "$1" in\n'
         '-o) out="$2"; shift ;; -d) disk="$2"; shift ;; esac; shift; done\n'
+        '[ "$out" = verify ] && exit 0\n'  # a verify writes nothing
         'mkdir -p "$out"\n'
         'for d in a b; do [ -n "$disk" ] && [ "$disk" != "vd$d" ] || '
         'echo "$d" >"$out/disk-$d"; done\n'
@@ -424,8 +429,6 @@ def _wait(client, job_id) -> dict:
         job = client.get(f"/api/v1/jobs/{job_id}").json()
         if job["status"] not in ("queued", "running"):
             return job
-        import time
-
         time.sleep(0.02)
     raise AssertionError("job did not finish")
 
@@ -482,18 +485,26 @@ def test_a_malformed_change_is_no_request(tmp_path, monkeypatch, host, field, va
         assert resp.status_code == 422, resp.text
 
 
-def test_a_batch_queues_one_restore_per_vm_or_none(tmp_path, monkeypatch, host):
+OTHER = "b2b2b2b2-2222-4222-8222-222222222222"
+ONE = {"uuid": UUID, "pool": "a", "mode": "files_only"}
+TWO = {"uuid": OTHER, "pool": "b", "mode": "files_only"}
+
+
+def _two_vms(tmp_path, monkeypatch):
+    """`_kvm` with a second VM, `OTHER`, that has a chain of its own."""
     cfg = _kvm(tmp_path, monkeypatch)
-    other = "b2b2b2b2-2222-4222-8222-222222222222"
     kvm = cfg.clusters[0]
-    vms = [*kvm.vms, kvm.vms[0].model_copy(update={"uuid": other, "name": "db"})]
-    cfg = cfg.model_copy(update={"clusters": [kvm.model_copy(update={"vms": vms})]})
-    chain = tmp_path / "b" / other / "rot" / "chain"
+    vms = [*kvm.vms, kvm.vms[0].model_copy(update={"uuid": OTHER, "name": "db"})]
+    chain = tmp_path / "b" / OTHER / "rot" / "chain"
     chain.mkdir(parents=True)
     (chain / "vda.full.data").write_bytes(b"x")
     (chain / "vmconfig.virtnbdbackup.0.xml").write_text(XML)
-    one = {"uuid": UUID, "pool": "a", "mode": "files_only"}
-    two = {"uuid": other, "pool": "b", "mode": "files_only"}
+    return cfg.model_copy(update={"clusters": [kvm.model_copy(update={"vms": vms})]})
+
+
+def test_a_batch_queues_one_restore_per_vm_or_none(tmp_path, monkeypatch, host):
+    cfg = _two_vms(tmp_path, monkeypatch)
+    one, two, other = ONE, TWO, OTHER
     with _client(cfg, tmp_path) as c:
         for restores, status, why in (
             ([one, one], 422, "a VM is listed twice"),
@@ -510,7 +521,155 @@ def test_a_batch_queues_one_restore_per_vm_or_none(tmp_path, monkeypatch, host):
         jobs = resp.json()["jobs"]
         assert [j["uuid"] for j in jobs] == [UUID, other]
         assert {_wait(c, j["id"])["status"] for j in jobs} == {"succeeded"}
+        started = [
+            (row["target"], row["detail"].split()[0])
+            for row in c.get("/api/v1/audit?action=job.restore.start").json()["audit"]
+        ]
+        assert sorted(started) == sorted((j["uuid"], f"job={j['id']}") for j in jobs)
     assert (tmp_path / "pools" / "b" / other / "disk-a").exists()
+
+
+def test_a_batch_with_a_busy_vm_queues_none(tmp_path, monkeypatch, host):
+    cfg = _two_vms(tmp_path, monkeypatch)
+    with _client(cfg, tmp_path) as c:
+        jm = c.app.state.jobs
+        jm._claim_vm(OTHER, "j1")
+        resp = c.post("/api/v1/restores/batch", json={"restores": [ONE, TWO]})
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["running_job"] == "j1"
+        assert OTHER in resp.json()["detail"]["message"]
+        assert c.get("/api/v1/jobs").json()["jobs"] == []
+        assert not jm.is_active(UUID)  # the first VM is free again
+        assert not (tmp_path / "pools").exists()
+        jm._release_vm(OTHER)
+        resp = c.post("/api/v1/restores/batch", json={"restores": [ONE, TWO]})
+        assert resp.status_code == 202
+
+
+def test_a_batch_that_cannot_be_stored_queues_none(tmp_path, monkeypatch, host):
+    cfg = _two_vms(tmp_path, monkeypatch)
+
+    def full(self, rows):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with _client(cfg, tmp_path) as c:
+        jm = c.app.state.jobs
+        with monkeypatch.context() as m:
+            m.setattr(JobStore, "upsert_many", full)
+            with pytest.raises(sqlite3.OperationalError):
+                c.post("/api/v1/restores/batch", json={"restores": [ONE, TWO]})
+        assert c.get("/api/v1/jobs").json()["jobs"] == []
+        assert not jm.is_active(UUID) and not jm.is_active(OTHER)
+        assert not (tmp_path / "pools").exists()
+
+
+def test_a_cancelled_batch_starts_what_its_write_stored(tmp_path, monkeypatch, host):
+    """A store write cannot be recalled: once it lands, its jobs run."""
+    from nc_backup.routers.restores import BatchRestoreRequest
+
+    cfg = _two_vms(tmp_path, monkeypatch)
+    kvm = cfg.clusters[0]
+    body = BatchRestoreRequest.model_validate({"restores": [ONE, TWO]})
+    writing, go = threading.Event(), threading.Event()
+    upsert_many = JobStore.upsert_many
+
+    def slow(self, rows):
+        writing.set()
+        assert go.wait(5)
+        upsert_many(self, rows)
+
+    monkeypatch.setattr(JobStore, "upsert_many", slow)
+    with _client(cfg, tmp_path) as c:
+        jm = c.app.state.jobs
+
+        async def cancelled_mid_write():
+            requests = [(kvm, vm, r.submit()) for vm, r in zip(kvm.vms, body.restores)]
+            task = asyncio.ensure_future(jm.submit_restores(requests))
+            await asyncio.to_thread(writing.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert jm.is_active(UUID) and jm.is_active(OTHER)  # still held
+            go.set()
+
+        c.portal.call(cancelled_mid_write)
+        for _ in range(200):
+            jobs = c.get("/api/v1/jobs").json()["jobs"]
+            if len(jobs) == 2:
+                break
+            time.sleep(0.02)
+        assert {_wait(c, j["id"])["status"] for j in jobs} == {"succeeded"}
+        assert not jm.is_active(UUID) and not jm.is_active(OTHER)
+    assert (tmp_path / "pools" / "b" / OTHER / "disk-a").exists()
+
+
+@pytest.mark.parametrize("kind", ["backup", "verify", "restores"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["", "interrupted"])
+def test_shutdown_waits_for_a_cancelled_submission(
+    tmp_path, monkeypatch, host, kind, interrupted
+):
+    """Its write goes on: shutdown waits for it, then drains the jobs it
+    started, and whoever audits them is told though the caller is gone. A
+    shutdown that is itself cancelled stops no submission."""
+    from nc_backup.routers.restores import BatchRestoreRequest
+
+    cfg = _two_vms(tmp_path, monkeypatch)
+    kvm = cfg.clusters[0]
+    writing, go = threading.Event(), threading.Event()
+    seen = []
+    with _client(cfg, tmp_path) as c:
+        jm = c.app.state.jobs
+        for name in ("upsert", "upsert_many"):
+
+            def slow(self, *args, write=getattr(JobStore, name), **kwargs):
+                writing.set()
+                assert go.wait(5)
+                return write(self, *args, **kwargs)
+
+            monkeypatch.setattr(JobStore, name, slow)
+
+        def submit():
+            if kind == "backup":
+                return jm.submit_backup(kvm, kvm.vms[0], None, accepted=seen.append)
+            if kind == "verify":
+                return jm.submit_verify(kvm, kvm.vms[0], accepted=seen.append)
+            body = BatchRestoreRequest.model_validate({"restores": [ONE, TWO]})
+            requests = [(kvm, vm, r.submit()) for vm, r in zip(kvm.vms, body.restores)]
+            return jm.submit_restores(requests, accepted=seen.extend)
+
+        async def scenario():
+            task = asyncio.ensure_future(submit())
+            await asyncio.to_thread(writing.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            closing = asyncio.ensure_future(jm.shutdown())
+            await asyncio.sleep(0.05)
+            assert not closing.done() and seen == []
+            if interrupted:
+                closing.cancel()
+            go.set()
+            await asyncio.wait([closing])
+            for _ in range(500):
+                if not jm._submissions:
+                    break
+                await asyncio.sleep(0.01)
+            assert not jm._submissions
+            assert closing.cancelled() == interrupted
+            # Started; and drained, by a shutdown that ran to its end.
+            return [interrupted or job.run_task.done() for job in seen if job.run_task]
+
+        assert c.portal.call(scenario) == [True] * (2 if kind == "restores" else 1)
+
+
+def test_batch_rows_are_written_together(tmp_path):
+    store = JobStore(tmp_path / "history.db")
+    row = {"uuid": UUID, "kind": "restore", "status": "queued", "created_at": "t"}
+    with pytest.raises(sqlite3.Error):  # the second row cannot be bound
+        store.upsert_many([row | {"id": "a"}, row | {"id": object()}])
+    assert store.get("a") is None
+    store.upsert_many([row | {"id": "a"}, row | {"id": "b"}])
+    assert store.get("a") and store.get("b")
 
 
 def test_what_a_restore_point_holds(tmp_path, monkeypatch, host):

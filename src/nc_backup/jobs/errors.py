@@ -29,5 +29,13 @@ class JobConflict(Exception):
         self.uuid = uuid
 
 
+class RestoreRefused(ValueError):
+    """A restore request that cannot be queued; `uuid` is its VM."""
+
+    def __init__(self, uuid: str, reason: str) -> None:
+        super().__init__(reason)
+        self.uuid = uuid
+
+
 class JobError(Exception):
     """A job could not be prepared or run; the message is the failure reason."""

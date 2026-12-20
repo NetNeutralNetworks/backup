@@ -543,6 +543,13 @@ class JobStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def upsert_many(self, rows: list[dict[str, Any]]) -> None:
+        """Several rows in one transaction: all or none."""
+        with self._lock, self._conn:
+            self._conn.executemany(
+                _UPSERT_SQL, [[row.get(c) for c in _COLUMNS] for row in rows]
+            )
+
     def upsert(
         self, row: dict[str, Any], *, recurring: tuple[str, str] | None = None
     ) -> None:

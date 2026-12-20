@@ -203,6 +203,20 @@ class JobHistoryMixin:
             recurring=recurring,
         )
 
+    async def _persist_jobs(self, jobs: list[Job]) -> None:
+        """Write several new jobs in one transaction: all or none."""
+
+        def write() -> None:
+            store = self._job_store()
+            if store is None:
+                return
+            rows = [j.summary() | {"requested_level": j.requested_level} for j in jobs]
+            for row in rows:
+                row["commands"] = json.dumps(row.get("commands") or [])
+            store.upsert_many(rows)
+
+        await asyncio.get_running_loop().run_in_executor(self._store_writer, write)
+
     async def persist_row(
         self,
         snapshot: Callable[[], dict[str, Any]],
