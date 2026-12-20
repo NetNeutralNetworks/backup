@@ -125,26 +125,15 @@ paths:
       tags:
       - catalog
       summary: List Backups
-      description: 'Backup chains on disk (filesystem-derived; works without the DB), each
+      description: 'The whole catalog: the backup chains on disk (filesystem-derived; works
 
-        row tagged `uuid` + `repository`. `?uuid=` narrows to one VM,
+        without the DB) of every VM, configured or orphaned, in every repository,
 
-        `?repository=` to one repository; unfiltered walks the whole catalog —
+        each row tagged `uuid` + `repository`. `?repository=` narrows to one
 
-        every VM (configured or orphaned) in every repository.'
+        repository. One VM''s chains are `GET /vms/{uuid}/backups`.'
       operationId: list_backups_api_v1_backups_get
       parameters:
-      - name: uuid
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-          description: Filter to a single VM by its canonical UUID.
-          title: Uuid
-        description: Filter to a single VM by its canonical UUID.
       - name: repository
         in: query
         required: false
@@ -3517,7 +3506,7 @@ paths:
 
         `q` keeps the VMs whose name, UUID or cluster contains it; `cluster`
 
-        those of one cluster; `uuid` the one VM.'
+        those of one cluster.'
       operationId: list_protected_vms_api_v1_vms_get
       parameters:
       - name: q
@@ -3537,17 +3526,6 @@ paths:
             maxLength: 200
           - type: 'null'
           title: Cluster
-      - name: uuid
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-          description: Filter to a single VM by its canonical UUID.
-          title: Uuid
-        description: Filter to a single VM by its canonical UUID.
       - name: limit
         in: query
         required: false
@@ -3605,6 +3583,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmNames'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/vms/{uuid}:
+    get:
+      tags:
+      - clusters
+      summary: Get Protected Vm
+      description: 'One protected VM, as `GET /vms` lists it. 404 when it is not backed
+
+        up: the backups of a VM gone from the config are under `GET /orphans`.'
+      operationId: get_protected_vm_api_v1_vms__uuid__get
+      parameters:
+      - name: uuid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          description: Canonical UUID of the target VM (8-4-4-4-12 form).
+          title: Uuid
+        description: Canonical UUID of the target VM (8-4-4-4-12 form).
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VmRow'
         '422':
           description: Validation Error
           content:
@@ -3695,6 +3705,45 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    get:
+      tags:
+      - catalog
+      summary: List Vm Backups
+      description: 'One VM''s backup chains in every repository holding it, configured or
+
+        orphaned; `?repository=` narrows to one. A VM with none lists none.'
+      operationId: list_vm_backups_api_v1_vms__uuid__backups_get
+      parameters:
+      - name: uuid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          description: Canonical UUID of the target VM (8-4-4-4-12 form).
+          title: Uuid
+        description: Canonical UUID of the target VM (8-4-4-4-12 form).
+      - name: repository
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Repository
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupList'
         '422':
           description: Validation Error
           content:

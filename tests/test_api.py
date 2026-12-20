@@ -668,10 +668,13 @@ def test_vms_are_listed_by_name_a_page_at_a_time(tmp_path):
     for bad in ("?limit=0", "?limit=5001", "?offset=-1", f"?q={'x' * 201}"):
         assert client.get(f"/api/v1/vms{bad}").status_code == 422
 
-    # One VM by its UUID, and names for the UUIDs a page shows.
+    # One VM by its UUID: the row the list gives. One not backed up is a 404.
     alpha, unknown = "a1a1a1a1-1111-1111-1111-111111111111", "ffffffff" + "-1111" * 3
-    assert names(f"?uuid={alpha}") == (1, ["alpha"])
     unknown += "-111111111111"
+    assert client.get(f"/api/v1/vms/{alpha}").json() == first
+    assert client.get(f"/api/v1/vms/{unknown}").status_code == 404
+    assert client.get("/api/v1/vms/nope").status_code == 422
+    # Names for the UUIDs a page shows.
     got = client.get(f"/api/v1/vms/names?uuid={alpha}&uuid={unknown}").json()
     assert got == {"names": {alpha: "alpha"}}
     assert client.get("/api/v1/vms/names").status_code == 422
@@ -1110,9 +1113,9 @@ def test_backup_writes_to_assigned_repository(tmp_path, monkeypatch):
         assert not (
             primary / "a1a1a1a1-1111-1111-1111-111111111111"
         ).exists()  # not the default
-        rows = c.get(
-            "/api/v1/backups?uuid=a1a1a1a1-1111-1111-1111-111111111111"
-        ).json()["backups"]
+        rows = c.get("/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups").json()[
+            "backups"
+        ]
         assert rows and all(r["repository"] == "archive" for r in rows)
 
 
@@ -1155,7 +1158,7 @@ def test_backups_list_and_detail(tmp_path):
         "20240701_000000",
     )
     c = TestClient(app)
-    chains = c.get("/api/v1/backups?uuid=a1a1a1a1-1111-1111-1111-111111111111").json()[
+    chains = c.get("/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups").json()[
         "backups"
     ]
     assert len(chains) == 1 and chains[0]["rotation"] == "20240701_000000"
@@ -1228,7 +1231,7 @@ def test_backups_aggregate_across_repositories(tmp_path):
         ],
     )
     c = TestClient(create_api_app(config=cfg, config_path=tmp_path / "config.yaml"))
-    rows = c.get("/api/v1/backups?uuid=a1a1a1a1-1111-1111-1111-111111111111").json()[
+    rows = c.get("/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups").json()[
         "backups"
     ]
     assert sorted((x["repository"], x["rotation"], x["chain"]) for x in rows) == [
@@ -1236,6 +1239,15 @@ def test_backups_aggregate_across_repositories(tmp_path):
         ("archive", "r2", "c2"),
         ("primary", "r", "c"),
     ]
+    vm = "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups"
+    one = c.get(f"{vm}?repository=primary").json()["backups"]
+    assert [(x["repository"], x["chain"]) for x in one] == [("primary", "c")]
+    assert c.get(f"{vm}?repository=nope").json() == {"backups": []}
+    # The whole catalog, or one repository of it; `uuid` is no filter of it.
+    whole = c.get("/api/v1/backups?uuid=ffffffff-1111-1111-1111-111111111111")
+    assert len(whole.json()["backups"]) == len(rows)
+    whole = c.get("/api/v1/backups?repository=archive").json()["backups"]
+    assert sorted(x["chain"] for x in whole) == ["c", "c2"]
     # r/c is in both repos → detail is ambiguous without ?repository
     assert (
         c.get(
@@ -1402,7 +1414,7 @@ def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path, monkeypatch)
             engine="rbd",
             disks={"vda": "pool/vda"},
         )
-        rows = c.get(f"/api/v1/backups?uuid={uuid}").json()["backups"]
+        rows = c.get(f"/api/v1/vms/{uuid}/backups").json()["backups"]
         assert rows[0]["engine"] == "rbd"
         # Read in the job: the restore is queued, then fails on it.
         job = c.post(f"/api/v1/vms/{uuid}/restore", json=body).json()
@@ -1873,7 +1885,7 @@ def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
         job_id = _start_backup(c).json()["id"]
         assert _wait(c, job_id) == "succeeded"
         chains = c.get(
-            "/api/v1/backups?uuid=a1a1a1a1-1111-1111-1111-111111111111"
+            "/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups"
         ).json()["backups"]
         # retention (keep 1 rotation) removed the old chain automatically
         assert len(chains) == 1 and chains[0]["rotation"] != "20200101_000000"
@@ -1922,7 +1934,7 @@ def test_delete_vm_keeps_its_backups_and_writes_meta(tmp_path):
         ).status_code
         == 204
     )
-    chains = c.get("/api/v1/backups?uuid=a1a1a1a1-1111-1111-1111-111111111111").json()[
+    chains = c.get("/api/v1/vms/a1a1a1a1-1111-1111-1111-111111111111/backups").json()[
         "backups"
     ]
     assert [ch["rotation"] for ch in chains] == ["20240701_000000", "20240601_000000"]

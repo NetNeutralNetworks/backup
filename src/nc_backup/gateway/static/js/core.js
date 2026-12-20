@@ -389,7 +389,8 @@ async function send(url, options) {
 }
 
 /* Shared response handling for every gateway fetch: 401 → login screen; error
- * bodies decoded to a detailed message (incl. pydantic 422 arrays). */
+ * bodies decoded to a detailed message (incl. pydantic 422 arrays). The error
+ * thrown carries the response's `status`. */
 async function handleResponse(response) {
   if (response.status === 401) {
     // Session expired / not logged in — drop to the login screen.
@@ -407,7 +408,7 @@ async function handleResponse(response) {
         detail = d.map((e) => `${(e.loc || []).join(".")}: ${e.msg || JSON.stringify(e)}`).join("\n");
       } else detail = d.message || JSON.stringify(d);
     } catch { /* non-JSON error body */ }
-    throw new Error(detail);
+    throw Object.assign(new Error(detail), { status: response.status });
   }
   if (response.status === 204) return null;
   const type = response.headers.get("content-type") || "";

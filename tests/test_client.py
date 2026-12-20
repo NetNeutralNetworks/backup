@@ -171,8 +171,8 @@ _WIRES = [
         {"reflect_status": True},
     ),
     (["events"], "SSE", "/api/v1/jobs/stream", {}),
-    (["backups", "list"], "GET", "/api/v1/backups", {"params": {}}),
-    (["backups", "list", "u-1"], "GET", "/api/v1/backups", {"params": {"uuid": "u-1"}}),
+    (["backups", "list"], "GET", "/api/v1/backups", {}),
+    (["backups", "list", "u-1"], "GET", "/api/v1/vms/u-1/backups", {}),
     (
         ["backups", "get", "u-1", "r", "c"],
         "GET",
