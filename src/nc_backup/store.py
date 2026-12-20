@@ -914,6 +914,8 @@ class JobStore:
             self._conn.execute(
                 "UPDATE oneoff_backups SET status = CASE "
                 "WHEN job_id IS NULL THEN 'missed' "
+                "WHEN job_id IN (SELECT id FROM jobs WHERE status = 'skipped') "
+                "THEN 'skipped' "
                 "WHEN job_id IN (SELECT id FROM jobs) THEN 'fired' "
                 "ELSE 'pending' END WHERE status = 'firing'"
             )

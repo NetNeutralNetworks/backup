@@ -1,17 +1,15 @@
-"""Backup schedules: recurring (cron) read-model + one-off (future) backups.
+"""Backup schedules: the recurring (cron) read-model and one-off backups.
 
 `GET /schedules` is the read-model behind the UI's Scheduled jobs page: every
-VM with a cron `schedule` (joined with the scheduler's next-run times) plus the
-pending/recent one-off requests.
+VM with a cron `schedule` (joined with the scheduler's next-run times) plus
+the pending one-off requests.
 
-A one-off unifies "run now" and "run later" behind one endpoint: `POST
-/schedules/oneoff` with no (or a past) `run_at` submits the backup immediately as
-a normal tracked job, while a future `run_at` persists a durable pending request
-the scheduler fires at that time (surviving restart/reload) and that
-`DELETE /schedules/oneoff/{id}` can cancel while still pending.
-
-`POST /schedules/oneoff/batch` takes several VMs. Each becomes a pending
-request whatever its `run_at`, so the call does not wait for any backup to start.
+A one-off is a backup asked for at a time: a durable request the scheduler
+fires then (surviving restart/reload), which `DELETE /schedules/oneoff/{id}`
+cancels while pending and `GET /schedules/oneoff/{id}` follows to its job.
+`POST /schedules/oneoff` takes one VM and a future time; a backup that starts
+now is `POST /vms/{uuid}/backup`. `POST /schedules/oneoff/batch` takes several
+VMs, now or later, so the call does not wait for any backup to start.
 """
 
 from __future__ import annotations
@@ -19,10 +17,10 @@ from __future__ import annotations
 import datetime
 import uuid as uuidlib
 from http import HTTPStatus
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
@@ -34,10 +32,8 @@ from .common import (
     VmUuidField,
     audit,
     effective,
-    strip_commands_unless_exposed,
     vm_or_404,
 )
-from .jobs import JobRecord
 
 router = APIRouter(
     prefix="/api/v1",
@@ -46,12 +42,22 @@ router = APIRouter(
 )
 
 
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _future(value: datetime.datetime) -> datetime.datetime:
+    if value <= _now():
+        raise ValueError("must be in the future")
+    return value
+
+
+FutureTime = Annotated[UtcTime, AfterValidator(_future)]
+
+
 class OneoffRequest(RequestModel):
     uuid: VmUuidField = Field(description="Canonical UUID of the VM to back up.")
-    run_at: UtcTime | None = Field(
-        default=None,
-        description="ISO 8601 time to run at; omitted or in the past runs immediately.",
-    )
+    run_at: FutureTime = Field(description="ISO 8601 time to run at, in the future.")
     level: BackupLevel | None = Field(
         default=None, description="Backup level override; defaults to the VM's type."
     )
@@ -61,9 +67,11 @@ class OneoffBatchRequest(RequestModel):
     uuids: list[VmUuidField] = Field(
         min_length=1, max_length=500, description="The VMs to back up, each once."
     )
-    run_at: UtcTime | None = Field(
+    # Not nullable: only a time left out means now.
+    run_at: FutureTime = Field(
         default=None,
-        description="ISO 8601 time to run at; omitted or in the past runs now.",
+        description="ISO 8601 time to run at, in the future; omitted runs now.",
+        json_schema_extra=lambda schema: schema.pop("default", None),
     )
     level: BackupLevel | None = Field(
         default=None, description="Backup level override; defaults to each VM's type."
@@ -93,11 +101,18 @@ class Oneoff(BaseModel):
     name: str | None
     level: str | None
     run_at: str
-    status: str  # pending | fired | missed | skipped | cancelled
+    status: str = Field(
+        description="`pending` until its time; `firing` while its backup is "
+        "submitted; then `fired` (a job was queued), `skipped` (the VM was busy), "
+        "`missed` (the VM is no longer backed up, or the submission failed) or "
+        "`cancelled`."
+    )
     requested_by: str | None
     created_at: str
     job_id: str | None = Field(
-        description="Reserved while firing. The job may not exist until submission completes."
+        description="Its job: reserved while `firing`, when the job may not exist "
+        "yet; the queued job once `fired`, the skipped one once `skipped`; "
+        "otherwise null."
     )
 
 
@@ -108,18 +123,6 @@ class ScheduleList(BaseModel):
 
 class OneoffBatch(BaseModel):
     oneoffs: list[Oneoff]
-
-
-class OneoffOutcome(BaseModel):
-    """Immediate runs carry the started job; future ones the persisted one-off."""
-
-    mode: str  # started | scheduled
-    job: JobRecord | None = None
-    oneoff: Oneoff | None = None
-
-
-def _now() -> datetime.datetime:
-    return datetime.datetime.now(datetime.UTC)
 
 
 def _schedule(
@@ -186,48 +189,20 @@ def list_schedules(request: Request) -> dict[str, Any]:
     return {"recurring": recurring, "oneoff": pending}
 
 
-# exclude_unset: the outcome carries `job` or `oneoff`, never a null other half.
 @router.post(
-    "/schedules/oneoff",
-    response_model=OneoffOutcome,
-    status_code=HTTPStatus.ACCEPTED,
-    response_model_exclude_unset=True,
+    "/schedules/oneoff", response_model=Oneoff, status_code=HTTPStatus.ACCEPTED
 )
-async def create_oneoff(
+def create_oneoff(
     request: Request,
     body: OneoffRequest,
     ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
 ) -> Any:
-    """Run a backup now (no/past `run_at`) or schedule one for a future time.
-
-    An immediate run returns its queued job, which finds its VM itself: one
-    that can't start shows as a failed job. A future run persists a pending
-    one-off (409 if the VM is busy only applies to the immediate path)."""
+    """Schedule a backup of one VM for a future time: a pending one-off. A
+    backup that starts now is `POST /vms/{uuid}/backup`."""
     state = request.app.state
-    cluster, vm = vm_or_404(state, body.uuid)
+    target = vm_or_404(state, body.uuid)
     level = body.level.value if body.level else None
-
-    run_at = body.run_at
-    if run_at is None or run_at <= _now():
-        # Immediate: a normal tracked backup (JobConflict → 409 via app handler).
-        job = await state.jobs.submit_backup(
-            cluster, vm, level, requested_by=ident.subject
-        )
-        audit(
-            state,
-            ident,
-            "job.backup.start",
-            target=body.uuid,
-            detail=f"job={job.id}" + (f" level={level}" if level else ""),
-        )
-        return {
-            "mode": "started",
-            "job": strip_commands_unless_exposed(state, job.summary()),
-        }
-
-    # Future: persist a durable pending request and register its trigger.
-    (row,) = _schedule(state, ident, [(cluster, vm)], level, run_at)
-    return {"mode": "scheduled", "oneoff": row}
+    return _schedule(state, ident, [target], level, body.run_at)[0]
 
 
 @router.post(
@@ -240,15 +215,23 @@ def create_oneoff_batch(
     body: OneoffBatchRequest,
     ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
 ) -> Any:
-    """Back up several VMs, now or at `run_at`: one pending one-off each, which
-    the scheduler fires. An unknown VM refuses the whole request (404). A VM
-    that is busy or can't start when its turn comes shows as a skipped or
-    failed job."""
+    """Back up several VMs, now or at a future `run_at`: one pending one-off
+    each, which the scheduler fires. An unknown VM refuses the whole request
+    (404). A VM that is busy or can't start when its turn comes shows as a
+    skipped or failed job."""
     state = request.app.state
     targets = [vm_or_404(state, uuid) for uuid in body.uuids]
-    run_at = body.run_at or _now()
     level = body.level.value if body.level else None
-    return {"oneoffs": _schedule(state, ident, targets, level, max(run_at, _now()))}
+    return {"oneoffs": _schedule(state, ident, targets, level, body.run_at or _now())}
+
+
+@router.get("/schedules/oneoff/{oneoff_id}", response_model=Oneoff)
+def get_oneoff(request: Request, oneoff_id: str) -> Any:
+    """One one-off, whatever its status, with the job it led to; 404 unknown."""
+    row = request.app.state.jobs.get_oneoff(oneoff_id)
+    if row is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown one-off '{oneoff_id}'")
+    return row
 
 
 @router.delete("/schedules/oneoff/{oneoff_id}", status_code=HTTPStatus.NO_CONTENT)

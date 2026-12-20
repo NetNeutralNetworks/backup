@@ -250,7 +250,8 @@ class BackupScheduler:
         """Queue a scheduled backup. A VM that is busy gets a skipped job. A
         backup that then can't start fails its job, so it shows in history and
         alerts, or skips it when the VM is stopped and the cluster leaves
-        stopped VMs out. Returns ("fired", job) or ("skipped", None)."""
+        stopped VMs out. Returns ("fired", job) or ("skipped", its skipped
+        job), which takes `job_id` too."""
 
         def skip_reason(exc: Exception) -> str | None:
             stopped = (
@@ -273,15 +274,10 @@ class BackupScheduler:
             )
             return "fired", job
         except JobConflict as exc:
-            await self._record_skipped(
-                cluster,
-                vm,
-                f"skipped: {exc}",
-                requested_by,
-                what,
-                recurring,
+            skipped = await self._record_skipped(
+                cluster, vm, f"skipped: {exc}", requested_by, what, recurring, job_id
             )
-            return "skipped", None
+            return "skipped", skipped
 
     async def _record_skipped(
         self,
@@ -291,14 +287,21 @@ class BackupScheduler:
         requested_by: str,
         what: str,
         recurring: tuple[str, str] | None,
-    ) -> None:
+        job_id: str | None = None,
+    ) -> Job | None:
         logger.info("%s %s", what, reason)
         try:
-            await self._jobs.record_skipped_backup(
-                cluster, vm, reason, requested_by=requested_by, recurring=recurring
+            return await self._jobs.record_skipped_backup(
+                cluster,
+                vm,
+                reason,
+                requested_by=requested_by,
+                recurring=recurring,
+                job_id=job_id,
             )
         except Exception:  # pragma: no cover - defensive
             logger.exception("could not record skipped %s", what)
+            return None
 
     def next_runs(self) -> dict[str, str | None]:
         runs: dict[str, str | None] = {}

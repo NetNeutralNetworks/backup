@@ -1,4 +1,4 @@
-"""Job history, logs and SSE streaming, and the verify trigger."""
+"""Job history, logs and SSE streaming, and the backup and verify triggers."""
 
 from __future__ import annotations
 
@@ -9,11 +9,12 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from fastapi.sse import EventSourceResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Cluster
+from ..jobs.engine import BackupLevel
 from .common import (
     RequestModel,
     ChainComponent,
@@ -26,6 +27,7 @@ from .common import (
     orphan_vm,
     sse_events,
     strip_commands_unless_exposed,
+    vm_or_404,
 )
 
 router = APIRouter(
@@ -67,6 +69,12 @@ class JobPage(BaseModel):
 class CancelAck(BaseModel):
     status: str  # "cancelling"
     id: str
+
+
+class BackupRequest(RequestModel):
+    level: BackupLevel | None = Field(
+        default=None, description="Backup level override; defaults to the VM's type."
+    )
 
 
 class VerifyRequest(RequestModel):
@@ -198,6 +206,39 @@ async def stream_job(request: Request, job_id: str) -> Any:
     async with contextlib.aclosing(sse_events(state, source)) as events:
         async for event in events:
             yield event
+
+
+@router.post(
+    "/vms/{uuid}/backup",
+    response_model=JobRecord,
+    response_model_exclude_unset=True,
+    status_code=HTTPStatus.ACCEPTED,
+)
+async def trigger_backup(
+    request: Request,
+    uuid: VmUuid,
+    body: BackupRequest | None = None,
+    ident: CallerIdentity = Depends(require_perm(Permission.BACKUP_RUN)),
+) -> Any:
+    """Back a VM up now and answer with its queued job. 409 if busy. The job
+    finds its VM itself: a backup that can't start shows as a failed job."""
+    state = request.app.state
+    cluster, vm = vm_or_404(state, uuid)
+    level = body.level.value if body and body.level else None
+    job = await state.jobs.submit_backup(
+        cluster,
+        vm,
+        level,
+        requested_by=ident.subject,
+        accepted=lambda job: audit(
+            state,
+            ident,
+            "job.backup.start",
+            target=uuid,
+            detail=f"job={job.id}" + (f" level={level}" if level else ""),
+        ),
+    )
+    return strip_commands_unless_exposed(state, job.summary())
 
 
 @router.post(

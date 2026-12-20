@@ -864,11 +864,8 @@ _BACKUP_VM = "a1a1a1a1-1111-1111-1111-111111111111"
 
 
 def _start_backup(client, uuid=_BACKUP_VM, **body):
-    """Start an immediate (run-now) backup via the unified one-off endpoint.
-
-    Returns the raw response. Immediate one-offs answer 202 with
-    `{"mode":"started","job":{...}}` — read `.json()["job"]["id"]` for the job."""
-    return client.post("/api/v1/schedules/oneoff", json={"uuid": uuid, **body})
+    """Start a backup now. Returns the raw response: 202 with the job."""
+    return client.post(f"/api/v1/vms/{uuid}/backup", json=body)
 
 
 def test_backup_runs_and_streams(tmp_path, monkeypatch):
@@ -877,7 +874,7 @@ def test_backup_runs_and_streams(tmp_path, monkeypatch):
     ) as c:
         resp = _start_backup(c)
         assert resp.status_code == 202
-        job_id = resp.json()["job"]["id"]
+        job_id = resp.json()["id"]
         assert _wait(c, job_id) == "succeeded"
 
         text = c.get(f"/api/v1/jobs/{job_id}/stream").text
@@ -922,7 +919,7 @@ def test_backup_progress_frames_stream_as_progress_not_lines(tmp_path, monkeypat
         "exit 0\n",
     )
     with _backup_client(tmp_path, stub, monkeypatch) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
+        job_id = _start_backup(c).json()["id"]
         assert _wait(c, job_id) == "succeeded"
         text = c.get(f"/api/v1/jobs/{job_id}/stream").text
         # \n-terminated bar lines are still progress events, not committed lines.
@@ -950,7 +947,7 @@ def test_backup_without_a_repository_fails_its_job(tmp_path, monkeypatch):
     with TestClient(create_api_app(config=cfg, config_path=tmp_path / "c.yaml")) as c:
         started = _start_backup(c)
         assert started.status_code == 202
-        job_id = started.json()["job"]["id"]
+        job_id = started.json()["id"]
         assert _wait(c, job_id) == "failed"
         error = c.get(f"/api/v1/jobs/{job_id}").json()["error"]
         assert error == "failed to start: no backup repository is configured"
@@ -960,7 +957,7 @@ def test_manual_level_override_reaches_command(tmp_path, monkeypatch):
     args_file = tmp_path / "args.txt"
     stub = _stub(tmp_path, f'echo "$@" > {args_file}\nexit 0\n')
     with _backup_client(tmp_path, stub, monkeypatch) as c:
-        job_id = _start_backup(c, level="full").json()["job"]["id"]
+        job_id = _start_backup(c, level="full").json()["id"]
         assert _wait(c, job_id) == "succeeded"
     assert "--level full" in args_file.read_text()
 
@@ -986,7 +983,7 @@ def test_conflict_distinguishes_planning_from_catalog_maintenance(tmp_path):
 def test_one_job_per_vm_and_cancel(tmp_path, monkeypatch):
     slow = _stub(tmp_path, "for i in $(seq 1 200); do sleep 0.1; done\n")
     with _backup_client(tmp_path, slow, monkeypatch) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
+        job_id = _start_backup(c).json()["id"]
         for _ in range(100):  # wait until running
             if c.get(f"/api/v1/jobs/{job_id}").json()["status"] == "running":
                 break
@@ -1003,13 +1000,13 @@ def test_one_job_per_vm_and_cancel(tmp_path, monkeypatch):
         # uuid is freed, so a new backup is accepted
         again = _start_backup(c)
         assert again.status_code == 202
-        c.post(f"/api/v1/jobs/{again.json()['job']['id']}/cancel")
+        c.post(f"/api/v1/jobs/{again.json()['id']}/cancel")
 
 
 def test_job_history_persists_across_restart(tmp_path, monkeypatch):
     stub = _stub(tmp_path, "echo hi\nexit 0\n")
     with _backup_client(tmp_path, stub, monkeypatch) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
+        job_id = _start_backup(c).json()["id"]
         assert _wait(c, job_id) == "succeeded"
 
     # A fresh app on the same backup dir reads the same SQLite history.
@@ -1105,7 +1102,7 @@ def test_backup_writes_to_assigned_repository(tmp_path, monkeypatch):
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
+        job_id = _start_backup(c).json()["id"]
         assert _wait(c, job_id) == "succeeded"
         assert (
             archive / "a1a1a1a1-1111-1111-1111-111111111111"
@@ -1873,7 +1870,7 @@ def test_retention_applied_after_successful_backup(tmp_path, monkeypatch):
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
+        job_id = _start_backup(c).json()["id"]
         assert _wait(c, job_id) == "succeeded"
         chains = c.get(
             "/api/v1/backups?uuid=a1a1a1a1-1111-1111-1111-111111111111"
@@ -2239,7 +2236,7 @@ def test_orphan_restore(tmp_path, monkeypatch):
 def test_job_records_and_exposes_commands(tmp_path, monkeypatch):
     stub = _stub(tmp_path, "echo hi\nexit 0\n")
     with _backup_client(tmp_path, stub, monkeypatch) as c:
-        job_id = _start_backup(c).json()["job"]["id"]
+        job_id = _start_backup(c).json()["id"]
         assert _wait(c, job_id) == "succeeded"
         commands = c.get(f"/api/v1/jobs/{job_id}").json()["commands"]
         assert any(cmd["phase"] == "backup" and stub in cmd["argv"] for cmd in commands)
@@ -2275,7 +2272,7 @@ def test_expose_commands_false_hides_them(tmp_path, monkeypatch):
     with TestClient(
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
-        submitted = _start_backup(c).json()["job"]
+        submitted = _start_backup(c).json()
         job_id = submitted["id"]
         # The submit response is a job summary too — it must not leak them.
         assert "commands" not in submitted

@@ -3160,14 +3160,9 @@ paths:
       tags:
       - schedules
       summary: Create Oneoff
-      description: 'Run a backup now (no/past `run_at`) or schedule one for a future time.
+      description: 'Schedule a backup of one VM for a future time: a pending one-off. A
 
-
-        An immediate run returns its queued job, which finds its VM itself: one
-
-        that can''t start shows as a failed job. A future run persists a pending
-
-        one-off (409 if the VM is busy only applies to the immediate path).'
+        backup that starts now is `POST /vms/{uuid}/backup`.'
       operationId: create_oneoff_api_v1_schedules_oneoff_post
       requestBody:
         content:
@@ -3181,7 +3176,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/OneoffOutcome'
+                $ref: '#/components/schemas/Oneoff'
         '422':
           description: Validation Error
           content:
@@ -3193,13 +3188,13 @@ paths:
       tags:
       - schedules
       summary: Create Oneoff Batch
-      description: 'Back up several VMs, now or at `run_at`: one pending one-off each, which
+      description: 'Back up several VMs, now or at a future `run_at`: one pending one-off
 
-        the scheduler fires. An unknown VM refuses the whole request (404). A VM
+        each, which the scheduler fires. An unknown VM refuses the whole request
 
-        that is busy or can''t start when its turn comes shows as a skipped or
+        (404). A VM that is busy or can''t start when its turn comes shows as a
 
-        failed job.'
+        skipped or failed job.'
       operationId: create_oneoff_batch_api_v1_schedules_oneoff_batch_post
       requestBody:
         content:
@@ -3221,6 +3216,32 @@ paths:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
   /api/v1/schedules/oneoff/{oneoff_id}:
+    get:
+      tags:
+      - schedules
+      summary: Get Oneoff
+      description: One one-off, whatever its status, with the job it led to; 404 unknown.
+      operationId: get_oneoff_api_v1_schedules_oneoff__oneoff_id__get
+      parameters:
+      - name: oneoff_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Oneoff Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Oneoff'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
     delete:
       tags:
       - schedules
@@ -3584,6 +3605,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmNames'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/vms/{uuid}/backup:
+    post:
+      tags:
+      - jobs
+      summary: Trigger Backup
+      description: 'Back a VM up now and answer with its queued job. 409 if busy. The job
+
+        finds its VM itself: a backup that can''t start shows as a failed job.'
+      operationId: trigger_backup_api_v1_vms__uuid__backup_post
+      parameters:
+      - name: uuid
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          description: Canonical UUID of the target VM (8-4-4-4-12 form).
+          title: Uuid
+        description: Canonical UUID of the target VM (8-4-4-4-12 form).
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/BackupRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobRecord'
         '422':
           description: Validation Error
           content:
@@ -4238,6 +4299,16 @@ components:
       - dir
       title: BackupRepository
       description: 'A backup destination: a named directory with its own concurrency cap.'
+    BackupRequest:
+      properties:
+        level:
+          anyOf:
+          - $ref: '#/components/schemas/BackupLevel'
+          - type: 'null'
+          description: Backup level override; defaults to the VM's type.
+      additionalProperties: false
+      type: object
+      title: BackupRequest
     BackupRow:
       properties:
         rotation:
@@ -6696,6 +6767,9 @@ components:
         status:
           type: string
           title: Status
+          description: '`pending` until its time; `firing` while its backup is submitted; then `fired`
+            (a job was queued), `skipped` (the VM was busy), `missed` (the VM is no longer backed up,
+            or the submission failed) or `cancelled`.'
         requested_by:
           anyOf:
           - type: string
@@ -6709,7 +6783,8 @@ components:
           - type: string
           - type: 'null'
           title: Job Id
-          description: Reserved while firing. The job may not exist until submission completes.
+          description: 'Its job: reserved while `firing`, when the job may not exist yet; the queued job
+            once `fired`, the skipped one once `skipped`; otherwise null.'
       type: object
       required:
       - id
@@ -6746,12 +6821,10 @@ components:
           title: Uuids
           description: The VMs to back up, each once.
         run_at:
-          anyOf:
-          - type: string
-            format: date-time
-          - type: 'null'
+          type: string
+          format: date-time
           title: Run At
-          description: ISO 8601 time to run at; omitted or in the past runs now.
+          description: ISO 8601 time to run at, in the future; omitted runs now.
         level:
           anyOf:
           - $ref: '#/components/schemas/BackupLevel'
@@ -6762,24 +6835,6 @@ components:
       required:
       - uuids
       title: OneoffBatchRequest
-    OneoffOutcome:
-      properties:
-        mode:
-          type: string
-          title: Mode
-        job:
-          anyOf:
-          - $ref: '#/components/schemas/JobRecord'
-          - type: 'null'
-        oneoff:
-          anyOf:
-          - $ref: '#/components/schemas/Oneoff'
-          - type: 'null'
-      type: object
-      required:
-      - mode
-      title: OneoffOutcome
-      description: Immediate runs carry the started job; future ones the persisted one-off.
     OneoffRequest:
       properties:
         uuid:
@@ -6788,12 +6843,10 @@ components:
           title: Uuid
           description: Canonical UUID of the VM to back up.
         run_at:
-          anyOf:
-          - type: string
-            format: date-time
-          - type: 'null'
+          type: string
+          format: date-time
           title: Run At
-          description: ISO 8601 time to run at; omitted or in the past runs immediately.
+          description: ISO 8601 time to run at, in the future.
         level:
           anyOf:
           - $ref: '#/components/schemas/BackupLevel'
@@ -6803,6 +6856,7 @@ components:
       type: object
       required:
       - uuid
+      - run_at
       title: OneoffRequest
     OrphanList:
       properties:

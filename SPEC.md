@@ -1551,15 +1551,19 @@ distinct `command` events on the stream; suppressed by
 
 ## 9. Backup, restore, catalog, storage, scheduling
 
-- **Manual backup:** `POST /schedules/oneoff {uuid, level?}` with no (or a past)
-  `run_at` — `level` ∈ `auto|full|inc|diff|copy` overrides the VM's `type`. 409 if
+- **Manual backup:** `POST /vms/{uuid}/backup {level?}` starts one now —
+  `level` ∈ `auto|full|inc|diff|copy` overrides the VM's `type`. 409 if
   busy. The answer is the queued job (§6): what keeps it from starting shows
   as that job failing, not as an error of the request. Subject to the free-space guard, the per-VM `threshold` (may end
-  `skipped`), and a post-backup verify phase (§6). A future `run_at` schedules it
-  instead (§ scheduling).
+  `skipped`), and a post-backup verify phase (§6).
+- **A backup later:** `POST /schedules/oneoff {uuid, run_at, level?}` persists
+  a pending one-off the scheduler fires at `run_at`, which must be in the
+  future (422 otherwise). The answer is the one-off;
+  `GET /schedules/oneoff/{id}` follows it through `firing` to `fired` or
+  `skipped`, each with the `job_id` of its job, or to `missed` or `cancelled`.
 - **Several VMs at once:** `POST /schedules/oneoff/batch {uuids, level?,
   run_at?}` (1–500 VMs, each once). Every VM becomes a pending one-off, due
-  now when `run_at` is omitted or past, and the scheduler queues a job for each. An unknown VM refuses the whole request
+  now when `run_at` is omitted, else at that future time, and the scheduler queues a job for each. An unknown VM refuses the whole request
   (404). A VM that is busy when its turn comes is recorded `skipped`, one that
   can't start as a failed job. The web UI's VMs page sends this for the VMs
   selected there, `nbctl backup` for more than one uuid.
@@ -1772,9 +1776,12 @@ distinct `command` events on the stream; suppressed by
 
 - **One-off recovery.** Claiming a pending request reserves its `job_id`.
   While `firing`, the job may not yet exist. On restart, a matching job
-  completes the claim. A reserved ID without a job returns to pending.
+  completes the claim, as `skipped` when that job is, else `fired`. A
+  reserved ID without a job returns to pending.
   A claim without a reserved ID becomes `missed` to avoid duplicate backups.
   A submission that fails while the service runs marks the request `missed`.
+  A request whose VM is busy becomes `skipped` and keeps the reserved ID: it
+  is the ID of the skipped job.
 
 ### Metrics
 
@@ -1875,8 +1882,10 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /virtual-infrastructure/{name}/vms?refresh=` | its VMs, each with the `cluster`/`hypervisor` running its domain and `configured` (backed up) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
 | `GET /schedules` | recurring cron schedules (with next-run times) + every pending one-off backup (started ones are in the job history) |
-| `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |
-| `POST /schedules/oneoff/batch` | a pending one-off for each of several VMs (`{uuids, run_at?, level?}`; all or none); needs `backup.run` |
+| `POST /vms/{uuid}/backup` | back a VM up now (`{level?}`): the queued job (202), 409 if busy; needs `backup.run` |
+| `POST /schedules/oneoff` | schedule a backup for later (`{uuid, run_at, level?}`, `run_at` in the future): the pending one-off; needs `backup.run` |
+| `POST /schedules/oneoff/batch` | a pending one-off for each of several VMs (`{uuids, run_at?, level?}`; no `run_at` is now, a given one is in the future; all or none); needs `backup.run` |
+| `GET /schedules/oneoff/{id}` | one one-off in any status (`pending`, `firing`, `fired`, `skipped`, `missed`, `cancelled`) with the `job_id` of its job |
 | `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
@@ -1908,7 +1917,7 @@ Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
 failure → 422. VM uuids and `rotation`/`chain` components are validated at the
 boundary (malformed → 422); catalog re-checks path components before touching
 disk. A request body with a field its model does not declare is a 422, as is a
-`run_at` that is not ISO 8601 text.
+`run_at` that is not ISO 8601 text or not in the future.
 
 ---
 
@@ -1939,9 +1948,10 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
   validate-everywhere / apply / verify semantics as `POST /fleet/config` and
   requires an explicit `--servers` list.
 
-- `backup <uuid> --follow` triggers then streams the job in one command;
-  `verify` supports `--follow` the same way. `backup <uuid> <uuid>…` queues
-  one backup per VM (`POST /schedules/oneoff/batch`) and takes no `--follow`.
+- `backup <uuid> --follow` triggers then streams the job in one command
+  (`POST /vms/{uuid}/backup`); `verify` supports `--follow` the same way.
+  `backup <uuid> --at` schedules a one-off and `backup <uuid> <uuid>…` queues
+  one backup per VM (`POST /schedules/oneoff/batch`); neither takes `--follow`.
 - `restore <uuid>` takes the chain (`--rotation`, `--chain`, `--repository`,
   `--until`), the target (`--target-cluster`, `--target`, `--mode`,
   `--redefine`) and what the restore changes: `--pool`, `--disk-pool DEV=POOL`
