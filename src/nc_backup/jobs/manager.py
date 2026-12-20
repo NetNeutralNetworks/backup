@@ -199,6 +199,8 @@ class JobManager(
         # Catalog mutations also run in worker threads.
         self._active_lock = threading.Lock()
         self._active: dict[str, str | VmReservation] = {}
+        # Submissions whose store write is under way (`_accept`).
+        self._submissions: set[asyncio.Future] = set()
         # Estimated bytes reserved by non-terminal backups
         # (job_id -> (repository_name, bytes)), summed PER REPOSITORY by the
         # free-space guard so concurrent/queued backups to the same repository
@@ -1080,6 +1082,11 @@ class JobManager(
 
     async def shutdown(self) -> None:
         """Drain active jobs, leaving queued backups for resume_queued."""
+        # A submission under way starts its jobs once stored: they are drained
+        # with the rest. Shielded: cancelling the shutdown must not stop one.
+        await asyncio.gather(
+            *map(asyncio.shield, self._submissions), return_exceptions=True
+        )
         await asyncio.sleep(0)  # let newly submitted tasks enter _run
         tasks = []
         for job in list(self._jobs.values()):

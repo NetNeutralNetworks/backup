@@ -1626,8 +1626,15 @@ distinct `command` events on the stream; suppressed by
 - **Several VMs at once:** `POST /restores/batch {restores: [{uuid, …}]}`
   (1–100, each a restore body with its VM's `uuid`) queues one restore job
   per VM. `redefine` and mode `replace` are refused (422): a batch writes
-  over no VM or disk. Every request is checked as a single restore's is at
-  submit before any is queued (400 names the VM).
+  over no VM or disk. The batch is accepted whole or not at all: every VM is
+  reserved and every request checked as a single restore's is at submit, then
+  the jobs are stored in one write and only then started. A busy VM (409) or
+  a refused request (400, naming the VM) queues nothing and frees every VM.
+  A job that fails after that fails alone. The write, the start and the
+  audit entry run to their end though the request is cancelled meanwhile, as
+  they do for a backup and a verify: a stored job always starts and is
+  audited. Shutdown waits for a submission under way, then drains the jobs
+  it started with the rest.
 - **In the web UI** a restore takes five steps: source (restore point,
   result, disks), target (KVM cluster or CloudStack, zone, host, name, owner,
   offering, template), storage (a pool per disk), network (what each NIC connects to,
@@ -1859,7 +1866,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `POST /vms/{uuid}/verify` | verify a chain on demand (202) |
 | `POST /vms/{uuid}/restore` | restore job (202) |
 | `POST /vms/{uuid}/restore/check` | whether that restore would start: `{ok, error, hypervisor}`; nothing is queued |
-| `POST /restores/batch` | one restore job per VM (`{restores: [{uuid, …}]}`; all checked before any is queued; no `redefine` or `replace`) |
+| `POST /restores/batch` | one restore job per VM (`{restores: [{uuid, …}]}`), all or none: every VM is reserved and every request checked before any is queued, so a busy VM (409) or a refused request (400) queues nothing; no `redefine` or `replace` |
 | `GET /vms/{uuid}/backups/{rotation}/{chain}/source?until=&target_cluster=` | what a restore point holds: name, disks, NICs and, for a zone, the VM as CloudStack describes it; needs `restore.run` |
 | `GET /vms/{uuid}/location` | which hypervisor currently defines the VM, its `engine` (by its disks) and any `problem` that keeps it from being backed up |
 | `GET /backups?uuid=&repository=` | list chains (unfiltered = whole catalog) |

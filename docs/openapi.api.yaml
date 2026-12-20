@@ -3110,13 +3110,15 @@ paths:
       tags:
       - jobs
       summary: Batch Restore
-      description: 'Queue one restore per VM, each with its own `RestoreRequest`. No VM or
+      description: 'Queue one restore per VM, each with its own `RestoreRequest`, all or
 
-        disk is replaced: `redefine` and mode `replace` are refused. Every request
+        none. No VM or disk is replaced: `redefine` and mode `replace` are refused.
 
-        is checked as `POST /vms/{uuid}/restore` checks it before any is queued;
+        Every VM is reserved and every request checked as `POST /vms/{uuid}/restore`
 
-        409 names a VM that is busy.'
+        checks it before any is queued: 409 names a VM that is busy, 400 one whose
+
+        request is refused.'
       operationId: batch_restore_api_v1_restores_batch_post
       requestBody:
         content:

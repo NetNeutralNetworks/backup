@@ -19,7 +19,8 @@ from ..config import Cluster, Vm
 from ..hypervisor import discovery, nics
 from ..jobs import cloudstack as cs_jobs
 from ..jobs.changes import Changes, NicChoice
-from ..jobs.errors import JobError
+from ..jobs.errors import JobError, RestoreRefused
+from ..jobs.job import Job
 from ..repository import catalog
 from ..virtual_infrastructure.restore import VmSpec
 from .common import (
@@ -301,20 +302,23 @@ async def trigger_restore(
     )
     try:
         job = await state.jobs.submit_restore(
-            cluster, vm, requested_by=ident.subject, **body.submit()
+            cluster,
+            vm,
+            requested_by=ident.subject,
+            accepted=lambda job: audit(
+                state,
+                ident,
+                "job.restore.start",
+                target=uuid,
+                detail=(
+                    f"job={job.id} mode={body.mode.value} pool={body.pool} "
+                    f"target={cluster.name}/{body.target_hypervisor or '-'}"
+                ),
+            ),
+            **body.submit(),
         )
     except ValueError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
-    audit(
-        state,
-        ident,
-        "job.restore.start",
-        target=uuid,
-        detail=(
-            f"job={job.id} mode={body.mode.value} pool={body.pool} "
-            f"target={cluster.name}/{body.target_hypervisor or '-'}"
-        ),
-    )
     return strip_commands_unless_exposed(state, job.summary())
 
 
@@ -352,37 +356,38 @@ async def batch_restore(
     body: BatchRestoreRequest,
     ident: CallerIdentity = Depends(require_perm(Permission.RESTORE_RUN)),
 ) -> Any:
-    """Queue one restore per VM, each with its own `RestoreRequest`. No VM or
-    disk is replaced: `redefine` and mode `replace` are refused. Every request
-    is checked as `POST /vms/{uuid}/restore` checks it before any is queued;
-    409 names a VM that is busy."""
+    """Queue one restore per VM, each with its own `RestoreRequest`, all or
+    none. No VM or disk is replaced: `redefine` and mode `replace` are refused.
+    Every VM is reserved and every request checked as `POST /vms/{uuid}/restore`
+    checks it before any is queued: 409 names a VM that is busy, 400 one whose
+    request is refused."""
     state = request.app.state
     targets = [
         _restore_target_vm(state, r.uuid, r.target_cluster, r.target_hypervisor)
         for r in body.restores
     ]
-    try:
-        for (cluster, vm), r in zip(targets, body.restores):
-            await state.jobs.check_restore_request(cluster, vm, **r.submit())
-    except ValueError as exc:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, f"VM {r.uuid}: {exc}")
-    jobs = []
-    for (cluster, vm), r in zip(targets, body.restores):
-        try:
-            job = await state.jobs.submit_restore(
-                cluster, vm, requested_by=ident.subject, **r.submit()
+
+    def audited(jobs: list[Job]) -> None:
+        for job, (cluster, _), r in zip(jobs, targets, body.restores):
+            audit(
+                state,
+                ident,
+                "job.restore.start",
+                target=r.uuid,
+                detail=f"job={job.id} mode={r.mode.value} batch target={cluster.name}",
             )
-        except ValueError as exc:  # changed since the check
-            raise HTTPException(HTTPStatus.BAD_REQUEST, f"VM {r.uuid}: {exc}")
-        audit(
-            state,
-            ident,
-            "job.restore.start",
-            target=r.uuid,
-            detail=f"job={job.id} mode={r.mode.value} batch target={cluster.name}",
+
+    try:
+        jobs = await state.jobs.submit_restores(
+            [(c, vm, r.submit()) for (c, vm), r in zip(targets, body.restores)],
+            requested_by=ident.subject,
+            accepted=audited,
         )
-        jobs.append(strip_commands_unless_exposed(state, job.summary()))
-    return {"jobs": jobs}
+    except RestoreRefused as exc:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, f"VM {exc.uuid}: {exc}")
+    return {
+        "jobs": [strip_commands_unless_exposed(state, job.summary()) for job in jobs]
+    }
 
 
 @router.get(
