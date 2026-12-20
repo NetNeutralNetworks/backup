@@ -19,7 +19,7 @@ from nc_backup.config import AppConfig, Hypervisor
 from nc_backup.hypervisor import console, discovery, nics
 from nc_backup.jobs.changes import Changes, NicChoice, check
 from nc_backup.jobs.manager import JobManager
-from nc_backup.routers import clusters as clusters_router
+from nc_backup.routers import cloudstack as cloudstack_router
 from nc_backup.virtual_infrastructure import lookup
 
 UUID = "a1a1a1a1-1111-4111-8111-111111111111"
@@ -620,7 +620,7 @@ def test_a_zones_lists_are_served(tmp_path, monkeypatch):
         ],
     )
     api = FakeCloudStack(lists=LISTS)
-    monkeypatch.setattr(clusters_router, "Api", api)
+    monkeypatch.setattr(cloudstack_router, "Api", api)
     base = "/api/v1/clusters/zone/cloudstack"
     # These lookups don't need the background inventory poller.
     c = _client(cfg, tmp_path)

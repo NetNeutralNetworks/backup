@@ -38,7 +38,6 @@ from ..config import (
     AppConfig,
     BackupRepository,
     Cluster,
-    CoreConfig,
     Hypervisor,
     Vm,
     masked_secret_fields,
@@ -88,25 +87,6 @@ def _chain_component(value: str) -> str:
 # boundary (422); catalog re-checks before touching disk (defense in depth).
 ChainComponent = Annotated[str, AfterValidator(_chain_component)]
 
-# The `/config` API manages `backup_server.config` — these sections
-# (system, backup, runner, notifications, api), each viewable and replaceable on
-# its own. `repositories` and `clusters` have their own resources and are edited
-# outside `/config`.
-CONFIG_SECTIONS = tuple(CoreConfig.model_fields)
-
-
-def _changed_leaf_paths(old: Any, new: Any, prefix: str = "") -> list[str]:
-    """Dotted paths of every leaf differing between two config dumps. Recurses into
-    dicts; scalars and lists compare as whole leaves, so a changed `clusters` list
-    yields just `clusters` while nested objects yield `backup.retention.count`."""
-    if isinstance(old, dict) and isinstance(new, dict):
-        changed: list[str] = []
-        for key in old.keys() | new.keys():
-            sub = f"{prefix}.{key}" if prefix else key
-            changed.extend(_changed_leaf_paths(old.get(key), new.get(key), sub))
-        return changed
-    return [prefix] if old != new else []
-
 
 def audit(
     state: State,
@@ -117,25 +97,6 @@ def audit(
 ) -> None:
     """Record one audit row for a mutating action (best-effort; never raises)."""
     state.jobs.record_audit(ident.subject, ident.mechanism, action, target, detail)
-
-
-def config_change_detail(old: AppConfig, new: AppConfig) -> str | None:
-    """Audit detail for a config write: the changed dotted paths. Field names only,
-    never values, so secrets can't leak into the audit log; capped so a sweeping
-    edit doesn't balloon the row."""
-    changed = sorted(
-        _changed_leaf_paths(
-            old.config.model_dump(mode="json"), new.config.model_dump(mode="json")
-        )
-    )
-    if not changed:
-        return None
-    head, rest = changed[:8], len(changed) - 8
-    return ", ".join(head) + (f", … +{rest} more" if rest > 0 else "")
-
-
-def unknown_section(section: str) -> str:
-    return f"unknown config section '{section}'; valid: {', '.join(CONFIG_SECTIONS)}"
 
 
 def index_by(items: list, attr: str, value: str) -> int:
@@ -344,20 +305,6 @@ def save_clusters(state: State, clusters: list[Cluster]) -> None:
     persist_config(state, validated_config(state, data))
 
 
-def save_repositories(
-    state: State, repositories: list[BackupRepository], default_repository: str | None
-) -> None:
-    """Rebuild + re-validate the whole config (enforces unique repo names, the
-    default-repository rule, and VM references) then persist atomically.
-    `state.config_lock` must be held."""
-    data = state.config.model_dump(mode="json")
-    data["repositories"] = {
-        "repositories": [dump(r) for r in repositories],
-        "default_repository": default_repository,
-    }
-    persist_config(state, validated_config(state, data))
-
-
 def repository_or_404(state: State, name: str) -> BackupRepository:
     repo = state.config.repositories.repository_by_name(name)
     if repo is None:
@@ -523,4 +470,21 @@ def orphan_vm_backups(state: State, cluster: Cluster, vm: Vm) -> str | None:
         )
     return catalog.orphan_vm(
         repo.dir, vm.uuid, name=vm.name, cluster=cluster.name, raw=vm.raw
+    )
+
+
+def orphan_vm(state: Any, uuid: str) -> Vm:
+    """Build a Vm from an orphan's backup metadata (backups on disk, gone from
+    config). Raises 404 if the uuid has no backups anywhere."""
+    repos = repositories_for_uuid(state, uuid)  # every repo holding the orphan
+    if not repos:
+        raise HTTPException(
+            HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}' and no backups on disk"
+        )
+    meta = catalog.read_meta(repos[0][1], uuid) or {}  # first repo's meta.json
+    last_name = meta.get("name")
+    return Vm(
+        uuid=uuid,
+        name=last_name if isinstance(last_name, str) else None,
+        raw=bool(meta.get("raw", False)),
     )
