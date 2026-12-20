@@ -28,6 +28,7 @@ from ..config import (
     Cluster,
     Hypervisor,
     VirtualInfrastructure,
+    Vm,
     qemu_ssh_dir,
     qemu_tls_dir,
     state_dir,
@@ -208,6 +209,25 @@ def zone_hosts(cluster: Cluster, seen: Seen | None) -> list[Host]:
     return out
 
 
+def _protected(
+    cfg: AppConfig, seen: Callable[[Cluster], Seen | None]
+) -> dict[str, list[Vm]]:
+    """Each cluster's protected VMs with their effective settings, by name."""
+    # A VM picked by hand in one cluster is not also a rule's in another.
+    taken = {vm.uuid for c in cfg.clusters for vm in c.vms}
+    out = {}
+    for cluster in cfg.clusters:
+        read = seen(cluster)
+        vms = []
+        for item in protection.resolve(cluster, read.vms if read else ()):
+            if item.vm is None or (not item.listed and item.vm.uuid in taken):
+                continue
+            taken.add(item.vm.uuid)
+            vms.append(item.vm)
+        out[cluster.name] = vms
+    return out
+
+
 class Inventory:
     def __init__(
         self,
@@ -296,17 +316,10 @@ class Inventory:
         built = self._built
         if built is not None and built[0] is cfg:
             return built[1]
-        # A VM picked by hand in one cluster is not also a rule's in another.
-        taken = {vm.uuid for c in cfg.clusters for vm in c.vms}
+        protected = _protected(cfg, self.seen)
         clusters = []
         for cluster in cfg.clusters:
-            vms = []
-            for item in self.resolved(cluster):
-                if item.vm is None or (not item.listed and item.vm.uuid in taken):
-                    continue
-                taken.add(item.vm.uuid)
-                vms.append(item.vm)
-            update: dict[str, object] = {"vms": vms}
+            update: dict[str, object] = {"vms": protected[cluster.name]}
             if cluster.cloudstack is not None:
                 hosts = zone_hosts(cluster, self.seen(cluster))
                 update["hypervisors"] = [h.hypervisor for h in hosts if h.hypervisor]
@@ -314,6 +327,30 @@ class Inventory:
         effective = cfg.model_copy(update={"clusters": clusters})
         self._built = (cfg, effective)
         return effective
+
+    def unprotected_by(self, new: AppConfig) -> list[tuple[Cluster, Vm]]:
+        """The VMs backed up now and not under `new`, each with its cluster as
+        it is reached now. Both configs are read against the same last reads,
+        `new` whatever their source: a zone that changed, or was never read,
+        takes no VM's protection by itself."""
+        with self._lock:
+            reads = dict(self._load())
+
+        def as_read(cluster: Cluster) -> Seen | None:
+            seen = reads.get(cluster.name)
+            return seen if seen and seen.source == _source(cluster) else None
+
+        now = self._config()
+        before = _protected(now, as_read)
+        after = _protected(new, lambda cluster: reads.get(cluster.name))
+        kept = {vm.uuid for vms in after.values() for vm in vms}
+        reached = {c.name: c for c in self.effective().clusters}
+        return [
+            (reached[cluster.name], vm)
+            for cluster in now.clusters
+            for vm in before[cluster.name]
+            if vm.uuid not in kept
+        ]
 
     # -- reading ------------------------------------------------------------
 

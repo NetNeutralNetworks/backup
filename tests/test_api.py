@@ -1903,7 +1903,7 @@ def test_verify_endpoint(tmp_path, monkeypatch):
 # ---- orphaned VMs (deleted from config, backups kept on disk) ---------------
 
 
-def test_delete_vm_trims_to_newest_chain_and_writes_meta(tmp_path):
+def test_delete_vm_keeps_its_backups_and_writes_meta(tmp_path):
     app = _catalog_app(tmp_path)
     _seed_chain(
         tmp_path / "b",
@@ -1928,13 +1928,13 @@ def test_delete_vm_trims_to_newest_chain_and_writes_meta(tmp_path):
     chains = c.get("/api/v1/backups?uuid=a1a1a1a1-1111-1111-1111-111111111111").json()[
         "backups"
     ]
-    assert [ch["rotation"] for ch in chains] == ["20240701_000000"]  # trimmed
+    assert [ch["rotation"] for ch in chains] == ["20240701_000000", "20240601_000000"]
     (orphan,) = c.get("/api/v1/orphans").json()["orphans"]
     assert (
         orphan["uuid"] == "a1a1a1a1-1111-1111-1111-111111111111"
         and orphan["cluster"] == "c1"
     )
-    assert orphan["chains"] == 1 and orphan["deleted_at"]
+    assert orphan["chains"] == 2 and orphan["deleted_at"]
 
 
 def test_delete_vm_409_while_job_active(tmp_path, monkeypatch):
@@ -1991,9 +1991,7 @@ def test_delete_cluster_orphans_all_vms(tmp_path):
             "a1a1a1a1-1111-1111-1111-111111111111",
             "a2a2a2a2-2222-2222-2222-222222222222",
         }
-        assert (
-            orphans["a1a1a1a1-1111-1111-1111-111111111111"]["chains"] == 1
-        )  # trimmed from 2
+        assert orphans["a1a1a1a1-1111-1111-1111-111111111111"]["chains"] == 2
         assert (
             orphans["a1a1a1a1-1111-1111-1111-111111111111"]["name"] == "one"
             and orphans["a1a1a1a1-1111-1111-1111-111111111111"]["cluster"] == "c1"

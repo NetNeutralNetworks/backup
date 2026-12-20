@@ -937,51 +937,6 @@ def read_meta(backup_dir: pathlib.Path, uuid: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def trim_to_newest_chain(backup_dir: pathlib.Path, uuid: str) -> int:
-    """Delete all of a VM's chains except the newest *functional* one.
-
-    Functional = holds at least one completed `.data` file, i.e. at least one
-    backup of the chain succeeded. A newer chain dir without any (left by a
-    crashed/interrupted run that never completed) is worthless for restore and
-    must not shadow the older good chain — it is deleted instead of kept. If
-    no chain is functional, all are deleted. Returns how many were deleted.
-    """
-    chains = list_chains(backup_dir, uuid)  # newest first
-    keep = _chain_key(next((c for c in chains if c["points"] > 0), None))
-    deleted = 0
-    for chain in chains:
-        if _chain_key(chain) == keep:
-            continue
-        delete_chain(backup_dir, uuid, chain["rotation"], chain["chain"])
-        deleted += 1
-    return deleted
-
-
-def orphan_vm(
-    backup_dir: pathlib.Path, uuid: str, *, name: str | None, cluster: str, raw: bool
-) -> str | None:
-    """Disk phase of deleting a VM from config: record last-known metadata and
-    trim its backups to the newest functional chain, leaving it as an orphan.
-
-    Runs *after* the config change is persisted — a failure here only leaves
-    extra chains behind (visible and prunable), whereas trimming first could
-    destroy chains and then fail to persist the delete. Returns an error
-    string instead of raising so a cluster deletion can attempt every VM.
-    """
-    try:
-        deleted_at = datetime.datetime.now(datetime.UTC).isoformat()
-        write_meta(
-            backup_dir, uuid, name=name, cluster=cluster, raw=raw, deleted_at=deleted_at
-        )
-        trim_to_newest_chain(backup_dir, uuid)
-    except OSError as exc:
-        # Also log it: the API surfaces this as a 500 to the caller, but a
-        # handled HTTPException leaves no trace in the server log.
-        logger.error("orphaning %s: trim/meta failed: %s", uuid, exc)
-        return f"{uuid}: {exc}"
-    return None
-
-
 def delete_vm_dir(backup_dir: pathlib.Path, uuid: str) -> bool:
     """Prune a VM entirely: remove `{backup_dir}/{uuid}` and everything in it."""
     # Never let a crafted "uuid" nuke the job DB or escape the backup dir.

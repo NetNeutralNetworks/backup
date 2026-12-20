@@ -327,12 +327,90 @@ def persist_config(state: State, new_config: AppConfig) -> None:
     state.jobs.limits_changed()
 
 
-def save_clusters(state: State, clusters: list[Cluster]) -> None:
-    """Rebuild + re-validate the whole config (enforces uniqueness invariants)
-    then persist atomically. `state.config_lock` must be held."""
-    data = state.config.model_dump(mode="json")
-    data["clusters"] = [dump(c) for c in clusters]
-    persist_config(state, validated_config(state, data))
+@contextlib.contextmanager
+def cluster_write(
+    state: State,
+    ident: CallerIdentity,
+    action: str,
+    target: str,
+    detail: str | None = None,
+):
+    """Hold `state.config_lock` for a change to the clusters; what it yields
+    takes the new list, validates the whole config and saves it. The saved
+    change is audited as `action`. A VM the change stops backing up keeps
+    every backup: it is reserved before the save (409 while it has a job,
+    nothing saved) and recorded as an orphan after it, with the lock released."""
+    lost: list[tuple[Cluster, Vm]] | None = None
+    with contextlib.ExitStack() as claims:
+
+        def save(clusters: list[Cluster]) -> None:
+            nonlocal lost
+            data = state.config.model_dump(mode="json")
+            data["clusters"] = [dump(c) for c in clusters]
+            new = validated_config(state, data)
+            losing = state.inventory.unprotected_by(new)
+            for _, vm in losing:
+                claims.enter_context(catalog_write(state, vm.uuid))
+            persist_config(state, new)
+            lost = losing
+
+        with state.config_lock:
+            yield save
+        if lost is None:  # nothing was saved
+            return
+        # Before the disk phase: the change stands whatever that comes to.
+        audit(state, ident, action, target, detail)
+        _record_orphans(state, ident, lost)
+
+
+def _record_orphans(
+    state: State, ident: CallerIdentity, lost: list[tuple[Cluster, Vm]]
+) -> None:
+    """Disk phase of a change that stopped backing VMs up, outside the config
+    lock: in every repository holding one, write its last-known name and
+    cluster, and remove the snapshots its Ceph RBD chains kept, which nothing
+    continues from. No backup is deleted. A VM whose metadata cannot be
+    written is audited and answered with a 500."""
+    deleted_at = datetime.datetime.now(datetime.UTC).isoformat()
+    failed = []
+    for cluster, vm in lost:
+        logger.info("VM %s is no longer backed up; its backups stay", vm.uuid)
+        for repo in state.config.repositories.repositories:
+            backup_dir = repo.dir
+            if not (backup_dir / vm.uuid).is_dir():
+                continue
+            # Every chain: a copy leaves the snapshot with the chain before it.
+            state.jobs.drop_rbd_anchors(
+                cluster,
+                *(
+                    catalog.chain_path(backup_dir, vm.uuid, c["rotation"], c["chain"])
+                    for c in catalog.list_chains(backup_dir, vm.uuid)
+                ),
+            )
+            try:
+                catalog.write_meta(
+                    backup_dir,
+                    vm.uuid,
+                    name=vm.name,
+                    cluster=cluster.name,
+                    raw=vm.raw,
+                    deleted_at=deleted_at,
+                )
+            except OSError as exc:
+                logger.error("orphan metadata of %s: %s", vm.uuid, exc)
+                audit(
+                    state,
+                    ident,
+                    "inventory.vm.orphan",
+                    vm.uuid,
+                    f"metadata not written in {repo.name}: {exc}",
+                )
+                failed.append(f"{vm.uuid}: {exc}")
+    if failed:
+        raise HTTPException(
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            "saved, but the orphan metadata was not written for: " + "; ".join(failed),
+        )
 
 
 def repository_or_404(state: State, name: str) -> BackupRepository:
@@ -393,10 +471,11 @@ def require_body_matches(body_value: str, url_value: str, what: str) -> None:
         )
 
 
-def replace_cluster(state: State, idx: int, cluster: Cluster) -> None:
+def with_cluster(state: State, idx: int, cluster: Cluster) -> list[Cluster]:
+    """The live clusters with the one at `idx` replaced."""
     clusters = list(state.config.clusters)
     clusters[idx] = cluster
-    save_clusters(state, clusters)
+    return clusters
 
 
 def disk_engine(
@@ -484,23 +563,6 @@ def drop_chain_anchors(
         )
         return
     state.jobs.drop_rbd_anchors(cluster, chain_dir)
-
-
-def orphan_vm_backups(state: State, cluster: Cluster, vm: Vm) -> str | None:
-    """Disk phase of a VM delete (see `catalog.orphan_vm`). Nothing continues
-    the VM's chain from here, so the snapshot a Ceph RBD chain kept goes too."""
-    repo = state.config.repository_for(vm)
-    if repo is None:
-        return None  # no backup storage configured — config-only delete
-    newest = next(iter(catalog.list_chains(repo.dir, vm.uuid)), None)
-    if newest is not None:
-        state.jobs.drop_rbd_anchors(
-            cluster,
-            catalog.chain_path(repo.dir, vm.uuid, newest["rotation"], newest["chain"]),
-        )
-    return catalog.orphan_vm(
-        repo.dir, vm.uuid, name=vm.name, cluster=cluster.name, raw=vm.raw
-    )
 
 
 def orphan_vm(state: Any, uuid: str) -> Vm:

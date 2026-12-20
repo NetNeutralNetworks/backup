@@ -251,9 +251,9 @@ paths:
       tags:
       - clusters
       summary: Delete Cluster
-      description: 'Delete a cluster; its VMs'' backups are trimmed to the newest chain
+      description: 'Delete a cluster. Its VMs'' backups stay on disk as orphans. 409 while
 
-        and left on disk as orphans. 409 while any of its VMs has a job.'
+        any of its VMs has a job.'
       operationId: delete_cluster_api_v1_clusters__cluster__delete
       parameters:
       - name: cluster
@@ -301,7 +301,11 @@ paths:
       tags:
       - clusters
       summary: Put Cluster
-      description: Replace a cluster (body name must match the URL).
+      description: 'Replace a cluster (body name must match the URL). A VM this stops
+
+        backing up keeps its backups as an orphan; 409 while such a VM has a job,
+
+        with nothing saved. The same holds for every write to a cluster.'
       operationId: put_cluster_api_v1_clusters__cluster__put
       parameters:
       - name: cluster
@@ -1151,9 +1155,7 @@ paths:
       summary: Delete Vm
       description: 'Delete a VM from config. Unless a rule still backs it up, its backups
 
-        are trimmed to the newest chain and left on disk as an orphan. 404 if
-
-        unknown; 409 while a job is running.'
+        stay on disk as an orphan. 404 if unknown; 409 while it has a job.'
       operationId: delete_vm_api_v1_clusters__cluster__vms__uuid__delete
       parameters:
       - name: cluster

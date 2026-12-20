@@ -6,6 +6,8 @@ from __future__ import annotations
 from starlette.testclient import TestClient
 
 from nc_backup.api import create_api_app
+from nc_backup.auth.rbac import BUILTIN_ROLES
+from nc_backup.auth.security import CallerIdentity, resolve_identity
 from nc_backup.config import AppConfig
 
 
@@ -39,6 +41,26 @@ def test_get_one_and_unknown_404(tmp_path):
 
 
 # ---- CRUD (admin via in-process TestClient) ---------------------------------
+
+
+def test_an_operator_changes_no_repository(tmp_path):
+    app = _app(tmp_path, default="primary")
+    operator = CallerIdentity("op", "op", "operator", BUILTIN_ROLES["operator"], "test")
+    app.dependency_overrides[resolve_identity] = lambda: operator
+    c = TestClient(app)
+    repo = {"name": "primary", "dir": str(tmp_path / "elsewhere")}
+    for method, path, body in (
+        ("POST", "/api/v1/repositories", {**repo, "name": "archive"}),
+        ("PUT", "/api/v1/repositories/primary", repo),
+        ("PUT", "/api/v1/repositories/primary/default", None),
+        ("DELETE", "/api/v1/repositories/primary", None),
+    ):
+        assert c.request(method, path, json=body).status_code == 403, (method, path)
+    assert c.get("/api/v1/repositories/primary").json()["dir"] == str(tmp_path / "a")
+    # A VM's repository is still an operator's to choose.
+    vm = {"uuid": "a1a1a1a1-1111-4111-8111-111111111111", "repository": "primary"}
+    cluster = {"name": "c1", "hypervisors": [{"name": "hv1", "fqdn": "h"}], "vms": [vm]}
+    assert c.post("/api/v1/clusters", json=cluster).status_code == 201
 
 
 def test_add_lists_and_rejects_duplicate(tmp_path):

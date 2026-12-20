@@ -1117,8 +1117,8 @@ function deleteChainDialog(uuid, rotation, chain) {
 }
 
 /* Remove a VM's entry from config. Unless a rule or its cluster's default
- * still backs the VM up, the server trims its backups to the newest chain,
- * which stays on disk as an orphan. */
+ * still backs the VM up, it is no longer backed up and its backups stay on
+ * disk as an orphan's. */
 export async function vmRemoveDialog(vm) {
   const base = `/clusters/${encodeURIComponent(vm.cluster)}`;
   // No entry of its own: a rule or the default backs it up, so exclude it.
@@ -1128,9 +1128,9 @@ export async function vmRemoveDialog(vm) {
     <p>Remove <b>${esc(vm.name || vm.uuid)}</b> from cluster <b>${esc(vm.cluster)}</b>?</p>
     <p class="muted small">This removes the VM's own entry and the settings it sets. If a rule
     or the cluster's default still backs the VM up, it carries on with inherited settings and its
-    backups are kept. Otherwise its backups are trimmed to the <b>newest chain</b>, which stays on
-    disk as an <i>orphaned backup</i> — still visible, restorable and prunable later — and all
-    older chains are deleted now. Refused while a job is running for this VM.</p>
+    backups are kept. Otherwise it is no longer backed up: <b>every backup stays</b> on disk as
+    an <i>orphaned backup</i> — still visible, restorable and prunable later. Refused while a job
+    is running for this VM.</p>
     <div class="form-error" id="vr-error"></div>
     <div class="modal-actions">
       <button data-cancel>Cancel</button>

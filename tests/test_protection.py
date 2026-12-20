@@ -16,6 +16,7 @@ from nc_backup.config import AppConfig, Cluster, Vm
 from nc_backup.jobs.manager import JobManager
 from nc_backup.jobs.scheduler import BackupScheduler
 from nc_backup.protection import Candidate
+from nc_backup.repository import catalog
 from nc_backup.virtual_infrastructure import cloudstack
 from nc_backup.virtual_infrastructure.cloudstack import (
     CloudStackHost,
@@ -414,6 +415,125 @@ def test_rules_and_vm_settings_are_edited_in_place(client, cloud):
     assert client.delete(f"/api/v1/clusters/zone-1/vms/{VM2}").status_code == 204
     web = client.get("/api/v1/inventory").json()["clusters"][0]["vms"][0]
     assert web["verify"] is True  # still backed up, by its rule
+
+
+# ---- what a write stops backing up -------------------------------------------
+
+
+def _chains(tmp_path, uuid, *rotations):
+    for rotation in rotations:
+        chain = tmp_path / "b" / uuid / rotation / rotation
+        chain.mkdir(parents=True)
+        (chain / "vda.full.data").write_bytes(b"x")
+
+
+def _orphans(client) -> dict:
+    return {o["uuid"]: o for o in client.get("/api/v1/orphans").json()["orphans"]}
+
+
+def _exclude_by_put(client):
+    cluster = client.get("/api/v1/clusters/zone-1").json()
+    cluster["protection"]["exclude"] = [VM1]
+    return client.put("/api/v1/clusters/zone-1", json=cluster)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda c: c.put(
+            "/api/v1/clusters/zone-1/protection",
+            json={**ZONE["protection"], "exclude": [VM1]},
+        ),
+        lambda c: c.patch(
+            "/api/v1/clusters/zone-1", json={"protection": {"exclude": [VM1]}}
+        ),
+        _exclude_by_put,
+        lambda c: c.delete("/api/v1/clusters/zone-1"),
+    ],
+    ids=["protection", "patch", "put", "delete"],
+)
+def test_a_vm_a_write_stops_backing_up_keeps_its_backups(
+    client, cloud, tmp_path, write
+):
+    _setup_zone(client)
+    _chains(tmp_path, VM1, "20240601_000000", "20240701_000000")
+    jobs = client.app.state.jobs
+    jobs._claim_vm(VM1, "j1")
+    before = client.get("/api/v1/clusters/zone-1").json()
+    assert write(client).status_code == 409  # busy: nothing is saved
+    assert client.get("/api/v1/clusters/zone-1").json() == before
+    assert _orphans(client) == {}
+    jobs._release_vm(VM1)
+
+    assert write(client).status_code in (200, 204)
+    assert not jobs.is_active(VM1)
+    orphan = _orphans(client)[VM1]
+    assert (orphan["name"], orphan["cluster"]) == ("db-1", "zone-1")
+    assert orphan["chains"] == 2 and orphan["deleted_at"]
+
+
+def test_a_write_reserves_only_the_vms_it_stops_backing_up(client, cloud, tmp_path):
+    _setup_zone(client)
+    _chains(tmp_path, VM1, "r")
+    client.app.state.jobs._claim_vm(VM2, "j1")  # another VM is busy
+    patch = {"protection": {"exclude": [VM1]}}
+    assert client.patch("/api/v1/clusters/zone-1", json=patch).status_code == 200
+    assert set(_orphans(client)) == {VM1}
+    # Nor does a write that takes no VM's protection wait for any.
+    patch = {"protection": {"settings": {"schedule": "0 3 * * *"}}}
+    assert client.patch("/api/v1/clusters/zone-1", json=patch).status_code == 200
+
+
+def test_a_saved_change_is_audited_whatever_its_disk_phase_comes_to(
+    client, cloud, tmp_path, monkeypatch
+):
+    _setup_zone(client)
+    _chains(tmp_path, VM1, "r")
+
+    def read_only(*args, **kwargs):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(catalog, "write_meta", read_only)
+    patch = {"protection": {"exclude": [VM1]}}
+    response = client.patch("/api/v1/clusters/zone-1", json=patch)
+    assert response.status_code == 500
+    assert "saved" in response.json()["detail"]
+    saved = client.get("/api/v1/clusters/zone-1").json()
+    assert saved["protection"]["exclude"] == [VM1]
+    rows = client.get("/api/v1/audit").json()["audit"]
+    log = {(r["action"], r["target"]) for r in rows}
+    assert {("inventory.cluster.update", "zone-1"), ("inventory.vm.orphan", VM1)} <= log
+    # A change that is refused is no entry.
+    before = len(rows)
+    assert client.patch("/api/v1/clusters/nope", json=patch).status_code == 404
+    assert len(client.get("/api/v1/audit").json()["audit"]) == before
+
+
+def test_every_chain_is_asked_for_its_ceph_snapshots(
+    client, cloud, tmp_path, monkeypatch
+):
+    """A copy leaves the snapshot with the chain before it."""
+    _setup_zone(client)
+    _chains(tmp_path, VM1, "20240601_000000", "20240701_000000")
+    asked = []
+    monkeypatch.setattr(
+        client.app.state.jobs,
+        "drop_rbd_anchors",
+        lambda cluster, *chains: asked.append(sorted(c.name for c in chains)),
+    )
+    patch = {"protection": {"exclude": [VM1]}}
+    assert client.patch("/api/v1/clusters/zone-1", json=patch).status_code == 200
+    assert asked == [["20240601_000000", "20240701_000000"]]
+
+
+def test_a_changed_zone_orphans_nothing(client, cloud, tmp_path):
+    _setup_zone(client)
+    _chains(tmp_path, VM1, "r")
+    client.app.state.jobs._claim_vm(VM1, "j1")  # not asked for
+    cloud["error"] = "listHosts: down"  # nor is a failed read a reason
+    patch = {"cloudstack": {"zone": "z2"}}
+    assert client.patch("/api/v1/clusters/zone-1", json=patch).status_code == 200
+    assert not (tmp_path / "b" / VM1 / "meta.json").exists()
 
 
 def test_a_failed_read_keeps_what_was_seen(client, cloud, tmp_path):

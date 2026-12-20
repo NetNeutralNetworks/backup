@@ -367,16 +367,16 @@ function hostOverrideDialog(cluster, host) {
 
 /* ---- cluster and hypervisor dialogs ---- */
 
-/* Delete a whole cluster: every VM it backs up is trimmed to its newest chain
- * and orphaned. Typed confirmation (the cluster name). */
+/* Delete a whole cluster: every VM it backs up is orphaned, its backups
+ * kept. Typed confirmation (the cluster name). */
 function clusterRemoveDialog(cluster, hosts, vms) {
   const backdrop = openModal(`Delete cluster ${cluster.name}`, `
     <p>Delete cluster <b>${esc(cluster.name)}</b>
     (${plural(hosts, "host")}, ${plural(vms, "protected VM")})?</p>
     ${cluster.cloudstack ? `<p class="muted small">The zone itself is untouched and can be set up again.</p>` : ""}
-    <p class="muted small">Every VM's backups are trimmed to the <b>newest chain</b> and kept
-    on disk as <i>orphaned backups</i> (restorable, prunable). Older chains are deleted now.
-    Refused while any of its VMs has a running job.</p>
+    <p class="muted small">Its VMs are no longer backed up. <b>Every backup stays</b> on disk
+    as an <i>orphaned backup</i> (restorable, prunable). Refused while any of its VMs has a
+    running job.</p>
     <label class="field"><span>Type the cluster name to confirm</span>
       <input type="text" id="cr-confirm" class="mono" placeholder="${esc(cluster.name)}" autocomplete="off"></label>
     <div class="form-error" id="cr-error"></div>

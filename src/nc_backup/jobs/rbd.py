@@ -1612,38 +1612,56 @@ class RbdJobsMixin:
                 failures.append(str(_failed(f"rbd rm {image.spec}", result)))
         return failures
 
-    def drop_rbd_anchors(self, cluster: Cluster, chain_dir: pathlib.Path) -> None:
-        """Best-effort, for a chain that is going away: remove the snapshots it
-        left on its images, which nothing will continue from. Asks the
-        cluster's hypervisors in turn until one can be reached."""
-        if catalog.chain_engine(chain_dir) != "rbd":
+    def drop_rbd_anchors(self, cluster: Cluster, *chain_dirs: pathlib.Path) -> None:
+        """Best-effort, for chains nothing will continue from: remove the
+        snapshots each left on the images it backed up. Asks the cluster's
+        hypervisors in turn until one can be reached."""
+        # Per image, the chains that backed it up. Newest first: an image is
+        # reached with the authentication the newest of them has.
+        found: dict[str, tuple[rbd.Image, list[str]]] = {}
+        for chain_dir in sorted(chain_dirs, key=lambda d: d.name, reverse=True):
+            meta = catalog.read_chain_meta(chain_dir) or {}
+            backed_up = meta.get("disks")
+            if meta.get("engine") != "rbd" or not isinstance(backed_up, dict):
+                continue
+            try:
+                point = catalog.last_point(chain_dir)
+                xml = (chain_dir / rbd.config_file(point or 0)).read_text("utf-8")
+                disks = discovery.parse_disks(xml)
+            except (OSError, ET.ParseError) as exc:
+                logger.warning("no images known for chain %s: %s", chain_dir, exc)
+                continue
+            # The saved definition lists every disk; the chain's own record
+            # says which it holds, and no other image is touched.
+            for d in disks:
+                if d.rbd is None or backed_up.get(d.dev) != d.rbd.spec:
+                    continue
+                own = found.setdefault(d.rbd.spec, (d.rbd, []))[1]
+                own.append(f"{rbd.SNAP_PREFIX}{chain_dir.name}-")
+        if not found:
             return
-        try:
-            point = catalog.last_point(chain_dir)
-            xml = (chain_dir / rbd.config_file(point or 0)).read_text("utf-8")
-            images = [d.rbd for d in discovery.parse_disks(xml) if d.rbd is not None]
-        except (OSError, ET.ParseError) as exc:
-            logger.warning("no images known for chain %s: %s", chain_dir, exc)
-            return
-        own = f"{rbd.SNAP_PREFIX}{chain_dir.name}-"
         for hv in cluster.hypervisors:
             try:
-                results = [
-                    self._rbd(hv, image, rbd.snap_ls(image), lambda argv: None)
-                    for image in images
+                listed = [
+                    (
+                        image,
+                        own,
+                        self._rbd(hv, image, rbd.snap_ls(image), lambda argv: None),
+                    )
+                    for image, own in found.values()
                 ]
-                if any(r.returncode == _SSH_FAILED for r in results):
+                if any(result.returncode == _SSH_FAILED for *_, result in listed):
                     continue  # this host can't be reached; the next may
-                for image, result in zip(images, results, strict=True):
+                for image, own, result in listed:
                     names = rbd.parse_snap_names(result.stdout or "[]")
-                    for name in (n for n in names if n.startswith(own)):
+                    for name in (n for n in names if n.startswith(tuple(own))):
                         gone = self._rbd(
                             hv, image, rbd.snap_rm(image, name), lambda argv: None
                         )
                         if gone.returncode != 0:
                             logger.warning("%s", _failed(f"rbd snap rm {name}", gone))
             except (JobError, ValueError) as exc:
-                logger.warning("snapshots of chain %s not removed: %s", chain_dir, exc)
+                logger.warning("snapshots of %s not removed: %s", cluster.name, exc)
             return
 
     # ---- verify --------------------------------------------------------------

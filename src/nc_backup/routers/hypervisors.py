@@ -22,13 +22,13 @@ from ..config import (
 from ..hypervisor import discovery, hostkeys, nics
 from ..virtual_infrastructure.inventory import host_pools
 from .common import (
-    audit,
     child_or_404,
     cluster_or_404,
     dump,
     index_by,
     reached_cluster_or_404,
-    replace_cluster,
+    cluster_write,
+    with_cluster,
     require_body_matches,
 )
 
@@ -127,20 +127,21 @@ def add_hypervisor(
     POST /api/v1/hostkeys/confirm before the host can be reached.
     """
     state = request.app.state
-    with state.config_lock:
+    with cluster_write(
+        state, ident, "inventory.hypervisor.add", f"{cluster}/{hypervisor.name}"
+    ) as save:
         idx, c = cluster_or_404(state, cluster)
         if index_by(c.hypervisors, "name", hypervisor.name) >= 0:
             raise HTTPException(
                 409, f"hypervisor '{hypervisor.name}' already exists in '{cluster}'"
             )
-        replace_cluster(
-            state,
-            idx,
-            c.model_copy(update={"hypervisors": [*c.hypervisors, hypervisor]}),
+        save(
+            with_cluster(
+                state,
+                idx,
+                c.model_copy(update={"hypervisors": [*c.hypervisors, hypervisor]}),
+            )
         )
-    audit(
-        state, ident, "inventory.hypervisor.add", target=f"{cluster}/{hypervisor.name}"
-    )
     # Outside the lock: a keyscan is network I/O and must not block config writes.
     return {**dump(hypervisor), "hostkeys": _scan_hostkeys(state, hypervisor)}
 
@@ -158,12 +159,13 @@ def delete_hypervisor(
 ) -> None:
     """Delete a hypervisor from a cluster; 404 if unknown."""
     state = request.app.state
-    with state.config_lock:
+    with cluster_write(
+        state, ident, "inventory.hypervisor.delete", f"{cluster}/{hypervisor}"
+    ) as save:
         idx, c = cluster_or_404(state, cluster)
         j, _ = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
         hvs = [h for k, h in enumerate(c.hypervisors) if k != j]
-        replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
-    audit(state, ident, "inventory.hypervisor.delete", target=f"{cluster}/{hypervisor}")
+        save(with_cluster(state, idx, c.model_copy(update={"hypervisors": hvs})))
 
 
 @router.get("/clusters/{cluster}/hypervisors/{hypervisor}", response_model=Hypervisor)
@@ -194,13 +196,14 @@ def put_hypervisor(
     """
     require_body_matches(body.name, hypervisor, "hypervisor name")
     state = request.app.state
-    with state.config_lock:
+    with cluster_write(
+        state, ident, "inventory.hypervisor.update", f"{cluster}/{hypervisor}"
+    ) as save:
         idx, c = cluster_or_404(state, cluster)
         j, old = child_or_404(c.hypervisors, "name", hypervisor, "hypervisor", cluster)
         hvs = list(c.hypervisors)
         hvs[j] = body
-        replace_cluster(state, idx, c.model_copy(update={"hypervisors": hvs}))
-    audit(state, ident, "inventory.hypervisor.update", target=f"{cluster}/{hypervisor}")
+        save(with_cluster(state, idx, c.model_copy(update={"hypervisors": hvs})))
     rescan = body.fqdn != old.fqdn or body.uri != old.uri
     return {**dump(body), "hostkeys": _scan_hostkeys(state, body) if rescan else None}
 

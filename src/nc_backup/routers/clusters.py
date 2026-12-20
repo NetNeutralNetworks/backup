@@ -7,7 +7,6 @@ Every mutation splices into the current config, re-validates the whole
 
 from __future__ import annotations
 
-import contextlib
 import logging
 from http import HTTPStatus
 from typing import Any
@@ -22,17 +21,13 @@ from ..config import (
     Protection,
 )
 from .common import (
-    catalog_write,
-    audit,
     cluster_or_404,
     dump,
     index_by,
     merge_patch,
-    orphan_vm_backups,
-    reached_cluster_or_404,
-    replace_cluster,
+    cluster_write,
+    with_cluster,
     require_body_matches,
-    save_clusters,
 )
 
 
@@ -83,13 +78,12 @@ def add_cluster(
 ) -> Any:
     """Add a cluster; 409 if the name already exists."""
     state = request.app.state
-    with state.config_lock:
+    with cluster_write(state, ident, "inventory.cluster.add", cluster.name) as save:
         if index_by(state.config.clusters, "name", cluster.name) >= 0:
             raise HTTPException(
                 HTTPStatus.CONFLICT, f"cluster '{cluster.name}' already exists"
             )
-        save_clusters(state, [*state.config.clusters, cluster])
-    audit(state, ident, "inventory.cluster.add", target=cluster.name)
+        save([*state.config.clusters, cluster])
     return dump(cluster)
 
 
@@ -101,40 +95,12 @@ def delete_cluster(
     cluster: str,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
-    """Delete a cluster; its VMs' backups are trimmed to the newest chain
-    and left on disk as orphans. 409 while any of its VMs has a job."""
+    """Delete a cluster. Its VMs' backups stay on disk as orphans. 409 while
+    any of its VMs has a job."""
     state = request.app.state
-    with contextlib.ExitStack() as claims:
-        with state.config_lock:
-            idx, _ = cluster_or_404(state, cluster)
-            c = reached_cluster_or_404(state, cluster)  # with the VMs its rules pick
-            for vm in c.vms:
-                claims.enter_context(catalog_write(state, vm.uuid))
-            save_clusters(
-                state, [cl for i, cl in enumerate(state.config.clusters) if i != idx]
-            )
-        audit(
-            state,
-            ident,
-            "inventory.cluster.delete",
-            target=cluster,
-            detail=f"{len(c.vms)} VM(s) orphaned",
-        )
-        logger.info(
-            "cluster %s deleted from config; orphaning backups of %d VM(s)",
-            cluster,
-            len(c.vms),
-        )
-        # Disk phase outside the lock — trimming chains can be slow and must not
-        # block other config writes. Attempt every VM even if one fails; report
-        # the failures together.
-        errors = [e for vm in c.vms if (e := orphan_vm_backups(state, c, vm))]
-        if errors:
-            raise HTTPException(
-                500,
-                "cluster removed from config, but trimming backups failed for: "
-                + "; ".join(errors),
-            )
+    with cluster_write(state, ident, "inventory.cluster.delete", cluster) as save:
+        idx, _ = cluster_or_404(state, cluster)
+        save([c for i, c in enumerate(state.config.clusters) if i != idx])
 
 
 @router.get("/clusters/{cluster}", response_model=Cluster)
@@ -150,13 +116,14 @@ def put_cluster(
     body: Cluster,
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> Any:
-    """Replace a cluster (body name must match the URL)."""
+    """Replace a cluster (body name must match the URL). A VM this stops
+    backing up keeps its backups as an orphan; 409 while such a VM has a job,
+    with nothing saved. The same holds for every write to a cluster."""
     require_body_matches(body.name, cluster, "cluster name")
     state = request.app.state
-    with state.config_lock:
+    with cluster_write(state, ident, "inventory.cluster.update", cluster) as save:
         idx, _ = cluster_or_404(state, cluster)
-        replace_cluster(state, idx, body)
-    audit(state, ident, "inventory.cluster.update", target=cluster)
+        save(with_cluster(state, idx, body))
     return dump(body)
 
 
@@ -172,7 +139,7 @@ def patch_cluster(
     if "name" in body:
         require_body_matches(body["name"], cluster, "cluster name")
     state = request.app.state
-    with state.config_lock:
+    with cluster_write(state, ident, "inventory.cluster.update", cluster) as save:
         idx, old = cluster_or_404(state, cluster)
         try:
             new = Cluster.model_validate(merge_patch(dump(old), body))
@@ -183,8 +150,7 @@ def patch_cluster(
                     include_input=False, include_url=False, include_context=False
                 ),
             )
-        replace_cluster(state, idx, new)
-    audit(state, ident, "inventory.cluster.update", target=cluster)
+        save(with_cluster(state, idx, new))
     return dump(new)
 
 
@@ -206,10 +172,9 @@ def put_protection(
     """Replace the cluster's rules. A setting left out of `settings` is
     inherited; one written as null is set to nothing."""
     state = request.app.state
-    with state.config_lock:
+    with cluster_write(state, ident, "inventory.protection.update", cluster) as save:
         idx, c = cluster_or_404(state, cluster)
-        replace_cluster(state, idx, c.model_copy(update={"protection": body}))
-    audit(state, ident, "inventory.protection.update", target=cluster)
+        save(with_cluster(state, idx, c.model_copy(update={"protection": body})))
     return dump(body)
 
 
