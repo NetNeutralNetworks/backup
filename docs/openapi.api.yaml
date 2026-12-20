@@ -29,7 +29,9 @@ paths:
 
         `actor` is a case-insensitive substring match; `action` is exact;
 
-        `category` matches the action''s dotted prefix (`config` → `config.*`).'
+        `category` matches the action''s dotted prefix (`config` → `config.*`).
+
+        A full page carries `next_cursor`: pass it back for the next (older) page.'
       operationId: list_audit_api_v1_audit_get
       parameters:
       - name: actor
@@ -63,7 +65,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -71,7 +76,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       - name: limit
         in: query
         required: false
@@ -83,6 +91,18 @@ paths:
           default: 100
           title: Limit
         description: Max rows (newest first).
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: integer
+            maximum: 9223372036854775807
+            minimum: 1
+          - type: 'null'
+          description: '`next_cursor` of the page before.'
+          title: Cursor
+        description: '`next_cursor` of the page before.'
       responses:
         '200':
           description: Successful Response
@@ -1717,9 +1737,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
-          description: Only jobs created at/after this ISO 8601 time.
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
-        description: Only jobs created at/after this ISO 8601 time.
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -1727,9 +1748,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
-          description: Only jobs created at/before this ISO 8601 time.
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
-        description: Only jobs created at/before this ISO 8601 time.
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       - name: limit
         in: query
         required: false
@@ -1748,9 +1770,9 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
-          description: Keyset pagination cursor from a prior page.
+          description: '`next_cursor` of the page before.'
           title: Cursor
-        description: Keyset pagination cursor from a prior page.
+        description: '`next_cursor` of the page before.'
       responses:
         '200':
           description: Successful Response
@@ -1926,9 +1948,9 @@ paths:
       summary: Backup Metrics
       description: 'Return the newest `limit` summaries across VMs, or the full series
 
-        for one `uuid`. Across VMs, `until` accepts an inclusive timestamp or
+        for one `uuid`. Across VMs a full page carries `next_cursor`: pass it
 
-        the last row''s `ts|job_id` to continue on the next page.'
+        back for the next (older) page.'
       operationId: backup_metrics_api_v1_metrics_backups_get
       parameters:
       - name: uuid
@@ -1957,7 +1979,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -1965,7 +1990,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       - name: limit
         in: query
         required: false
@@ -1977,6 +2005,16 @@ paths:
           default: 20
           title: Limit
         description: Max rows (newest first).
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: '`next_cursor` of the page before.'
+          title: Cursor
+        description: '`next_cursor` of the page before.'
       responses:
         '200':
           description: Successful Response
@@ -2054,7 +2092,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2062,7 +2103,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       - name: cores
         in: query
         required: false
@@ -2106,7 +2150,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2114,7 +2161,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       responses:
         '200':
           description: Successful Response
@@ -2151,7 +2201,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2159,7 +2212,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       responses:
         '200':
           description: Successful Response
@@ -2196,7 +2252,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2204,7 +2263,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       responses:
         '200':
           description: Successful Response
@@ -2334,7 +2396,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2342,7 +2407,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       responses:
         '200':
           description: Successful Response
@@ -2386,7 +2454,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2394,7 +2465,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       responses:
         '200':
           description: Successful Response
@@ -2446,7 +2520,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2454,7 +2531,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       responses:
         '200':
           description: Successful Response
@@ -2547,7 +2627,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: bucket
         in: query
         required: false
@@ -2585,7 +2668,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Since
+        description: Only what is at or after this ISO 8601 time; one without an offset is UTC.
       - name: until
         in: query
         required: false
@@ -2593,7 +2679,10 @@ paths:
           anyOf:
           - type: string
           - type: 'null'
+          description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
+          format: date-time
           title: Until
+        description: Only what is at or before this ISO 8601 time; one without an offset is UTC.
       responses:
         '200':
           description: Successful Response
@@ -4213,9 +4302,15 @@ components:
             $ref: '#/components/schemas/AuditRow'
           type: array
           title: Audit
+        next_cursor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Next Cursor
       type: object
       required:
       - audit
+      - next_cursor
       title: AuditList
     AuditRow:
       properties:
@@ -4430,6 +4525,11 @@ components:
             $ref: '#/components/schemas/BackupSummaryRow'
           type: array
           title: Samples
+        next_cursor:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Next Cursor
       type: object
       required:
       - samples

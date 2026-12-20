@@ -132,7 +132,15 @@ def test_metrics_endpoints(tmp_path):
     assert backups["samples"][0]["disk_write_bytes"] == 7
 
     recent = client.get("/api/v1/metrics/backups?limit=20").json()
-    assert recent["samples"][0]["job_id"] == "j1"
+    assert recent["samples"][0]["job_id"] == "j1" and recent["next_cursor"] is None
+    page = client.get("/api/v1/metrics/backups?limit=1").json()
+    assert page["next_cursor"] == f"{page['samples'][0]['ts']}|j1"
+    rest = client.get(
+        "/api/v1/metrics/backups", params={"limit": 1, "cursor": page["next_cursor"]}
+    )
+    assert rest.json() == {"samples": [], "next_cursor": None}
+    assert "x-next-cursor" not in rest.headers
+    assert client.get("/api/v1/metrics/backups?cursor=nope").status_code == 422
 
     job = client.get("/api/v1/metrics/jobs", params={"job_id": "j1"}).json()
     assert job["block_io"] is True and job["fstype"] == "ext4"

@@ -896,8 +896,10 @@ class MetricsStore:
         kind: str | None = None,
         since: str | None = None,
         until: str | None = None,
+        after: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """The most recent per-backup summaries across all VMs (newest first)."""
+        """The most recent per-backup summaries across all VMs (newest first).
+        `after` is the (ts, job_id) of the last row seen: the rows after it follow."""
         sql = "SELECT * FROM backup_summary WHERE 1=1"
         params: list[Any] = []
         if kind is not None:
@@ -907,13 +909,11 @@ class MetricsStore:
             sql += " AND ts >= ?"
             params.append(since)
         if until is not None:
-            timestamp, separator, job_id = until.partition("|")
-            if separator:
-                sql += " AND (ts, job_id) < (?, ?)"
-                params += [timestamp, job_id]
-            else:
-                sql += " AND ts <= ?"
-                params.append(timestamp)
+            sql += " AND ts <= ?"
+            params.append(until)
+        if after is not None:
+            sql += " AND (ts, job_id) < (?, ?)"
+            params += after
         sql += " ORDER BY ts DESC, job_id DESC LIMIT ?"
         params.append(max(1, min(limit, 500)))
         with self._lock:

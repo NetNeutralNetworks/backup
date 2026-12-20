@@ -22,12 +22,14 @@ import pathlib
 import sqlite3
 import subprocess
 import uuid as uuidlib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from http import HTTPStatus
 from typing import Annotated, Any
 
-from fastapi import HTTPException, Path, Query
+from fastapi import HTTPException, Path, Query, Request
+from fastapi.exceptions import RequestValidationError
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -39,7 +41,6 @@ from pydantic import (
 from starlette.datastructures import State
 
 from .. import config_store
-from ..jobs.errors import JobConflict
 from ..repository import catalog
 from ..hypervisor import discovery
 from ..config import (
@@ -102,20 +103,75 @@ class RequestModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-def _iso_text(value: Any) -> Any:
-    if not isinstance(value, str):  # pydantic alone also takes a number
-        raise ValueError("expected an ISO 8601 time")
+def _iso_time(value: Any) -> datetime.datetime:
+    """ISO 8601 text as a UTC time, one without an offset read as UTC. Not
+    pydantic's own reading, which also takes a number of seconds."""
+    try:
+        when = datetime.datetime.fromisoformat(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.UTC)
+        return when.astimezone(datetime.UTC)
+    except TypeError, ValueError, OverflowError:
+        raise ValueError("expected an ISO 8601 time") from None
+
+
+# A time in a request body.
+UtcTime = Annotated[datetime.datetime, BeforeValidator(_iso_time)]
+
+
+def _time_bound(value: Any) -> Any:
+    return value if value is None else _iso_time(value).isoformat()
+
+
+def _keyset(value: str | None) -> str | None:
+    if value is not None:
+        when, _, key = value.partition("|")
+        try:
+            _iso_time(when)
+        except ValueError:
+            key = ""
+        if not key or "|" in key:
+            raise ValueError("not a next_cursor")
     return value
 
 
-def _utc(value: datetime.datetime) -> datetime.datetime:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=datetime.UTC)
-    return value.astimezone(datetime.UTC)
+# The `next_cursor` of a page of history: `<time>|<id>` of its last row.
+Cursor = Annotated[
+    str | None,
+    AfterValidator(_keyset),
+    Query(description="`next_cursor` of the page before."),
+]
 
 
-# A time in a request: ISO 8601 text, a naive one read as UTC.
-UtcTime = Annotated[datetime.datetime, BeforeValidator(_iso_text), AfterValidator(_utc)]
+def no_filter(name: str, instead: str) -> Callable[[Request], None]:
+    """Refuse a query parameter a caller could take for a filter here: ignored,
+    it would answer with every row."""
+
+    def check(request: Request) -> None:
+        if name in request.query_params:
+            raise RequestValidationError(
+                [{"loc": ("query", name), "msg": f"not a filter here: use {instead}"}]
+            )
+
+    return check
+
+
+def _bound(side: str) -> Any:
+    return Annotated[
+        str | None,
+        BeforeValidator(_time_bound),
+        Query(
+            description=f"Only what is at or {side} this ISO 8601 time; one "
+            "without an offset is UTC.",
+            json_schema_extra={"format": "date-time"},
+        ),
+    ]
+
+
+# A time bound in a query, handed on as the UTC text the stores write a time
+# as, which is what their text comparison needs.
+Since = _bound("after")
+Until = _bound("before")
 
 
 def audit(
@@ -350,7 +406,7 @@ def cluster_write(
             new = validated_config(state, data)
             losing = state.inventory.unprotected_by(new)
             for _, vm in losing:
-                claims.enter_context(catalog_write(state, vm.uuid))
+                claims.enter_context(state.jobs.catalog_write(vm.uuid))
             persist_config(state, new)
             lost = losing
 
@@ -426,15 +482,6 @@ def vm_or_404(state: State, uuid: str) -> tuple[Cluster, Vm]:
     if found is None:
         raise HTTPException(HTTPStatus.NOT_FOUND, f"unknown VM '{uuid}'")
     return found
-
-
-@contextlib.contextmanager
-def catalog_write(state: State, uuid: str):
-    try:
-        with state.jobs.catalog_write(uuid):
-            yield
-    except JobConflict as exc:
-        raise HTTPException(HTTPStatus.CONFLICT, str(exc)) from exc
 
 
 def cluster_or_404(state: State, name: str) -> tuple[int, Cluster]:

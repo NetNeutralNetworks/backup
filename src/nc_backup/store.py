@@ -511,8 +511,10 @@ class JobStore:
         since: str | None = None,
         until: str | None = None,
         limit: int = 100,
+        cursor: int | None = None,
     ) -> list[dict[str, Any]]:
         """Audit rows newest-first, filtered by actor/action/category/since/until.
+        `cursor` is the id of the last row seen: the rows after it follow.
 
         `actor` is a case-insensitive substring match (the UI's actor filter
         semantics in both scopes); `action` is exact; `category` matches the
@@ -535,6 +537,9 @@ class JobStore:
         if until is not None:
             clauses.append("ts <= ?")
             params.append(until)
+        if cursor is not None:
+            clauses.append("id < ?")
+            params.append(cursor)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 1000)))
         with self._lock:

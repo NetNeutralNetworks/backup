@@ -1112,9 +1112,8 @@ backfills). Each `/fleet/*` payload carries per-server `as_of`
 and stays readable when a backend is unreachable. Nothing here is authoritative;
 losing the file costs only aggregate-view speed until the next reconcile.
 An unavailable metrics endpoint leaves audit, schedule and job polling active.
-The gateway follows `X-Next-Cursor` through summary pages before advancing
-its watermark. Servers without that header return at most 500 summaries per
-poll. Larger bursts can leave gaps on those servers.
+The gateway follows `next_cursor` through the job, summary and audit pages
+before advancing each watermark.
 Permissions are resolved against the built-in role presets, fail-closed: a
 custom (non-built-in) session role is denied the aggregate views and falls back
 to per-server proxy reads (which the backend still authorizes).
@@ -1141,8 +1140,8 @@ least-privilege `metrics` identity). Nothing is stored.
 
 - **One job per VM.** A per-UUID mutex makes backup, manual full/inc, restore,
   and verify mutually exclusive for a VM. Scheduler records a **`skipped`** job
-  for a busy VM. Manual API calls get **409** with the job ID in
-  `running_job`, or `"pending"` while a restore or verification is being
+  for a busy VM. Manual API calls get **409** with code `vm_busy` and the job
+  ID in `running_job`, or `"pending"` while a restore or verification is being
   prepared and has no job ID yet.
   Chain deletion, forced cleanup, pruning and removal of configured VMs
   reserve each affected UUID through the disk operation. A conflict with
@@ -1856,7 +1855,35 @@ return 503 and nothing records).
 ## 10. API surface (v1)
 
 Base path `/api/v1` (except `/health`). All behind mTLS. Bodies are the Pydantic
-models; errors are `{"detail": …}`; a running-job conflict is **409**.
+models.
+
+**Errors** have one shape: `{"detail": {"code", "message", …}}`. `code` names
+the status (`bad_request`, `unauthorized`, `forbidden`, `not_found`,
+`conflict`, `validation`, `bad_gateway`, `unavailable`, …) unless the error
+has one of its own:
+
+- `validation` (422) adds `errors`: one `{loc, msg}` per refused value, for a
+  request that does not match its model, for a config that does not
+  validate and for a rule a route checks itself (`loc` then empty). The
+  refused value is never echoed.
+- `vm_busy` (409) adds `running_job` (§6).
+
+**Lists** are paged in one of two ways, or are complete:
+
+- *Inventory*, `GET /vms`: `limit` and `offset`, with `total`.
+- *History*, `GET /jobs`, `GET /audit` and `GET /metrics/backups` across VMs:
+  newest first, `limit` and `cursor`; a full page carries `next_cursor` in the
+  body, to pass back for the next (older) page. A `cursor` of `/jobs` or
+  `/metrics/backups` is `<ISO 8601 time>|<id>`, one of `/audit` a row id;
+  anything else is a 422.
+- `GET /schedules`, `/backups`, `/orphans`, `/mounts` and `/inventory` answer
+  with everything there is.
+
+`since` and `until`, on `/jobs`, `/audit` and `/metrics/*`, are ISO 8601 times
+(one without an offset is UTC), compared as times; other text, a number of
+seconds included, is a 422. `uuid` is no filter of `GET /vms` or `GET
+/backups` (422, naming `GET /vms/{uuid}` and `GET /vms/{uuid}/backups`):
+ignored, it would answer with every VM.
 
 | Method & path | Purpose |
 |---|---|
@@ -1904,7 +1931,8 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
 | `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{repository}`, `PUT /repositories/{repository}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{repository}` the default; writes need `config.admin` |
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
-| `GET /jobs` (filter with `?uuid=`), `GET /jobs/{id}` | history + detail |
+| `GET /jobs?status=&kind=&uuid=&since=&until=&limit=&cursor=`, `GET /jobs/{id}` | history, a page at a time, + detail |
+| `GET /audit?actor=&action=&category=&since=&until=&limit=&cursor=`, `GET /audit/stream` | the audit log, a page at a time / SSE; needs `audit.read` |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /jobs/stream` | log / SSE |
 | `GET /metrics/{repositories,throughput,host,backups,…}` | JSON trend series (see §Metrics) |
 | `GET /metrics/prometheus` | Prometheus/OpenMetrics text exposition |
@@ -1919,7 +1947,8 @@ Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
 failure → 422. VM uuids and `rotation`/`chain` components are validated at the
 boundary (malformed → 422); catalog re-checks path components before touching
 disk. A request body with a field its model does not declare is a 422, as is a
-`run_at` that is not ISO 8601 text or not in the future.
+`run_at` that is not ISO 8601 text (a number of seconds, an empty string and
+`null` included) or not in the future.
 
 ---
 

@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from ..auth.rbac import Permission
 from ..auth.security import require_perm
+from .common import Since, Until
 
 router = APIRouter(prefix="/api/v1", tags=["audit"])
 
@@ -33,6 +34,7 @@ class AuditRow(BaseModel):
 
 class AuditList(BaseModel):
     audit: list[AuditRow]
+    next_cursor: str | None  # set on a full page; pass back for the next one
 
 
 @router.get(
@@ -45,14 +47,18 @@ def list_audit(
     actor: str | None = None,
     action: str | None = None,
     category: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
     limit: int = Query(100, ge=1, le=500, description="Max rows (newest first)."),
+    cursor: int | None = Query(
+        None, ge=1, le=2**63 - 1, description="`next_cursor` of the page before."
+    ),
 ) -> dict[str, Any]:
     """Audit rows newest-first, filtered by actor/action/category/since/until.
 
     `actor` is a case-insensitive substring match; `action` is exact;
     `category` matches the action's dotted prefix (`config` → `config.*`).
+    A full page carries `next_cursor`: pass it back for the next (older) page.
     """
     rows = request.app.state.jobs.list_audit(
         actor=actor,
@@ -61,8 +67,10 @@ def list_audit(
         since=since,
         until=until,
         limit=limit,
+        cursor=cursor,
     )
-    return {"audit": rows}
+    full = len(rows) == limit  # there may be more
+    return {"audit": rows, "next_cursor": str(rows[-1]["id"]) if full else None}
 
 
 @router.get(

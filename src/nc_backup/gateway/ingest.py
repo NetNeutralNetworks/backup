@@ -133,10 +133,7 @@ class FleetIngest:
             _API + path, params=params, headers={ASSERTION_HEADER: token}
         )
         resp.raise_for_status()
-        data = resp.json()
-        if path == "/metrics/backups":
-            data["next_cursor"] = resp.headers.get("X-Next-Cursor")
-        return data
+        return resp.json()
 
     # -- reconcile streams --------------------------------------------------
 
@@ -193,46 +190,38 @@ class FleetIngest:
             if len(samples) < params["limit"]:
                 break
             cursor = data.get("next_cursor")
-            if not cursor:  # older servers support only one page
+            if not cursor:
                 break
-            if cursor == params.get("until"):
+            if cursor == params.get("cursor"):
                 raise RuntimeError("backend did not advance backup summary page")
-            params["until"] = cursor
+            params["cursor"] = cursor
         await asyncio.to_thread(
             self._cache.mark_reconciled, server_id, "backup_summary", newest
         )
 
     async def _reconcile_audit(self, server_id: str) -> None:
-        """Mirror audit rows newer than the watermark, up to the backfill cap.
-
-        The backend's /audit has no keyset cursor (only since/until + a 500-row
-        page), so page backwards with `until` = the previous page's oldest ts.
-        `until` is inclusive, so the boundary row is re-fetched and deduped by
-        the (server_id, remote_id) upsert key.
-        """
+        """Mirror audit rows newer than the watermark, up to the backfill cap,
+        a page at a time. `since` is inclusive, so the watermark's row is
+        fetched again and deduped by the (server_id, remote_id) upsert key."""
         watermark = await asyncio.to_thread(self._cache.get_cursor, server_id, "audit")
         newest = watermark
-        until: str | None = None
+        params: dict = {"limit": _PAGE}
+        if watermark:
+            params["since"] = watermark
         seen = 0
         while seen < self._backfill_limit:
-            params: dict = {"limit": _PAGE}
-            if watermark:
-                params["since"] = watermark
-            if until:
-                params["until"] = until
-            rows = (await self._get(server_id, "/audit", params)).get("audit", [])
+            data = await self._get(server_id, "/audit", params)
+            rows = data.get("audit", [])
             if not rows:
                 break
             await asyncio.to_thread(self._cache.upsert_audit, server_id, rows)
             if newest is None or rows[0]["ts"] > newest:
                 newest = rows[0]["ts"]  # pages are newest-first
             seen += len(rows)
-            if len(rows) < _PAGE:
+            cursor = data.get("next_cursor")
+            if not cursor:
                 break  # short page — no more history in range
-            oldest = rows[-1]["ts"]
-            if until is not None and oldest >= until:
-                break  # a full page of identical timestamps — can't advance
-            until = oldest
+            params["cursor"] = cursor
         await asyncio.to_thread(self._cache.mark_reconciled, server_id, "audit", newest)
 
     async def _reconcile_schedules(self, server_id: str) -> None:

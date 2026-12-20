@@ -31,7 +31,7 @@ from ..auth.rbac import Permission
 from ..auth.security import require_perm
 from ..metrics.prometheus import PROM_CONTENT_TYPE, render_prometheus
 from ..repository import storage
-from .common import VmUuidFilter
+from .common import Cursor, Since, Until, VmUuidFilter
 
 router = APIRouter(
     prefix="/api/v1",
@@ -77,6 +77,7 @@ class BackupSummaryRow(_Row):
 
 class BackupSamples(BaseModel):
     samples: list[BackupSummaryRow]
+    next_cursor: str | None = None  # set on a full page across VMs
 
 
 class ChainStatsRow(_Row):
@@ -377,30 +378,37 @@ def _check_kind(kind: str | None) -> None:
 @router.get("/metrics/backups", response_model=BackupSamples)
 async def backup_metrics(
     request: Request,
-    response: Response,
     uuid: VmUuidFilter = None,
     kind: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
     limit: int = Query(20, ge=1, le=500, description="Max rows (newest first)."),
+    cursor: Cursor = None,
 ) -> dict[str, Any]:
     """Return the newest `limit` summaries across VMs, or the full series
-    for one `uuid`. Across VMs, `until` accepts an inclusive timestamp or
-    the last row's `ts|job_id` to continue on the next page."""
+    for one `uuid`. Across VMs a full page carries `next_cursor`: pass it
+    back for the next (older) page."""
     store = _store(request)
     _check_kind(kind)
     if uuid:
         samples = await asyncio.to_thread(
             lambda: store.summary_series(uuid, since=since, until=until, kind=kind)
         )
-    else:
-        samples = await asyncio.to_thread(
-            lambda: store.recent_summaries(limit, kind=kind, since=since, until=until)
+        return {"samples": samples}
+    after = cursor.rpartition("|") if cursor is not None else None
+    samples = await asyncio.to_thread(
+        lambda: store.recent_summaries(
+            limit,
+            kind=kind,
+            since=since,
+            until=until,
+            after=(after[0], after[2]) if after else None,
         )
-        if len(samples) == limit:
-            last = samples[-1]
-            response.headers["X-Next-Cursor"] = f"{last['ts']}|{last['job_id']}"
-    return {"samples": samples}
+    )
+    next_cursor = None
+    if len(samples) == limit:  # there may be more
+        next_cursor = f"{samples[-1]['ts']}|{samples[-1]['job_id']}"
+    return {"samples": samples, "next_cursor": next_cursor}
 
 
 @router.get("/metrics/chains", response_model=ChainStats)
@@ -424,8 +432,8 @@ async def chains_metrics(
 )
 async def host_metrics(
     request: Request,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
     cores: bool = False,
 ) -> dict[str, Any]:
     """Backup-server load scalars over time (CPU/mem/swap/load/procs/service).
@@ -439,8 +447,8 @@ async def host_metrics(
 async def host_disk_metrics(
     request: Request,
     device: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
 ) -> dict[str, Any]:
     """Per-block-device cumulative I/O counters over time."""
     return await _samples(request, "host_disk_series", device, since=since, until=until)
@@ -450,8 +458,8 @@ async def host_disk_metrics(
 async def host_fs_metrics(
     request: Request,
     mount: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
 ) -> dict[str, Any]:
     """Per-mount filesystem usage + inodes over time."""
     return await _samples(request, "host_fs_series", mount, since=since, until=until)
@@ -461,8 +469,8 @@ async def host_fs_metrics(
 async def host_net_metrics(
     request: Request,
     iface: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
 ) -> dict[str, Any]:
     """Per-interface cumulative traffic/error counters over time."""
     return await _samples(request, "host_net_series", iface, since=since, until=until)
@@ -532,8 +540,8 @@ async def prometheus_metrics(request: Request) -> Response:
 async def repositories_series(
     request: Request,
     repository: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
 ) -> dict[str, Any]:
     """Repositories' usage-over-time + latest + forecast in one payload.
 
@@ -573,8 +581,8 @@ async def repositories_forecast(
 async def repositories_io(
     request: Request,
     repository: str,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
 ) -> dict[str, Any]:
     """Block-device I/O counters for the disk backing a repository.
 
@@ -646,7 +654,7 @@ async def success_metrics(request: Request, window: int = 20) -> dict[str, Any]:
 @router.get("/metrics/success/series", response_model=SuccessSeries)
 async def success_series(
     request: Request,
-    since: str | None = None,
+    since: Since = None,
     bucket: int = 86400,
 ) -> dict[str, Any]:
     """Backup success counts bucketed over time (dashboard success-rate trend).
@@ -663,7 +671,7 @@ async def success_series(
 
 @router.get("/metrics/throughput", response_model=ThroughputSamples)
 async def throughput_window(
-    request: Request, since: str | None = None, until: str | None = None
+    request: Request, since: Since = None, until: Until = None
 ) -> dict[str, Any]:
     """Resource samples across all jobs in a time window (dashboard + per-job
     CPU/memory aggregation)."""
@@ -710,8 +718,8 @@ async def repositories_vm_series(
     request: Request,
     uuid: VmUuidFilter = None,
     repository: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    since: Since = None,
+    until: Until = None,
 ) -> dict[str, Any]:
     """Per-VM usage-over-time rows within repositories (tagged uuid +
     repository). `?uuid=` serves the VM page, `?repository=` the repository

@@ -1,5 +1,7 @@
+import datetime
 import json
 import pathlib
+import sqlite3
 import time
 
 import pytest
@@ -122,7 +124,89 @@ def test_config_write_records_an_audit_row(tmp_path):
     assert row["detail"] == "api.port"
     # category filters server-side on the action's dotted prefix
     assert client.get("/api/v1/audit?category=config").json()["audit"] == [row]
-    assert client.get("/api/v1/audit?category=catalog").json() == {"audit": []}
+    none = {"audit": [], "next_cursor": None}
+    assert client.get("/api/v1/audit?category=catalog").json() == none
+
+
+def test_every_error_has_one_shape(tmp_path):
+    app = _catalog_app(tmp_path)
+    uuid = app.state.config.clusters[0].vms[0].uuid
+    client = TestClient(app)
+    app.state.jobs._claim_vm(uuid, "j1")
+    for method, path, body, status, code in (
+        ("GET", "/api/v1/clusters/nope", None, 404, "not_found"),
+        ("GET", "/api/v1/nope", None, 404, "not_found"),  # no such route
+        ("PUT", "/api/v1/orphans", None, 405, "method_not_allowed"),
+        ("POST", "/api/v1/clusters", {"name": "c1"}, 409, "conflict"),
+        ("POST", f"/api/v1/vms/{uuid}/backup", {"levle": "full"}, 422, "validation"),
+        ("PATCH", "/api/v1/clusters/c1", {"vms": [{"uuid": "x"}]}, 422, "validation"),
+        ("POST", f"/api/v1/vms/{uuid}/backup", None, 409, "vm_busy"),
+        ("DELETE", "/api/v1/mounts/nope", None, 404, "not_found"),
+        # A rule a route checks itself, and what is no cursor.
+        ("POST", "/api/v1/clusters/c1/vms", [], 422, "validation"),
+        *(
+            ("GET", f"/api/v1/{path}?cursor={cursor}", None, 422, "validation")
+            for path in ("jobs", "metrics/backups")
+            for cursor in ("abc", "a|b", "2026-99-99|foo", "|x", "2026-01-01T00:00:00|")
+        ),
+        ("GET", "/api/v1/jobs?cursor=2026-01-01T00:00:00|a|b", None, 422, "validation"),
+        ("GET", "/api/v1/metrics/backups?kind=nope", None, 422, "validation"),
+        ("GET", f"/api/v1/audit?cursor={10**21}", None, 422, "validation"),
+        ("GET", "/api/v1/audit?since=1900000000", None, 422, "validation"),
+    ):
+        detail = client.request(method, path, json=body).json()["detail"]
+        assert (detail["code"], bool(detail["message"])) == (code, True), path
+        if code == "validation":
+            assert detail["errors"] and set(detail["errors"][0]) == {"loc", "msg"}
+        assert ("running_job" in detail) == (code == "vm_busy")
+        assert client.request(method, path, json=body).status_code == status
+
+
+def test_a_failure_of_the_server_says_nothing_of_it(tmp_path, monkeypatch):
+    app = _catalog_app(tmp_path)
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error at /secret/path")
+
+    monkeypatch.setattr(app.state.jobs, "history", broken)
+    response = TestClient(app, raise_server_exceptions=False).get("/api/v1/jobs")
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": {"code": "internal", "message": "internal server error"}
+    }
+
+
+def test_history_is_paged_by_cursor_and_bounded_by_time(tmp_path):
+    app = create_api_app(config=AppConfig(), config_path=tmp_path / "config.yaml")
+    client = TestClient(app)
+    for i in range(5):
+        app.state.jobs.record_audit("alice", "test", "x.y", f"t{i}", None)
+    seen, cursor = [], None
+    while True:
+        params = {"limit": 2, **({"cursor": cursor} if cursor else {})}
+        page = client.get("/api/v1/audit", params=params).json()
+        seen += [r["target"] for r in page["audit"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == ["t4", "t3", "t2", "t1", "t0"]
+    assert client.get("/api/v1/audit?cursor=x").status_code == 422
+
+    # A bound is a time, however it is written; text that is none is refused.
+    ts = client.get("/api/v1/audit?limit=1").json()["audit"][0]["ts"]
+    zulu = ts.replace("+00:00", "Z")
+    offset = datetime.datetime.fromisoformat(ts).astimezone(
+        datetime.timezone(datetime.timedelta(hours=2))
+    )
+    for bound in (ts, zulu, offset.isoformat()):
+        rows = client.get("/api/v1/audit", params={"since": bound}).json()["audit"]
+        assert [r["target"] for r in rows] == ["t4"], bound
+        rows = client.get("/api/v1/audit", params={"until": bound}).json()["audit"]
+        assert len(rows) == 5, bound
+    for path in ("/api/v1/audit", "/api/v1/jobs", "/api/v1/metrics/backups"):
+        for bound in ("since", "until"):
+            r = client.get(path, params={bound: "yesterday"})
+            assert r.status_code == 422, (path, bound)
 
 
 def test_inventory_mutations_are_audited(tmp_path):
@@ -334,9 +418,10 @@ def test_config_422_never_echoes_stored_secret(tmp_path):
     )
     assert resp.status_code == 422
     assert "SUPER-SECRET" not in resp.text
-    # loc/msg/type survive for the form.
-    err = resp.json()["detail"][0]
-    assert {"loc", "msg", "type"} <= set(err)
+    # Where and why survive for the form.
+    detail = resp.json()["detail"]
+    assert detail["code"] == "validation" and detail["message"]
+    assert set(detail["errors"][0]) == {"loc", "msg"}
 
 
 def test_inventory_422_never_echoes_stored_secret(tmp_path):
@@ -449,7 +534,8 @@ def test_reveal_secret_refuses_non_secret_paths(tmp_path, path):
     resp = client.post("/api/v1/config/secret", json={"path": path})
     assert resp.status_code == 400
     # No value of any kind comes back — a fixed message only.
-    assert resp.json() == {"detail": "not a declared secret config field"}
+    detail = {"code": "bad_request", "message": "not a declared secret config field"}
+    assert resp.json() == {"detail": detail}
 
 
 def test_reveal_secret_unset_provider_is_404(tmp_path):
@@ -708,7 +794,7 @@ def test_bulk_vm_add_all_or_nothing(tmp_path):
     )
     assert (
         resp.status_code == 409
-        and "a1a1a1a1-1111-1111-1111-111111111111" in resp.json()["detail"]
+        and "a1a1a1a1-1111-1111-1111-111111111111" in resp.json()["detail"]["message"]
     )
     assert [v["uuid"] for v in client.get("/api/v1/clusters/c1/vms").json()["vms"]] == [
         "a1a1a1a1-1111-1111-1111-111111111111"
@@ -1405,7 +1491,10 @@ def test_restore_pool_is_required_unless_the_chain_is_rbd(tmp_path, monkeypatch)
         create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
     ) as c:
         resp = c.post(f"/api/v1/vms/{uuid}/restore", json=body)
-        assert resp.status_code == 400 and "'pool' is required" in resp.json()["detail"]
+        assert (
+            resp.status_code == 400
+            and "'pool' is required" in resp.json()["detail"]["message"]
+        )
         # An RBD chain has its own default; this one saved no VM definition.
         catalog.write_chain_meta(
             tmp_path / "b" / uuid / "r" / "c",
@@ -1464,7 +1553,10 @@ def test_restore_with_raw_disks_defines_no_vm(tmp_path, monkeypatch):
             if xml:
                 config.write_text(xml)
             resp = c.post(url, json=body)
-            assert resp.status_code == 400 and "raw disks" in resp.json()["detail"]
+            assert (
+                resp.status_code == 400
+                and "raw disks" in resp.json()["detail"]["message"]
+            )
         resp = c.post(url, json={**body, "mode": "files_only"})
         assert _wait(c, resp.json()["id"]) == "succeeded"
         config.write_text(disk.format("qcow2"))
@@ -2018,7 +2110,7 @@ def test_delete_cluster_409_when_vm_busy(tmp_path, monkeypatch):
     resp = c.delete("/api/v1/clusters/c1")
     assert (
         resp.status_code == 409
-        and "a1a1a1a1-1111-1111-1111-111111111111" in resp.json()["detail"]
+        and "a1a1a1a1-1111-1111-1111-111111111111" in resp.json()["detail"]["message"]
     )
     assert c.get("/api/v1/clusters/c1").status_code == 200  # nothing deleted
 
@@ -2221,7 +2313,10 @@ def test_orphan_restore(tmp_path, monkeypatch):
         resp = c.post(
             "/api/v1/vms/0e0e0e0e-0001-0001-0001-000000000001/restore", json=body
         )
-        assert resp.status_code == 400 and "target_hypervisor" in resp.json()["detail"]
+        assert (
+            resp.status_code == 400
+            and "target_hypervisor" in resp.json()["detail"]["message"]
+        )
         # unknown hypervisor → 400; name in several clusters → 409
         resp = c.post(
             "/api/v1/vms/0e0e0e0e-0001-0001-0001-000000000001/restore",
@@ -2232,7 +2327,10 @@ def test_orphan_restore(tmp_path, monkeypatch):
             "/api/v1/vms/0e0e0e0e-0001-0001-0001-000000000001/restore",
             json={**body, "target_hypervisor": "dup"},
         )
-        assert resp.status_code == 409 and "multiple clusters" in resp.json()["detail"]
+        assert (
+            resp.status_code == 409
+            and "multiple clusters" in resp.json()["detail"]["message"]
+        )
         # explicit valid target → runs to completion
         resp = c.post(
             "/api/v1/vms/0e0e0e0e-0001-0001-0001-000000000001/restore",
@@ -2667,13 +2765,15 @@ def test_vm_engine_is_reported_and_unusable_vms_are_refused(tmp_path, monkeypatc
 
         # A VM with Ceph RBD and file disks is refused; in a batch, with the rest.
         resp = c.post(vms, json=[{"uuid": plain}, {"uuid": mixed}])
-        assert resp.status_code == 400 and "both kinds" in resp.json()["detail"]
+        assert (
+            resp.status_code == 400 and "both kinds" in resp.json()["detail"]["message"]
+        )
         assert c.get(vms + f"/{plain}").status_code == 404
         assert c.post(vms, json={"uuid": plain, "compress": True}).status_code == 201
         # raw means nothing for Ceph RBD disks; compress applies to them too.
         resp = c.put(f"{vms}/{ceph}", json={"uuid": ceph, "raw": True})
         assert resp.status_code == 400
-        assert "`raw` does not apply" in resp.json()["detail"]
+        assert "`raw` does not apply" in resp.json()["detail"]["message"]
         resp = c.put(f"{vms}/{ceph}", json={"uuid": ceph, "compress": True})
         assert resp.status_code == 200
         assert c.put(f"{vms}/{ceph}", json={"uuid": ceph}).status_code == 200
