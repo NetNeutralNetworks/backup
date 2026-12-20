@@ -439,10 +439,9 @@ def test_gateway_assertion_grants_role_over_real_tls(certs, tmp_path):
                 headers={ASSERTION_HEADER: token},
             )
             assert r.status_code == 201
-            # Repositories are inventory, not /config: the operator may change
-            # one, a viewer may not.
+            # A repository is an admin's to change, not an operator's.
             repo = {"name": "primary", "dir": str(tmp_path / "moved")}
-            for role, status in (("viewer", 403), ("operator", 200)):
+            for role, status in (("viewer", 403), ("operator", 403), ("admin", 200)):
                 r = c.put(
                     f"{base}/api/v1/repositories/primary",
                     json=repo,

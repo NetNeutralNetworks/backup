@@ -51,7 +51,8 @@ def save_repositories(
     persist_config(state, validated_config(state, data))
 
 
-_INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
+# A repository is where every backup lands: changing one is an admin's.
+_ADMIN = [Depends(require_perm(Permission.CONFIG_ADMIN))]
 
 
 class RepoVmUsage(BaseModel):
@@ -153,7 +154,7 @@ async def list_repositories(
     "/repositories",
     response_model=BackupRepository,
     status_code=HTTPStatus.CREATED,
-    dependencies=_INVENTORY,
+    dependencies=_ADMIN,
 )
 def add_repository(
     request: Request,
@@ -180,7 +181,7 @@ def add_repository(
 @router.delete(
     "/repositories/{repository}",
     status_code=HTTPStatus.NO_CONTENT,
-    dependencies=_INVENTORY,
+    dependencies=_ADMIN,
 )
 def delete_repository(
     request: Request,
@@ -242,7 +243,7 @@ async def get_repository(
 @router.put(
     "/repositories/{repository}",
     response_model=BackupRepository,
-    dependencies=_INVENTORY,
+    dependencies=_ADMIN,
 )
 def put_repository(
     request: Request,
@@ -267,7 +268,7 @@ def put_repository(
 @router.put(
     "/repositories/{repository}/default",
     response_model=DefaultRepository,
-    dependencies=_INVENTORY,
+    dependencies=_ADMIN,
 )
 def set_default_repository(
     request: Request,

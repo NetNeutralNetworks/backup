@@ -5,7 +5,6 @@ cluster.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import uuid as uuidlib
 from collections import Counter
@@ -25,20 +24,17 @@ from ..config import (
 from ..hypervisor import discovery
 from ..repository import catalog
 from .common import (
-    catalog_write,
     VmUuid,
     VmUuidFilter,
     all_vm_uuids,
-    audit,
     child_or_404,
     cluster_or_404,
     disk_engine,
     dump,
     effective,
-    find_vm,
-    orphan_vm_backups,
     reached_cluster_or_404,
-    replace_cluster,
+    cluster_write,
+    with_cluster,
     require_backupable,
     require_body_matches,
     vm_or_404,
@@ -210,7 +206,13 @@ def add_vm(
         raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, "empty VM list")
     state = request.app.state
     require_backupable(state, reached_cluster_or_404(state, cluster), batch)
-    with state.config_lock:
+    with cluster_write(
+        state,
+        ident,
+        "inventory.vm.add",
+        cluster,
+        detail=", ".join(v.uuid for v in batch),
+    ) as save:
         idx, c = cluster_or_404(state, cluster)
         existing = all_vm_uuids(state.config.clusters)
         uuids = [v.uuid for v in batch]
@@ -220,14 +222,7 @@ def add_vm(
             raise HTTPException(
                 409, f"VM uuid(s) already exist or repeat: {', '.join(dupes)}"
             )
-        replace_cluster(state, idx, c.model_copy(update={"vms": [*c.vms, *batch]}))
-    audit(
-        state,
-        ident,
-        "inventory.vm.add",
-        target=cluster,
-        detail=", ".join(v.uuid for v in batch),
-    )
+        save(with_cluster(state, idx, c.model_copy(update={"vms": [*c.vms, *batch]})))
     return {"vms": [dump(v) for v in batch]}
 
 
@@ -243,31 +238,15 @@ def delete_vm(
     ident: CallerIdentity = Depends(resolve_identity),
 ) -> None:
     """Delete a VM from config. Unless a rule still backs it up, its backups
-    are trimmed to the newest chain and left on disk as an orphan. 404 if
-    unknown; 409 while a job is running."""
+    stay on disk as an orphan. 404 if unknown; 409 while it has a job."""
     state = request.app.state
-    with contextlib.ExitStack() as claims:
-        with state.config_lock:
-            idx, c = cluster_or_404(state, cluster)
-            j, vm = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
-            claims.enter_context(catalog_write(state, uuid))
-            c, vm = find_vm(effective(state), uuid) or (c, vm)  # as it was backed up
-            vms = [v for k, v in enumerate(state.config.clusters[idx].vms) if k != j]
-            replace_cluster(
-                state, idx, state.config.clusters[idx].model_copy(update={"vms": vms})
-            )
-        audit(state, ident, "inventory.vm.delete", target=f"{cluster}/{uuid}")
-        if find_vm(effective(state), uuid) is not None:
-            return  # a rule still backs it up
-        logger.info(
-            "VM %s deleted from cluster %s; orphaning its backups", uuid, cluster
-        )
-        # Disk phase outside the lock (can be slow; see delete_cluster).
-        error = orphan_vm_backups(state, c, vm)
-        if error:
-            raise HTTPException(
-                500, f"VM removed from config, but trimming backups failed: {error}"
-            )
+    with cluster_write(
+        state, ident, "inventory.vm.delete", f"{cluster}/{uuid}"
+    ) as save:
+        idx, c = cluster_or_404(state, cluster)
+        j, _ = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
+        vms = [v for k, v in enumerate(c.vms) if k != j]
+        save(with_cluster(state, idx, c.model_copy(update={"vms": vms})))
 
 
 @router.get("/clusters/{cluster}/vms/{uuid}", response_model=Vm)
@@ -291,13 +270,14 @@ def put_vm(
     require_body_matches(body.uuid, uuid, "VM uuid")
     state = request.app.state
     require_backupable(state, reached_cluster_or_404(state, cluster), [body])
-    with state.config_lock:
+    with cluster_write(
+        state, ident, "inventory.vm.update", f"{cluster}/{uuid}"
+    ) as save:
         idx, c = cluster_or_404(state, cluster)
         j, _ = child_or_404(c.vms, "uuid", uuid, "VM", cluster)
         vms = list(c.vms)
         vms[j] = body
-        replace_cluster(state, idx, c.model_copy(update={"vms": vms}))
-    audit(state, ident, "inventory.vm.update", target=f"{cluster}/{uuid}")
+        save(with_cluster(state, idx, c.model_copy(update={"vms": vms})))
     return dump(body)
 
 

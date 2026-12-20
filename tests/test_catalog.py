@@ -307,42 +307,6 @@ def test_vm_dirs_skips_non_uuid_dirs_and_files(tmp_path):
     assert catalog.vm_dirs(tmp_path / "missing") == []
 
 
-def test_trim_to_newest_chain(tmp_path):
-    _seed(tmp_path, "u1", "20240601_000000", "20240601_000000")
-    _seed(tmp_path, "u1", "20240701_000000", "20240701_000000")
-    _seed(tmp_path, "u1", "20240701_000000", "20240715_120000")
-    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 2
-    chains = catalog.list_chains(tmp_path, "u1")
-    assert [(c["rotation"], c["chain"]) for c in chains] == [
-        ("20240701_000000", "20240715_120000")
-    ]
-    # no-op when nothing (or only one chain) is left
-    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 0
-    assert catalog.trim_to_newest_chain(tmp_path, "absent") == 0
-
-
-def test_trim_keeps_newest_functional_chain_not_a_broken_newer_one(tmp_path):
-    # older, good chain (has a completed .data file)
-    _seed(tmp_path, "u1", "20240601_000000", "20240601_000000")
-    # newer chain dir from a run that never completed a backup — no .data
-    _seed(
-        tmp_path, "u1", "20240701_000000", "20240701_000000", files=("backup.full.log",)
-    )
-    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 1
-    chains = catalog.list_chains(tmp_path, "u1")
-    assert [(c["rotation"], c["chain"]) for c in chains] == [
-        ("20240601_000000", "20240601_000000")  # the functional one survived
-    ]
-    assert chains[0]["points"] > 0
-
-
-def test_trim_deletes_everything_when_no_chain_is_functional(tmp_path):
-    _seed(tmp_path, "u1", "r1", "c1", files=("backup.full.log",))
-    _seed(tmp_path, "u1", "r2", "c2", files=("junk.tmp",))
-    assert catalog.trim_to_newest_chain(tmp_path, "u1") == 2
-    assert catalog.list_chains(tmp_path, "u1") == []
-
-
 def test_write_meta_merge_and_self_heal(tmp_path):
     # No dir → no-op (nothing on disk means no orphan).
     catalog.write_meta(

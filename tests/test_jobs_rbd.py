@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import struct
 import subprocess
@@ -36,6 +37,7 @@ UUID = "11111111-1111-1111-1111-111111111111"
 
 _RBD = r"""
 import json, os, pathlib, struct, sys, time
+import shutil
 
 state = pathlib.Path(os.environ["FAKE_STATE"])
 args = sys.argv[1:]
@@ -1533,6 +1535,43 @@ def test_deleting_a_chain_drops_its_snapshots_only(tmp_path, monkeypatch, lab):
     assert lab.snaps() == {"libvirt/guest-vda": [*other, anchor]}
     jm.drop_rbd_anchors(cfg.clusters[0], chain)
     assert lab.snaps() == {"libvirt/guest-vda": other}
+    # Of several chains, an image loses the snapshots of the chains that
+    # backed it up, and a disk a chain left out loses none.
+    newer = chain.with_name("20991231_000000")
+    shutil.copytree(chain, newer)
+    config = next(newer.glob("vmconfig.*.xml"))
+    config.write_text(config.read_text().replace("guest-vda", "guest-new"))
+    catalog.write_chain_meta(
+        newer, False, None, engine="rbd", disks={"vda": "libvirt/guest-new"}
+    )
+    both = [anchor, f"ncbackup-{newer.name}-0"]
+    images = ("libvirt/guest-vda", "libvirt/guest-new", "libvirt/guest-vdb")
+    (lab.path / "snaps.json").write_text(json.dumps(dict.fromkeys(images, both)))
+    jm.drop_rbd_anchors(cfg.clusters[0], chain, newer)
+    assert lab.snaps() == dict(zip(images, (both[1:], both[:1], both)))
+    # An image two chains hold is asked for once, as the newer one says; one
+    # that left it out has no say.
+    secret = "5ec2e7e7-0000-4000-8000-000000000002"
+    auth = "<auth username='{}'><secret type='ceph' uuid='{}'/></auth>"
+    saved = next(chain.glob("vmconfig.*.xml")).read_text()
+    assert "<target dev='vda'/>" in saved and "<target dev='vdb'/>" in saved
+    for dev, user in (("vda", "new"), ("vdb", "stranger")):
+        target = f"<target dev='{dev}'/>"
+        saved = saved.replace(target, auth.format(user, secret) + target)
+    config.write_text(saved)
+    catalog.write_chain_meta(
+        newer, False, None, engine="rbd", disks={"vda": "libvirt/guest-vda"}
+    )
+    asked = []
+
+    def listing(hv, image, argv, record):
+        asked.append((image.spec, image.auth and image.auth.user))
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jm, "_rbd", listing)
+        jm.drop_rbd_anchors(cfg.clusters[0], chain, newer)
+    assert asked == [("libvirt/guest-vda", "new")]
     assert catalog.chain_ceph_pools(chain) == ["libvirt"]
     assert catalog.chain_ceph_pools(chain.with_name("20200101_000001")) == []
     lab.fail("snap-ls")  # the image is gone: nothing to do, nothing raised

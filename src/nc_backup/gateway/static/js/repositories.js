@@ -100,8 +100,8 @@ export async function renderRepositories(opts = {}) {
     ${repoUsage(r)}
     <div class="card-sub mono small">${esc(r.dir)}</div>
     <div class="card-actions">
-      <button data-action="edit" data-repo="${esc(r.name)}">Edit</button>
-      <button class="danger" data-action="remove" data-repo="${esc(r.name)}">Remove</button>
+      <button data-perm="config.admin" data-action="edit" data-repo="${esc(r.name)}">Edit</button>
+      <button class="danger" data-perm="config.admin" data-action="remove" data-repo="${esc(r.name)}">Remove</button>
     </div>
   </div>`;
 
@@ -109,7 +109,7 @@ export async function renderRepositories(opts = {}) {
     <div class="toolbar"><h1>Repositories</h1><span class="spacer"></span>
       <button id="repo-refresh-btn">Refresh</button>
       <button id="cleanup-btn">Retention cleanup…</button>
-      <button class="primary" data-perm="inventory.write" id="repo-add-btn">Add repository</button></div>
+      <button class="primary" data-perm="config.admin" id="repo-add-btn">Add repository</button></div>
     ${allScope ? fanoutCtxHtml() : serverCtxHtml()}
     ${repos.length ? `<div class="cards">${repos.map(repoCard).join("")}</div>`
       : `<div class="empty">no backup repository configured</div>`}`;
@@ -138,7 +138,7 @@ export async function renderRepositories(opts = {}) {
       openRepo(server, card.dataset.repo);
     });
   });
-  gatePerms();  // hide Add for callers without inventory.write (UX only)
+  gatePerms();  // repository writes need config.admin (UX only)
 }
 
 export async function renderRepositoryDetail(name) {
@@ -151,9 +151,9 @@ export async function renderRepositoryDetail(name) {
     return;
   }
   const actions = `
-    <button id="repo-edit-btn">Edit</button>
-    ${r.default ? "" : `<button id="repo-default-btn">Set as default</button>`}
-    <button class="danger" id="repo-remove-btn">Remove</button>`;
+    <button data-perm="config.admin" id="repo-edit-btn">Edit</button>
+    ${r.default ? "" : `<button data-perm="config.admin" id="repo-default-btn">Set as default</button>`}
+    <button class="danger" data-perm="config.admin" id="repo-remove-btn">Remove</button>`;
   main.innerHTML = `
     <div class="toolbar">
       <a href="#/repositories" class="muted" style="margin-right:12px">← Repositories</a>
@@ -177,6 +177,7 @@ export async function renderRepositoryDetail(name) {
   $("#repo-edit-btn")?.addEventListener("click", () => repositoryEditDialog(r));
   $("#repo-remove-btn")?.addEventListener("click", () => repositoryRemoveDialog(r));
   $("#repo-default-btn")?.addEventListener("click", () => setDefaultRepository(r.name));
+  gatePerms();
 }
 
 /* Add (POST) or edit (PUT) a repository. On edit the name is fixed (it keys the

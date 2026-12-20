@@ -769,8 +769,9 @@ Every config write (`PATCH`/`PUT` on `/config` and `/config/{section}`) needs
 `config.write` exists in the permission vocabulary but grants nothing — it is
 kept only so an `api.rbac.roles` override naming it still validates (and then
 fails closed). Other notable gates:
-`inventory.write` for all clusters/hypervisors/vms/repositories/virtual-infrastructure
-mutations;
+`inventory.write` for all clusters/hypervisors/vms/virtual-infrastructure
+mutations; `config.admin` for repository writes (an `inventory.write` caller
+still names an existing repository in a VM's or a rule's settings);
 `catalog.delete` for deleting a chain (and `cleanup?force=true`), `catalog.purge`
 for deleting a VM's **last** chain or pruning an orphan; `hostkey.scan` to scan,
 `hostkey.trust` to confirm/reject; `audit.read` for `GET /audit`.
@@ -1374,8 +1375,9 @@ longer has the chain's newest snapshot.
   after it, laid out as libvirt does (the emulator's user gets it at start) —
   only below `/var/lib/libvirt/`, and never over an existing file.
   A VM that was marked for autostart is marked again.
-- **Anchor snapshots:** deleting a chain through the API, or removing its VM
-  from the config, removes the snapshots that chain left on its images
+- **Anchor snapshots:** deleting a chain through the API removes the
+  snapshots that chain left on its images, and a config write that stops
+  backing a VM up those of all its chains
   (best-effort, through one of the cluster's hypervisors). An orphan's
   chains are asked for on the cluster its `meta.json` names; when that
   cluster is no longer configured there is no hypervisor to ask: remove a
@@ -1521,13 +1523,26 @@ distinct `command` events on the stream; suppressed by
 
 ### Orphans (VM removed from config, backups kept)
 
-- Deleting a VM or cluster persists the config change first, then trims the
-  affected VMs' backups to the newest functional chain and writes `meta.json`
-  (name/cluster/raw/deleted_at). **409** while any affected VM has a running job.
-  Deleting a VM's entry trims nothing while a rule or its cluster's `mode` still
-  backs the VM up.
-- A VM that stops being backed up otherwise (excluded, its rule removed, gone
-  from CloudStack) keeps all its backups; they are listed as orphans.
+- No inventory write deletes a backup. Every write to a cluster (the cluster
+  itself, its protection, hypervisors and hand-picked VMs) compares the VMs
+  backed up before and after it, both against the same last read of the
+  cluster. A VM that stops being backed up is reserved before the config is
+  saved (**409** while it has a job, nothing saved). The saved write is
+  audited; then its `meta.json` (name/cluster/raw/deleted_at) is written in
+  every repository holding it and the snapshots its Ceph RBD chains kept are
+  removed, every chain's, since a `copy` leaves the snapshot with the chain
+  before it. Only the images a chain backed up, as its `chain.meta.json`
+  records them, are touched: each is asked once, for the snapshots of the
+  chains that hold it, with the authentication the newest of them has. A `meta.json` that cannot be written is a 500 that says the
+  change is saved, and an `inventory.vm.orphan` audit entry naming the VM.
+  Deleting a VM's entry changes nothing while a rule or its cluster's `mode`
+  still backs the VM up.
+- A changed zone, or a cluster never read, takes no VM's protection by
+  itself: the comparison uses the last read whatever its source.
+- A VM that stops being backed up without an API write (gone from CloudStack
+  or its host at a later read, or a config file edited by hand and taken at
+  start) keeps all its backups and is listed as an orphan, with no
+  `meta.json` written.
 - Orphans are **listable** (`GET /orphans`), **restorable** (require an explicit
   `target_cluster` or `target_hypervisor`; `meta.json` supplies name + raw), and **prunable**
   (`DELETE /vms/{uuid}/backups?force=true`). Retention never touches them.
@@ -1842,7 +1857,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET/PATCH/PUT /config`, `GET/PATCH/PUT /config/{section}` | read/merge-patch/replace whole or one section (redacted); writes are `config.admin` |
 | `POST /config/secret` | reveal one declared secret field (`config.admin`, audited, `no-store`) |
 | `POST /config/validate` | dry-run a merge-patch body (`config.admin`): validates, writes and audits nothing, returns `{ok, errors[]}` — the fleet write preflights here |
-| `GET/POST /clusters`, `GET/PUT/PATCH/DELETE /clusters/{cluster}` | cluster CRUD on the config as written (PATCH merge-patches; deleting orphans every VM the cluster backs up) |
+| `GET/POST /clusters`, `GET/PUT/PATCH/DELETE /clusters/{cluster}` | cluster CRUD on the config as written (PATCH merge-patches). A write that stops backing a VM up leaves its backups as an orphan and is refused (409) while that VM has a job; the same holds for the protection, hypervisor and VM routes below |
 | `GET /inventory?vms=` | the clusters as they are backed up: each with the hypervisors it is reached on, every protected VM with its effective settings, and their count (`protected`). `vms=false` leaves the VMs out: what a restore's target picker and the web UI's cluster lists read |
 | `GET /vms?q=&cluster=&uuid=&limit=&offset=` | the protected VMs by name, a page at a time (`limit` 1–5000, default 100): `total` matches and, per VM, its effective settings, `cluster`, last-seen `state` and `hypervisor`, `last_backup_at`/`last_backup_status`/`last_backup_ok_at` and `next_run`. `q` keeps the VMs whose name, UUID or cluster contains it (case ignored); `cluster` those of one cluster; `uuid` the one VM. The web UI's VMs page, VM page and backup dialog read a server's VMs through it, so a search or a page costs one page of rows |
 | `GET /vms/names?uuid=…&uuid=…` | `names`: the name of each VM asked for (at most 200), as protected, else as last backed up, for one gone from the config; a VM with no name known is left out. The web UI names the VMs of the jobs, schedules and metrics it shows with it |
@@ -1876,7 +1891,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
 | `DELETE /mounts/{id}` | close a mount (unmap + unmount) |
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |
-| `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{repository}`, `PUT /repositories/{repository}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{repository}` the default; writes are admin-only |
+| `GET/POST /repositories`, `GET/PUT/DELETE /repositories/{repository}`, `PUT /repositories/{repository}/default` | repository CRUD + usage (`?vms=`); the trailing `/default` makes `{repository}` the default; writes need `config.admin` |
 | `GET /vms/{uuid}/storage` | per-VM storage usage |
 | `GET /jobs` (filter with `?uuid=`), `GET /jobs/{id}` | history + detail |
 | `GET /jobs/{id}/log`, `GET /jobs/{id}/stream`, `GET /jobs/stream` | log / SSE |

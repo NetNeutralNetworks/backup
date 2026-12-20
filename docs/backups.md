@@ -197,10 +197,10 @@ Retention deletes whole chains, never single backups.
   job are skipped. Deleting needs the `catalog.delete` permission.
 - **Safeguard:** the newest chain with at least one complete backup is never
   deleted, whatever the policy.
-- **Removed VMs:** deleting a VM or its cluster trims the VM's backups in its
-  repository to the newest restorable chain. A VM that stops being backed up
-  otherwise (excluded, rule removed) keeps all its backups. Either way they
-  are listed as orphans, which retention does not touch; delete them by hand.
+- **Removed VMs:** a VM that stops being backed up (deleted, its cluster
+  deleted, excluded, its rule removed) keeps all its backups. They are listed
+  as orphans, which retention does not touch; delete them by hand. A change
+  that stops backing up a VM with a running job is refused until the job ends.
 
 ## Compression, raw disks and verify
 

@@ -31,11 +31,11 @@ A role is a set of permissions:
 | `mount.run` | Browse and download files from backups | | ✓ | ✓ |
 | `job.cancel` | Cancel jobs | | ✓ | ✓ |
 | `catalog.delete` | Delete chains, run retention cleanup | | ✓ | ✓ |
-| `inventory.write` | Change clusters, hypervisors, VMs and repositories | | ✓ | ✓ |
+| `inventory.write` | Change clusters, hypervisors and VMs | | ✓ | ✓ |
 | `hostkey.scan` | Collect hypervisor host keys | | ✓ | ✓ |
 | `hostkey.trust` | Confirm or reject host keys | | | ✓ |
 | `catalog.purge` | Delete a VM's last chain, prune orphaned backups | | | ✓ |
-| `config.admin` | Change the configuration | | | ✓ |
+| `config.admin` | Change the configuration and the repositories | | | ✓ |
 | `audit.read` | Read the audit log | | | ✓ |
 
 **Custom roles** go in each backup server's API config, and the backup server
