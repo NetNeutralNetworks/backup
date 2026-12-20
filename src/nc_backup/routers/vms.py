@@ -25,7 +25,6 @@ from ..hypervisor import discovery
 from ..repository import catalog
 from .common import (
     VmUuid,
-    VmUuidFilter,
     all_vm_uuids,
     child_or_404,
     cluster_or_404,
@@ -100,6 +99,33 @@ _MAX_PAGE = 5000  # the gateway merges servers' first pages into one
 _MAX_NAMES = 200
 
 
+async def _rows(state: Any, vms: list[tuple[str, Vm]]) -> list[dict[str, Any]]:
+    """Each (cluster name, VM) with what was last seen of it and its next run."""
+    store = state.metrics()
+
+    def last_seen() -> dict[str, dict[str, Any]]:
+        rows = store.vm_state(uuids=[vm.uuid for _, vm in vms]) if store else []
+        return {r["uuid"]: r for r in rows}
+
+    seen = last_seen()
+    # A cluster never looked at is read once, when its VMs are first listed.
+    cold = {name for name, vm in vms if vm.uuid not in seen} if store else ()
+    for name in cold:
+        await state.discovery_cache.get(name)
+    if cold:
+        seen = last_seen()
+    next_runs = state.scheduler.next_runs() if state.scheduler is not None else {}
+    return [
+        {
+            **dump(vm),
+            "cluster": name,
+            **{k: seen.get(vm.uuid, {}).get(k) for k in _SEEN},
+            "next_run": next_runs.get(vm.uuid),
+        }
+        for name, vm in vms
+    ]
+
+
 @router.get("/vms/names", response_model=VmNames)
 def vm_names(
     request: Request,
@@ -126,7 +152,6 @@ async def list_protected_vms(
     request: Request,
     q: Annotated[str, Query(max_length=200)] = "",
     cluster: Annotated[str | None, Query(max_length=200)] = None,
-    uuid: VmUuidFilter = None,
     limit: Annotated[int, Query(ge=1, le=_MAX_PAGE)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
@@ -134,7 +159,7 @@ async def list_protected_vms(
     settings, its last-seen state and backup, and its next scheduled run.
     Nothing is read from a hypervisor, but for a cluster never looked at.
     `q` keeps the VMs whose name, UUID or cluster contains it; `cluster`
-    those of one cluster; `uuid` the one VM."""
+    those of one cluster."""
     state = request.app.state
     needle = q.strip().casefold()
     found = sorted(
@@ -143,38 +168,20 @@ async def list_protected_vms(
             for c in effective(state).clusters
             if cluster in (None, c.name)
             for vm in c.vms
-            if uuid in (None, vm.uuid)
-            and needle in f"{vm.name or ''} {vm.uuid} {c.name}".casefold()
+            if needle in f"{vm.name or ''} {vm.uuid} {c.name}".casefold()
         ),
         key=lambda f: ((f[1].name or f[1].uuid).casefold(), f[1].uuid),
     )
-    page = found[offset : offset + limit]
-    store = state.metrics()
+    return {"total": len(found), "vms": await _rows(state, found[offset:][:limit])}
 
-    def last_seen() -> dict[str, dict[str, Any]]:
-        rows = store.vm_state(uuids=[vm.uuid for _, vm in page]) if store else []
-        return {r["uuid"]: r for r in rows}
 
-    seen = last_seen()
-    # A cluster never looked at is read once, when its VMs are first listed.
-    cold = {name for name, vm in page if vm.uuid not in seen} if store else ()
-    for name in cold:
-        await state.discovery_cache.get(name)
-    if cold:
-        seen = last_seen()
-    next_runs = state.scheduler.next_runs() if state.scheduler is not None else {}
-    return {
-        "total": len(found),
-        "vms": [
-            {
-                **dump(vm),
-                "cluster": name,
-                **{k: seen.get(vm.uuid, {}).get(k) for k in _SEEN},
-                "next_run": next_runs.get(vm.uuid),
-            }
-            for name, vm in page
-        ],
-    }
+@router.get("/vms/{uuid}", response_model=VmRow)
+async def get_protected_vm(request: Request, uuid: VmUuid) -> dict[str, Any]:
+    """One protected VM, as `GET /vms` lists it. 404 when it is not backed
+    up: the backups of a VM gone from the config are under `GET /orphans`."""
+    state = request.app.state
+    cluster, vm = vm_or_404(state, uuid)
+    return (await _rows(state, [(cluster.name, vm)]))[0]
 
 
 @router.get("/clusters/{cluster}/vms", response_model=VmList)

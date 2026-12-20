@@ -24,7 +24,6 @@ from .common import (
     catalog_write,
     ChainComponent,
     VmUuid,
-    VmUuidFilter,
     all_vm_uuids,
     audit,
     drop_chain_anchors,
@@ -275,20 +274,12 @@ def prune_vm_backups(
 
 
 @router.get("/backups", response_model=BackupList)
-def list_backups(
-    request: Request, uuid: VmUuidFilter = None, repository: str | None = None
-) -> dict[str, Any]:
-    """Backup chains on disk (filesystem-derived; works without the DB), each
-    row tagged `uuid` + `repository`. `?uuid=` narrows to one VM,
-    `?repository=` to one repository; unfiltered walks the whole catalog —
-    every VM (configured or orphaned) in every repository."""
+def list_backups(request: Request, repository: str | None = None) -> dict[str, Any]:
+    """The whole catalog: the backup chains on disk (filesystem-derived; works
+    without the DB) of every VM, configured or orphaned, in every repository,
+    each row tagged `uuid` + `repository`. `?repository=` narrows to one
+    repository. One VM's chains are `GET /vms/{uuid}/backups`."""
     state = request.app.state
-    if uuid is not None:
-        pairs = repositories_for_uuid(state, uuid)
-        if repository is not None:
-            pairs = [(n, d) for n, d in pairs if n == repository]
-        rows = catalog.list_chains_all(pairs, uuid)
-        return {"backups": [{"uuid": uuid, **r} for r in rows]}
     repos = repositories_or_400(state)
     targets = [r for r in repos if repository is None or r.name == repository]
     backups: list[dict[str, Any]] = []
@@ -297,6 +288,19 @@ def list_backups(
             rows = catalog.list_chains_all([(r.name, r.dir)], u)
             backups.extend({"uuid": u, **row} for row in rows)
     return {"backups": backups}
+
+
+@router.get("/vms/{uuid}/backups", response_model=BackupList)
+def list_vm_backups(
+    request: Request, uuid: VmUuid, repository: str | None = None
+) -> dict[str, Any]:
+    """One VM's backup chains in every repository holding it, configured or
+    orphaned; `?repository=` narrows to one. A VM with none lists none."""
+    pairs = repositories_for_uuid(request.app.state, uuid)
+    if repository is not None:
+        pairs = [(n, d) for n, d in pairs if n == repository]
+    rows = catalog.list_chains_all(pairs, uuid)
+    return {"backups": [{"uuid": uuid, **r} for r in rows]}
 
 
 @router.delete(

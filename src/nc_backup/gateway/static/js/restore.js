@@ -29,7 +29,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
   const all = await Promise.all(targets.map(async (t) => {
     const server = t.server || currentServer;
     const [chains, clusters] = await Promise.all([
-      apiOn(server, `/backups?uuid=${enc(t.uuid)}`).then((d) => d.backups || [], () => []),
+      apiOn(server, `/vms/${enc(t.uuid)}/backups`).then((d) => d.backups || [], () => []),
       backedClusters(server).catch(() => []),
     ]);
     const home = clusters.find((c) => c.name === t.cluster);

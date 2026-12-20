@@ -589,13 +589,16 @@ function wireOrphanButtons(orphans, root = main) {
 
 export async function renderVmDetail(uuid) {
   const [vm, clusters] = await Promise.all([
-    api(`/vms?uuid=${encodeURIComponent(uuid)}`).then((d) => { indexVmNames(d.vms); return d.vms[0]; }),
+    // Not backed up (404): shown from its backups, as an orphan.
+    api(`/vms/${encodeURIComponent(uuid)}`).then(
+      (vm) => { indexVmNames([vm]); return vm; },
+      (err) => { if (err.status === 404) return null; throw err; }),
     backedClusters(),
   ]);
   const [storage, , chains, jobs, orphans, backupCfg, row] = await Promise.all([
     api(`/vms/${encodeURIComponent(uuid)}/storage`).catch(() => null),
     vm ? primeCron([{ expr: vm.schedule }, { expr: vm.rotation }]) : null,
-    api(`/backups?uuid=${encodeURIComponent(uuid)}`).then((d) => d.backups || []).catch(() => []),
+    api(`/vms/${encodeURIComponent(uuid)}/backups`).then((d) => d.backups || []).catch(() => []),
     api(`/jobs?uuid=${encodeURIComponent(uuid)}&limit=15`).then((d) => d.jobs || []).catch(() => []),
     vm ? Promise.resolve([]) : api("/orphans").then((d) => d.orphans || []).catch(() => []),
     vm ? api("/config/backup").catch(() => null) : Promise.resolve(null),

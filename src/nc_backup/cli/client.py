@@ -888,8 +888,8 @@ def _cmd_hostkeys_resolve(args: argparse.Namespace) -> int:
 
 
 def _cmd_backups_list(args: argparse.Namespace) -> int:
-    params = {"uuid": args.uuid} if args.uuid else {}
-    return _emit(args, _api_request(args, "GET", "/api/v1/backups", params=params))
+    path = f"/api/v1/vms/{_seg(args.uuid)}/backups" if args.uuid else "/api/v1/backups"
+    return _emit(args, _api_request(args, "GET", path))
 
 
 def _cmd_backups_get(args: argparse.Namespace) -> int:
