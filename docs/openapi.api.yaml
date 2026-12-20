@@ -4594,6 +4594,7 @@ components:
           type: string
           format: uuid
           title: Uuid
+      additionalProperties: false
       type: object
       required:
       - uuid
@@ -4607,6 +4608,7 @@ components:
           maxItems: 100
           minItems: 1
           title: Restores
+      additionalProperties: false
       type: object
       required:
       - restores
@@ -6457,6 +6459,7 @@ components:
           - type: string
           - type: 'null'
           title: Repository
+      additionalProperties: false
       type: object
       required:
       - uuid
@@ -6741,6 +6744,7 @@ components:
         run_at:
           anyOf:
           - type: string
+            format: date-time
           - type: 'null'
           title: Run At
           description: ISO 8601 time to run at; omitted or in the past runs now.
@@ -6749,6 +6753,7 @@ components:
           - $ref: '#/components/schemas/BackupLevel'
           - type: 'null'
           description: Backup level override; defaults to each VM's type.
+      additionalProperties: false
       type: object
       required:
       - uuids
@@ -6781,6 +6786,7 @@ components:
         run_at:
           anyOf:
           - type: string
+            format: date-time
           - type: 'null'
           title: Run At
           description: ISO 8601 time to run at; omitted or in the past runs immediately.
@@ -6789,6 +6795,7 @@ components:
           - $ref: '#/components/schemas/BackupLevel'
           - type: 'null'
           description: Backup level override; defaults to the VM's type.
+      additionalProperties: false
       type: object
       required:
       - uuid
@@ -7567,6 +7574,7 @@ components:
           type: boolean
           title: Keep Mac
           default: false
+      additionalProperties: false
       type: object
       required:
       - nic
@@ -7595,6 +7603,7 @@ components:
             format: uuid
           - type: 'null'
           title: Project
+      additionalProperties: false
       type: object
       title: RestoreOwner
       description: 'Who a restored VM or volume belongs to in CloudStack: an account of a
@@ -7688,6 +7697,7 @@ components:
             maxItems: 64
           - type: 'null'
           title: Nics
+      additionalProperties: false
       type: object
       title: RestoreRequest
     RestoreSource:
@@ -7737,12 +7747,12 @@ components:
       - count
       - unit
       title: RetentionPolicy
-      description: 'How much backup history to keep, applied per whole rotation folder.
+      description: 'How much backup history to keep, applied per whole chain.
 
 
-        `unit=rotations` keeps the newest `count` folders; time units delete folders
+        `unit=rotations` keeps the newest `count` chains; time units delete chains
 
-        older than `count` of that unit.'
+        that started more than `count` of that unit ago.'
     RetentionUnit:
       type: string
       enum:
@@ -7891,6 +7901,7 @@ components:
           - type: string
           - type: 'null'
           title: Hypervisor
+      additionalProperties: false
       type: object
       title: ScanRequest
     ScanResult:
@@ -7963,6 +7974,7 @@ components:
         path:
           type: string
           title: Path
+      additionalProperties: false
       type: object
       required:
       - path
@@ -7998,6 +8010,7 @@ components:
           type: boolean
           title: All
           default: false
+      additionalProperties: false
       type: object
       title: SelectRequest
       description: 'Selects pending entries: exactly one of the three.'
@@ -8437,6 +8450,7 @@ components:
           - type: string
           - type: 'null'
           title: Repository
+      additionalProperties: false
       type: object
       title: VerifyRequest
     VirtualInfrastructureList:

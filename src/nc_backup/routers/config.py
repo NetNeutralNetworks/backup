@@ -18,6 +18,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import AppConfig, CoreConfig, redacted_dict, secret_field_paths
 from .common import (
+    RequestModel,
     audit,
     merge_patch,
     persist_config,
@@ -223,7 +224,7 @@ def validate_config(
     return {"ok": True, "errors": []}
 
 
-class SecretRevealRequest(BaseModel):
+class SecretRevealRequest(RequestModel):
     path: str  # dotted path relative to the config block
 
 

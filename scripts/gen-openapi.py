@@ -18,7 +18,7 @@ import yaml
 from nc_backup.api import create_api_app
 from nc_backup.config import AppConfig
 
-DOCS = pathlib.Path(__file__).resolve().parent.parent / "docs"
+DST = pathlib.Path(__file__).resolve().parent.parent / "docs" / "openapi.api.yaml"
 
 # Fixed top-level key order keeps regeneration diffs minimal.
 KEY_ORDER = ("openapi", "info", "paths", "components", "servers", "security")
@@ -36,22 +36,20 @@ def _app():
     return create_api_app(config=cfg, config_path=tmp / "config.yaml")
 
 
-def main() -> None:
+def render() -> str:
+    """The app's schema as docs/openapi.api.yaml holds it."""
     schema = _app().openapi()
     schema["paths"] = dict(sorted(schema["paths"].items()))
     out = {k: schema[k] for k in KEY_ORDER}
     out.update({k: v for k, v in schema.items() if k not in KEY_ORDER})
-    dst = DOCS / "openapi.api.yaml"
-    with dst.open("w") as f:
-        yaml.safe_dump(
-            out,
-            f,
-            sort_keys=False,
-            allow_unicode=True,
-            default_flow_style=False,
-            width=100,
-        )
-    print(f"wrote {dst} ({len(out['paths'])} paths)")
+    return yaml.safe_dump(
+        out, sort_keys=False, allow_unicode=True, default_flow_style=False, width=100
+    )
+
+
+def main() -> None:
+    DST.write_text(render())
+    print(f"wrote {DST}")
 
 
 if __name__ == "__main__":

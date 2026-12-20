@@ -27,6 +27,7 @@ from ..repository.mount import MountNotFound, tar_gz_stream
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from .common import (
+    RequestModel,
     ChainComponent,
     JobCommand,
     VmUuidField,
@@ -50,7 +51,7 @@ router = APIRouter(
 _MOUNT_RUN = [Depends(require_perm(Permission.MOUNT_RUN))]
 
 
-class MountRequest(BaseModel):
+class MountRequest(RequestModel):
     uuid: VmUuidField  # canonical UUID of the VM whose chain to mount
     rotation: ChainComponent  # the chain's rotation-period folder
     chain: ChainComponent  # the chain folder
