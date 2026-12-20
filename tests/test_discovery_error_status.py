@@ -31,21 +31,27 @@ def _app(tmp_path):
     return create_api_app(config=cfg, config_path=tmp_path / "config.yaml")
 
 
+_LOCATION = ("locate", f"/api/v1/vms/{_UUID}/location")
+_POOLS = ("list_pools", "/api/v1/clusters/c1/hypervisors/hv1/pools")
+
+
 @pytest.mark.parametrize(
-    ("exc", "status"),
+    ("exc", "status", "asked"),
     [
-        (discovery.DomainNotFound(_UUID), 404),
-        (discovery.DomainAmbiguous(_UUID, ["hv1", "hv2"]), 409),
-        (discovery.HostKeyUnverified("hv1 host key is not trusted"), 409),
-        (discovery.PoolQueryError("cannot reach hv1"), 502),
+        (discovery.DomainNotFound(_UUID), 404, _LOCATION),
+        (discovery.DomainAmbiguous(_UUID, ["hv1", "hv2"]), 409, _LOCATION),
+        (discovery.HostKeyUnverified("hv1 host key is not trusted"), 409, _LOCATION),
+        (discovery.PoolNotFound("p"), 400, _POOLS),
+        (discovery.PoolQueryError("cannot reach hv1"), 502, _POOLS),
     ],
 )
-def test_discovery_error_maps_to_status(tmp_path, monkeypatch, exc, status):
+def test_discovery_error_maps_to_status(tmp_path, monkeypatch, exc, status, asked):
     def _raise(*a, **k):
         raise exc
 
-    monkeypatch.setattr(discovery, "locate", _raise)
+    function, path = asked
+    monkeypatch.setattr(discovery, function, _raise)
     with TestClient(_app(tmp_path)) as client:
-        resp = client.get(f"/api/v1/vms/{_UUID}/location")
+        resp = client.get(path)
     assert resp.status_code == status
     assert str(exc) in resp.json()["detail"]["message"]

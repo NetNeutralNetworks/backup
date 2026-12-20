@@ -21,11 +21,12 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Hypervisor, qemu_ssh_dir
 from ..hypervisor import clientkey, hostkeys
+from .errors import errors
 from .common import RequestModel, audit, child_or_404, reached_cluster_or_404, effective
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["clusters"],
+    tags=["hostkeys"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
@@ -138,6 +139,7 @@ def list_pending() -> Any:
     "/hostkeys/scan",
     response_model=ScanReport,
     dependencies=[Depends(require_perm(Permission.HOSTKEY_SCAN))],
+    responses=errors(404),
 )
 async def scan(request: Request, body: ScanRequest | None = None) -> Any:
     """Scan hypervisors' SSH host keys and stage unknown ones for review.
@@ -220,7 +222,7 @@ def _resolve_pending(
     }
 
 
-@router.post("/hostkeys/confirm", response_model=ConfirmResult)
+@router.post("/hostkeys/confirm", response_model=ConfirmResult, responses=errors(404))
 def confirm_pending(
     request: Request,
     body: SelectRequest,
@@ -232,7 +234,7 @@ def confirm_pending(
     return _resolve_pending(request, HostkeyAction.confirm, body, ident)
 
 
-@router.post("/hostkeys/reject", response_model=RejectResult)
+@router.post("/hostkeys/reject", response_model=RejectResult, responses=errors(404))
 def reject_pending(
     request: Request,
     body: SelectRequest,

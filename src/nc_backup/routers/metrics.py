@@ -31,15 +31,16 @@ from ..auth.rbac import Permission
 from ..auth.security import require_perm
 from ..metrics.prometheus import PROM_CONTENT_TYPE, render_prometheus
 from ..repository import storage
+from .errors import errors
 from .common import Cursor, Since, Until, VmUuidFilter
+from .jobs import JobKind
 
 router = APIRouter(
     prefix="/api/v1",
     tags=["metrics"],
     dependencies=[Depends(require_perm(Permission.METRICS_READ))],
+    responses=errors(503),
 )
-
-_SUMMARY_KINDS = frozenset({"backup", "verify", "restore", "mount"})
 
 
 class _Row(BaseModel):
@@ -367,19 +368,11 @@ async def _samples(request: Request, method: str, *args: Any, **kwargs: Any) -> 
     }
 
 
-def _check_kind(kind: str | None) -> None:
-    if kind is not None and kind not in _SUMMARY_KINDS:
-        raise HTTPException(
-            HTTPStatus.UNPROCESSABLE_ENTITY,
-            f"kind must be one of {sorted(_SUMMARY_KINDS)}",
-        )
-
-
 @router.get("/metrics/backups", response_model=BackupSamples)
 async def backup_metrics(
     request: Request,
     uuid: VmUuidFilter = None,
-    kind: str | None = None,
+    kind: JobKind | None = None,
     since: Since = None,
     until: Until = None,
     limit: int = Query(20, ge=1, le=500, description="Max rows (newest first)."),
@@ -389,7 +382,6 @@ async def backup_metrics(
     for one `uuid`. Across VMs a full page carries `next_cursor`: pass it
     back for the next (older) page."""
     store = _store(request)
-    _check_kind(kind)
     if uuid:
         samples = await asyncio.to_thread(
             lambda: store.summary_series(uuid, since=since, until=until, kind=kind)

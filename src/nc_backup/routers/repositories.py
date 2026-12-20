@@ -21,6 +21,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import BackupRepository
 from ..repository import storage
+from .errors import errors
 from .common import (
     audit,
     dump,
@@ -155,6 +156,7 @@ async def list_repositories(
     response_model=BackupRepository,
     status_code=HTTPStatus.CREATED,
     dependencies=_ADMIN,
+    responses=errors(400, 409),
 )
 def add_repository(
     request: Request,
@@ -182,6 +184,7 @@ def add_repository(
     "/repositories/{repository}",
     status_code=HTTPStatus.NO_CONTENT,
     dependencies=_ADMIN,
+    responses=errors(400, 409),
 )
 def delete_repository(
     request: Request,
@@ -244,6 +247,7 @@ async def get_repository(
     "/repositories/{repository}",
     response_model=BackupRepository,
     dependencies=_ADMIN,
+    responses=errors(400, 409),
 )
 def put_repository(
     request: Request,
@@ -269,6 +273,7 @@ def put_repository(
     "/repositories/{repository}/default",
     response_model=DefaultRepository,
     dependencies=_ADMIN,
+    responses=errors(400, 409),
 )
 def set_default_repository(
     request: Request,

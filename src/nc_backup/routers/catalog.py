@@ -20,7 +20,9 @@ from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import RetentionPolicy
 from ..repository import catalog, storage
 from ..jobs.errors import JobConflict
+from .errors import errors
 from .common import (
+    no_filter,
     ChainComponent,
     VmUuid,
     all_vm_uuids,
@@ -131,7 +133,7 @@ class VmStorage(BaseModel):
     per_repository: list[RepositoryUsage]
 
 
-@router.post("/cleanup", response_model=CleanupReport)
+@router.post("/cleanup", response_model=CleanupReport, responses=errors(400, 409))
 def run_cleanup(
     request: Request,
     force: bool = False,
@@ -205,7 +207,7 @@ def run_cleanup(
     return {"deleted": delete, "vms": report, "skipped_busy": skipped}
 
 
-@router.get("/orphans", response_model=OrphanList)
+@router.get("/orphans", response_model=OrphanList, responses=errors(400))
 def list_orphans(request: Request) -> dict[str, Any]:
     """On-disk backups whose VM is in no cluster (deleted VMs/clusters), across
     all repositories. Each row is tagged with its `repository`; the same uuid
@@ -221,7 +223,9 @@ def list_orphans(request: Request) -> dict[str, Any]:
     return {"orphans": orphans}
 
 
-@router.delete("/vms/{uuid}/backups", status_code=HTTPStatus.NO_CONTENT)
+@router.delete(
+    "/vms/{uuid}/backups", status_code=HTTPStatus.NO_CONTENT, responses=errors(400, 409)
+)
 def prune_vm_backups(
     request: Request,
     uuid: VmUuid,
@@ -272,7 +276,12 @@ def prune_vm_backups(
     audit(state, ident, "catalog.purge", target=uuid, detail=", ".join(pruned))
 
 
-@router.get("/backups", response_model=BackupList)
+@router.get(
+    "/backups",
+    response_model=BackupList,
+    dependencies=[Depends(no_filter("uuid", "GET /vms/{uuid}/backups"))],
+    responses=errors(400),
+)
 def list_backups(request: Request, repository: str | None = None) -> dict[str, Any]:
     """The whole catalog: the backup chains on disk (filesystem-derived; works
     without the DB) of every VM, configured or orphaned, in every repository,
@@ -289,7 +298,7 @@ def list_backups(request: Request, repository: str | None = None) -> dict[str, A
     return {"backups": backups}
 
 
-@router.get("/vms/{uuid}/backups", response_model=BackupList)
+@router.get("/vms/{uuid}/backups", response_model=BackupList, responses=errors(400))
 def list_vm_backups(
     request: Request, uuid: VmUuid, repository: str | None = None
 ) -> dict[str, Any]:
@@ -303,7 +312,9 @@ def list_vm_backups(
 
 
 @router.delete(
-    "/vms/{uuid}/backups/{rotation}/{chain}", status_code=HTTPStatus.NO_CONTENT
+    "/vms/{uuid}/backups/{rotation}/{chain}",
+    status_code=HTTPStatus.NO_CONTENT,
+    responses=errors(400, 409),
 )
 def delete_backup(
     request: Request,
@@ -361,7 +372,11 @@ def delete_backup(
     )
 
 
-@router.get("/vms/{uuid}/backups/{rotation}/{chain}", response_model=ChainDetail)
+@router.get(
+    "/vms/{uuid}/backups/{rotation}/{chain}",
+    response_model=ChainDetail,
+    responses=errors(400, 409),
+)
 def backup_detail(
     request: Request,
     uuid: VmUuid,
@@ -385,7 +400,7 @@ def backup_detail(
     return {**detail, "repository": repo_name}
 
 
-@router.get("/vms/{uuid}/storage", response_model=VmStorage)
+@router.get("/vms/{uuid}/storage", response_model=VmStorage, responses=errors(400))
 def vm_storage_usage(request: Request, uuid: VmUuid) -> Any:
     """A VM's backup usage: total across repositories + a per-repository breakdown."""
     state = request.app.state

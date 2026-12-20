@@ -22,6 +22,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 from starlette.middleware.gzip import GZipMiddleware
@@ -50,6 +51,7 @@ from .metrics.store import MetricsBus, MetricsStore
 from .repository.cache import DiscoveryCache, HostSampler, RepositoryCache
 from .repository.mount import MountConflict, MountError, MountManager, MountNotFound
 from .routers import ALL_ROUTERS
+from .routers.errors import WHY, errors
 from .util import GZIP_OPTIONS
 from .virtual_infrastructure.inventory import Inventory, VirtualInfrastructureCache
 
@@ -104,14 +106,25 @@ _SECURITY = [{"mutualTLS": []}, {"mutualTLS": [], "userAssertion": []}]
 _OPENAPI_TAGS = [
     {"name": "service", "description": "Liveness and service/identity summary."},
     {"name": "config", "description": "Tunable settings block (read/replace)."},
+    {"name": "clusters", "description": "Clusters, their protection rules and status."},
     {
-        "name": "clusters",
-        "description": "Clusters / hypervisors / VMs CRUD and domain discovery.",
+        "name": "hypervisors",
+        "description": "A cluster's hosts, their pools and networks.",
+    },
+    {"name": "vms", "description": "Protected VMs, and the VMs picked by hand."},
+    {"name": "inventory", "description": "The clusters as they are backed up."},
+    {"name": "discovery", "description": "Domains found on a cluster's hosts."},
+    {"name": "hostkeys", "description": "SSH host-key trust and the login key."},
+    {"name": "cloudstack", "description": "What a zone's CloudStack offers a restore."},
+    {
+        "name": "virtual infrastructure",
+        "description": "CloudStack servers and what they report.",
     },
     {
         "name": "jobs",
-        "description": "Backup/restore triggers, job history, SSE streaming.",
+        "description": "Backup and verify triggers, job history, SSE streaming.",
     },
+    {"name": "restores", "description": "Restore triggers, checks and restore points."},
     {
         "name": "schedules",
         "description": "Recurring (cron) and one-off backup schedules.",
@@ -128,6 +141,21 @@ _OPENAPI_TAGS = [
     {"name": "metrics", "description": "Metrics / trends read API."},
     {"name": "audit", "description": "Who performed which mutating action."},
 ]
+
+
+_ERROR_CONTENT = {
+    "application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}
+}
+
+
+def _permissions(dependant: Any) -> set[str]:
+    """The permissions an operation's `require_perm` dependencies ask for."""
+    found = set()
+    for sub in dependant.dependencies:
+        if (perm := getattr(sub.call, "permission", None)) is not None:
+            found.add(perm.value)
+        found |= _permissions(sub)
+    return found
 
 
 class HealthStatus(BaseModel):
@@ -311,15 +339,43 @@ def create_api_app(
         version=__version__,
         servers=_OPENAPI_SERVERS,
         openapi_tags=_OPENAPI_TAGS,
+        responses=errors(500),
         lifespan=lifespan,
         dependencies=[Depends(resolve_identity)],
     )
     app.add_middleware(GZipMiddleware, **GZIP_OPTIONS)
 
     def _openapi() -> dict[str, Any]:
+        if app.openapi_schema is not None:
+            return app.openapi_schema
         schema = FastAPI.openapi(app)
         schema.setdefault("components", {})["securitySchemes"] = _SECURITY_SCHEMES
         schema["security"] = _SECURITY
+        # What each operation needs, for a program and for a reader.
+        routes = [*app.routes, *(r for router in ALL_ROUTERS for r in router.routes)]
+        for route in (r for r in routes if isinstance(r, APIRoute)):
+            needs = sorted(_permissions(route.dependant))
+            for method in route.methods:
+                operation = schema["paths"].get(route.path, {}).get(method.lower())
+                if operation is None:
+                    continue
+                # The errors every operation shares; an error is JSON whatever
+                # the operation answers with.
+                answers = operation["responses"]
+                shared = [403] if needs else []
+                shared += [404] if "{" in route.path else []
+                shared += [422] if "422" in answers else []  # it takes input
+                for status in shared:
+                    answers[str(status)] = {"description": WHY[status]}
+                for status in WHY.keys() & set(map(int, answers)):
+                    answers[str(status)]["content"] = _ERROR_CONTENT
+                if needs:
+                    operation["x-permissions"] = needs
+                    said = operation.get("description", "")
+                    held = " and ".join(f"`{p}`" for p in needs)
+                    operation["description"] = f"{said}\n\nNeeds {held}.".strip()
+        for unused in ("HTTPValidationError", "ValidationError"):
+            schema["components"]["schemas"].pop(unused, None)
         return schema
 
     app.openapi = _openapi  # type: ignore[method-assign]

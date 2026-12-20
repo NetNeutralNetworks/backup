@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from http import HTTPStatus
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
@@ -15,6 +15,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Cluster
 from ..jobs.engine import BackupLevel
+from .errors import errors
 from .common import (
     Cursor,
     RequestModel,
@@ -40,6 +41,24 @@ router = APIRouter(
 )
 
 
+JobKind = Literal["backup", "restore", "verify", "mount"]
+# A mount is a job too: `mapping` while it opens, `ready` while browsable,
+# `closed` once unmapped.
+JobStatus = Literal[
+    "queued",
+    "running",
+    "cancelling",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "skipped",
+    "interrupted",
+    "mapping",
+    "ready",
+    "closed",
+]
+
+
 class JobRecord(BaseModel):
     """One job, live or from history. History rows carry no `name` (the UI maps
     uuid → name itself); `commands` appears only in per-job detail, and only
@@ -50,10 +69,10 @@ class JobRecord(BaseModel):
     name: str | None = None
     cluster: str | None = None
     hypervisor: str | None = None
-    kind: str | None = None
+    kind: JobKind | None = None
     level: str | None = None
     engine: str | None = None  # virtnbd | rbd; None when the job never got to it
-    status: str | None = None
+    status: JobStatus | None = None
     created_at: str | None = None
     started_at: str | None = None
     ended_at: str | None = None
@@ -97,10 +116,8 @@ def _require_job(request: Request, job_id: str) -> None:
 @router.get("/jobs", response_model=JobPage, response_model_exclude_unset=True)
 def list_jobs(
     request: Request,
-    status: str | None = Query(None, description="Filter by job status."),
-    kind: str | None = Query(
-        None, description="Filter by job kind (backup/restore/verify/mount)."
-    ),
+    status: JobStatus | None = Query(None, description="Filter by job status."),
+    kind: JobKind | None = Query(None, description="Filter by job kind."),
     uuid: VmUuidFilter = None,
     since: Since = None,
     until: Until = None,
@@ -151,7 +168,10 @@ def get_job(request: Request, job_id: str) -> Any:
 
 
 @router.post(
-    "/jobs/{job_id}/cancel", response_model=CancelAck, status_code=HTTPStatus.ACCEPTED
+    "/jobs/{job_id}/cancel",
+    response_model=CancelAck,
+    status_code=HTTPStatus.ACCEPTED,
+    responses=errors(409),
 )
 async def cancel_job(
     request: Request,
@@ -210,6 +230,7 @@ async def stream_job(request: Request, job_id: str) -> Any:
     response_model=JobRecord,
     response_model_exclude_unset=True,
     status_code=HTTPStatus.ACCEPTED,
+    responses=errors(409),
 )
 async def trigger_backup(
     request: Request,
@@ -243,6 +264,7 @@ async def trigger_backup(
     response_model=JobRecord,
     response_model_exclude_unset=True,
     status_code=HTTPStatus.ACCEPTED,
+    responses=errors(400, 409),
 )
 async def trigger_verify(
     request: Request,

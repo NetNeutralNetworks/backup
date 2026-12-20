@@ -28,7 +28,7 @@ from .common import (
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["clusters"],
+    tags=["inventory"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 

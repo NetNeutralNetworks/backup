@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import AppConfig, CoreConfig, redacted_dict, secret_field_paths
+from .errors import errors
 from .common import (
     RequestModel,
     audit,
@@ -140,7 +141,7 @@ def get_config(request: Request) -> dict[str, Any]:
     return redacted_dict(request.app.state.config)["config"]
 
 
-@router.patch("/config", responses=_CONFIG_RESPONSE)
+@router.patch("/config", responses=_CONFIG_RESPONSE | errors(400, 409))
 def patch_config(
     request: Request,
     body: dict[str, Any] = Body(...),
@@ -159,7 +160,7 @@ def patch_config(
     return redacted_dict(_write_config(request, ident, "config", mutate))["config"]
 
 
-@router.put("/config", responses=_CONFIG_RESPONSE)
+@router.put("/config", responses=_CONFIG_RESPONSE | errors(400, 409))
 def put_config(
     request: Request,
     body: dict[str, Any] = Body(...),
@@ -188,7 +189,9 @@ class ValidationResult(BaseModel):
     errors: list[ValidationErrorItem]
 
 
-@router.post("/config/validate", response_model=ValidationResult)
+@router.post(
+    "/config/validate", response_model=ValidationResult, responses=errors(400, 409)
+)
 def validate_config(
     request: Request,
     body: dict[str, Any] = Body(...),
@@ -233,7 +236,9 @@ class SecretRevealResponse(BaseModel):
     value: str
 
 
-@router.post("/config/secret", response_model=SecretRevealResponse)
+@router.post(
+    "/config/secret", response_model=SecretRevealResponse, responses=errors(400, 404)
+)
 def reveal_config_secret(
     request: Request,
     response: Response,
@@ -270,7 +275,7 @@ def get_config_section(request: Request, section: str) -> Any:
     return redacted_dict(request.app.state.config)["config"][section]
 
 
-@router.patch("/config/{section}", responses=_SECTION_RESPONSE)
+@router.patch("/config/{section}", responses=_SECTION_RESPONSE | errors(400, 409))
 def patch_config_section(
     request: Request,
     section: str,
@@ -289,7 +294,7 @@ def patch_config_section(
     ]
 
 
-@router.put("/config/{section}", responses=_SECTION_RESPONSE)
+@router.put("/config/{section}", responses=_SECTION_RESPONSE | errors(400, 409))
 def put_config_section(
     request: Request,
     section: str,

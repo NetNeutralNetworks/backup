@@ -377,4 +377,5 @@ def require_perm(perm: Permission):
         return identity
 
     dependency.__name__ = f"require_{perm.name.lower()}"
+    dependency.permission = perm  # read back for the OpenAPI schema
     return dependency

@@ -16,6 +16,9 @@ import os
 import shlex
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.routing import Match
 
 from nc_backup.hypervisor import discovery, hostkeys
 from nc_backup.cli.ca import generate_ca, issue_client_cert, issue_server_cert
@@ -265,3 +268,37 @@ class FakeCloudStack:
             self.volumes.append({**empty, "virtualmachineid": "new", "deviceid": 0})
             return {"virtualmachine": {"id": "new"}}
         return {}
+
+
+_DECLARED: dict[tuple[str, str], set[int]] = {}
+
+
+@pytest.fixture(autouse=True)
+def _errors_are_declared(monkeypatch):
+    """Every error the backup API answers a test with is one its schema
+    declares for that operation."""
+    from nc_backup.routers import ALL_ROUTERS
+
+    send = TestClient.request
+
+    def checked(self, method, url, *args, **kwargs):
+        response = send(self, method, url, *args, **kwargs)
+        app = self.app
+        if response.status_code < 400 or not isinstance(app, FastAPI):
+            return response
+        if not _DECLARED:
+            for path, item in app.openapi()["paths"].items():
+                for verb, operation in item.items():
+                    _DECLARED[verb, path] = set(map(int, operation["responses"]))
+        scope = {"type": "http", "path": response.request.url.path, "method": method}
+        for route in (r for router in ALL_ROUTERS for r in router.routes):
+            if route.matches(scope)[0] is Match.FULL:
+                declared = _DECLARED.get((method.lower(), route.path), set())
+                assert response.status_code in declared, (
+                    f"{method} {route.path} answered {response.status_code}: "
+                    f"declare it with errors() ({sorted(declared)} are)"
+                )
+                break
+        return response
+
+    monkeypatch.setattr(TestClient, "request", checked)

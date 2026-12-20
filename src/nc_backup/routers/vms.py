@@ -23,7 +23,9 @@ from ..config import (
 )
 from ..hypervisor import discovery
 from ..repository import catalog
+from .errors import errors
 from .common import (
+    no_filter,
     VmUuid,
     all_vm_uuids,
     child_or_404,
@@ -44,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["clusters"],
+    tags=["vms"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
@@ -147,7 +149,11 @@ def vm_names(
     return {"names": names}
 
 
-@router.get("/vms", response_model=VmPage)
+@router.get(
+    "/vms",
+    response_model=VmPage,
+    dependencies=[Depends(no_filter("uuid", "GET /vms/{uuid}"))],
+)
 async def list_protected_vms(
     request: Request,
     q: Annotated[str, Query(max_length=200)] = "",
@@ -195,6 +201,7 @@ def list_vms(request: Request, cluster: str) -> Any:
     response_model=VmList,
     status_code=HTTPStatus.CREATED,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def add_vm(
     request: Request,
@@ -237,6 +244,7 @@ def add_vm(
     "/clusters/{cluster}/vms/{uuid}",
     status_code=HTTPStatus.NO_CONTENT,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def delete_vm(
     request: Request,
@@ -264,7 +272,10 @@ def get_vm(request: Request, cluster: str, uuid: VmUuid) -> Any:
 
 
 @router.put(
-    "/clusters/{cluster}/vms/{uuid}", response_model=Vm, dependencies=_INVENTORY
+    "/clusters/{cluster}/vms/{uuid}",
+    response_model=Vm,
+    dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def put_vm(
     request: Request,
@@ -288,7 +299,7 @@ def put_vm(
     return dump(body)
 
 
-@router.get("/vms/{uuid}/location", response_model=VmLocation)
+@router.get("/vms/{uuid}/location", response_model=VmLocation, responses=errors(409))
 async def vm_location(request: Request, uuid: VmUuid) -> Any:
     """Find which hypervisor currently defines the VM (via virsh discovery)."""
     state = request.app.state

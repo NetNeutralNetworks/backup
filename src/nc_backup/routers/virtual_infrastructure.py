@@ -16,6 +16,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import VirtualInfrastructure, redacted_dict
 from ..virtual_infrastructure.cloudstack import CloudStackVm
+from .errors import errors
 from .common import (
     audit,
     dump,
@@ -97,6 +98,7 @@ def list_servers(request: Request) -> Any:
     response_model=VirtualInfrastructure,
     status_code=HTTPStatus.CREATED,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def add_server(
     request: Request,
@@ -126,6 +128,7 @@ def get_server(request: Request, name: str) -> Any:
     "/virtual-infrastructure/{name}",
     response_model=VirtualInfrastructure,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def patch_server(
     request: Request,
@@ -161,6 +164,7 @@ def patch_server(
     "/virtual-infrastructure/{name}",
     status_code=HTTPStatus.NO_CONTENT,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def delete_server(
     request: Request,
