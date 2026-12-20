@@ -15,18 +15,41 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from starlette.datastructures import State
 
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm, resolve_identity
 from ..config import BackupRepository
 from ..repository import storage
-from .common import audit, dump, index_by, require_body_matches, save_repositories
+from .common import (
+    audit,
+    dump,
+    index_by,
+    persist_config,
+    require_body_matches,
+    validated_config,
+)
 
 router = APIRouter(
     prefix="/api/v1",
     tags=["repositories"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
+
+
+def save_repositories(
+    state: State, repositories: list[BackupRepository], default_repository: str | None
+) -> None:
+    """Rebuild + re-validate the whole config (enforces unique repo names, the
+    default-repository rule, and VM references) then persist atomically.
+    `state.config_lock` must be held."""
+    data = state.config.model_dump(mode="json")
+    data["repositories"] = {
+        "repositories": [dump(r) for r in repositories],
+        "default_repository": default_repository,
+    }
+    persist_config(state, validated_config(state, data))
+
 
 _INVENTORY = [Depends(require_perm(Permission.INVENTORY_WRITE))]
 

@@ -16,15 +16,12 @@ from pydantic import BaseModel
 
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
-from ..config import CoreConfig, redacted_dict, secret_field_paths
+from ..config import AppConfig, CoreConfig, redacted_dict, secret_field_paths
 from .common import (
-    CONFIG_SECTIONS,
     audit,
-    config_change_detail,
     merge_patch,
     persist_config,
     require_config_path,
-    unknown_section,
     validated_config,
 )
 
@@ -33,6 +30,45 @@ router = APIRouter(
     tags=["config"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
+
+# The `/config` API manages `backup_server.config` — these sections
+# (system, backup, runner, notifications, api), each viewable and replaceable on
+# its own. `repositories` and `clusters` have their own resources and are edited
+# outside `/config`.
+CONFIG_SECTIONS = tuple(CoreConfig.model_fields)
+
+
+def _changed_leaf_paths(old: Any, new: Any, prefix: str = "") -> list[str]:
+    """Dotted paths of every leaf differing between two config dumps. Recurses into
+    dicts; scalars and lists compare as whole leaves, so a changed `clusters` list
+    yields just `clusters` while nested objects yield `backup.retention.count`."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        changed: list[str] = []
+        for key in old.keys() | new.keys():
+            sub = f"{prefix}.{key}" if prefix else key
+            changed.extend(_changed_leaf_paths(old.get(key), new.get(key), sub))
+        return changed
+    return [prefix] if old != new else []
+
+
+def config_change_detail(old: AppConfig, new: AppConfig) -> str | None:
+    """Audit detail for a config write: the changed dotted paths. Field names only,
+    never values, so secrets can't leak into the audit log; capped so a sweeping
+    edit doesn't balloon the row."""
+    changed = sorted(
+        _changed_leaf_paths(
+            old.config.model_dump(mode="json"), new.config.model_dump(mode="json")
+        )
+    )
+    if not changed:
+        return None
+    head, rest = changed[:8], len(changed) - 8
+    return ", ".join(head) + (f", … +{rest} more" if rest > 0 else "")
+
+
+def unknown_section(section: str) -> str:
+    return f"unknown config section '{section}'; valid: {', '.join(CONFIG_SECTIONS)}"
+
 
 # Every config write is admin-only; anyone with read access may view the
 # redacted config.
