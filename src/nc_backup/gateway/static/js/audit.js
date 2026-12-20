@@ -1,8 +1,9 @@
 /* ---------------- audit log ---------------- */
 
-import { authRole } from "./state.js";
+import { authRole, vmNames } from "./state.js";
 import {
   $,
+  actorName,
   api,
   debounce,
   esc,
@@ -11,8 +12,10 @@ import {
   hasPerm,
   isAllScope,
   main,
+  nameVms,
   scopeContextHtml,
   srvChip,
+  vmCell,
 } from "./core.js";
 import { openModal } from "./components.js";
 import { openFleetStream } from "./live.js";
@@ -30,6 +33,15 @@ const AUDIT_TABS = [
   { key: "job", label: "Jobs" },
 ];
 
+/* The VM an entry is about: its target is a VM's id, or `cluster/id`. */
+const vmOf = (r) => (r.target || "").split("/").pop();
+
+/* The target as a table shows it: a VM by name over the stored target. */
+function targetCell(r) {
+  if (vmNames[vmOf(r)]) return vmCell(vmNames[vmOf(r)], r.target);
+  return `<span class="mono small">${esc(r.target || "—")}</span>`;
+}
+
 /* One audit row, full and untruncated, in a modal (click any table row). */
 function auditDetailModal(r) {
   openModal("Audit entry", `<dl class="kv">
@@ -37,7 +49,7 @@ function auditDetailModal(r) {
     <dt>Actor</dt><dd>${esc(r.actor)}</dd>
     <dt>Mechanism</dt><dd>${esc(r.mechanism)}</dd>
     <dt>Action</dt><dd class="mono">${esc(r.action)}</dd>
-    <dt>Target</dt><dd class="mono">${esc(r.target || "—")}</dd>
+    <dt>Target</dt><dd>${targetCell(r)}</dd>
     <dt>Detail</dt><dd style="white-space:pre-wrap; overflow-wrap:anywhere">${esc(r.detail || "—")}</dd>
   </dl>`);
 }
@@ -107,7 +119,7 @@ export async function renderAudit() {
             <tr>
               <td class="small">${fmtTime(r.ts)}</td>
               <td class="mono small">${esc(r.event)}</td>
-              <td>${esc(r.actor || "—")}</td>
+              <td title="${esc(r.actor || "")}">${esc(actorName(r.actor))}</td>
               <td class="small">${esc(r.role || "—")}</td>
               <td class="muted small">${esc(r.mechanism)}</td>
               <td class="small">${esc(r.detail || "")}</td>
@@ -130,16 +142,23 @@ export async function renderAudit() {
             <tr class="clickable" data-idx="${i}" title="click for detail">
               ${showServer ? `<td class="small">${srvChip(r.server_id)}</td>` : ""}
               <td class="small">${fmtTime(r.ts)}</td>
-              <td>${esc(r.actor)}</td>
+              <td title="${esc(r.actor)}">${esc(actorName(r.actor))}</td>
               <td class="muted small">${esc(r.mechanism)}</td>
               <td class="mono small">${esc(r.action)}</td>
-              <td class="mono small">${esc(r.target || "—")}</td>
+              <td>${targetCell(r)}</td>
               <td class="small">${esc(r.detail || "")}</td>
             </tr>`).join("")}</tbody></table>`
       : `<div class="empty">no audit entries</div>`;
     panel.querySelectorAll("tr.clickable").forEach((tr) => {
       tr.onclick = () => auditDetailModal(rows[Number(tr.dataset.idx)]);
     });
+  }
+
+  // Show the rows, then again once the names of their VMs are known.
+  async function showRows(showServer) {
+    renderRows(auditRows, showServer);
+    await nameVms(auditRows.map((r) => ({ uuid: vmOf(r), server_id: r.server_id })));
+    if (category !== "signin") renderRows(auditRows, showServer);
   }
 
   // The filters are applied server-side in BOTH scopes (the fleet cache takes
@@ -174,12 +193,12 @@ export async function renderAudit() {
     auditRows = data.audit || [];
     auditAsOf = data.as_of || null;
     $("#audit-ctx").innerHTML = scopeContextHtml(auditAsOf);
-    renderRows(auditRows, isAllScope());
+    await showRows(isAllScope());
   }
 
   // One live audit row (all-scope SSE): keep it only if it passes the same
   // filters the query applied, dedupe on (server, id), newest-first, trim.
-  const renderSoon = debounce(() => renderRows(auditRows, true), 300);
+  const renderSoon = debounce(() => showRows(true), 300);
   function applyAuditEvent(ev) {
     const row = ev.row;
     if (!row || row.id == null) return;

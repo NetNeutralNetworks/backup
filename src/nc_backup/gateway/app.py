@@ -170,6 +170,19 @@ def _id_token_claims_options(issuer: str | None, client_id: str) -> dict:
     }
 
 
+def _oidc_name(claims: dict) -> str | None:
+    """What the UI calls an OIDC user: the email unless the IdP says it is
+    unverified, else the username, else the full name. A label only; the
+    subject identifies the user."""
+    email = claims.get("email")
+    names = [email if claims.get("email_verified") is not False else None]
+    names += [claims.get("preferred_username"), claims.get("name")]
+    for name in names:
+        if isinstance(name, str) and name.strip() and name.isprintable():
+            return name.strip()[:128]
+    return None
+
+
 _IDP_DOWN_PAGE = (
     "<!doctype html><title>Sign-in unavailable</title>"
     "<p>The identity provider is unreachable. Use the break-glass login, "
@@ -1168,13 +1181,9 @@ def create_app(
         if not claims or not claims.get("sub"):
             return denied("?", "no validated ID token", "sign-in failed")
         sub = str(claims["sub"])
-        # Shown in the UI: the email unless the IdP says it is unverified, else
-        # the subject. Audited and asserted to backends: that plus the stable
-        # subject, so an entry still names one person if the email is reassigned.
-        email = claims.get("email")
-        display = (
-            str(email) if email and claims.get("email_verified") is not False else sub
-        )
+        # Audited and asserted to backends: the name plus the stable subject,
+        # so an entry still names one person if the name is reassigned.
+        display = _oidc_name(claims) or sub
         user = sub if display == sub else f"{display} (sub {sub})"
         role = _oidc_role(claims)
         if role is None:

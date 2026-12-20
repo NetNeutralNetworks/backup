@@ -24,7 +24,7 @@ _SESSIONS = """
     CREATE TABLE IF NOT EXISTS auth_sessions (
       sid TEXT PRIMARY KEY,
       mechanism TEXT NOT NULL,       -- local | oidc
-      username TEXT NOT NULL,        -- audited + asserted (oidc: "email (sub …)")
+      username TEXT NOT NULL,        -- audited + asserted (oidc: "name (sub …)")
       display TEXT,                  -- oidc: shown in the UI
       role TEXT NOT NULL,
       account TEXT,                  -- local: stamp of the account signed in as

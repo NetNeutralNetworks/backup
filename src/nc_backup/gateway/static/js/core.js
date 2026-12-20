@@ -478,6 +478,12 @@ export function vmCell(name, uuid) {
   return name ? `${esc(name)}<br>${u}` : `<span class="mono small">${esc(uuid || "—")}</span>`;
 }
 
+/* Who acted, as a table shows it: the name, without the subject id and the
+ * gateway it came through (the full value stays in the entry's detail). */
+export function actorName(actor) {
+  return (actor || "").replace(/ \((sub|via) [^)]*\)/g, "") || "—";
+}
+
 /* Compact VM label for chart legends/tooltips: the known name, else a short uuid. */
 export function vmShort(uuid) {
   return vmNames[uuid] || (uuid || "").slice(0, 8);

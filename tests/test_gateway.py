@@ -1309,6 +1309,38 @@ def test_oidc_unverified_email_is_not_the_identity(monkeypatch):
         assert app.state.store.list_auth_audit(limit=1)[0]["actor"] == "u1"
 
 
+@pytest.mark.parametrize(
+    "claims, name",
+    [
+        ({"preferred_username": "jdoe", "name": "J. Doe"}, "jdoe"),
+        ({"name": " J. Doe "}, "J. Doe"),
+        ({"preferred_username": "x\ny", "name": 7}, None),
+    ],
+)
+def test_oidc_unverified_email_falls_back_to_a_name(monkeypatch, claims, name):
+    monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
+    _stub_oauth(
+        monkeypatch,
+        {
+            "id_token": "t",
+            "userinfo": {
+                "sub": "u1",
+                "email": "boss@e",
+                "email_verified": False,
+                "groups": ["backup-admins"],
+                **claims,
+            },
+            "expires_at": int(time.time()) + 3600,
+        },
+    )
+    app = gateway_app.create_app(_oauth_cfg())
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        assert c.get("/auth/callback").status_code == 302
+        assert c.get("/auth/me").json()["user"] == (name or "u1")
+        actor = app.state.store.list_auth_audit(limit=1)[0]["actor"]
+        assert actor == (f"{name} (sub u1)" if name else "u1")
+
+
 def test_oidc_identity_pairs_email_with_sub(monkeypatch):
     monkeypatch.setattr(gateway_app, "_ssl_context", lambda *a, **k: None)
     _stub_oauth(

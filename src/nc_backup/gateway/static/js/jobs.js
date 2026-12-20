@@ -3,6 +3,7 @@
 import { availableServers, currentServer, liveListeners, vmNames } from "./state.js";
 import {
   $,
+  actorName,
   api,
   apiOn,
   cachedApi,
@@ -346,7 +347,7 @@ function schedulesBody(recurring, oneoff, d) {
         <td>${vmCell(o.name || vmNames[o.uuid], o.uuid)}</td>
         <td class="small">${fmtTime(o.run_at)}</td>
         <td>${esc(o.level || "VM default")}</td>
-        <td class="small mono">${esc(o.requested_by || "—")}</td>
+        <td class="small" title="${esc(o.requested_by || "")}">${esc(actorName(o.requested_by))}</td>
         <td><button class="slim danger" data-perm="backup.run" data-server="${esc(o.server_id)}" data-cancel-oneoff="${esc(o.id)}">Cancel</button></td>
       </tr>`).join("")}</tbody></table>`
     : `<div class="empty">no pending one-off backups</div>`;

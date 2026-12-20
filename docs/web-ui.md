@@ -107,9 +107,13 @@ At the provider, register a confidential client with the redirect URI
   the first refresh and the user signs in again.
 - The role is mapped from `groups_claim` at sign-in and again on every refresh.
   The first group in `group_roles` that matches wins.
-- The web UI shows a user's email, or their subject id when the provider
-  marks the email unverified or sends none. Audit entries and the role
-  assertions to the backup servers carry the subject id as well.
+- The web UI shows a user's email. When the provider marks the email
+  unverified or sends none, it shows the username (`preferred_username`), else
+  the full name (`name`), else the subject id. Audit entries and the role
+  assertions to the backup servers carry the subject id as well; the audit
+  table shows the name, and an entry's detail the whole value.
+- The audit log names a VM where an entry's target is one; the id is kept
+  beside it.
 - The gateway uses PKCE and checks the ID token's issuer, audience, nonce and
   signature.
 
