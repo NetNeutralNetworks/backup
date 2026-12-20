@@ -800,27 +800,29 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     body: dict[str, Any] = {}
     if args.level:
         body["level"] = args.level
-    if getattr(args, "at", None):
-        body["run_at"] = args.at
-    path = "/api/v1/schedules/oneoff"
-    if len(args.uuid) > 1:  # each becomes a pending one-off: no job to follow
-        if getattr(args, "follow", False):
-            print("--follow takes one VM", file=sys.stderr)
-            return 2
+    at = getattr(args, "at", None)
+    follow = getattr(args, "follow", False)
+    later = at is not None  # an empty --at is the server's to refuse
+    if follow and (later or len(args.uuid) > 1):  # a one-off: no job to follow yet
+        print("--follow takes one VM and no --at", file=sys.stderr)
+        return 2
+    if later:
+        body["run_at"] = at
+    if len(args.uuid) > 1:
         body["uuids"] = args.uuid
-        return _emit(args, _api_request(args, "POST", f"{path}/batch", json=body))
-    body["uuid"] = args.uuid[0]
+        path = "/api/v1/schedules/oneoff/batch"
+    elif later:
+        body["uuid"] = args.uuid[0]
+        path = "/api/v1/schedules/oneoff"
+    else:
+        path = f"/api/v1/vms/{_seg(args.uuid[0])}/backup"
     response = _api_request(args, "POST", path, json=body)
-    # Immediate runs return {"mode":"started","job":{...}}; a future --at returns
-    # {"mode":"scheduled","oneoff":{...}} — only the former is followable.
-    if response.is_success:
-        data = response.json()
-        if data.get("mode") == "started" and getattr(args, "follow", False):
-            job_id = data["job"]["id"]
-            print(f"== backup {job_id} started; following live output ==")
-            return _stream_sse(
-                args, f"/api/v1/jobs/{_seg(job_id)}/stream", reflect_status=True
-            )
+    if response.is_success and follow:
+        job_id = response.json()["id"]
+        print(f"== backup {job_id} started; following live output ==")
+        return _stream_sse(
+            args, f"/api/v1/jobs/{_seg(job_id)}/stream", reflect_status=True
+        )
     return _emit(args, response)
 
 
@@ -1629,7 +1631,7 @@ def _add_backup_commands(subparsers: Any) -> None:
         "-f",
         "--follow",
         action="store_true",
-        help="stream the job's live output (immediate runs only)",
+        help="stream the job's live output (one VM, without --at)",
     )
     backup.set_defaults(func=_cmd_backup)
 

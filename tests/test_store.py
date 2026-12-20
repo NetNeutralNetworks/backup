@@ -637,6 +637,27 @@ def test_oneoff_recovery_retries_only_unsubmitted_claims(tmp_path):
     assert [row["id"] for row in store.queued_backups()] == [job_id]
 
 
+def test_a_oneoff_whose_job_was_skipped_recovers_as_skipped(tmp_path):
+    """The busy VM's skipped job was written; the one-off's status was not."""
+    store = JobStore(tmp_path / "jobs.db")
+    store.add_oneoff(
+        dict(
+            id="o1",
+            uuid="u",
+            cluster="c",
+            status="pending",
+            created_at="2026-01-01",
+            run_at="2026-02-01",
+        )
+    )
+    assert store.claim_oneoff("o1")
+    job_id = store.get_oneoff("o1")["job_id"]
+    store.upsert(_row(job_id, "u", status="skipped"))
+    store.recover_orphans()
+    oneoff = store.get_oneoff("o1")
+    assert (oneoff["status"], oneoff["job_id"]) == ("skipped", job_id)
+
+
 def test_skips_and_other_jobs_do_not_mask_failed_backup(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
     store.upsert(_row("bad", "u", status="failed"))

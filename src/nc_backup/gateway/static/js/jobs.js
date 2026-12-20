@@ -374,14 +374,14 @@ async function cancelOneoff(serverId, id, done) {
 
 /* Run-now / schedule-for-later dialog — the single backup modal, used both by
  * the Scheduled page's "Schedule backup" and by every VM's "Backup" button.
- * Posts to /schedules/oneoff on the target server: no/past run_at runs
- * immediately (returns a job), a future run_at persists a pending one-off.
+ * On the target server, "Now" posts to /vms/{uuid}/backup (returns the job) and
+ * a time to /schedules/oneoff (a pending one-off).
  *
  * opts: { uuid?, server?, targets?, onDone? }. With `uuid` the VM is fixed (its
  * "Backup" button) — no VM/server pickers, server defaults to the active one;
  * without it the full picker is shown (server picker only when >1 server).
  * `targets` ([{server, uuid}]) backs up several VMs: one batch per server to
- * /schedules/oneoff/batch, each VM a pending one-off whatever the time. `onDone` runs
+ * /schedules/oneoff/batch, each VM a pending one-off, now or at the time. `onDone` runs
  * after a successful future schedule (e.g. re-render the Scheduled page). */
 export async function scheduleDialog(opts = {}) {
   const onDone = opts.onDone;
@@ -468,6 +468,7 @@ export async function scheduleDialog(opts = {}) {
     if (whenSel.value === "later") {
       const when = new Date(atInput.value);
       if (!atInput.value || isNaN(when.getTime())) throw new Error("pick a valid time");
+      if (when <= new Date()) throw new Error("pick a time in the future");
       body.run_at = when.toISOString();
     }
     if (targets) {
@@ -489,16 +490,19 @@ export async function scheduleDialog(opts = {}) {
       if (queued) location.hash = "#/schedules";
       return;
     }
-    body.uuid = uuid;
-    const res = await apiOn(serverOf(), "/schedules/oneoff", { method: "POST", body });
-    backdrop.remove();
-    if (res.mode === "started") {
-      toast(`backup started (${res.job.id.slice(0, 8)})`, "success");
-      openJob(serverOf(), res.job.id);
-    } else {
-      toast(`backup scheduled for ${fmtTime(res.oneoff.run_at)}`, "success");
-      if (onDone) onDone();
+    if (!body.run_at) {
+      const job = await apiOn(serverOf(), `/vms/${encodeURIComponent(uuid)}/backup`,
+        { method: "POST", body });
+      backdrop.remove();
+      toast(`backup started (${job.id.slice(0, 8)})`, "success");
+      openJob(serverOf(), job.id);
+      return;
     }
+    const oneoff = await apiOn(serverOf(), "/schedules/oneoff",
+      { method: "POST", body: { ...body, uuid } });
+    backdrop.remove();
+    toast(`backup scheduled for ${fmtTime(oneoff.run_at)}`, "success");
+    if (onDone) onDone();
   });
   if (vmSel) await loadVms();
 }

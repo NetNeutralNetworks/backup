@@ -149,6 +149,12 @@ _WIRES = [
         "/api/v1/schedules/oneoff",
         {"json": {"uuid": "u-1", "level": "full", "run_at": "2026-08-01T02:00"}},
     ),
+    (  # an empty time is no "now": the server refuses it
+        ["backup", "u-1", "--at", ""],
+        "POST",
+        "/api/v1/schedules/oneoff",
+        {"json": {"uuid": "u-1", "run_at": ""}},
+    ),
     (
         ["jobs", "list", "--status", "failed"],
         "GET",
@@ -624,10 +630,14 @@ def test_stream_exit_code(monkeypatch, http_status, job_status, reflect, rc):
 def test_backup_follow_streams_the_started_job(monkeypatch):
     # `backup --follow` triggers the job, then streams that job's id — no
     # fragile shell id-extraction needed.
-    resp = httpx.Response(
-        202, json={"mode": "started", "job": {"id": "abc123", "status": "queued"}}
-    )
-    monkeypatch.setattr(client, "_api_request", lambda *a, **k: resp)
+    resp = httpx.Response(202, json={"id": "abc123", "status": "queued"})
+    asked = {}
+
+    def fake_req(args, method, path, **kw):
+        asked.update(path=path, json=kw.get("json"))
+        return resp
+
+    monkeypatch.setattr(client, "_api_request", fake_req)
     streamed = {}
 
     def fake_stream(args, path, *, reflect_status=False):
@@ -638,12 +648,13 @@ def test_backup_follow_streams_the_started_job(monkeypatch):
     monkeypatch.setattr(client, "_stream_sse", fake_stream)
     rc = client._cmd_backup(_args(uuid=["u-4"], level="full", follow=True))
     assert rc == 0
+    assert asked == {"path": "/api/v1/vms/u-4/backup", "json": {"level": "full"}}
     assert streamed["path"] == "/api/v1/jobs/abc123/stream"
     assert streamed["reflect_status"] is True  # followed job's status sets exit code
 
 
 def test_backup_without_follow_does_not_stream(monkeypatch):
-    resp = httpx.Response(202, json={"mode": "started", "job": {"id": "abc123"}})
+    resp = httpx.Response(202, json={"id": "abc123"})
     monkeypatch.setattr(client, "_api_request", lambda *a, **k: resp)
     called = []
     monkeypatch.setattr(client, "_stream_sse", lambda *a, **k: called.append(1))
@@ -657,18 +668,19 @@ def test_backup_at_sends_run_at_and_does_not_stream(monkeypatch):
 
     def fake_req(args, method, path, **kw):
         captured.update(path=path, json=kw.get("json"))
-        return httpx.Response(202, json={"mode": "scheduled", "oneoff": {"id": "o1"}})
+        return httpx.Response(202, json={"id": "o1", "status": "pending"})
 
     monkeypatch.setattr(client, "_api_request", fake_req)
     called = []
     monkeypatch.setattr(client, "_stream_sse", lambda *a, **k: called.append(1))
-    rc = client._cmd_backup(
-        _args(uuid=["u-4"], level=None, at="2026-08-01T02:00", follow=True)
-    )
-    assert rc == 0
+    at = "2026-08-01T02:00"
+    assert client._cmd_backup(_args(uuid=["u-4"], level=None, at=at)) == 0
     assert captured["path"] == "/api/v1/schedules/oneoff"
-    assert captured["json"] == {"uuid": "u-4", "run_at": "2026-08-01T02:00"}
-    assert not called
+    assert captured["json"] == {"uuid": "u-4", "run_at": at}
+    # A one-off has no job yet, so there is none to follow.
+    captured.clear()
+    assert client._cmd_backup(_args(uuid=["u-4"], level=None, at=at, follow=True)) == 2
+    assert not captured and not called
 
 
 def test_backup_of_several_vms_is_one_batch(monkeypatch):

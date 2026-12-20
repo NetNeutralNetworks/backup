@@ -366,6 +366,7 @@ class JobSubmitMixin:
         *,
         requested_by: str | None = None,
         recurring: tuple[str, str] | None = None,
+        job_id: str | None = None,
     ) -> Job:
         """Record a backup that was intentionally not run as a `skipped` job.
 
@@ -375,7 +376,7 @@ class JobSubmitMixin:
         wrong. Manual API submissions get a 409 instead and don't come here.
         """
         job = Job(
-            id=uuidlib.uuid4().hex[:12],
+            id=job_id or uuidlib.uuid4().hex[:12],
             uuid=vm.uuid,
             name=vm.name,
             cluster=cluster.name,

@@ -304,6 +304,31 @@ def test_reload_includes_oneoffs_beyond_api_limit(tmp_path):
     assert len(sched._scheduler.get_jobs()) == 1002
 
 
+def test_a_skipped_oneoff_leads_to_its_skipped_job(tmp_path):
+    cfg = _cfg(tmp_path)
+    jm = JobManager(lambda: cfg)
+    jm.add_oneoff(
+        dict(
+            id="off1",
+            uuid=_U1,
+            cluster="c1",
+            name=None,
+            level=None,
+            status="pending",
+            requested_by="alice",
+            created_at="2026-01-01",
+            run_at="2026-01-01T00:00:00+00:00",
+            job_id=None,
+        )
+    )
+    with jm.catalog_write(_U1):  # busy
+        asyncio.run(BackupScheduler(jm, lambda: cfg)._fire_oneoff("off1"))
+    row = jm.get_oneoff("off1")
+    (job,) = jm._jobs.values()
+    assert (row["status"], row["job_id"]) == ("skipped", job.id)
+    assert job.status == "skipped" and jm.record(job.id)["requested_by"] == "alice"
+
+
 def test_scheduled_backup_reports_catalog_conflict(tmp_path):
     cfg = _cfg(tmp_path)
     jm = JobManager(lambda: cfg)
