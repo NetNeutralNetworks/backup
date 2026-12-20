@@ -389,8 +389,10 @@ async function send(url, options) {
 }
 
 /* Shared response handling for every gateway fetch: 401 → login screen; error
- * bodies decoded to a detailed message (incl. pydantic 422 arrays). The error
- * thrown carries the response's `status`. */
+ * bodies decoded to a message. A backup server answers `{detail: {code,
+ * message, errors?}}`, with one `{loc, msg}` per refused value; the gateway's
+ * own endpoints a string or such a list. The error thrown carries the
+ * response's `status` and the backup server's `code`. */
 async function handleResponse(response) {
   if (response.status === 401) {
     // Session expired / not logged in — drop to the login screen.
@@ -399,16 +401,19 @@ async function handleResponse(response) {
   }
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
+    let code;
     try {
       const data = await response.json();
       const d = data.detail ?? data;
+      const refused = Array.isArray(d) ? d : d.errors;
+      code = d.code;
       if (typeof d === "string") detail = d;
-      else if (Array.isArray(d)) {
-        // pydantic 422: [{loc, msg, ...}, ...] → one line per error
-        detail = d.map((e) => `${(e.loc || []).join(".")}: ${e.msg || JSON.stringify(e)}`).join("\n");
+      else if (refused?.length) {
+        // [{loc, msg}, ...] → one line per refused value
+        detail = refused.map((e) => `${(e.loc || []).join(".")}: ${e.msg || JSON.stringify(e)}`).join("\n");
       } else detail = d.message || JSON.stringify(d);
     } catch { /* non-JSON error body */ }
-    throw Object.assign(new Error(detail), { status: response.status });
+    throw Object.assign(new Error(detail), { status: response.status, code });
   }
   if (response.status === 204) return null;
   const type = response.headers.get("content-type") || "";

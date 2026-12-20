@@ -48,4 +48,4 @@ def test_discovery_error_maps_to_status(tmp_path, monkeypatch, exc, status):
     with TestClient(_app(tmp_path)) as client:
         resp = client.get(f"/api/v1/vms/{_UUID}/location")
     assert resp.status_code == status
-    assert str(exc) in resp.json()["detail"]
+    assert str(exc) in resp.json()["detail"]["message"]

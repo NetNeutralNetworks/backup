@@ -158,7 +158,7 @@ def _recording(app):
 
 def test_oneoff_invalid_run_at_is_422(tmp_path):
     client, started = _recording(_app(tmp_path))
-    for bad in ("not-a-time", "", 0, None):
+    for bad in ("not-a-time", "", 0, None, "1900000000", 1900000000.5):
         for path, target in (
             ("oneoff", {"uuid": _U1}),
             ("oneoff/batch", {"uuids": [_U1]}),

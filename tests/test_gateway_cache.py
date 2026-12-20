@@ -84,16 +84,17 @@ def _backend(jobs, summaries, vm_states, chains, audit, schedules=None, seen=Non
                 200, json={"chains": [c for rows in chains.values() for c in rows]}
             )
         if path == "/api/v1/audit":
-            # Mirrors the real endpoint: newest-first, inclusive since/until,
-            # capped by `limit` — and no keyset cursor (the ingest pages by
-            # walking `until` backwards).
-            rows = sorted(audit, key=lambda r: r["ts"], reverse=True)
-            since, until = q.get("since"), q.get("until")
+            # Mirrors the real endpoint: newest-first, inclusive since, a page
+            # of `limit` rows and the cursor of a full one.
+            rows = sorted(audit, key=lambda r: r["id"], reverse=True)
+            since, cursor, limit = q.get("since"), q.get("cursor"), int(q["limit"])
             if since:
                 rows = [r for r in rows if r["ts"] >= since]
-            if until:
-                rows = [r for r in rows if r["ts"] <= until]
-            return httpx.Response(200, json={"audit": rows[: int(q.get("limit", 100))]})
+            if cursor:
+                rows = [r for r in rows if r["id"] < int(cursor)]
+            page = rows[:limit]
+            nxt = str(page[-1]["id"]) if len(page) == limit else None
+            return httpx.Response(200, json={"audit": page, "next_cursor": nxt})
         if path == "/api/v1/schedules":
             return httpx.Response(
                 200, json=schedules or {"recurring": [], "oneoff": []}
@@ -422,9 +423,9 @@ def _audit_count(cache):
 
 
 def test_audit_backfills_past_one_page(tmp_path):
-    # The backend caps a page at 500 and has no cursor, so a first sync must
-    # page backwards with `until` — otherwise only the newest page is ever
-    # mirrored and older history can never reach the cross-server view.
+    # The backend caps a page at 500, so a first sync follows `next_cursor`:
+    # otherwise only the newest page is ever mirrored and older history can
+    # never reach the cross-server view.
     audit = _audit_rows(1200)
     cache, ing = _ingest(tmp_path, _backend([], [], {}, {}, audit))
     asyncio.run(ing._reconcile_audit("s1"))
@@ -675,7 +676,7 @@ def test_metrics_failure_does_not_block_audit_or_schedules(tmp_path, monkeypatch
     asyncio.run(scenario())
 
 
-def test_legacy_backend_full_summary_page_advances_watermark(tmp_path):
+def test_a_full_summary_page_without_a_cursor_advances_the_watermark(tmp_path):
     samples = [dict(job_id=str(i), uuid="vm", ts="2026-03-01") for i in range(500)]
     seen = []
     cache, ing = _ingest(tmp_path, _backend([], samples, {}, {}, [], seen=seen))

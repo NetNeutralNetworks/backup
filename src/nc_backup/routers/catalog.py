@@ -21,7 +21,6 @@ from ..config import RetentionPolicy
 from ..repository import catalog, storage
 from ..jobs.errors import JobConflict
 from .common import (
-    catalog_write,
     ChainComponent,
     VmUuid,
     all_vm_uuids,
@@ -248,7 +247,7 @@ def prune_vm_backups(
             f"VM '{uuid}' is in the config; delete individual chains or "
             "remove the VM first",
         )
-    with catalog_write(state, uuid):
+    with state.jobs.catalog_write(uuid):
         repos = repositories_or_400(state)
         if repository is not None:
             repository_or_404(state, repository)
@@ -322,7 +321,7 @@ def delete_backup(
         raise HTTPException(
             HTTPStatus.BAD_REQUEST, "deleting a backup requires ?force=true"
         )
-    with catalog_write(state, uuid):
+    with state.jobs.catalog_write(uuid):
         repo_name, backup_dir = resolve_chain_repo(
             state, uuid, rotation, chain, repository
         )

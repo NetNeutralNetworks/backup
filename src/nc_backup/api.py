@@ -20,8 +20,10 @@ from http import HTTPStatus
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
 from . import __version__
@@ -203,6 +205,49 @@ async def _prune_loop(app: FastAPI) -> None:
             logger.exception("metrics/history prune failed")
 
 
+_ERROR_CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "too_large",
+    422: "validation",
+    500: "internal",
+    502: "bad_gateway",
+    503: "unavailable",
+}
+
+
+def _error(
+    status: int,
+    message: str,
+    *,
+    code: str | None = None,
+    headers: dict[str, str] | None = None,
+    **extra: Any,
+) -> JSONResponse:
+    """Every error the API answers: `{"detail": {"code", "message", …}}`. The
+    code is the status's unless given."""
+    code = code or _ERROR_CODES.get(status, f"http_{int(status)}")
+    return JSONResponse(
+        status_code=status,
+        content={"detail": {"code": code, "message": message, **extra}},
+        headers=headers,
+    )
+
+
+def _invalid(found: Any) -> JSONResponse:
+    """A 422 with where and why each value is refused, and never the value."""
+    refused = [{"loc": list(e.get("loc", ())), "msg": e.get("msg", "")} for e in found]
+    message = "; ".join(
+        ": ".join(filter(None, (".".join(map(str, e["loc"])), e["msg"])))
+        for e in refused
+    )
+    return _error(HTTPStatus.UNPROCESSABLE_ENTITY, message, errors=refused)
+
+
 def create_api_app(
     config: AppConfig | None = None,
     config_path: pathlib.Path | None = None,
@@ -343,11 +388,29 @@ def create_api_app(
         bus=app.state.metrics_bus,
     )
 
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        if isinstance(exc.detail, list):  # a config that does not validate
+            return _invalid(exc.detail)
+        if exc.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:  # a rule of ours
+            return _invalid([{"msg": str(exc.detail)}])
+        return _error(exc.status_code, str(exc.detail), headers=exc.headers)
+
+    @app.exception_handler(Exception)
+    async def failed(request: Request, exc: Exception) -> JSONResponse:
+        # Says nothing of what failed: the log has it (Starlette re-raises).
+        return _error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal server error")
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return _invalid(exc.errors())
+
     @app.exception_handler(JobConflict)
     async def job_conflict_to_409(request: Request, exc: JobConflict) -> JSONResponse:
-        return JSONResponse(
-            status_code=HTTPStatus.CONFLICT,
-            content={"detail": {"message": str(exc), "running_job": exc.job_id}},
+        return _error(
+            HTTPStatus.CONFLICT, str(exc), code="vm_busy", running_job=exc.job_id
         )
 
     # Discovery failures map to the same status everywhere, so map them once here
@@ -363,7 +426,7 @@ def create_api_app(
     ):
 
         def _handler(request: Request, exc: Exception, status: int = _status):
-            return JSONResponse(status_code=status, content={"detail": str(exc)})
+            return _error(status, str(exc))
 
         app.add_exception_handler(_exc_type, _handler)
 
@@ -378,7 +441,7 @@ def create_api_app(
             if isinstance(exc, MountConflict)
             else 400
         )
-        return JSONResponse(status_code=status, content={"detail": str(exc)})
+        return _error(status, str(exc))
 
     @app.get("/health", response_model=HealthStatus, tags=["service"])
     def health() -> dict[str, str]:

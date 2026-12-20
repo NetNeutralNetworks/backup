@@ -16,7 +16,10 @@ from ..auth.security import CallerIdentity, require_perm
 from ..config import Cluster
 from ..jobs.engine import BackupLevel
 from .common import (
+    Cursor,
     RequestModel,
+    Since,
+    Until,
     ChainComponent,
     JobCommand,
     VmUuid,
@@ -99,16 +102,10 @@ def list_jobs(
         None, description="Filter by job kind (backup/restore/verify/mount)."
     ),
     uuid: VmUuidFilter = None,
-    since: str | None = Query(
-        None, description="Only jobs created at/after this ISO 8601 time."
-    ),
-    until: str | None = Query(
-        None, description="Only jobs created at/before this ISO 8601 time."
-    ),
+    since: Since = None,
+    until: Until = None,
     limit: int = Query(50, ge=1, le=500, description="Max rows (newest first)."),
-    cursor: str | None = Query(
-        None, description="Keyset pagination cursor from a prior page."
-    ),
+    cursor: Cursor = None,
 ) -> dict[str, Any]:
     """Global job history, newest first; filter + keyset-paginate via query params.
 
@@ -272,8 +269,10 @@ async def trigger_verify(
             chain=body.chain,
             repository=body.repository,
             requested_by=ident.subject,
+            accepted=lambda job: audit(
+                state, ident, "job.verify.start", target=uuid, detail=f"job={job.id}"
+            ),
         )
     except ValueError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
-    audit(state, ident, "job.verify.start", target=uuid, detail=f"job={job.id}")
     return strip_commands_unless_exposed(state, job.summary())

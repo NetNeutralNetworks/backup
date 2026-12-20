@@ -361,7 +361,7 @@ def test_a_zone_cluster_takes_hosts_and_vms_from_cloudstack(client, cloud):
     recurring = client.get("/api/v1/schedules").json()["recurring"]
     assert {r["uuid"] for r in recurring} == {VM1, VM2}
     r = client.delete("/api/v1/virtual-infrastructure/cs")
-    assert r.status_code == 409 and "zone-1" in r.json()["detail"]
+    assert r.status_code == 409 and "zone-1" in r.json()["detail"]["message"]
 
 
 def test_rules_and_vm_settings_are_edited_in_place(client, cloud):
@@ -497,7 +497,7 @@ def test_a_saved_change_is_audited_whatever_its_disk_phase_comes_to(
     patch = {"protection": {"exclude": [VM1]}}
     response = client.patch("/api/v1/clusters/zone-1", json=patch)
     assert response.status_code == 500
-    assert "saved" in response.json()["detail"]
+    assert "saved" in response.json()["detail"]["message"]
     saved = client.get("/api/v1/clusters/zone-1").json()
     assert saved["protection"]["exclude"] == [VM1]
     rows = client.get("/api/v1/audit").json()["audit"]
@@ -629,7 +629,10 @@ def test_a_zone_hosts_pools_come_from_cloudstack(client, cloud, monkeypatch):
     cloud["error"] = "connection refused"
     client.app.state.virtual_infrastructure._entries.clear()
     reply = client.get(f"{base}?kind=rbd")
-    assert reply.status_code == 502 and "connection refused" in reply.json()["detail"]
+    assert (
+        reply.status_code == 502
+        and "connection refused" in reply.json()["detail"]["message"]
+    )
 
 
 def _office(client, monkeypatch, found, **extra):

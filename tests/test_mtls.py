@@ -289,7 +289,7 @@ def test_non_admin_cannot_edit_config(certs, tmp_path):
             _op_headers(certs),
         )
     assert r.status_code == 403
-    assert "config.admin" in r.json()["detail"]
+    assert "config.admin" in r.json()["detail"]["message"]
 
 
 def test_non_admin_config_validate_403s_before_validation(certs, tmp_path):
@@ -307,7 +307,7 @@ def test_non_admin_config_validate_403s_before_validation(certs, tmp_path):
                 headers=_op_headers(certs),
             )
     assert r.status_code == 403
-    assert "config.admin" in r.json()["detail"]
+    assert "config.admin" in r.json()["detail"]["message"]
 
 
 def test_non_admin_reads_config_with_secrets_redacted(certs, tmp_path):

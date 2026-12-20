@@ -202,7 +202,7 @@ def test_delete_refused_when_vm_references_it(tmp_path):
     resp = c.delete("/api/v1/repositories/archive")
     assert (
         resp.status_code == 409
-        and "a1a1a1a1-1111-1111-1111-111111111111" in resp.json()["detail"]
+        and "a1a1a1a1-1111-1111-1111-111111111111" in resp.json()["detail"]["message"]
     )
 
 
@@ -218,7 +218,7 @@ def test_delete_default_with_others_refused(tmp_path):
         )
     )
     resp = c.delete("/api/v1/repositories/primary")
-    assert resp.status_code == 409 and "default" in resp.json()["detail"]
+    assert resp.status_code == 409 and "default" in resp.json()["detail"]["message"]
 
 
 def test_delete_last_repository_clears_default(tmp_path):
