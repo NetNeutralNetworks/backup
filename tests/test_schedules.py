@@ -117,12 +117,57 @@ def test_oneoff_unknown_vm_is_404(tmp_path):
     assert r.status_code == 404
 
 
-def test_oneoff_invalid_run_at_is_400(tmp_path):
-    client = TestClient(_app(tmp_path))
+def _recording(app):
+    """The app's client and the backups it starts."""
+    started = []
+
+    async def submit(cluster, vm, level, *, requested_by=None):
+        started.append(vm.uuid)
+        return _FakeJob()
+
+    app.state.jobs.submit_backup = submit
+    return TestClient(app), started
+
+
+def test_oneoff_invalid_run_at_is_422(tmp_path):
+    client, started = _recording(_app(tmp_path))
+    for bad in ("not-a-time", "", 0, None):
+        for path, target in (
+            ("oneoff", {"uuid": _U1}),
+            ("oneoff/batch", {"uuids": [_U1]}),
+        ):
+            r = client.post(f"/api/v1/schedules/{path}", json={**target, "run_at": bad})
+            assert r.status_code == (202 if bad is None else 422), (path, bad)
+    assert started == [_U1]  # the explicit null alone: no run_at
+
+
+def test_a_misspelled_field_starts_nothing(tmp_path):
+    client, started = _recording(_app(tmp_path))
+    r = client.post("/api/v1/schedules/oneoff", json={"uuid": _U1, "runAt": _FUTURE})
+    assert r.status_code == 422
     r = client.post(
-        "/api/v1/schedules/oneoff", json={"uuid": _U1, "run_at": "not-a-time"}
+        "/api/v1/schedules/oneoff/batch", json={"uuids": [_U1], "runAt": _FUTURE}
     )
-    assert r.status_code == 400
+    assert r.status_code == 422
+    assert started == []
+    assert client.get("/api/v1/schedules").json()["oneoff"] == []
+
+
+def test_every_pending_oneoff_is_listed(tmp_path):
+    app = _app(tmp_path)
+    row = {
+        "uuid": _U1,
+        "cluster": "c1",
+        "name": None,
+        "level": None,
+        "run_at": _FUTURE,
+        "status": "pending",
+        "requested_by": None,
+        "created_at": _FUTURE,
+        "job_id": None,
+    }
+    app.state.jobs.add_oneoff(*({**row, "id": f"{n:012x}"} for n in range(1001)))
+    assert len(TestClient(app).get("/api/v1/schedules").json()["oneoff"]) == 1001
 
 
 def test_cancel_unknown_oneoff_is_404(tmp_path):

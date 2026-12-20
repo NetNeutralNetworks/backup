@@ -23,6 +23,7 @@ from ..jobs.errors import JobError
 from ..repository import catalog
 from ..virtual_infrastructure.restore import VmSpec
 from .common import (
+    RequestModel,
     ChainComponent,
     VmUuid,
     VmUuidField,
@@ -59,7 +60,7 @@ CsId = Annotated[uuidlib.UUID, AfterValidator(str)]
 _NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
 
-class RestoreOwner(BaseModel):
+class RestoreOwner(RequestModel):
     """Who a restored VM or volume belongs to in CloudStack: an account of a
     domain, or a project."""
 
@@ -82,7 +83,7 @@ class RestoreOwner(BaseModel):
         return {"account": self.account or "", "domainid": self.domain or ""}
 
 
-class RestoreNic(BaseModel):
+class RestoreNic(RequestModel):
     """What becomes of one NIC of the VM backed up. A NIC not listed is left
     out of the restored VM."""
 
@@ -94,7 +95,7 @@ class RestoreNic(BaseModel):
     keep_mac: bool = False  # default: a new MAC address
 
 
-class RestoreRequest(BaseModel):
+class RestoreRequest(RequestModel):
     # A listed libvirt storage pool; images land in <pool>/<uuid>. For a Ceph
     # RBD chain: a libvirt rbd pool for the new images (default: the one for
     # each disk's own Ceph pool).
@@ -164,7 +165,7 @@ class BatchRestore(RestoreRequest):
     uuid: VmUuidField
 
 
-class BatchRestoreRequest(BaseModel):
+class BatchRestoreRequest(RequestModel):
     restores: list[BatchRestore] = Field(min_length=1, max_length=100)
 
     @model_validator(mode="after")

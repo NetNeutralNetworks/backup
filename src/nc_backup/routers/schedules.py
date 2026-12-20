@@ -29,6 +29,8 @@ from ..auth.security import CallerIdentity, require_perm
 from ..config import Cluster, Vm
 from ..jobs.engine import BackupLevel
 from .common import (
+    RequestModel,
+    UtcTime,
     VmUuidField,
     audit,
     effective,
@@ -44,9 +46,9 @@ router = APIRouter(
 )
 
 
-class OneoffRequest(BaseModel):
+class OneoffRequest(RequestModel):
     uuid: VmUuidField = Field(description="Canonical UUID of the VM to back up.")
-    run_at: str | None = Field(
+    run_at: UtcTime | None = Field(
         default=None,
         description="ISO 8601 time to run at; omitted or in the past runs immediately.",
     )
@@ -55,11 +57,11 @@ class OneoffRequest(BaseModel):
     )
 
 
-class OneoffBatchRequest(BaseModel):
+class OneoffBatchRequest(RequestModel):
     uuids: list[VmUuidField] = Field(
         min_length=1, max_length=500, description="The VMs to back up, each once."
     )
-    run_at: str | None = Field(
+    run_at: UtcTime | None = Field(
         default=None,
         description="ISO 8601 time to run at; omitted or in the past runs now.",
     )
@@ -118,19 +120,6 @@ class OneoffOutcome(BaseModel):
 
 def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
-
-
-def _parse_run_at(run_at: str) -> datetime.datetime:
-    """ISO run_at → tz-aware UTC datetime; raises 400 on an unparseable value."""
-    try:
-        dt = datetime.datetime.fromisoformat(run_at)
-    except ValueError:
-        raise HTTPException(
-            HTTPStatus.BAD_REQUEST, f"invalid run_at (expected ISO 8601): {run_at!r}"
-        )
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.UTC)
-    return dt.astimezone(datetime.UTC)
 
 
 def _schedule(
@@ -193,7 +182,7 @@ def list_schedules(request: Request) -> dict[str, Any]:
         for vm in cluster.vms
         if vm.schedule
     ]
-    pending = state.jobs.list_oneoff(status="pending", limit=1000)
+    pending = state.jobs.list_oneoff(status="pending", limit=None)
     return {"recurring": recurring, "oneoff": pending}
 
 
@@ -218,7 +207,7 @@ async def create_oneoff(
     cluster, vm = vm_or_404(state, body.uuid)
     level = body.level.value if body.level else None
 
-    run_at = _parse_run_at(body.run_at) if body.run_at else None
+    run_at = body.run_at
     if run_at is None or run_at <= _now():
         # Immediate: a normal tracked backup (JobConflict → 409 via app handler).
         job = await state.jobs.submit_backup(
@@ -257,7 +246,7 @@ def create_oneoff_batch(
     failed job."""
     state = request.app.state
     targets = [vm_or_404(state, uuid) for uuid in body.uuids]
-    run_at = _parse_run_at(body.run_at) if body.run_at else _now()
+    run_at = body.run_at or _now()
     level = body.level.value if body.level else None
     return {"oneoffs": _schedule(state, ident, targets, level, max(run_at, _now()))}
 

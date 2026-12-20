@@ -16,6 +16,7 @@ Routers reach app-wide state through `request.app.state` (set up by
 from __future__ import annotations
 
 import contextlib
+import datetime
 import logging
 import pathlib
 import sqlite3
@@ -27,7 +28,14 @@ from http import HTTPStatus
 from typing import Annotated, Any
 
 from fastapi import HTTPException, Path, Query
-from pydantic import AfterValidator, BaseModel, PlainSerializer, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    PlainSerializer,
+    ValidationError,
+)
 from starlette.datastructures import State
 
 from .. import config_store
@@ -86,6 +94,28 @@ def _chain_component(value: str) -> str:
 # repository dir. Reject anything that isn't a single safe segment at the
 # boundary (422); catalog re-checks before touching disk (defense in depth).
 ChainComponent = Annotated[str, AfterValidator(_chain_component)]
+
+
+class RequestModel(BaseModel):
+    """A request body: an unknown field is refused, not ignored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _iso_text(value: Any) -> Any:
+    if not isinstance(value, str):  # pydantic alone also takes a number
+        raise ValueError("expected an ISO 8601 time")
+    return value
+
+
+def _utc(value: datetime.datetime) -> datetime.datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.UTC)
+    return value.astimezone(datetime.UTC)
+
+
+# A time in a request: ISO 8601 text, a naive one read as UTC.
+UtcTime = Annotated[datetime.datetime, BeforeValidator(_iso_text), AfterValidator(_utc)]
 
 
 def audit(

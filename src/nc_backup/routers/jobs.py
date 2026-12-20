@@ -15,6 +15,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Cluster
 from .common import (
+    RequestModel,
     ChainComponent,
     JobCommand,
     VmUuid,
@@ -68,7 +69,7 @@ class CancelAck(BaseModel):
     id: str
 
 
-class VerifyRequest(BaseModel):
+class VerifyRequest(RequestModel):
     rotation: ChainComponent | None = None  # chain to verify; default = latest
     chain: ChainComponent | None = None
     repository: str | None = None  # disambiguates a chain present in several repos

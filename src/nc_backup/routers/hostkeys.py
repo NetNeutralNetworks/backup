@@ -21,7 +21,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Hypervisor, qemu_ssh_dir
 from ..hypervisor import clientkey, hostkeys
-from .common import audit, child_or_404, reached_cluster_or_404, effective
+from .common import RequestModel, audit, child_or_404, reached_cluster_or_404, effective
 
 router = APIRouter(
     prefix="/api/v1",
@@ -30,12 +30,12 @@ router = APIRouter(
 )
 
 
-class ScanRequest(BaseModel):
+class ScanRequest(RequestModel):
     cluster: str | None = None  # limit to one cluster
     hypervisor: str | None = None  # limit to one hypervisor (requires cluster)
 
 
-class SelectRequest(BaseModel):
+class SelectRequest(RequestModel):
     """Selects pending entries: exactly one of the three."""
 
     fingerprints: list[str] | None = None  # specific pending fingerprints

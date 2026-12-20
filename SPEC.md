@@ -1852,7 +1852,7 @@ models; errors are `{"detail": …}`; a running-job conflict is **409**.
 | `GET /virtual-infrastructure/{name}/zones?refresh=` | its zones, each with its KVM host and VM counts and the `cluster` that backs it up |
 | `GET /virtual-infrastructure/{name}/vms?refresh=` | its VMs, each with the `cluster`/`hypervisor` running its domain and `configured` (backed up) |
 | `GET /clusters/{cluster}/status` | cluster status: per-hypervisor libvirt reachability (`up`/`down`/`unverified`), probed on demand and TTL-cached; untrusted SSH hosts are reported without being contacted |
-| `GET /schedules` | recurring cron schedules (with next-run times) + pending one-off backups (started ones are in the job history) |
+| `GET /schedules` | recurring cron schedules (with next-run times) + every pending one-off backup (started ones are in the job history) |
 | `POST /schedules/oneoff` | run a backup now or schedule one for later (`{uuid, run_at?, level?}`; omit/past `run_at` → immediate job, future → persisted pending one-off); needs `backup.run` |
 | `POST /schedules/oneoff/batch` | a pending one-off for each of several VMs (`{uuids, run_at?, level?}`; all or none); needs `backup.run` |
 | `DELETE /schedules/oneoff/{id}` | cancel a pending one-off (404 unknown, 409 already run/cancelled); needs `backup.run` |
@@ -1885,7 +1885,8 @@ Status codes: `POST` → 409 on duplicate key; `PUT` replaces (404 if absent);
 `DELETE` → 204 (404 if absent); missing parent → 404; post-splice validation
 failure → 422. VM uuids and `rotation`/`chain` components are validated at the
 boundary (malformed → 422); catalog re-checks path components before touching
-disk.
+disk. A request body with a field its model does not declare is a 422, as is a
+`run_at` that is not ISO 8601 text.
 
 ---
 
