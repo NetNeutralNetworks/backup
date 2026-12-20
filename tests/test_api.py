@@ -1330,8 +1330,12 @@ def test_backups_aggregate_across_repositories(tmp_path):
     assert [(x["repository"], x["chain"]) for x in one] == [("primary", "c")]
     assert c.get(f"{vm}?repository=nope").json() == {"backups": []}
     # The whole catalog, or one repository of it; `uuid` is no filter of it.
-    whole = c.get("/api/v1/backups?uuid=ffffffff-1111-1111-1111-111111111111")
-    assert len(whole.json()["backups"]) == len(rows)
+    assert len(c.get("/api/v1/backups").json()["backups"]) == len(rows)
+    for path in ("backups", "vms"):
+        refused = c.get(f"/api/v1/{path}?uuid=ffffffff-1111-1111-1111-111111111111")
+        assert refused.status_code == 422
+        error = refused.json()["detail"]["errors"][0]
+        assert error["loc"] == ["query", "uuid"] and "/vms/{uuid}" in error["msg"]
     whole = c.get("/api/v1/backups?repository=archive").json()["backups"]
     assert sorted(x["chain"] for x in whole) == ["c", "c2"]
     # r/c is in both repos → detail is ambiguous without ?repository

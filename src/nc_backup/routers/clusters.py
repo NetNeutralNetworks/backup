@@ -20,6 +20,7 @@ from ..config import (
     Cluster,
     Protection,
 )
+from .errors import errors
 from .common import (
     cluster_or_404,
     dump,
@@ -70,6 +71,7 @@ def list_clusters(request: Request) -> dict[str, Any]:
     response_model=Cluster,
     status_code=HTTPStatus.CREATED,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def add_cluster(
     request: Request,
@@ -88,7 +90,10 @@ def add_cluster(
 
 
 @router.delete(
-    "/clusters/{cluster}", status_code=HTTPStatus.NO_CONTENT, dependencies=_INVENTORY
+    "/clusters/{cluster}",
+    status_code=HTTPStatus.NO_CONTENT,
+    dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def delete_cluster(
     request: Request,
@@ -109,7 +114,12 @@ def get_cluster(request: Request, cluster: str) -> Any:
     return dump(cluster_or_404(request.app.state, cluster)[1])
 
 
-@router.put("/clusters/{cluster}", response_model=Cluster, dependencies=_INVENTORY)
+@router.put(
+    "/clusters/{cluster}",
+    response_model=Cluster,
+    dependencies=_INVENTORY,
+    responses=errors(400, 409),
+)
 def put_cluster(
     request: Request,
     cluster: str,
@@ -127,7 +137,12 @@ def put_cluster(
     return dump(body)
 
 
-@router.patch("/clusters/{cluster}", response_model=Cluster, dependencies=_INVENTORY)
+@router.patch(
+    "/clusters/{cluster}",
+    response_model=Cluster,
+    dependencies=_INVENTORY,
+    responses=errors(400, 409),
+)
 def patch_cluster(
     request: Request,
     cluster: str,
@@ -161,7 +176,10 @@ def get_protection(request: Request, cluster: str) -> Any:
 
 
 @router.put(
-    "/clusters/{cluster}/protection", response_model=Protection, dependencies=_INVENTORY
+    "/clusters/{cluster}/protection",
+    response_model=Protection,
+    dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def put_protection(
     request: Request,

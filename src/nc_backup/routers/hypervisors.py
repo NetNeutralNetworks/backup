@@ -21,6 +21,7 @@ from ..config import (
 )
 from ..hypervisor import discovery, hostkeys, nics
 from ..virtual_infrastructure.inventory import host_pools
+from .errors import errors
 from .common import (
     child_or_404,
     cluster_or_404,
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["clusters"],
+    tags=["hypervisors"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
@@ -113,6 +114,7 @@ def list_hypervisors(request: Request, cluster: str) -> dict[str, Any]:
     response_model=HypervisorHostkeys,
     status_code=HTTPStatus.CREATED,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def add_hypervisor(
     request: Request,
@@ -150,6 +152,7 @@ def add_hypervisor(
     "/clusters/{cluster}/hypervisors/{hypervisor}",
     status_code=HTTPStatus.NO_CONTENT,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def delete_hypervisor(
     request: Request,
@@ -181,6 +184,7 @@ def get_hypervisor(request: Request, cluster: str, hypervisor: str) -> Hyperviso
     "/clusters/{cluster}/hypervisors/{hypervisor}",
     response_model=HypervisorHostkeys,
     dependencies=_INVENTORY,
+    responses=errors(400, 409),
 )
 def put_hypervisor(
     request: Request,
@@ -212,6 +216,7 @@ def put_hypervisor(
     "/clusters/{cluster}/hypervisors/{hypervisor}/pools",
     response_model=PoolList,
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
+    responses=errors(400, 409, 502),
 )
 async def list_hypervisor_pools(
     request: Request,
@@ -254,6 +259,7 @@ async def list_hypervisor_pools(
     "/clusters/{cluster}/hypervisors/{hypervisor}/networks",
     response_model=HostNetworkList,
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
+    responses=errors(502),
 )
 async def list_hypervisor_networks(
     request: Request, cluster: str, hypervisor: str

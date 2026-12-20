@@ -31,7 +31,10 @@ paths:
 
         `category` matches the action''s dotted prefix (`config` → `config.*`).
 
-        A full page carries `next_cursor`: pass it back for the next (older) page.'
+        A full page carries `next_cursor`: pass it back for the next (older) page.
+
+
+        Needs `audit.read`.'
       operationId: list_audit_api_v1_audit_get
       parameters:
       - name: actor
@@ -110,18 +113,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuditList'
-        '422':
-          description: Validation Error
-          content:
+        '500':
+          description: The server failed; the message says no more.
+          content: &id001
             application/json:
               schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - audit.read
   /api/v1/audit/stream:
     get:
       tags:
       - audit
       summary: Stream Audit
-      description: SSE of audit rows as they are appended (one `data:` event per new row).
+      description: 'SSE of audit rows as they are appended (one `data:` event per new row).
+
+
+        Needs `audit.read`.'
       operationId: stream_audit_api_v1_audit_stream_get
       responses:
         '200':
@@ -140,6 +154,14 @@ paths:
                   retry:
                     type: integer
                     minimum: 0
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - audit.read
   /api/v1/backups:
     get:
       tags:
@@ -151,7 +173,10 @@ paths:
 
         each row tagged `uuid` + `repository`. `?repository=` narrows to one
 
-        repository. One VM''s chains are `GET /vms/{uuid}/backups`.'
+        repository. One VM''s chains are `GET /vms/{uuid}/backups`.
+
+
+        Needs `all.read`.'
       operationId: list_backups_api_v1_backups_get
       parameters:
       - name: repository
@@ -169,12 +194,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BackupList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/cleanup:
     post:
       tags:
@@ -193,7 +226,10 @@ paths:
 
         chain is never deleted. VMs with a running job are skipped (reported in
 
-        `skipped_busy`). Orphans are untouched — prune those explicitly.'
+        `skipped_busy`). Orphans are untouched — prune those explicitly.
+
+
+        Needs `all.read`.'
       operationId: run_cleanup_api_v1_cleanup_post
       parameters:
       - name: force
@@ -210,18 +246,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CleanupReport'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/clusters:
     get:
       tags:
       - clusters
       summary: List Clusters
-      description: List all clusters, as configured.
+      description: 'List all clusters, as configured.
+
+
+        Needs `all.read`.'
       operationId: list_clusters_api_v1_clusters_get
       responses:
         '200':
@@ -230,11 +280,22 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ClusterList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
     post:
       tags:
       - clusters
       summary: Add Cluster
-      description: Add a cluster; 409 if the name already exists.
+      description: 'Add a cluster; 409 if the name already exists.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: add_cluster_api_v1_clusters_post
       requestBody:
         content:
@@ -249,12 +310,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Cluster-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/clusters/{cluster}:
     delete:
       tags:
@@ -262,7 +335,10 @@ paths:
       summary: Delete Cluster
       description: 'Delete a cluster. Its VMs'' backups stay on disk as orphans. 409 while
 
-        any of its VMs has a job.'
+        any of its VMs has a job.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: delete_cluster_api_v1_clusters__cluster__delete
       parameters:
       - name: cluster
@@ -274,17 +350,35 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
     get:
       tags:
       - clusters
       summary: Get Cluster
-      description: Get one cluster; 404 if unknown.
+      description: 'Get one cluster; 404 if unknown.
+
+
+        Needs `all.read`.'
       operationId: get_cluster_api_v1_clusters__cluster__get
       parameters:
       - name: cluster
@@ -300,12 +394,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Cluster-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     put:
       tags:
       - clusters
@@ -314,7 +416,10 @@ paths:
 
         backing up keeps its backups as an orphan; 409 while such a VM has a job,
 
-        with nothing saved. The same holds for every write to a cluster.'
+        with nothing saved. The same holds for every write to a cluster.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: put_cluster_api_v1_clusters__cluster__put
       parameters:
       - name: cluster
@@ -336,19 +441,37 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Cluster-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
     patch:
       tags:
       - clusters
       summary: Patch Cluster
       description: 'Merge-patch a cluster; omitted keys keep their value. Lists, such as
 
-        `protection.rules`, are replaced whole.'
+        `protection.rules`, are replaced whole.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: patch_cluster_api_v1_clusters__cluster__patch
       parameters:
       - name: cluster
@@ -372,18 +495,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Cluster-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/clusters/{cluster}/cloudstack/domains:
     get:
       tags:
-      - clusters
+      - cloudstack
       summary: List Cloudstack Domains
-      description: The domains of a zone's CloudStack server, for a restore's `owner`.
+      description: 'The domains of a zone''s CloudStack server, for a restore''s `owner`.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: list_cloudstack_domains_api_v1_clusters__cluster__cloudstack_domains_get
       parameters:
       - name: cluster
@@ -399,22 +540,40 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DomainList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '502':
+          description: A hypervisor, Ceph or CloudStack did not answer as needed.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/clusters/{cluster}/cloudstack/networks:
     get:
       tags:
-      - clusters
+      - cloudstack
       summary: List Cloudstack Networks
       description: 'The zone''s networks an owner can put a NIC on: `domain` and `account`,
 
         or `project`; without either, all the API key sees. These are the valid
 
-        `network` choices of a restore''s `nics`.'
+        `network` choices of a restore''s `nics`.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: list_cloudstack_networks_api_v1_clusters__cluster__cloudstack_networks_get
       parameters:
       - name: cluster
@@ -458,20 +617,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NetworkList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '502':
+          description: A hypervisor, Ceph or CloudStack did not answer as needed.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/clusters/{cluster}/cloudstack/offerings:
     get:
       tags:
-      - clusters
+      - cloudstack
       summary: List Cloudstack Offerings
       description: 'The compute offerings of a zone''s CloudStack server, for a restore''s
 
-        `offering`.'
+        `offering`.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: list_cloudstack_offerings_api_v1_clusters__cluster__cloudstack_offerings_get
       parameters:
       - name: cluster
@@ -487,18 +664,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OfferingList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '502':
+          description: A hypervisor, Ceph or CloudStack did not answer as needed.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/clusters/{cluster}/cloudstack/owners:
     get:
       tags:
-      - clusters
+      - cloudstack
       summary: List Cloudstack Owners
-      description: The accounts and projects of one domain, for a restore's `owner`.
+      description: 'The accounts and projects of one domain, for a restore''s `owner`.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: list_cloudstack_owners_api_v1_clusters__cluster__cloudstack_owners_get
       parameters:
       - name: cluster
@@ -521,20 +716,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Owners'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '502':
+          description: A hypervisor, Ceph or CloudStack did not answer as needed.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/clusters/{cluster}/cloudstack/templates:
     get:
       tags:
-      - clusters
+      - cloudstack
       summary: List Cloudstack Templates
       description: 'The zone''s KVM templates an owner can deploy a VM from (`domain` and
 
-        `account`, or `project`): the valid `template` choices of a restore.'
+        `account`, or `project`): the valid `template` choices of a restore.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: list_cloudstack_templates_api_v1_clusters__cluster__cloudstack_templates_get
       parameters:
       - name: cluster
@@ -578,16 +791,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TemplateList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '502':
+          description: A hypervisor, Ceph or CloudStack did not answer as needed.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/clusters/{cluster}/discover:
     get:
       tags:
-      - clusters
+      - discovery
       summary: List Cluster Discovered Vms
       description: 'The cluster''s VMs from the persisted discovery read-model (`vm_state`).
 
@@ -602,7 +830,10 @@ paths:
 
         `?refresh=true` forces a live `virsh` fan-out and a CloudStack read first and
 
-        updates the snapshot. A cold snapshot is computed inline on first read.'
+        updates the snapshot. A cold snapshot is computed inline on first read.
+
+
+        Needs `all.read`.'
       operationId: list_cluster_discovered_vms_api_v1_clusters__cluster__discover_get
       parameters:
       - name: cluster
@@ -625,20 +856,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DiscoverList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/clusters/{cluster}/domains/{uuid}/engine:
     get:
       tags:
-      - clusters
+      - discovery
       summary: Get Domain Engine
       description: 'Which engine would back up a domain on this cluster, configured or
 
-        not, and why it would not be backed up (e.g. Ceph RBD and file disks).'
+        not, and why it would not be backed up (e.g. Ceph RBD and file disks).
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: get_domain_engine_api_v1_clusters__cluster__domains__uuid__engine_get
       parameters:
       - name: cluster
@@ -663,18 +905,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DomainEngine'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/clusters/{cluster}/hypervisors:
     get:
       tags:
-      - clusters
+      - hypervisors
       summary: List Hypervisors
-      description: List a cluster's hypervisors.
+      description: 'List a cluster''s hypervisors.
+
+
+        Needs `all.read`.'
       operationId: list_hypervisors_api_v1_clusters__cluster__hypervisors_get
       parameters:
       - name: cluster
@@ -690,15 +947,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HypervisorList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     post:
       tags:
-      - clusters
+      - hypervisors
       summary: Add Hypervisor
       description: 'Add a hypervisor to a cluster; 409 if the name exists.
 
@@ -707,7 +972,10 @@ paths:
 
         `hostkeys.pending` fingerprints (if any) must be confirmed via
 
-        POST /api/v1/hostkeys/confirm before the host can be reached.'
+        POST /api/v1/hostkeys/confirm before the host can be reached.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: add_hypervisor_api_v1_clusters__cluster__hypervisors_post
       parameters:
       - name: cluster
@@ -729,18 +997,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HypervisorHostkeys'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/clusters/{cluster}/hypervisors/{hypervisor}:
     delete:
       tags:
-      - clusters
+      - hypervisors
       summary: Delete Hypervisor
-      description: Delete a hypervisor from a cluster; 404 if unknown.
+      description: 'Delete a hypervisor from a cluster; 404 if unknown.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: delete_hypervisor_api_v1_clusters__cluster__hypervisors__hypervisor__delete
       parameters:
       - name: cluster
@@ -758,17 +1044,35 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
     get:
       tags:
-      - clusters
+      - hypervisors
       summary: Get Hypervisor
-      description: Get one hypervisor in a cluster; 404 if unknown.
+      description: 'Get one hypervisor in a cluster; 404 if unknown.
+
+
+        Needs `all.read`.'
       operationId: get_hypervisor_api_v1_clusters__cluster__hypervisors__hypervisor__get
       parameters:
       - name: cluster
@@ -790,22 +1094,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Hypervisor'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     put:
       tags:
-      - clusters
+      - hypervisors
       summary: Put Hypervisor
       description: 'Replace a hypervisor (body name must match the URL).
 
 
         When the replacement changes where the host is reached (fqdn/uri), its SSH
 
-        keys are re-scanned — see `add_hypervisor` for the `hostkeys` field.'
+        keys are re-scanned — see `add_hypervisor` for the `hostkeys` field.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: put_hypervisor_api_v1_clusters__cluster__hypervisors__hypervisor__put
       parameters:
       - name: cluster
@@ -833,22 +1148,40 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HypervisorHostkeys'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/clusters/{cluster}/hypervisors/{hypervisor}/networks:
     get:
       tags:
-      - clusters
+      - hypervisors
       summary: List Hypervisor Networks
       description: 'What a VM defined on a KVM cluster''s host can connect its NICs to: the
 
         host''s libvirt networks and, where commands can be run on it, its bridges.
 
-        These are the valid `network` and `bridge` choices of a restore''s `nics`.'
+        These are the valid `network` and `bridge` choices of a restore''s `nics`.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: list_hypervisor_networks_api_v1_clusters__cluster__hypervisors__hypervisor__networks_get
       parameters:
       - name: cluster
@@ -870,16 +1203,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HostNetworkList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '502':
+          description: A hypervisor, Ceph or CloudStack did not answer as needed.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/clusters/{cluster}/hypervisors/{hypervisor}/pools:
     get:
       tags:
-      - clusters
+      - hypervisors
       summary: List Hypervisor Pools
       description: 'Storage pools on a hypervisor a restore can target.
 
@@ -897,7 +1242,10 @@ paths:
 
         is the pool''s id, which is the libvirt pool''s name, `title` its CloudStack
 
-        name and `path` as CloudStack has it.'
+        name and `path` as CloudStack has it.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: list_hypervisor_pools_api_v1_clusters__cluster__hypervisors__hypervisor__pools_get
       parameters:
       - name: cluster
@@ -929,16 +1277,34 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PoolList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
+        '502':
+          description: A hypervisor, Ceph or CloudStack did not answer as needed.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/clusters/{cluster}/inventory:
     get:
       tags:
-      - clusters
+      - inventory
       summary: Cluster Inventory
       description: 'Every VM picked by hand or seen on the cluster: whether it is backed
 
@@ -951,7 +1317,10 @@ paths:
 
         cluster''s hypervisors first, as does a cluster never read. `?uuid=` keeps
 
-        the one VM.'
+        the one VM.
+
+
+        Needs `all.read`.'
       operationId: cluster_inventory_api_v1_clusters__cluster__inventory_get
       parameters:
       - name: cluster
@@ -985,18 +1354,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ClusterInventory'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/clusters/{cluster}/protection:
     get:
       tags:
       - clusters
       summary: Get Protection
-      description: 'Which of the cluster''s VMs are backed up, and how: its rules.'
+      description: 'Which of the cluster''s VMs are backed up, and how: its rules.
+
+
+        Needs `all.read`.'
       operationId: get_protection_api_v1_clusters__cluster__protection_get
       parameters:
       - name: cluster
@@ -1012,19 +1392,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Protection-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     put:
       tags:
       - clusters
       summary: Put Protection
       description: 'Replace the cluster''s rules. A setting left out of `settings` is
 
-        inherited; one written as null is set to nothing.'
+        inherited; one written as null is set to nothing.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: put_protection_api_v1_clusters__cluster__protection_put
       parameters:
       - name: cluster
@@ -1046,12 +1437,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Protection-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/clusters/{cluster}/status:
     get:
       tags:
@@ -1064,7 +1470,10 @@ paths:
 
         most once per window and nothing probes in the background. Untrusted SSH hosts
 
-        are reported `unverified` without being contacted at all.'
+        are reported `unverified` without being contacted at all.
+
+
+        Needs `all.read`.'
       operationId: cluster_status_api_v1_clusters__cluster__status_get
       parameters:
       - name: cluster
@@ -1080,18 +1489,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ClusterStatus'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/clusters/{cluster}/vms:
     get:
       tags:
-      - clusters
+      - vms
       summary: List Vms
-      description: List a cluster's VMs.
+      description: 'List a cluster''s VMs.
+
+
+        Needs `all.read`.'
       operationId: list_vms_api_v1_clusters__cluster__vms_get
       parameters:
       - name: cluster
@@ -1107,15 +1527,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     post:
       tags:
-      - clusters
+      - vms
       summary: Add Vm
       description: 'Add one VM or a batch to a cluster (all-or-nothing).
 
@@ -1124,7 +1552,10 @@ paths:
 
         uuid; on conflict nothing is added. The response is always a list of the
 
-        added VMs, whichever body shape was sent.'
+        added VMs, whichever body shape was sent.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: add_vm_api_v1_clusters__cluster__vms_post
       parameters:
       - name: cluster
@@ -1151,20 +1582,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/clusters/{cluster}/vms/{uuid}:
     delete:
       tags:
-      - clusters
+      - vms
       summary: Delete Vm
       description: 'Delete a VM from config. Unless a rule still backs it up, its backups
 
-        stay on disk as an orphan. 404 if unknown; 409 while it has a job.'
+        stay on disk as an orphan. 404 if unknown; 409 while it has a job.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: delete_vm_api_v1_clusters__cluster__vms__uuid__delete
       parameters:
       - name: cluster
@@ -1185,17 +1634,35 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
     get:
       tags:
-      - clusters
+      - vms
       summary: Get Vm
-      description: Get one VM in a cluster; 404 if unknown.
+      description: 'Get one VM in a cluster; 404 if unknown.
+
+
+        Needs `all.read`.'
       operationId: get_vm_api_v1_clusters__cluster__vms__uuid__get
       parameters:
       - name: cluster
@@ -1220,17 +1687,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Vm-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     put:
       tags:
-      - clusters
+      - vms
       summary: Put Vm
-      description: Replace a VM (body uuid must match the URL).
+      description: 'Replace a VM (body uuid must match the URL).
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: put_vm_api_v1_clusters__cluster__vms__uuid__put
       parameters:
       - name: cluster
@@ -1261,18 +1739,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Vm-Output'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/config:
     get:
       tags:
       - config
       summary: Get Config
-      description: Return the config block (system/backup/runner/…), secrets redacted.
+      description: 'Return the config block (system/backup/runner/…), secrets redacted.
+
+
+        Needs `all.read`.'
       operationId: get_config_api_v1_config_get
       responses:
         '200':
@@ -1284,6 +1780,14 @@ paths:
                 additionalProperties: true
                 type: object
                 title: Response Get Config Api V1 Config Get
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
     put:
       tags:
       - config
@@ -1295,7 +1799,10 @@ paths:
 
         mask from `GET /config` (that is rejected with 422). To edit part of the
 
-        config without resupplying secrets, use `PATCH /config`.'
+        config without resupplying secrets, use `PATCH /config`.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: put_config_api_v1_config_put
       requestBody:
         content:
@@ -1315,12 +1822,24 @@ paths:
                 additionalProperties: true
                 type: object
                 title: Response Put Config Api V1 Config Put
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
     patch:
       tags:
       - config
@@ -1332,7 +1851,10 @@ paths:
 
         omitted fields (including secrets) keep their stored values, so no secret is
 
-        ever round-tripped. A null removes a field (it then takes its default).'
+        ever round-tripped. A null removes a field (it then takes its default).
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: patch_config_api_v1_config_patch
       requestBody:
         content:
@@ -1352,12 +1874,24 @@ paths:
                 additionalProperties: true
                 type: object
                 title: Response Patch Config Api V1 Config Patch
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
   /api/v1/config/secret:
     post:
       tags:
@@ -1372,7 +1906,10 @@ paths:
 
         set — it can never read a non-secret field. POST (not GET) so the response
 
-        is neither cacheable nor prefetchable; `Cache-Control: no-store` besides.'
+        is neither cacheable nor prefetchable; `Cache-Control: no-store` besides.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: reveal_config_secret_api_v1_config_secret_post
       requestBody:
         content:
@@ -1387,12 +1924,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SecretRevealResponse'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
   /api/v1/config/validate:
     post:
       tags:
@@ -1411,7 +1960,10 @@ paths:
 
         Returns `{ok, errors:[{loc,msg}]}` only — never the validated config, which
 
-        would echo a submitted secret back through the gateway.'
+        would echo a submitted secret back through the gateway.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: validate_config_api_v1_config_validate_post
       requestBody:
         content:
@@ -1428,18 +1980,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ValidationResult'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
   /api/v1/config/{section}:
     get:
       tags:
       - config
       summary: Get Config Section
-      description: Return one config section (redacted); 404 if unknown.
+      description: 'Return one config section (redacted); 404 if unknown.
+
+
+        Needs `all.read`.'
       operationId: get_config_section_api_v1_config__section__get
       parameters:
       - name: section
@@ -1457,17 +2024,28 @@ paths:
                 title: Response Get Config Section Api V1 Config  Section  Get
                 type: object
                 description: The CoreConfig subschema named by `section`.
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     patch:
       tags:
       - config
       summary: Patch Config Section
-      description: Merge-patch (RFC 7386) one config section; omitted fields keep their value.
+      description: 'Merge-patch (RFC 7386) one config section; omitted fields keep their value.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: patch_config_section_api_v1_config__section__patch
       parameters:
       - name: section
@@ -1491,17 +2069,35 @@ paths:
                 title: Response Patch Config Section Api V1 Config  Section  Patch
                 type: object
                 description: The CoreConfig subschema named by `section`.
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
     put:
       tags:
       - config
       summary: Put Config Section
-      description: Replace one config section (full write); other sections preserved.
+      description: 'Replace one config section (full write); other sections preserved.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: put_config_section_api_v1_config__section__put
       parameters:
       - name: section
@@ -1525,18 +2121,36 @@ paths:
                 title: Response Put Config Section Api V1 Config  Section  Put
                 type: object
                 description: The CoreConfig subschema named by `section`.
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
   /api/v1/hostkeys:
     get:
       tags:
-      - clusters
+      - hostkeys
       summary: List Trusted
-      description: Host keys currently trusted (known_hosts), without the key blobs.
+      description: 'Host keys currently trusted (known_hosts), without the key blobs.
+
+
+        Needs `all.read`.'
       operationId: list_trusted_api_v1_hostkeys_get
       responses:
         '200':
@@ -1545,15 +2159,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TrustedList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/hostkeys/confirm:
     post:
       tags:
-      - clusters
+      - hostkeys
       summary: Confirm Pending
       description: 'Trust selected pending host keys (writes known_hosts).
 
 
-        Select via the body: exactly one of `fingerprints`, `host` or `all`.'
+        Select via the body: exactly one of `fingerprints`, `host` or `all`.
+
+
+        Needs `all.read` and `hostkey.trust`.'
       operationId: confirm_pending_api_v1_hostkeys_confirm_post
       requestBody:
         content:
@@ -1568,18 +2193,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ConfirmResult'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - hostkey.trust
   /api/v1/hostkeys/pending:
     get:
       tags:
-      - clusters
+      - hostkeys
       summary: List Pending
-      description: 'Scanned keys awaiting review; `status: changed` = possible MITM.'
+      description: 'Scanned keys awaiting review; `status: changed` = possible MITM.
+
+
+        Needs `all.read`.'
       operationId: list_pending_api_v1_hostkeys_pending_get
       responses:
         '200':
@@ -1588,15 +2225,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PendingList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/hostkeys/reject:
     post:
       tags:
-      - clusters
+      - hostkeys
       summary: Reject Pending
       description: 'Drop selected pending host keys without trusting them.
 
 
-        Same body selection as confirm; both actions need `hostkey.trust`.'
+        Same body selection as confirm; both actions need `hostkey.trust`.
+
+
+        Needs `all.read` and `hostkey.trust`.'
       operationId: reject_pending_api_v1_hostkeys_reject_post
       requestBody:
         content:
@@ -1611,16 +2259,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RejectResult'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - hostkey.trust
   /api/v1/hostkeys/scan:
     post:
       tags:
-      - clusters
+      - hostkeys
       summary: Scan
       description: 'Scan hypervisors'' SSH host keys and stage unknown ones for review.
 
@@ -1629,7 +2286,10 @@ paths:
 
         every hypervisor in every cluster. Nothing is trusted by this call —
 
-        confirm the returned fingerprints via POST /api/v1/hostkeys/confirm.'
+        confirm the returned fingerprints via POST /api/v1/hostkeys/confirm.
+
+
+        Needs `all.read` and `hostkey.scan`.'
       operationId: scan_api_v1_hostkeys_scan_post
       requestBody:
         content:
@@ -1646,16 +2306,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ScanReport'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - hostkey.scan
   /api/v1/inventory:
     get:
       tags:
-      - clusters
+      - inventory
       summary: List Inventory
       description: 'The clusters as they are backed up: each with the hypervisors it is
 
@@ -1663,7 +2332,10 @@ paths:
 
         picked by hand or by a rule, with its effective settings. `?vms=false`
 
-        leaves the VMs out and only counts them.'
+        leaves the VMs out and only counts them.
+
+
+        Needs `all.read`.'
       operationId: list_inventory_api_v1_inventory_get
       parameters:
       - name: vms
@@ -1680,12 +2352,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/InventoryList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/jobs:
     get:
       tags:
@@ -1696,7 +2373,10 @@ paths:
 
         Filter by VM with `?uuid=<vm-uuid>`. A full page carries `next_cursor` —
 
-        pass it back to fetch the next (older) page.'
+        pass it back to fetch the next (older) page.
+
+
+        Needs `all.read`.'
       operationId: list_jobs_api_v1_jobs_get
       parameters:
       - name: status
@@ -1704,7 +2384,19 @@ paths:
         required: false
         schema:
           anyOf:
-          - type: string
+          - enum:
+            - queued
+            - running
+            - cancelling
+            - succeeded
+            - failed
+            - cancelled
+            - skipped
+            - interrupted
+            - mapping
+            - ready
+            - closed
+            type: string
           - type: 'null'
           description: Filter by job status.
           title: Status
@@ -1714,11 +2406,16 @@ paths:
         required: false
         schema:
           anyOf:
-          - type: string
+          - enum:
+            - backup
+            - restore
+            - verify
+            - mount
+            type: string
           - type: 'null'
-          description: Filter by job kind (backup/restore/verify/mount).
+          description: Filter by job kind.
           title: Kind
-        description: Filter by job kind (backup/restore/verify/mount).
+        description: Filter by job kind.
       - name: uuid
         in: query
         required: false
@@ -1780,18 +2477,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobPage'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/jobs/stream:
     get:
       tags:
       - jobs
       summary: Stream Jobs
-      description: SSE of global job lifecycle events (queued/started/finished).
+      description: 'SSE of global job lifecycle events (queued/started/finished).
+
+
+        Needs `all.read`.'
       operationId: stream_jobs_api_v1_jobs_stream_get
       responses:
         '200':
@@ -1810,12 +2515,23 @@ paths:
                   retry:
                     type: integer
                     minimum: 0
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/jobs/{job_id}:
     get:
       tags:
       - jobs
       summary: Get Job
-      description: Get one job (live or from history), incl. executed commands; 404 if unknown.
+      description: 'Get one job (live or from history), incl. executed commands; 404 if unknown.
+
+
+        Needs `all.read`.'
       operationId: get_job_api_v1_jobs__job_id__get
       parameters:
       - name: job_id
@@ -1831,18 +2547,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobRecord'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/jobs/{job_id}/cancel:
     post:
       tags:
       - jobs
       summary: Cancel Job
-      description: Cancel a queued or running job; 404 unknown, 409 already finished.
+      description: 'Cancel a queued or running job; 404 unknown, 409 already finished.
+
+
+        Needs `all.read` and `job.cancel`.'
       operationId: cancel_job_api_v1_jobs__job_id__cancel_post
       parameters:
       - name: job_id
@@ -1858,18 +2585,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CancelAck'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - job.cancel
   /api/v1/jobs/{job_id}/log:
     get:
       tags:
       - jobs
       summary: Get Job Log
-      description: Stored log text for a job; `?offset=` returns from that char (poll fallback).
+      description: 'Stored log text for a job; `?offset=` returns from that char (poll fallback).
+
+
+        Needs `all.read`.'
       operationId: get_job_log_api_v1_jobs__job_id__log_get
       parameters:
       - name: job_id
@@ -1893,12 +2635,20 @@ paths:
             text/plain:
               schema:
                 type: string
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/jobs/{job_id}/stream:
     get:
       tags:
@@ -1909,7 +2659,10 @@ paths:
 
         Each yielded dict is JSON-encoded by FastAPI into a `data:` line, so the wire
 
-        payload is `data: {"type": ..., "data": ...}`.'
+        payload is `data: {"type": ..., "data": ...}`.
+
+
+        Needs `all.read`.'
       operationId: stream_job_api_v1_jobs__job_id__stream_get
       parameters:
       - name: job_id
@@ -1935,12 +2688,20 @@ paths:
                   retry:
                     type: integer
                     minimum: 0
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/metrics/backups:
     get:
       tags:
@@ -1950,7 +2711,10 @@ paths:
 
         for one `uuid`. Across VMs a full page carries `next_cursor`: pass it
 
-        back for the next (older) page.'
+        back for the next (older) page.
+
+
+        Needs `metrics.read`.'
       operationId: backup_metrics_api_v1_metrics_backups_get
       parameters:
       - name: uuid
@@ -1969,7 +2733,12 @@ paths:
         required: false
         schema:
           anyOf:
-          - type: string
+          - enum:
+            - backup
+            - restore
+            - verify
+            - mount
+            type: string
           - type: 'null'
           title: Kind
       - name: since
@@ -2022,12 +2791,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BackupSamples'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/chains:
     get:
       tags:
@@ -2039,7 +2816,10 @@ paths:
 
         gateway snapshot ingest); `uuid`/`repository` narrow the result.
 
-        `truncated=true` means the row cap dropped the oldest chains.'
+        `truncated=true` means the row cap dropped the oldest chains.
+
+
+        Needs `metrics.read`.'
       operationId: chains_metrics_api_v1_metrics_chains_get
       parameters:
       - name: uuid
@@ -2068,12 +2848,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ChainStats'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/host:
     get:
       tags:
@@ -2082,7 +2870,10 @@ paths:
       description: 'Backup-server load scalars over time (CPU/mem/swap/load/procs/service).
 
 
-        `?cores=true` adds the per-core CPU list to each sample (larger payload).'
+        `?cores=true` adds the per-core CPU list to each sample (larger payload).
+
+
+        Needs `metrics.read`.'
       operationId: host_metrics_api_v1_metrics_host_get
       parameters:
       - name: since
@@ -2121,18 +2912,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HostSamples'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/host/disks:
     get:
       tags:
       - metrics
       summary: Host Disk Metrics
-      description: Per-block-device cumulative I/O counters over time.
+      description: 'Per-block-device cumulative I/O counters over time.
+
+
+        Needs `metrics.read`.'
       operationId: host_disk_metrics_api_v1_metrics_host_disks_get
       parameters:
       - name: device
@@ -2172,18 +2974,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HostDiskSamples'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/host/fs:
     get:
       tags:
       - metrics
       summary: Host Fs Metrics
-      description: Per-mount filesystem usage + inodes over time.
+      description: 'Per-mount filesystem usage + inodes over time.
+
+
+        Needs `metrics.read`.'
       operationId: host_fs_metrics_api_v1_metrics_host_fs_get
       parameters:
       - name: mount
@@ -2223,18 +3036,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HostFsSamples'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/host/nets:
     get:
       tags:
       - metrics
       summary: Host Net Metrics
-      description: Per-interface cumulative traffic/error counters over time.
+      description: 'Per-interface cumulative traffic/error counters over time.
+
+
+        Needs `metrics.read`.'
       operationId: host_net_metrics_api_v1_metrics_host_nets_get
       parameters:
       - name: iface
@@ -2274,12 +3098,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HostNetSamples'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/jobs:
     get:
       tags:
@@ -2294,7 +3126,10 @@ paths:
 
         approximation. Network is `sock_rx`/`sock_tx`. An unknown job (or one
 
-        without metrics) returns empty samples and a null summary.'
+        without metrics) returns empty samples and a null summary.
+
+
+        Needs `metrics.read`.'
       operationId: job_metrics_api_v1_metrics_jobs_get
       parameters:
       - name: job_id
@@ -2310,18 +3145,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobMetrics'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/prometheus:
     get:
       tags:
       - metrics
       summary: Prometheus Metrics
-      description: Current state in Prometheus/OpenMetrics text exposition.
+      description: 'Current state in Prometheus/OpenMetrics text exposition.
+
+
+        Needs `metrics.read`.'
       operationId: prometheus_metrics_api_v1_metrics_prometheus_get
       responses:
         '200':
@@ -2330,6 +3176,17 @@ paths:
             text/plain:
               schema:
                 type: string
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/repositories/forecast:
     get:
       tags:
@@ -2340,7 +3197,10 @@ paths:
 
         All repositories by default; `?repository=` narrows to one (unknown names
 
-        filter to an empty list). Rows with too little data carry nulls.'
+        filter to an empty list). Rows with too little data carry nulls.
+
+
+        Needs `metrics.read`.'
       operationId: repositories_forecast_api_v1_metrics_repositories_forecast_get
       parameters:
       - name: repository
@@ -2358,12 +3218,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RepoForecastList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/repositories/io:
     get:
       tags:
@@ -2380,7 +3248,10 @@ paths:
 
         repository traffic on a shared disk. Network-backed repositories (NFS/…),
 
-        unresolvable mounts, and unknown names return no device and an empty series.'
+        unresolvable mounts, and unknown names return no device and an empty series.
+
+
+        Needs `metrics.read`.'
       operationId: repositories_io_api_v1_metrics_repositories_io_get
       parameters:
       - name: repository
@@ -2418,12 +3289,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RepoIo'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/repositories/series:
     get:
       tags:
@@ -2436,7 +3315,10 @@ paths:
 
         cross-server view); `?repository=` narrows to one. Unknown names filter to
 
-        an empty list.'
+        an empty list.
+
+
+        Needs `metrics.read`.'
       operationId: repositories_series_api_v1_metrics_repositories_series_get
       parameters:
       - name: repository
@@ -2476,12 +3358,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RepoSeriesList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/repositories/vms:
     get:
       tags:
@@ -2491,7 +3381,10 @@ paths:
 
         repository). `?uuid=` serves the VM page, `?repository=` the repository
 
-        page; unfiltered is every VM in every repository.'
+        page; unfiltered is every VM in every repository.
+
+
+        Needs `metrics.read`.'
       operationId: repositories_vm_series_api_v1_metrics_repositories_vms_get
       parameters:
       - name: uuid
@@ -2542,12 +3435,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmRepoSamples'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/stream:
     get:
       tags:
@@ -2560,7 +3461,10 @@ paths:
 
         disk/net/fs rows, spaced), `resource` (a running job''s per-process counters),
 
-        `repository` (changed usage rows after a walk), `summary` (a finished job).'
+        `repository` (changed usage rows after a walk), `summary` (a finished job).
+
+
+        Needs `metrics.read`.'
       operationId: metrics_stream_api_v1_metrics_stream_get
       responses:
         '200':
@@ -2579,6 +3483,17 @@ paths:
                   retry:
                     type: integer
                     minimum: 0
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/success:
     get:
       tags:
@@ -2586,7 +3501,10 @@ paths:
       summary: Success Metrics
       description: 'Success-rate aggregates: per-VM recent ratio, kind/status counts, and
 
-        recent queue wait. Served from history.db aggregates (no history pull).'
+        recent queue wait. Served from history.db aggregates (no history pull).
+
+
+        Needs `metrics.read`.'
       operationId: success_metrics_api_v1_metrics_success_get
       parameters:
       - name: window
@@ -2603,12 +3521,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMetrics'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/success/series:
     get:
       tags:
@@ -2617,7 +3543,10 @@ paths:
       description: 'Backup success counts bucketed over time (dashboard success-rate trend).
 
 
-        `bucket` is the window width in seconds (clamped 3600–604800).'
+        `bucket` is the window width in seconds (clamped 3600–604800).
+
+
+        Needs `metrics.read`.'
       operationId: success_series_api_v1_metrics_success_series_get
       parameters:
       - name: since
@@ -2645,12 +3574,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessSeries'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/throughput:
     get:
       tags:
@@ -2658,7 +3595,10 @@ paths:
       summary: Throughput Window
       description: 'Resource samples across all jobs in a time window (dashboard + per-job
 
-        CPU/memory aggregation).'
+        CPU/memory aggregation).
+
+
+        Needs `metrics.read`.'
       operationId: throughput_window_api_v1_metrics_throughput_get
       parameters:
       - name: since
@@ -2690,12 +3630,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ThroughputSamples'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/metrics/vms:
     get:
       tags:
@@ -2707,7 +3655,10 @@ paths:
 
         aggregate queries — serves gateway snapshot ingest); `uuid` narrows to one
 
-        (VM page header).'
+        (VM page header).
+
+
+        Needs `metrics.read`.'
       operationId: vms_metrics_api_v1_metrics_vms_get
       parameters:
       - name: uuid
@@ -2728,12 +3679,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmMetricsList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - metrics.read
   /api/v1/mounts:
     get:
       tags:
@@ -2741,7 +3700,10 @@ paths:
       summary: List Mounts
       description: 'Open mounts (so a forgotten session is discoverable); `?uuid=` narrows
 
-        to one VM''s.'
+        to one VM''s.
+
+
+        Needs `all.read`.'
       operationId: list_mounts_api_v1_mounts_get
       parameters:
       - name: uuid
@@ -2762,17 +3724,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MountList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
     post:
       tags:
       - mounts
       summary: Open Mount
-      description: Map a chain read-only and mount its filesystems; returns the mount summary.
+      description: 'Map a chain read-only and mount its filesystems; returns the mount summary.
+
+
+        Needs `all.read` and `mount.run`.'
       operationId: open_mount_api_v1_mounts_post
       requestBody:
         required: true
@@ -2787,18 +3757,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MountSummary'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - mount.run
   /api/v1/mounts/{mount_id}:
     delete:
       tags:
       - mounts
       summary: Close Mount
-      description: Unmount, tear down the mapper, and free the device.
+      description: 'Unmount, tear down the mapper, and free the device.
+
+
+        Needs `all.read` and `mount.run`.'
       operationId: close_mount_api_v1_mounts__mount_id__delete
       parameters:
       - name: mount_id
@@ -2810,19 +3798,37 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - mount.run
     get:
       tags:
       - mounts
       summary: Mount Detail
       description: 'Full record for the mount page: status/error + captured output, plus the
 
-        executed commands when `api.expose_commands` is set.'
+        executed commands when `api.expose_commands` is set.
+
+
+        Needs `all.read`.'
       operationId: mount_detail_api_v1_mounts__mount_id__get
       parameters:
       - name: mount_id
@@ -2838,12 +3844,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MountDetail'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/mounts/{mount_id}/download:
     get:
       tags:
@@ -2853,7 +3873,10 @@ paths:
 
         else — one directory, or several selected files/folders — streams as one
 
-        .tar.gz attachment (each item kept at its path relative to the mount root).'
+        .tar.gz attachment (each item kept at its path relative to the mount root).
+
+
+        Needs `all.read` and `mount.run`.'
       operationId: download_from_mount_api_v1_mounts__mount_id__download_get
       parameters:
       - name: mount_id
@@ -2877,18 +3900,36 @@ paths:
           content:
             application/octet-stream: {}
             application/gzip: {}
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - mount.run
   /api/v1/mounts/{mount_id}/ls:
     get:
       tags:
       - mounts
       summary: Ls Mount
-      description: List a directory within the mount (`path` relative to the mount root).
+      description: 'List a directory within the mount (`path` relative to the mount root).
+
+
+        Needs `all.read` and `mount.run`.'
       operationId: ls_mount_api_v1_mounts__mount_id__ls_get
       parameters:
       - name: mount_id
@@ -2911,12 +3952,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/LsResult'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - mount.run
   /api/v1/mounts/{mount_id}/stream:
     get:
       tags:
@@ -2926,7 +3982,10 @@ paths:
 
         the same shape as a job''s stream. Existence is checked by the dependency before
 
-        streaming, so an unknown mount 404s rather than erroring mid-stream.'
+        streaming, so an unknown mount 404s rather than erroring mid-stream.
+
+
+        Needs `all.read`.'
       operationId: stream_mount_api_v1_mounts__mount_id__stream_get
       parameters:
       - name: mount_id
@@ -2952,12 +4011,26 @@ paths:
                   retry:
                     type: integer
                     minimum: 0
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/orphans:
     get:
       tags:
@@ -2967,7 +4040,10 @@ paths:
 
         all repositories. Each row is tagged with its `repository`; the same uuid
 
-        orphaned in several repositories appears once per repository.'
+        orphaned in several repositories appears once per repository.
+
+
+        Needs `all.read`.'
       operationId: list_orphans_api_v1_orphans_get
       responses:
         '200':
@@ -2976,6 +4052,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrphanList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/repositories:
     get:
       tags:
@@ -2988,7 +4075,10 @@ paths:
 
         background-refreshed snapshot, plus its `vms_as_of` timestamp; `?refresh=true`
 
-        forces a fresh walk.'
+        forces a fresh walk.
+
+
+        Needs `all.read`.'
       operationId: list_repositories_api_v1_repositories_get
       parameters:
       - name: vms
@@ -3012,17 +4102,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RepositoryList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
     post:
       tags:
       - repositories
       summary: Add Repository
-      description: Add a repository. 409 if the name already exists.
+      description: 'Add a repository. 409 if the name already exists.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: add_repository_api_v1_repositories_post
       requestBody:
         required: true
@@ -3037,12 +4135,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BackupRepository'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
   /api/v1/repositories/{repository}:
     delete:
       tags:
@@ -3057,7 +4167,10 @@ paths:
 
         On-disk backups are not touched; dropping the config entry leaves that data
 
-        unmanaged.'
+        unmanaged.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: delete_repository_api_v1_repositories__repository__delete
       parameters:
       - name: repository
@@ -3069,17 +4182,35 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
     get:
       tags:
       - repositories
       summary: Get Repository
-      description: One repository with its usage (and per-VM breakdown with `?vms=true`).
+      description: 'One repository with its usage (and per-VM breakdown with `?vms=true`).
+
+
+        Needs `all.read`.'
       operationId: get_repository_api_v1_repositories__repository__get
       parameters:
       - name: repository
@@ -3109,19 +4240,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RepositoryBucket'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     put:
       tags:
       - repositories
       summary: Put Repository
       description: 'Replace a repository''s settings. The name is the URL key and must match
 
-        the body; edit `dir`/`max_concurrent`. 404 if absent.'
+        the body; edit `dir`/`max_concurrent`. 404 if absent.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: put_repository_api_v1_repositories__repository__put
       parameters:
       - name: repository
@@ -3143,12 +4285,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BackupRepository'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
   /api/v1/repositories/{repository}/default:
     put:
       tags:
@@ -3163,7 +4320,10 @@ paths:
 
         would collide with editing the repository literally named `default` (the
 
-        shipped default), silently swallowing its edits.'
+        shipped default), silently swallowing its edits.
+
+
+        Needs `all.read` and `config.admin`.'
       operationId: set_default_repository_api_v1_repositories__repository__default_put
       parameters:
       - name: repository
@@ -3179,16 +4339,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DefaultRepository'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - config.admin
   /api/v1/restores/batch:
     post:
       tags:
-      - jobs
+      - restores
       summary: Batch Restore
       description: 'Queue one restore per VM, each with its own `RestoreRequest`, all or
 
@@ -3198,7 +4373,10 @@ paths:
 
         checks it before any is queued: 409 names a VM that is busy, 400 one whose
 
-        request is refused.'
+        request is refused.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: batch_restore_api_v1_restores_batch_post
       requestBody:
         content:
@@ -3213,18 +4391,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BatchRestoreResult'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/schedules:
     get:
       tags:
       - schedules
       summary: List Schedules
-      description: Recurring cron schedules (with next-run times) + pending one-offs.
+      description: 'Recurring cron schedules (with next-run times) + pending one-offs.
+
+
+        Needs `all.read`.'
       operationId: list_schedules_api_v1_schedules_get
       responses:
         '200':
@@ -3233,6 +4429,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ScheduleList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/schedules/oneoff:
     post:
       tags:
@@ -3240,7 +4444,10 @@ paths:
       summary: Create Oneoff
       description: 'Schedule a backup of one VM for a future time: a pending one-off. A
 
-        backup that starts now is `POST /vms/{uuid}/backup`.'
+        backup that starts now is `POST /vms/{uuid}/backup`.
+
+
+        Needs `all.read` and `backup.run`.'
       operationId: create_oneoff_api_v1_schedules_oneoff_post
       requestBody:
         content:
@@ -3255,12 +4462,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Oneoff'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - backup.run
   /api/v1/schedules/oneoff/batch:
     post:
       tags:
@@ -3272,7 +4491,10 @@ paths:
 
         (404). A VM that is busy or can''t start when its turn comes shows as a
 
-        skipped or failed job.'
+        skipped or failed job.
+
+
+        Needs `all.read` and `backup.run`.'
       operationId: create_oneoff_batch_api_v1_schedules_oneoff_batch_post
       requestBody:
         content:
@@ -3287,18 +4509,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OneoffBatch'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+        '503':
+          description: A part of the server this needs is not available.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - backup.run
   /api/v1/schedules/oneoff/{oneoff_id}:
     get:
       tags:
       - schedules
       summary: Get Oneoff
-      description: One one-off, whatever its status, with the job it led to; 404 unknown.
+      description: 'One one-off, whatever its status, with the job it led to; 404 unknown.
+
+
+        Needs `all.read`.'
       operationId: get_oneoff_api_v1_schedules_oneoff__oneoff_id__get
       parameters:
       - name: oneoff_id
@@ -3314,17 +4551,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Oneoff'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     delete:
       tags:
       - schedules
       summary: Cancel Oneoff
-      description: Cancel a still-pending one-off; 404 unknown, 409 if already run/cancelled.
+      description: 'Cancel a still-pending one-off; 404 unknown, 409 if already run/cancelled.
+
+
+        Needs `all.read` and `backup.run`.'
       operationId: cancel_oneoff_api_v1_schedules_oneoff__oneoff_id__delete
       parameters:
       - name: oneoff_id
@@ -3336,18 +4584,33 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - backup.run
   /api/v1/ssh-key:
     get:
       tags:
-      - clusters
+      - hostkeys
       summary: Client Key
-      description: Public half of the key nc-backup logs in to hypervisors with.
+      description: 'Public half of the key nc-backup logs in to hypervisors with.
+
+
+        Needs `all.read`.'
       operationId: client_key_api_v1_ssh_key_get
       responses:
         '200':
@@ -3356,6 +4619,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ClientKey'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/status:
     get:
       tags:
@@ -3370,7 +4641,10 @@ paths:
 
         service internals; the fixed client identities are included only for a
 
-        `config.admin` caller rather than broadcast to everyone.'
+        `config.admin` caller rather than broadcast to everyone.
+
+
+        Needs `all.read`.'
       operationId: status_api_v1_status_get
       responses:
         '200':
@@ -3379,12 +4653,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServiceStatus'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/virtual-infrastructure:
     get:
       tags:
       - virtual infrastructure
       summary: List Servers
-      description: All virtual infrastructure, secrets redacted.
+      description: 'All virtual infrastructure, secrets redacted.
+
+
+        Needs `all.read`.'
       operationId: list_servers_api_v1_virtual_infrastructure_get
       responses:
         '200':
@@ -3393,11 +4678,22 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VirtualInfrastructureList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
     post:
       tags:
       - virtual infrastructure
       summary: Add Server
-      description: Add a virtual infrastructure; 409 if the name exists.
+      description: 'Add a virtual infrastructure; 409 if the name exists.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: add_server_api_v1_virtual_infrastructure_post
       requestBody:
         content:
@@ -3412,18 +4708,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CloudStackServer'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/virtual-infrastructure/{name}:
     get:
       tags:
       - virtual infrastructure
       summary: Get Server
-      description: One virtual infrastructure, secrets redacted.
+      description: 'One virtual infrastructure, secrets redacted.
+
+
+        Needs `all.read`.'
       operationId: get_server_api_v1_virtual_infrastructure__name__get
       parameters:
       - name: name
@@ -3439,12 +4750,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CloudStackServer'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
     patch:
       tags:
       - virtual infrastructure
@@ -3454,7 +4773,10 @@ paths:
 
         A new `url` needs both keys in the same request, so stored keys are never
 
-        sent to a server they were not issued for.'
+        sent to a server they were not issued for.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: patch_server_api_v1_virtual_infrastructure__name__patch
       parameters:
       - name: name
@@ -3478,19 +4800,37 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CloudStackServer'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
     delete:
       tags:
       - virtual infrastructure
       summary: Delete Server
       description: 'Remove a virtual infrastructure; 409 while a cluster takes a zone from
 
-        it. VMs picked by hand in other clusters stay backed up.'
+        it. VMs picked by hand in other clusters stay backed up.
+
+
+        Needs `all.read` and `inventory.write`.'
       operationId: delete_server_api_v1_virtual_infrastructure__name__delete
       parameters:
       - name: name
@@ -3502,12 +4842,27 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - inventory.write
   /api/v1/virtual-infrastructure/{name}/vms:
     get:
       tags:
@@ -3517,7 +4872,10 @@ paths:
 
         backed-up VM. Served from the last read; `?refresh=true` reads the server
 
-        and the clusters'' hypervisors again.'
+        and the clusters'' hypervisors again.
+
+
+        Needs `all.read`.'
       operationId: list_server_vms_api_v1_virtual_infrastructure__name__vms_get
       parameters:
       - name: name
@@ -3540,12 +4898,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VirtualInfrastructureVmList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/virtual-infrastructure/{name}/zones:
     get:
       tags:
@@ -3553,7 +4919,10 @@ paths:
       summary: List Server Zones
       description: 'Its zones, each with the cluster that backs it up, if any. Served from
 
-        the last read; `?refresh=true` reads the server again.'
+        the last read; `?refresh=true` reads the server again.
+
+
+        Needs `all.read`.'
       operationId: list_server_zones_api_v1_virtual_infrastructure__name__zones_get
       parameters:
       - name: name
@@ -3576,16 +4945,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VirtualInfrastructureZoneList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms:
     get:
       tags:
-      - clusters
+      - vms
       summary: List Protected Vms
       description: 'The protected VMs by name, a page at a time, each with its effective
 
@@ -3595,7 +4972,10 @@ paths:
 
         `q` keeps the VMs whose name, UUID or cluster contains it; `cluster`
 
-        those of one cluster.'
+        those of one cluster.
+
+
+        Needs `all.read`.'
       operationId: list_protected_vms_api_v1_vms_get
       parameters:
       - name: q
@@ -3639,20 +5019,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmPage'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms/names:
     get:
       tags:
-      - clusters
+      - vms
       summary: Vm Names
       description: 'The names of the VMs asked for (at most 200): as protected, else as
 
-        last backed up, for one that is gone from the config.'
+        last backed up, for one that is gone from the config.
+
+
+        Needs `all.read`.'
       operationId: vm_names_api_v1_vms_names_get
       parameters:
       - name: uuid
@@ -3672,20 +5060,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmNames'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms/{uuid}:
     get:
       tags:
-      - clusters
+      - vms
       summary: Get Protected Vm
       description: 'One protected VM, as `GET /vms` lists it. 404 when it is not backed
 
-        up: the backups of a VM gone from the config are under `GET /orphans`.'
+        up: the backups of a VM gone from the config are under `GET /orphans`.
+
+
+        Needs `all.read`.'
       operationId: get_protected_vm_api_v1_vms__uuid__get
       parameters:
       - name: uuid
@@ -3704,12 +5100,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmRow'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms/{uuid}/backup:
     post:
       tags:
@@ -3717,7 +5121,10 @@ paths:
       summary: Trigger Backup
       description: 'Back a VM up now and answer with its queued job. 409 if busy. The job
 
-        finds its VM itself: a backup that can''t start shows as a failed job.'
+        finds its VM itself: a backup that can''t start shows as a failed job.
+
+
+        Needs `all.read` and `backup.run`.'
       operationId: trigger_backup_api_v1_vms__uuid__backup_post
       parameters:
       - name: uuid
@@ -3744,12 +5151,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobRecord'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - backup.run
   /api/v1/vms/{uuid}/backups:
     delete:
       tags:
@@ -3764,7 +5183,10 @@ paths:
 
         only that repository''s copy; omitted prunes the orphan from every repository.
 
-        Deletes every backup (always including the last), so it needs `catalog.purge`.'
+        Deletes every backup (always including the last), so it needs `catalog.purge`.
+
+
+        Needs `all.read` and `catalog.purge`.'
       operationId: prune_vm_backups_api_v1_vms__uuid__backups_delete
       parameters:
       - name: uuid
@@ -3794,19 +5216,37 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - catalog.purge
     get:
       tags:
       - catalog
       summary: List Vm Backups
       description: 'One VM''s backup chains in every repository holding it, configured or
 
-        orphaned; `?repository=` narrows to one. A VM with none lists none.'
+        orphaned; `?repository=` narrows to one. A VM with none lists none.
+
+
+        Needs `all.read`.'
       operationId: list_vm_backups_api_v1_vms__uuid__backups_get
       parameters:
       - name: uuid
@@ -3833,12 +5273,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BackupList'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms/{uuid}/backups/{rotation}/{chain}:
     delete:
       tags:
@@ -3846,7 +5297,10 @@ paths:
       summary: Delete Backup
       description: 'Delete a whole chain. Requires `?force=true`; 409 if a job is running for
 
-        the VM. `?repository=` disambiguates a chain present in several repositories.'
+        the VM. `?repository=` disambiguates a chain present in several repositories.
+
+
+        Needs `all.read` and `catalog.delete`.'
       operationId: delete_backup_api_v1_vms__uuid__backups__rotation___chain__delete
       parameters:
       - name: uuid
@@ -3888,12 +5342,27 @@ paths:
       responses:
         '204':
           description: Successful Response
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - catalog.delete
     get:
       tags:
       - catalog
@@ -3903,7 +5372,10 @@ paths:
 
         `?repository=` disambiguates when the same rotation/chain exists in more than
 
-        one repository (409 without it).'
+        one repository (409 without it).
+
+
+        Needs `all.read`.'
       operationId: backup_detail_api_v1_vms__uuid__backups__rotation___chain__get
       parameters:
       - name: uuid
@@ -3942,16 +5414,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ChainDetail'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms/{uuid}/backups/{rotation}/{chain}/source:
     get:
       tags:
-      - jobs
+      - restores
       summary: Restore Source
       description: 'What a restore point holds: the VM''s name, disks and NICs from the
 
@@ -3961,7 +5447,10 @@ paths:
 
         own cluster) the VM as CloudStack describes it. A NIC''s position here is
 
-        its `nic` in a restore''s `nics`.'
+        its `nic` in a restore''s `nics`.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: restore_source_api_v1_vms__uuid__backups__rotation___chain__source_get
       parameters:
       - name: uuid
@@ -4016,18 +5505,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RestoreSource'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/vms/{uuid}/location:
     get:
       tags:
-      - clusters
+      - vms
       summary: Vm Location
-      description: Find which hypervisor currently defines the VM (via virsh discovery).
+      description: 'Find which hypervisor currently defines the VM (via virsh discovery).
+
+
+        Needs `all.read`.'
       operationId: vm_location_api_v1_vms__uuid__location_get
       parameters:
       - name: uuid
@@ -4046,16 +5553,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmLocation'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms/{uuid}/restore:
     post:
       tags:
-      - jobs
+      - restores
       summary: Trigger Restore
       description: 'Restore a VM''s backup chain onto a hypervisor; 409 if busy.
 
@@ -4105,7 +5623,10 @@ paths:
 
         volumes, which stay detached, and `new_vm` deploys a VM like the original,
 
-        not started, on them.'
+        not started, on them.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: trigger_restore_api_v1_vms__uuid__restore_post
       parameters:
       - name: uuid
@@ -4130,16 +5651,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobRecord'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/vms/{uuid}/restore/check:
     post:
       tags:
-      - jobs
+      - restores
       summary: Check Restore
       description: 'Whether `POST /vms/{uuid}/restore` with this body would start: the
 
@@ -4147,7 +5683,10 @@ paths:
 
         for a hand-over, CloudStack are checked as the job checks them. Nothing is
 
-        queued or written. A VM that is busy is not refused here.'
+        queued or written. A VM that is busy is not refused here.
+
+
+        Needs `all.read` and `restore.run`.'
       operationId: check_restore_api_v1_vms__uuid__restore_check_post
       parameters:
       - name: uuid
@@ -4172,18 +5711,36 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RestoreCheck'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - restore.run
   /api/v1/vms/{uuid}/storage:
     get:
       tags:
       - catalog
       summary: Vm Storage Usage
-      description: 'A VM''s backup usage: total across repositories + a per-repository breakdown.'
+      description: 'A VM''s backup usage: total across repositories + a per-repository breakdown.
+
+
+        Needs `all.read`.'
       operationId: vm_storage_usage_api_v1_vms__uuid__storage_get
       parameters:
       - name: uuid
@@ -4202,12 +5759,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VmStorage'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
   /api/v1/vms/{uuid}/verify:
     post:
       tags:
@@ -4216,7 +5784,10 @@ paths:
       description: 'Verify a VM''s backup chain against its checksums; default = latest. 409 if busy.
 
 
-        Works for orphaned backups too (VM removed from config but data on disk).'
+        Works for orphaned backups too (VM removed from config but data on disk).
+
+
+        Needs `all.read` and `backup.run`.'
       operationId: trigger_verify_api_v1_vms__uuid__verify_post
       parameters:
       - name: uuid
@@ -4243,12 +5814,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobRecord'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
+        '400':
+          description: The request cannot be carried out as given.
+          content: *id001
+        '409':
+          description: It conflicts with what is there or running; `vm_busy` for a VM.
+          content: *id001
         '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
+          description: A value does not validate; `errors` lists each.
+          content: *id001
+        '403':
+          description: The caller is not identified or lacks the permission.
+          content: *id001
+        '404':
+          description: What the request names does not exist.
+          content: *id001
+      x-permissions:
+      - all.read
+      - backup.run
   /health:
     get:
       tags:
@@ -4263,6 +5849,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthStatus'
+        '500':
+          description: The server failed; the message says no more.
+          content: *id001
 components:
   schemas:
     Account:
@@ -4733,18 +6322,23 @@ components:
           - type: string
           - type: 'null'
           title: Pool
+          description: 'A listed libvirt storage pool; images land in `<pool>/<uuid>`. For a Ceph RBD
+            chain: a libvirt rbd pool for the new images (default: the one for each disk''s own Ceph pool).
+            A zone''s pools are those CloudStack lists for the host.'
         pools:
           patternProperties:
             ^[a-z]{2,4}[a-z0-9]{0,6}$:
               type: string
           type: object
           title: Pools
+          description: The same for single disks, by target dev; `pool` takes the others.
           default: {}
         rotation:
           anyOf:
           - type: string
           - type: 'null'
           title: Rotation
+          description: 'The chain to restore from, with `chain`. Default: the latest.'
         chain:
           anyOf:
           - type: string
@@ -4755,33 +6349,42 @@ components:
           - type: string
           - type: 'null'
           title: Repository
+          description: Which repository, for a chain present in several.
         until:
           anyOf:
           - type: string
           - type: 'null'
           title: Until
+          description: 'Point in time: restore up to this restore point.'
         target_cluster:
           anyOf:
           - type: string
           - type: 'null'
           title: Target Cluster
+          description: 'A KVM cluster or a zone. Default: the VM''s own cluster.'
         target_hypervisor:
           anyOf:
           - type: string
           - type: 'null'
           title: Target Hypervisor
+          description: 'Default: the host running the VM, else the cluster''s first.'
         mode:
           $ref: '#/components/schemas/RestoreMode'
+          description: 'KVM cluster: `files_only` writes the images, `define` also defines the VM. CloudStack:
+            `volumes` imports the disks as volumes, `replace` puts them in place of the VM''s own, `new_vm`
+            deploys a VM from them.'
           default: define
         redefine:
           type: boolean
           title: Redefine
+          description: 'KVM cluster: define over the original domain name. Default: an isolated copy.'
           default: false
         disks:
           items:
             type: string
           type: array
           title: Disks
+          description: Only these target devs; empty is all. Not for `define` or `new_vm`.
           default: []
         name:
           anyOf:
@@ -4790,22 +6393,28 @@ components:
             pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
           - type: 'null'
           title: Name
+          description: 'Of the VM defined or deployed, or its volumes: `define`, `new_vm`, `volumes`.
+            Default: `<name>-restored-<timestamp>`.'
         owner:
           anyOf:
           - $ref: '#/components/schemas/RestoreOwner'
           - type: 'null'
+          description: 'CloudStack, `new_vm` and `volumes`. Default: the original owner.'
         offering:
           anyOf:
           - type: string
             format: uuid
           - type: 'null'
           title: Offering
+          description: 'CloudStack, `new_vm`: the compute offering. Default: as it was.'
         template:
           anyOf:
           - type: string
             format: uuid
           - type: 'null'
           title: Template
+          description: 'CloudStack, `new_vm`: the template the VM gets its OS type from. Default: as it
+            was.'
         nics:
           anyOf:
           - items:
@@ -4814,6 +6423,7 @@ components:
             maxItems: 64
           - type: 'null'
           title: Nics
+          description: '`define` and `new_vm`. Default: every NIC as it was, with new addresses.'
         uuid:
           type: string
           format: uuid
@@ -5633,15 +7243,63 @@ components:
       required:
       - domains
       title: DomainList
-    HTTPValidationError:
+    ErrorDetail:
+      properties:
+        code:
+          type: string
+          title: Code
+          description: 'What went wrong, for a program: the status''s name (`not_found`, `conflict`, `forbidden`,
+            …), `validation` or `vm_busy`.'
+        message:
+          type: string
+          title: Message
+          description: The same for a person.
+        errors:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/ErrorItem'
+            type: array
+          - type: 'null'
+          title: Errors
+          description: 'With `validation`: each refused value.'
+        running_job:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Running Job
+          description: 'With `vm_busy`: the job holding the VM, `pending` while it has no id yet, null
+            for catalog maintenance.'
+      type: object
+      required:
+      - code
+      - message
+      title: ErrorDetail
+    ErrorItem:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Loc
+        msg:
+          type: string
+          title: Msg
+      type: object
+      required:
+      - loc
+      - msg
+      title: ErrorItem
+    ErrorResponse:
       properties:
         detail:
-          items:
-            $ref: '#/components/schemas/ValidationError'
-          type: array
-          title: Detail
+          $ref: '#/components/schemas/ErrorDetail'
       type: object
-      title: HTTPValidationError
+      required:
+      - detail
+      title: ErrorResponse
+      description: Every error of the API.
     HealthStatus:
       properties:
         status:
@@ -6450,6 +8108,11 @@ components:
         kind:
           anyOf:
           - type: string
+            enum:
+            - backup
+            - restore
+            - verify
+            - mount
           - type: 'null'
           title: Kind
         level:
@@ -6465,6 +8128,18 @@ components:
         status:
           anyOf:
           - type: string
+            enum:
+            - queued
+            - running
+            - cancelling
+            - succeeded
+            - failed
+            - cancelled
+            - skipped
+            - interrupted
+            - mapping
+            - ready
+            - closed
           - type: 'null'
           title: Status
         created_at:
@@ -7757,6 +9432,7 @@ components:
           maximum: 63.0
           minimum: 0.0
           title: Nic
+          description: Its position, from 0.
         network:
           anyOf:
           - type: string
@@ -7764,6 +9440,8 @@ components:
             pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
           - type: 'null'
           title: Network
+          description: 'A CloudStack network''s id, or on a KVM cluster a libvirt network''s name. Default:
+            as it was.'
         bridge:
           anyOf:
           - type: string
@@ -7771,15 +9449,18 @@ components:
             pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
           - type: 'null'
           title: Bridge
+          description: 'KVM cluster: a host bridge.'
         ip:
           anyOf:
           - type: string
             format: ipvanyaddress
           - type: 'null'
           title: Ip
+          description: 'CloudStack: its address. Default: a new one.'
         keep_mac:
           type: boolean
           title: Keep Mac
+          description: 'Default: a new MAC address.'
           default: false
       additionalProperties: false
       type: object
@@ -7823,18 +9504,23 @@ components:
           - type: string
           - type: 'null'
           title: Pool
+          description: 'A listed libvirt storage pool; images land in `<pool>/<uuid>`. For a Ceph RBD
+            chain: a libvirt rbd pool for the new images (default: the one for each disk''s own Ceph pool).
+            A zone''s pools are those CloudStack lists for the host.'
         pools:
           patternProperties:
             ^[a-z]{2,4}[a-z0-9]{0,6}$:
               type: string
           type: object
           title: Pools
+          description: The same for single disks, by target dev; `pool` takes the others.
           default: {}
         rotation:
           anyOf:
           - type: string
           - type: 'null'
           title: Rotation
+          description: 'The chain to restore from, with `chain`. Default: the latest.'
         chain:
           anyOf:
           - type: string
@@ -7845,33 +9531,42 @@ components:
           - type: string
           - type: 'null'
           title: Repository
+          description: Which repository, for a chain present in several.
         until:
           anyOf:
           - type: string
           - type: 'null'
           title: Until
+          description: 'Point in time: restore up to this restore point.'
         target_cluster:
           anyOf:
           - type: string
           - type: 'null'
           title: Target Cluster
+          description: 'A KVM cluster or a zone. Default: the VM''s own cluster.'
         target_hypervisor:
           anyOf:
           - type: string
           - type: 'null'
           title: Target Hypervisor
+          description: 'Default: the host running the VM, else the cluster''s first.'
         mode:
           $ref: '#/components/schemas/RestoreMode'
+          description: 'KVM cluster: `files_only` writes the images, `define` also defines the VM. CloudStack:
+            `volumes` imports the disks as volumes, `replace` puts them in place of the VM''s own, `new_vm`
+            deploys a VM from them.'
           default: define
         redefine:
           type: boolean
           title: Redefine
+          description: 'KVM cluster: define over the original domain name. Default: an isolated copy.'
           default: false
         disks:
           items:
             type: string
           type: array
           title: Disks
+          description: Only these target devs; empty is all. Not for `define` or `new_vm`.
           default: []
         name:
           anyOf:
@@ -7880,22 +9575,28 @@ components:
             pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
           - type: 'null'
           title: Name
+          description: 'Of the VM defined or deployed, or its volumes: `define`, `new_vm`, `volumes`.
+            Default: `<name>-restored-<timestamp>`.'
         owner:
           anyOf:
           - $ref: '#/components/schemas/RestoreOwner'
           - type: 'null'
+          description: 'CloudStack, `new_vm` and `volumes`. Default: the original owner.'
         offering:
           anyOf:
           - type: string
             format: uuid
           - type: 'null'
           title: Offering
+          description: 'CloudStack, `new_vm`: the compute offering. Default: as it was.'
         template:
           anyOf:
           - type: string
             format: uuid
           - type: 'null'
           title: Template
+          description: 'CloudStack, `new_vm`: the template the VM gets its OS type from. Default: as it
+            was.'
         nics:
           anyOf:
           - items:
@@ -7904,9 +9605,17 @@ components:
             maxItems: 64
           - type: 'null'
           title: Nics
+          description: '`define` and `new_vm`. Default: every NIC as it was, with new addresses.'
       additionalProperties: false
       type: object
       title: RestoreRequest
+      description: 'What to restore, where, and how the result differs from the VM backed
+
+        up. `mode` follows the target: `files_only` and `define` for a KVM
+
+        cluster, `volumes`, `replace` and `new_vm` for a CloudStack zone. An
+
+        option the mode can''t apply is refused.'
     RestoreSource:
       properties:
         name:
@@ -8582,32 +10291,6 @@ components:
       required:
       - hostkeys
       title: TrustedList
-    ValidationError:
-      properties:
-        loc:
-          items:
-            anyOf:
-            - type: string
-            - type: integer
-          type: array
-          title: Location
-        msg:
-          type: string
-          title: Message
-        type:
-          type: string
-          title: Error Type
-        input:
-          title: Input
-        ctx:
-          type: object
-          title: Context
-      type: object
-      required:
-      - loc
-      - msg
-      - type
-      title: ValidationError
     ValidationErrorItem:
       properties:
         loc:
@@ -9526,9 +11209,25 @@ tags:
 - name: config
   description: Tunable settings block (read/replace).
 - name: clusters
-  description: Clusters / hypervisors / VMs CRUD and domain discovery.
+  description: Clusters, their protection rules and status.
+- name: hypervisors
+  description: A cluster's hosts, their pools and networks.
+- name: vms
+  description: Protected VMs, and the VMs picked by hand.
+- name: inventory
+  description: The clusters as they are backed up.
+- name: discovery
+  description: Domains found on a cluster's hosts.
+- name: hostkeys
+  description: SSH host-key trust and the login key.
+- name: cloudstack
+  description: What a zone's CloudStack offers a restore.
+- name: virtual infrastructure
+  description: CloudStack servers and what they report.
 - name: jobs
-  description: Backup/restore triggers, job history, SSE streaming.
+  description: Backup and verify triggers, job history, SSE streaming.
+- name: restores
+  description: Restore triggers, checks and restore points.
 - name: schedules
   description: Recurring (cron) and one-off backup schedules.
 - name: catalog

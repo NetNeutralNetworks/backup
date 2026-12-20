@@ -26,6 +26,7 @@ from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
 from ..config import Cluster, Vm
 from ..jobs.engine import BackupLevel
+from .errors import errors
 from .common import (
     RequestModel,
     UtcTime,
@@ -190,7 +191,10 @@ def list_schedules(request: Request) -> dict[str, Any]:
 
 
 @router.post(
-    "/schedules/oneoff", response_model=Oneoff, status_code=HTTPStatus.ACCEPTED
+    "/schedules/oneoff",
+    response_model=Oneoff,
+    status_code=HTTPStatus.ACCEPTED,
+    responses=errors(404, 503),
 )
 def create_oneoff(
     request: Request,
@@ -209,6 +213,7 @@ def create_oneoff(
     "/schedules/oneoff/batch",
     response_model=OneoffBatch,
     status_code=HTTPStatus.ACCEPTED,
+    responses=errors(404, 503),
 )
 def create_oneoff_batch(
     request: Request,
@@ -234,7 +239,11 @@ def get_oneoff(request: Request, oneoff_id: str) -> Any:
     return row
 
 
-@router.delete("/schedules/oneoff/{oneoff_id}", status_code=HTTPStatus.NO_CONTENT)
+@router.delete(
+    "/schedules/oneoff/{oneoff_id}",
+    status_code=HTTPStatus.NO_CONTENT,
+    responses=errors(409),
+)
 async def cancel_oneoff(
     request: Request,
     oneoff_id: str,

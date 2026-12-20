@@ -16,6 +16,7 @@ from ..auth.security import require_perm
 from ..jobs.cloudstack import server_of
 from ..virtual_infrastructure import lookup
 from ..virtual_infrastructure.cloudstack import Api, CloudStackError
+from .errors import errors
 from .common import (
     reached_cluster_or_404,
 )
@@ -23,8 +24,9 @@ from .common import (
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["clusters"],
+    tags=["cloudstack"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
+    responses=errors(400, 502),
 )
 
 

@@ -1188,6 +1188,9 @@ least-privilege `metrics` identity). Nothing is stored.
 - Job **states:** `queued` → `running` → `succeeded` | `failed` | `cancelled` |
   `skipped`; `cancelling` is transient; `interrupted` is set for jobs found
   active at boot after a crash, queued backups aside.
+  A mount goes `mapping` → `ready` → `closed`, or `failed`. `GET /jobs` filters
+  on these values and on the kinds `backup`, `restore`, `verify` and `mount`;
+  any other value is a 422.
 - **`skipped`** (a clean no-op, not a failure — no alert, no recovery, chain
   untouched, and the previous run isn't treated as broken): a scheduled backup
   for a VM that already has a running job, or an increment below the VM's
@@ -1855,7 +1858,9 @@ return 503 and nothing records).
 ## 10. API surface (v1)
 
 Base path `/api/v1` (except `/health`). All behind mTLS. Bodies are the Pydantic
-models.
+models. `docs/openapi.api.yaml` is the generated schema: each operation lists
+the permissions it needs (`x-permissions`, and in its description) and its
+error responses, and a test keeps the file equal to the app's.
 
 **Errors** have one shape: `{"detail": {"code", "message", …}}`. `code` names
 the status (`bad_request`, `unauthorized`, `forbidden`, `not_found`,
@@ -1867,6 +1872,14 @@ has one of its own:
   validate and for a rule a route checks itself (`loc` then empty). The
   refused value is never echoed.
 - `vm_busy` (409) adds `running_job` (§6).
+- `internal` (500), for a failure the API did not foresee, says
+  `internal server error` and no more; the log has the rest.
+
+The schema declares per operation what it answers: 403 where a permission is
+needed, 404 where the path names something, 422 where it takes input, 500
+everywhere, and the 400, 409, 502 and 503 of the routes that answer them
+(`errors()` on the route). The test suite fails on an error a route answers
+without declaring it.
 
 **Lists** are paged in one of two ways, or are complete:
 
@@ -1926,6 +1939,7 @@ ignored, it would answer with every VM.
 | `GET /vms/{uuid}/backups/{rotation}/{chain}` | chain detail |
 | `DELETE /vms/{uuid}/backups/{rotation}/{chain}` | delete a chain (`?force=true`) |
 | `POST /mounts`, `GET /mounts?uuid=` | open a read-only file-restore mount / list |
+| `GET /mounts/{id}`, `GET /mounts/{id}/stream` | a mount's record with its output / SSE of its live output |
 | `GET /mounts/{id}/ls?path=`, `…/download?path=` | browse dir / download a file |
 | `DELETE /mounts/{id}` | close a mount (unmap + unmount) |
 | `GET /orphans`, `DELETE /vms/{uuid}/backups?force=true` | list / prune orphans |

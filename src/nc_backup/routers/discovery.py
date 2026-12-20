@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from ..auth.rbac import Permission
 from ..auth.security import require_perm
+from .errors import errors
 from .common import (
     VmUuid,
     all_vm_uuids,
@@ -23,7 +24,7 @@ from .common import (
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["clusters"],
+    tags=["discovery"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
@@ -113,6 +114,7 @@ async def list_cluster_discovered_vms(
     "/clusters/{cluster}/domains/{uuid}/engine",
     response_model=DomainEngine,
     dependencies=_INVENTORY,
+    responses=errors(409),
 )
 def get_domain_engine(request: Request, cluster: str, uuid: VmUuid) -> Any:
     """Which engine would back up a domain on this cluster, configured or

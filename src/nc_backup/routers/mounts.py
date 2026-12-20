@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from ..repository.mount import MountNotFound, tar_gz_stream
 from ..auth.rbac import Permission
 from ..auth.security import CallerIdentity, require_perm
+from .errors import errors
 from .common import (
     RequestModel,
     ChainComponent,
@@ -129,7 +130,12 @@ def list_mounts(request: Request, uuid: VmUuidFilter = None) -> dict[str, Any]:
     return {"mounts": mounts}
 
 
-@router.post("/mounts", response_model=MountSummary, status_code=HTTPStatus.CREATED)
+@router.post(
+    "/mounts",
+    response_model=MountSummary,
+    status_code=HTTPStatus.CREATED,
+    responses=errors(400, 404, 409),
+)
 async def open_mount(
     request: Request,
     body: MountRequest,
@@ -161,7 +167,9 @@ async def open_mount(
     return result
 
 
-@router.delete("/mounts/{mount_id}", status_code=HTTPStatus.NO_CONTENT)
+@router.delete(
+    "/mounts/{mount_id}", status_code=HTTPStatus.NO_CONTENT, responses=errors(400, 409)
+)
 async def close_mount(
     request: Request,
     mount_id: str,
@@ -182,7 +190,10 @@ async def close_mount(
 # exclude_unset: `commands` is stripped when `api.expose_commands` is off —
 # the key must stay absent, not become null.
 @router.get(
-    "/mounts/{mount_id}", response_model=MountDetail, response_model_exclude_unset=True
+    "/mounts/{mount_id}",
+    response_model=MountDetail,
+    response_model_exclude_unset=True,
+    responses=errors(400, 409),
 )
 def mount_detail(request: Request, mount_id: str) -> Any:
     """Full record for the mount page: status/error + captured output, plus the
@@ -199,7 +210,8 @@ def mount_detail(request: Request, mount_id: str) -> Any:
         200: {
             "description": "A single file as-is, or a .tar.gz of the selection.",
             "content": {"application/octet-stream": {}, "application/gzip": {}},
-        }
+        },
+        **errors(400, 409),
     },
 )
 def download_from_mount(
@@ -237,7 +249,12 @@ def download_from_mount(
     )
 
 
-@router.get("/mounts/{mount_id}/ls", response_model=LsResult, dependencies=_MOUNT_RUN)
+@router.get(
+    "/mounts/{mount_id}/ls",
+    response_model=LsResult,
+    dependencies=_MOUNT_RUN,
+    responses=errors(400, 409),
+)
 def ls_mount(request: Request, mount_id: str, path: str = "") -> Any:
     """List a directory within the mount (`path` relative to the mount root)."""
     return request.app.state.mounts.ls(mount_id, path)
@@ -247,6 +264,7 @@ def ls_mount(request: Request, mount_id: str, path: str = "") -> Any:
     "/mounts/{mount_id}/stream",
     response_class=EventSourceResponse,
     dependencies=[Depends(_mount_or_404)],
+    responses=errors(400, 409),
 )
 async def stream_mount(request: Request, mount_id: str) -> Any:
     """SSE stream of a mount's live output — command/line/progress/status events,

@@ -23,6 +23,7 @@ from ..jobs.errors import JobError, RestoreRefused
 from ..jobs.job import Job
 from ..repository import catalog
 from ..virtual_infrastructure.restore import VmSpec
+from .errors import errors
 from .common import (
     RequestModel,
     ChainComponent,
@@ -40,7 +41,7 @@ from .jobs import JobRecord
 
 router = APIRouter(
     prefix="/api/v1",
-    tags=["jobs"],
+    tags=["restores"],
     dependencies=[Depends(require_perm(Permission.ALL_READ))],
 )
 
@@ -88,42 +89,103 @@ class RestoreNic(RequestModel):
     """What becomes of one NIC of the VM backed up. A NIC not listed is left
     out of the restored VM."""
 
-    nic: int = Field(ge=0, le=63)  # its position, from 0
-    # A CloudStack network's id or a libvirt network's name. Default: as it was.
-    network: str | None = Field(None, max_length=255, pattern=_NAME)
-    bridge: str | None = Field(None, max_length=15, pattern=_NAME)  # KVM cluster
-    ip: IPvAnyAddress | None = None  # CloudStack; default: a new address
-    keep_mac: bool = False  # default: a new MAC address
+    nic: int = Field(ge=0, le=63, description="Its position, from 0.")
+    network: str | None = Field(
+        None,
+        max_length=255,
+        pattern=_NAME,
+        description="A CloudStack network's id, or on a KVM cluster a libvirt "
+        "network's name. Default: as it was.",
+    )
+    bridge: str | None = Field(
+        None, max_length=15, pattern=_NAME, description="KVM cluster: a host bridge."
+    )
+    ip: IPvAnyAddress | None = Field(
+        None, description="CloudStack: its address. Default: a new one."
+    )
+    keep_mac: bool = Field(False, description="Default: a new MAC address.")
 
 
 class RestoreRequest(RequestModel):
-    # A listed libvirt storage pool; images land in <pool>/<uuid>. For a Ceph
-    # RBD chain: a libvirt rbd pool for the new images (default: the one for
-    # each disk's own Ceph pool).
-    pool: str | None = None
-    # The same for single disks, by target dev; `pool` takes the others.
-    pools: dict[Annotated[str, Field(pattern=r"^[a-z]{2,4}[a-z0-9]{0,6}$")], str] = {}
-    rotation: ChainComponent | None = None  # chain to restore from; default = latest
-    chain: ChainComponent | None = None
-    repository: str | None = None  # disambiguates a chain present in several repos
-    until: str | None = None  # point-in-time: restore up to this checkpoint
-    target_cluster: str | None = None  # default: the VM's own cluster
-    target_hypervisor: str | None = (
-        None  # default: current owner, else first in cluster
+    """What to restore, where, and how the result differs from the VM backed
+    up. `mode` follows the target: `files_only` and `define` for a KVM
+    cluster, `volumes`, `replace` and `new_vm` for a CloudStack zone. An
+    option the mode can't apply is refused."""
+
+    pool: str | None = Field(
+        None,
+        description="A listed libvirt storage pool; images land in "
+        "`<pool>/<uuid>`. For a Ceph RBD chain: a libvirt rbd pool for the new "
+        "images (default: the one for each disk's own Ceph pool). A zone's "
+        "pools are those CloudStack lists for the host.",
     )
-    mode: RestoreMode = RestoreMode.DEFINE
-    redefine: bool = False  # define over the original domain name (default: isolated)
-    # Restore just these target devs ([] = all). Not for define or new_vm.
-    disks: list[str] = []
-    # Of the VM defined or deployed, or its volumes. Default:
-    # <name>-restored-<timestamp>.
-    name: str | None = Field(None, max_length=128, pattern=_NAME)
-    owner: RestoreOwner | None = None  # CloudStack; default: the original owner
-    offering: CsId | None = None  # CloudStack compute offering; default: as it was
-    # CloudStack template a new VM gets its OS type from; default: as it was.
-    template: CsId | None = None
-    # define and new_vm. None: every NIC as it was, with new addresses.
-    nics: list[RestoreNic] | None = Field(None, max_length=64)
+    pools: dict[Annotated[str, Field(pattern=r"^[a-z]{2,4}[a-z0-9]{0,6}$")], str] = (
+        Field(
+            {},
+            description="The same for single disks, by target dev; `pool` "
+            "takes the others.",
+        )
+    )
+    rotation: ChainComponent | None = Field(
+        None,
+        description="The chain to restore from, with `chain`. Default: the latest.",
+    )
+    chain: ChainComponent | None = None
+    repository: str | None = Field(
+        None, description="Which repository, for a chain present in several."
+    )
+    until: str | None = Field(
+        None, description="Point in time: restore up to this restore point."
+    )
+    target_cluster: str | None = Field(
+        None, description="A KVM cluster or a zone. Default: the VM's own cluster."
+    )
+    target_hypervisor: str | None = Field(
+        None, description="Default: the host running the VM, else the cluster's first."
+    )
+    mode: RestoreMode = Field(
+        RestoreMode.DEFINE,
+        description="KVM cluster: `files_only` writes the images, `define` also "
+        "defines the VM. CloudStack: `volumes` imports the disks as volumes, "
+        "`replace` puts them in place of the VM's own, `new_vm` deploys a VM "
+        "from them.",
+    )
+    redefine: bool = Field(
+        False,
+        description="KVM cluster: define over the original domain name. "
+        "Default: an isolated copy.",
+    )
+    disks: list[str] = Field(
+        [],
+        description="Only these target devs; empty is all. Not for `define` "
+        "or `new_vm`.",
+    )
+    name: str | None = Field(
+        None,
+        max_length=128,
+        pattern=_NAME,
+        description="Of the VM defined or deployed, or its volumes: `define`, "
+        "`new_vm`, `volumes`. Default: `<name>-restored-<timestamp>`.",
+    )
+    owner: RestoreOwner | None = Field(
+        None,
+        description="CloudStack, `new_vm` and `volumes`. Default: the original owner.",
+    )
+    offering: CsId | None = Field(
+        None,
+        description="CloudStack, `new_vm`: the compute offering. Default: as it was.",
+    )
+    template: CsId | None = Field(
+        None,
+        description="CloudStack, `new_vm`: the template the VM gets its OS type "
+        "from. Default: as it was.",
+    )
+    nics: list[RestoreNic] | None = Field(
+        None,
+        max_length=64,
+        description="`define` and `new_vm`. Default: every NIC as it was, with "
+        "new addresses.",
+    )
 
     def changes(self) -> Changes:
         return Changes(
@@ -261,6 +323,7 @@ def _restore_target_vm(
     response_model=JobRecord,
     response_model_exclude_unset=True,
     status_code=HTTPStatus.ACCEPTED,
+    responses=errors(400, 409),
 )
 async def trigger_restore(
     request: Request,
@@ -326,6 +389,7 @@ async def trigger_restore(
     "/vms/{uuid}/restore/check",
     response_model=RestoreCheck,
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
+    responses=errors(400, 409),
 )
 async def check_restore(request: Request, uuid: VmUuid, body: RestoreRequest) -> Any:
     """Whether `POST /vms/{uuid}/restore` with this body would start: the
@@ -350,6 +414,7 @@ async def check_restore(request: Request, uuid: VmUuid, body: RestoreRequest) ->
     response_model=BatchRestoreResult,
     response_model_exclude_unset=True,
     status_code=HTTPStatus.ACCEPTED,
+    responses=errors(400, 404, 409),
 )
 async def batch_restore(
     request: Request,
@@ -394,6 +459,7 @@ async def batch_restore(
     "/vms/{uuid}/backups/{rotation}/{chain}/source",
     response_model=RestoreSource,
     dependencies=[Depends(require_perm(Permission.RESTORE_RUN))],
+    responses=errors(400, 409),
 )
 async def restore_source(
     request: Request,
