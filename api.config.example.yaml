@@ -58,6 +58,7 @@ backup_server:
       scratch_dir: /var/tmp         # --scratchdir (fleecing data)
       discovery_timeout: 30         # seconds per virsh probe (unreachable-host bound)
       job_timeout:                  # optional wall-clock ceiling (s) per backup/restore run
+      nbd_timeout: 120              # seconds a stalled NBD connection may last before the run fails; 0 = forever
 
     # Optional: an alert is sent when a backup fails. Secrets are redacted in API responses.
     notifications:

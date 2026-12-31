@@ -72,6 +72,7 @@ def test_argv_standard_args():
         == "/b/a1a1a1a1-1111-1111-1111-111111111111/checkpoints"
     )
     assert argv[argv.index("--nbd-ip") + 1] == "10.0.0.1"
+    assert argv[argv.index("--nbd-timeout") + 1] == "120"
     assert argv[argv.index("--nbd-port") + 1] == "20001"
     assert not {
         "--compress=1",
@@ -90,9 +91,19 @@ def test_argv_omits_empty_nbd_ip():
     for ip in ("", None):
         argv = build_backup_argv(_spec(nbd_ip=ip))
         assert "--nbd-ip" not in argv
+        # still passed: the URI alone may name a remote hypervisor
+        assert argv[argv.index("--nbd-timeout") + 1] == "120"
         assert argv[argv.index("--nbd-port") + 1] == "20001"  # port still passed
     argv = build_restore_argv(_rspec(nbd_ip=""))
     assert "--nbd-ip" not in argv
+    assert argv[argv.index("--nbd-timeout") + 1] == "120"
+
+
+def test_argv_nbd_timeout_follows_the_spec():
+    argv = build_backup_argv(_spec(nbd_timeout=0))
+    assert argv[argv.index("--nbd-timeout") + 1] == "0"
+    argv = build_restore_argv(_rspec(nbd_timeout=30))
+    assert argv[argv.index("--nbd-timeout") + 1] == "30"
 
 
 def test_argv_optional_flags():

@@ -7,8 +7,8 @@
 #   docker run ... nc-backup gateway   # gateway only
 #
 # virtnbdbackup comes from its own pinned .deb, not the Ubuntu archive, which
-# lags behind --ssh-private-key (2.47), qemu+tls (2.48), --json (2.53) and
-# mapping compressed backups (2.54).
+# lags behind --ssh-private-key (2.47), qemu+tls (2.48), --json (2.53),
+# mapping compressed backups (2.54) and --nbd-timeout (2.56).
 # Installed via apt so
 # its compiled deps resolve from the archive. It runs on the system Python;
 # nc-backup only shells out to it, so the service gets its own venv.
@@ -39,34 +39,9 @@ RUN pip install --no-cache-dir /build \
 ########################################################################
 FROM ubuntu:26.04 AS downloader
 
-# Pinned release, must be >= 2.54. Override: --build-arg VIRTNBDBACKUP_VERSION=x
-ARG VIRTNBDBACKUP_VERSION=2.55
+# Pinned release, must be >= 2.56. Override: --build-arg VIRTNBDBACKUP_VERSION=x
+ARG VIRTNBDBACKUP_VERSION=2.57
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb
-
-# TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/326 is
-# open: the .deb is built from this commit of our fork instead (2.55 with the
-# pull request's virtnbdmap: incremental backups read in place, not replayed).
-# Both set empty: the release above. Empty them once the pull request is
-# merged or declined.
-ARG VIRTNBDBACKUP_REPO=NetNeutralNetworks/virtnbdbackup
-ARG VIRTNBDBACKUP_REF=893ba3a53474dcaf7ec71fe5916174b385913596
-RUN [ -z "${VIRTNBDBACKUP_REPO}${VIRTNBDBACKUP_REF}" ] || { \
-        # a full commit hash: a branch or tag could move
-        echo "$VIRTNBDBACKUP_REF" | grep -Eqx '[0-9a-f]{40}' \
-        && echo "$VIRTNBDBACKUP_REPO" | grep -Eqx '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' \
-        && apt-get update \
-        && apt-get install -y --no-install-recommends ca-certificates curl \
-            build-essential debhelper dh-python fakeroot python3-all python3-setuptools python3-stdeb \
-            python3-libnbd python3-libvirt python3-lxml python3-paramiko python3-colorlog \
-        && curl -fsSL "https://github.com/${VIRTNBDBACKUP_REPO}/archive/${VIRTNBDBACKUP_REF}.tar.gz" \
-            | tar -xz -C /tmp \
-        && cd "/tmp/virtnbdbackup-${VIRTNBDBACKUP_REF}" \
-        # its setup.py names no maintainer, which dpkg requires; its test
-        # discovery imports the runtime dependencies, which are not here
-        && DEB_BUILD_OPTIONS=nocheck python3 setup.py --command-packages=stdeb.command \
-            sdist_dsc --maintainer "nc-backup image build <root@localhost>" bdist_deb \
-        && cp deb_dist/virtnbdbackup_*_all.deb /downloads/virtnbdbackup.deb; }
-
 
 ########################################################################
 # Runtime
