@@ -30,9 +30,9 @@ and configuration.
 
 ### Requirements
 
-- `virtnbdbackup` **≥ 2.54** on whatever host runs the runner (needed for
-  mapping compressed backups; ≥ 2.53 for `--json` log output, which every run
-  uses; ≥ 2.47 for `--ssh-private-key`, ≥ 2.30 for broken-chain
+- `virtnbdbackup` **≥ 2.56** on whatever host runs the runner (needed for
+  `--nbd-timeout`; ≥ 2.54 for mapping compressed backups; ≥ 2.53 for `--json`
+  log output, which every run uses; ≥ 2.47 for `--ssh-private-key`, ≥ 2.30 for broken-chain
   auto-fallback-to-full).
 - `libvirt-clients` (`virsh`) for discovery and recovery.
 - For Ceph RBD VMs: `rbd` (`ceph-common`, Ceph 12.1 Luminous or later: restore
@@ -468,7 +468,8 @@ backup_server:          # the API service (runs when `serve-api` starts)
                 mount_dir, mount_nbd_first, mount_nbd_last, mount_idle_timeout_seconds }
     backup:   { retention, min_free_percent, misfire_grace_time }
     runner:   { backup_command, restore_command, map_command, virsh_command,
-                keyscan_command, start_domain, scratch_dir, discovery_timeout, job_timeout }
+                keyscan_command, start_domain, scratch_dir, discovery_timeout, job_timeout,
+                nbd_timeout }
     notifications: { enabled, provider }
     api:      { host, port, expose_commands, rbac: { roles } }
   repositories: { repositories:[{name, dir, max_concurrent}], default_repository }
@@ -573,6 +574,7 @@ backup_server:
       scratch_dir: /var/tmp                     # --scratchdir (fleecing data)
       discovery_timeout: 30                     # seconds per virsh probe
       job_timeout:                              # optional wall-clock ceiling (s) per run
+      nbd_timeout: 120                          # --nbd-timeout: seconds a stalled NBD connection may last; 0 = forever
     notifications:
       enabled: false
       # provider: { type: jira_service_management, api_key: "<secret>" }  # GenieKey
@@ -1198,6 +1200,13 @@ least-privilege `metrics` identity). Nothing is stored.
   "skipping backup" log record).
 - Optional `runner.job_timeout` (seconds) bounds a run; on expiry it is torn down
   via the normal cancellation path and marked `failed`.
+- `runner.nbd_timeout` (seconds, default 120, `0` = wait forever) is passed as
+  `--nbd-timeout` to every backup and restore (at most 2147483: in
+  milliseconds it must fit a C int). Over TCP, virtnbdbackup sets TCP
+  keepalive and a user timeout on its NBD connection, so a connection whose
+  network path is gone fails the run (class `nbd-connection-lost`) instead of
+  blocking it. It does not catch a hypervisor that still answers TCP but
+  serves no data; `job_timeout` bounds that.
 
 ### Free-space guard (backups)
 
@@ -1449,7 +1458,8 @@ against known virtnbdbackup/libvirt failure signatures (`_FAILURE_CLASSES`, akin
   instead of a bare `exit code N` — covering qcow2-v2 images (convert to qcow3
   or use `copy`), missing libvirt backup features, broken bitmap chains, a failed
   checkpoint *redefine* (missing/broken bitmap → use `copy` or clear the
-  checkpoint store), and the apparmor NBD-socket denial. These still **fail** the
+  checkpoint store), the apparmor NBD-socket denial, and an NBD connection that
+  was lost or stalled past `runner.nbd_timeout`. These still **fail** the
   job (no auto-fix).
 - **Auto recovery + retry (once, in place):** two cases carry a `remediation` and
   get a single automatic recovery-then-retry:
@@ -2161,12 +2171,8 @@ behaviour.
 
 ## 15. Deployment
 
-- Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.55
+- Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.57
   `.deb` + `libvirt-clients` + `qemu-utils`; entrypoint runs `both` / `api` / `gateway`.
-  TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/326 is
-  open: the image builds that `.deb` from a pinned commit of our fork instead
-  (2.55 with a `virtnbdmap` that reads incremental backups in place). Revert
-  once the pull request is merged or declined.
 - Or install the package (`pip install .`) and run `serve-api` / `serve-gateway`.
 - `scripts/Makefile` builds a lab on a throwaway machine or CI runner, each
   part by its own target (`make -C scripts help`):

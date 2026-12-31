@@ -9782,6 +9782,12 @@ components:
             exclusiveMinimum: 0.0
           - type: 'null'
           title: Job Timeout
+        nbd_timeout:
+          type: integer
+          maximum: 2147483.0
+          minimum: 0.0
+          title: Nbd Timeout
+          default: 120
       additionalProperties: false
       type: object
       title: RunnerConfig

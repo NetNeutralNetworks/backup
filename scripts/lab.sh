@@ -58,8 +58,9 @@ NBD_MODULES_LOAD="${NBD_MODULES_LOAD:-/etc/modules-load.d/nbd.conf}"
 NBD_MODPROBE_CONF="${NBD_MODPROBE_CONF:-/etc/modprobe.d/nbd.conf}"
 NBD_MAX_PART="${NBD_MAX_PART:-16}"
 # virtnbdbackup comes from the project's pinned .deb, not apt: the archive lags
-# and misses --json log output (2.53), which nc-backup needs.
-VIRTNBDBACKUP_VERSION="${VIRTNBDBACKUP_VERSION:-2.55}"
+# and misses --json log output (2.53) and --nbd-timeout (2.56), which nc-backup
+# needs.
+VIRTNBDBACKUP_VERSION="${VIRTNBDBACKUP_VERSION:-2.57}"
 PKGS=(libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit nbdkit-plugin-python swtpm swtpm-tools openssh-server curl)
 
 # Extra public key authorized for root (a separate nc-backup server).

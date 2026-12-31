@@ -259,6 +259,7 @@ nc-backup recognises these in a job's log and puts the fix in its `error`:
 | `does not support required backup features` | The hypervisor's libvirt lacks backup support. Enable it, or use `copy`. |
 | `not found in backing chain` | libvirt checkpoints without bitmaps. `virsh checkpoint-delete <domain> --checkpointname <cp> --metadata`, then a full. |
 | `missing or broken bitmap`, `Failed to redefine checkpoints` | A saved checkpoint's bitmap is gone. Remove `<repository>/<uuid>/checkpoints`, then a full; use `copy` for images without bitmaps. |
+| `nbd_pread: … Connection timed out`, `Error in the pull function` | The NBD connection to the hypervisor was lost or stalled longer than `runner.nbd_timeout` (120 s). Check the network to the hypervisor's NBD address, then run the job again. |
 | `Bitmap inconsistency detected` | virtnbdbackup falls back to a full itself; if it recurs, delete the libvirt checkpoints (`virsh checkpoint-delete … --metadata`), then a full. |
 
 ## Repository out of space

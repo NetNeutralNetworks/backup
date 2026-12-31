@@ -44,6 +44,7 @@ def test_bounds_are_checked_at_the_gateway():
         {"backup": {"min_free_percent": 101}},
         {"system": {"repository_refresh_seconds": 1}},
         {"runner": {"discovery_timeout": 0}},
+        {"runner": {"nbd_timeout": 2_147_484}},
         {"notifications": {"warning_threshold": 0}},
     ]:
         with pytest.raises(ValidationError):

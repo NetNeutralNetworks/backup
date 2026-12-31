@@ -641,6 +641,28 @@ def test_port_in_use_classified_ahead_of_the_apparmor_hint(tmp_path):
     assert failure.remediation == "reallocate-port-retry"
 
 
+def test_lost_nbd_connection_is_classified(tmp_path):
+    """libnbd's errors once the kernel drops the connection: plain and TLS."""
+    jm = _mgr(tmp_path)
+    for error in (
+        "nbd_pread: recv: Connection timed out (ETIMEDOUT)",
+        "nbd_pread: gnutls_record_recv: Error in the pull function.",
+    ):
+        job = _port_job(20000)
+        message = f"Disk backup failed: [{error}]"
+        jm._note_output(job, message, parse_log_record(json_record(message, "ERROR")))
+        assert job.failure is not None and job.failure.name == "nbd-connection-lost"
+        assert job.failure.remediation is None
+    # the tools' own connection retries are not a failure
+    job = _port_job(20000)
+    message = (
+        "Waiting for NBD Server connection, Retry: 0 [Unable to connect nbd "
+        "server: nbd_connect_uri: connect: Connection timed out (ETIMEDOUT)]"
+    )
+    jm._note_output(job, message, parse_log_record(json_record(message, "INFO")))
+    assert job.failure is None
+
+
 def test_exec_phase_reads_json_log_records(tmp_path):
     """The tools log one JSON record per line (`--json`). Records become log
     lines in the tools' plain layout; progress bars and other plain text still
