@@ -100,8 +100,9 @@ RBD="/snap/bin/microceph.rbd"
 
 # CloudStack: a management server from the official packages (the image of a
 # CloudStack committer, pinned by digest) and its database, in two containers.
-# A fresh install's login is admin/password, so the port is published on
-# loopback unless CLOUDSTACK_BIND says otherwise.
+# The admin's password is made here and kept in the management server's
+# container; the port is published on loopback unless CLOUDSTACK_BIND says
+# otherwise.
 CLOUDSTACK_IMAGE="${CLOUDSTACK_IMAGE:-weizhouapache/cloudstack-management:4.23.0.0-ubuntu26@sha256:8c1a8e468781d9ba202e1423000e97a5faeafe1f09c7a94e5c56f769c89b0fd3}"
 CLOUDSTACK_DB_IMAGE="${CLOUDSTACK_DB_IMAGE:-mysql:8.4}"
 CLOUDSTACK_NAME="${CLOUDSTACK_NAME:-nc-backup-cloudstack}"
@@ -900,14 +901,40 @@ cs_wait() {
   done
 }
 
-# A session as admin, by the fresh install's password.
-cs_login() {
+# The admin's password, in the management server's container (root only).
+CS_ADMIN_PASSWORD_FILE=/etc/cloudstack/management/lab-admin-password
+
+cs_admin_password() { "$DOCKER" exec "$CLOUDSTACK_NAME" cat "$CS_ADMIN_PASSWORD_FILE"; }
+
+# A session as admin. The password reaches curl through a file, not a command line.
+cs_session() {  # <file holding the password>
   local reply
   CS_JAR="${CS_JAR:-$(mktemp)}"
   trap 'rm -f "$CS_JAR"' EXIT
-  reply="$(curl -fsS -c "$CS_JAR" -d 'command=login&username=admin&password=password&response=json' "$(cs_url)")"
+  reply="$(curl -fsS -c "$CS_JAR" -d 'command=login&username=admin&response=json' \
+    --data-urlencode "password@$1" "$(cs_url)")" || return 1
   CS_SESSION="$(json 'd["loginresponse"]["sessionkey"]' <<<"$reply")"
   CS_ADMIN_ID="$(json 'd["loginresponse"]["userid"]' <<<"$reply")"
+}
+
+# A fresh install's admin has the password every CloudStack install starts
+# with: replace it by a random one before anything else is done as admin.
+cs_login() {
+  local initial=password
+  if ! "$DOCKER" exec "$CLOUDSTACK_NAME" test -s "$CS_ADMIN_PASSWORD_FILE"; then
+    cs_session <(printf %s "$initial") || die "no admin password in ${CLOUDSTACK_NAME}, and the install's own is refused."
+    openssl rand -hex 16 | tr -d '\n' | "$DOCKER" exec -i "$CLOUDSTACK_NAME" \
+      sh -c 'umask 077; cat >"$1"' sh "$CS_ADMIN_PASSWORD_FILE"
+    # A subshell: a refusal must not leave a password behind that was never set.
+    ( cs_session_call command=updateUser "id=${CS_ADMIN_ID}" "password@"<(cs_admin_password) \
+        "currentpassword@"<(printf %s "$initial") >/dev/null ) || {
+      "$DOCKER" exec "$CLOUDSTACK_NAME" rm -f "$CS_ADMIN_PASSWORD_FILE"
+      die "could not replace the admin's password."
+    }
+    # stderr: cloudstack_env's output is parsed
+    log "Replaced the CloudStack admin's password by a random one." >&2
+  fi
+  cs_session <(cs_admin_password) || die "CloudStack refused the admin login."
 }
 
 # Each argument is name=value, or name@file to read the value from a file.
@@ -985,7 +1012,7 @@ step_cloudstack() {
     "$DOCKER" restart "$CLOUDSTACK_NAME" >/dev/null
     cs_wait
   fi
-  log "CloudStack ready: API $(cs_url), UI $(cs_url | sed 's|/api$||')/ (admin / password). Keys: make cloudstack-env"
+  log "CloudStack ready: API $(cs_url), UI $(cs_url | sed 's|/api$||')/ (admin; password: ${DOCKER} exec ${CLOUDSTACK_NAME} cat ${CS_ADMIN_PASSWORD_FILE}). Keys: make cloudstack-env"
 }
 
 # The KVM agent on this machine: run in the guest hypervisor. CloudStack's

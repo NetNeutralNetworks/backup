@@ -107,7 +107,7 @@ ceph-purge: _root ## Remove the cluster with all its data: CONFIRM=yes
 
 ## CloudStack (management server and database containers, a guest hypervisor, a zone; root and docker)
 #   CLOUDSTACK_PORT=8080          API on http://127.0.0.1:<port>/client/api, UI on …/client/
-#   CLOUDSTACK_BIND=127.0.0.1     publish address (the login is a fresh install's admin / password)
+#   CLOUDSTACK_BIND=127.0.0.1     publish address
 #   CLOUDSTACK_IMAGE=<ref>        management server image (default: 4.23.0.0, pinned by digest)
 #   CS_NET_IP=10.252.0.1          this machine on the management network (a /24, bridge cloudbr0;
 #                                 the management server is .2, the guest hypervisor .10)

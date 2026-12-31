@@ -2184,7 +2184,8 @@ behaviour.
     cephx user for CloudStack primary storage.
   - `cloudstack`: a CloudStack 4.23 management server and its database in two
     containers (official packages, unprivileged), admin API keys from
-    `cloudstack-env`, on the management network: the containers' Docker
+    `cloudstack-env`, the admin's password replaced by a random one kept in
+    the management server's container, on the management network: the containers' Docker
     network on bridge `cloudbr0`, which agents reach directly, so the server
     sees the address each agent's certificate is for.
     `cloudstack-zone` adds a disabled zone with one KVM host and the
