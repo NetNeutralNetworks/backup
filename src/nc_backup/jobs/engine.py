@@ -124,6 +124,7 @@ class BackupSpec:
     # reads neither the URI's userinfo nor its keyfile=, so both are passed here.
     ssh_user: str | None = None
     ssh_private_key: str | None = None
+    nbd_timeout: int = 120  # --nbd-timeout (runner.nbd_timeout)
 
 
 @dataclass
@@ -148,6 +149,7 @@ class RestoreSpec:
     # --ssh-private-key (see BackupSpec).
     ssh_user: str | None = None
     ssh_private_key: str | None = None
+    nbd_timeout: int = 120  # --nbd-timeout (runner.nbd_timeout)
 
 
 def build_restore_argv(spec: RestoreSpec) -> list[str]:
@@ -170,7 +172,7 @@ def build_restore_argv(spec: RestoreSpec) -> list[str]:
     ]
     if spec.nbd_ip:  # omit for local (unix-socket) restores; see build_backup_argv
         argv += ["--nbd-ip", spec.nbd_ip]
-    argv += ["--nbd-port", str(spec.nbd_port)]
+    argv += ["--nbd-port", str(spec.nbd_port), "--nbd-timeout", str(spec.nbd_timeout)]
     if spec.until:
         argv += ["-u", spec.until]
     if spec.disk:
@@ -305,6 +307,9 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
     argv += [
         "--nbd-port",
         str(spec.nbd_port),
+        # also without --nbd-ip: the URI alone may name a remote hypervisor
+        "--nbd-timeout",
+        str(spec.nbd_timeout),
         "--domain",
         spec.domain,
         "--output",

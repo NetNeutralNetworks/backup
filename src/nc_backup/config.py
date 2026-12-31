@@ -945,6 +945,9 @@ class RunnerConfig(_Model):
     # Wall-clock ceiling for a run; past it the job is cancelled via the normal
     # SIGTERM→SIGKILL path and marked failed. None = no limit.
     job_timeout: float | None = Field(default=None, gt=0)
+    # --nbd-timeout: seconds a stalled NBD (TCP) connection may last before the
+    # run fails. 0 = wait forever. In milliseconds it must fit a C int.
+    nbd_timeout: int = Field(default=120, ge=0, le=2_147_483)
 
 
 class CoreConfig(_Model):

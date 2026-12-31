@@ -75,6 +75,7 @@ class FleetSystemPatch(_Section):
 class FleetRunnerPatch(_Section):
     discovery_timeout: float | None = Field(default=None, gt=0)
     job_timeout: float | None = Field(default=None, gt=0)
+    nbd_timeout: int | None = Field(default=None, ge=0, le=2_147_483)
 
 
 class FleetConfigPatch(_Section):

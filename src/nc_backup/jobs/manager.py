@@ -141,6 +141,22 @@ _FAILURE_CLASSES: tuple[_FailureClass, ...] = (
             "remove the VM's checkpoints directory and run a fresh full"
         ),
     ),
+    # libnbd's error when the kernel drops the connection (--nbd-timeout); over
+    # TLS it reports any failed read or write of the socket this way. Not
+    # nbd_connect_*: the tools log those while they retry the connection.
+    _FailureClass(
+        name="nbd-connection-lost",
+        pattern=re.compile(
+            r"nbd_(?!connect)\w+: .*(timed out|Error in the (pull|push) function)",
+            re.IGNORECASE,
+        ),
+        hint=(
+            "the NBD data connection to the hypervisor was lost or stalled for "
+            "longer than runner.nbd_timeout; check the network between the "
+            "backup server and the hypervisor's NBD address, then run the job "
+            "again"
+        ),
+    ),
     # Before apparmor-socket: libvirt reports a busy TCP port as "Failed to bind
     # socket to <ip>:<port>: Address already in use", which that class's pattern
     # also matches — first match wins, so this must come first.

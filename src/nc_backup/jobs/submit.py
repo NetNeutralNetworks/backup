@@ -703,6 +703,7 @@ class JobSubmitMixin:
                     nbd_ip=hv.nbd_ip or hv.fqdn,
                     nbd_port=job.nbd_port or 0,
                     nbd_tls=hv.nbd_tls,
+                    nbd_timeout=cfg.config.runner.nbd_timeout,
                     until=until,
                     define=define,
                     name=name,
@@ -1141,6 +1142,7 @@ class JobSubmitMixin:
             nbd_ip=hv.nbd_ip or hv.fqdn,
             nbd_port=nbd_port,
             nbd_tls=hv.nbd_tls,
+            nbd_timeout=cfg.config.runner.nbd_timeout,
             output_dir=output_dir,
             # A copy is a standalone full with NO checkpoints/bitmaps (all a
             # qcow2-v2 image supports). It must NOT share the per-VM checkpoint
