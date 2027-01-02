@@ -138,6 +138,7 @@ class Job:
     # marker when it starts a new chain (full/copy).
     compress: bool = False
     compress_level: int | None = None
+    compress_chunk_size: int | None = None
     # Whether this backup also covers raw (non-qcow2) disks; recorded into the
     # per-VM meta.json on success so an orphan's last-known identity is complete.
     raw: bool = False

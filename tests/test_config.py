@@ -182,6 +182,19 @@ def test_compress_level_requires_compress():
             )
 
 
+def test_compress_chunk_size_is_a_multiple_of_64k_with_compress():
+    uuid = "00000000-0000-0000-0000-000000000000"
+    for size in (65536, 196608, 4 * 1024**2, 32 * 1024**2):
+        vm = Vm(uuid=uuid, compress=True, compress_chunk_size=size)
+        assert vm.compress_chunk_size == size
+    assert Vm(uuid=uuid, compress=True).compress_chunk_size is None
+    for bad in (0, 4096, 65537, 100_000, 32 * 1024**2 + 65536, -65536):
+        with pytest.raises(ValidationError):
+            Vm(uuid=uuid, compress=True, compress_chunk_size=bad)
+    with pytest.raises(ValidationError, match="only valid when compress is true"):
+        Vm(uuid=uuid, compress_chunk_size=65536)
+
+
 def test_nbd_port_range_must_not_be_inverted():
     """An inverted range can never allocate, so reject it at load rather than
     failing every backup at launch."""

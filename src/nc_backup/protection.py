@@ -81,6 +81,7 @@ def _effective(
         merged.pop("rotation", None)
     if not merged.get("compress"):
         merged.pop("compress_level", None)
+        merged.pop("compress_chunk_size", None)
     vm = Vm.model_validate(
         {
             "uuid": candidate.uuid,

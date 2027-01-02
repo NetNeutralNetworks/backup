@@ -163,6 +163,7 @@ def write_chain_meta(
     *,
     engine: str = "virtnbd",
     disks: dict[str, str] | None = None,
+    compress_chunk_size: int | None = None,
 ) -> None:
     """Record how a chain was written in its `chain.meta.json` (best-effort).
 
@@ -182,6 +183,8 @@ def write_chain_meta(
     }
     if disks is not None:
         payload["disks"] = disks
+    if compress_chunk_size is not None:
+        payload["compress_chunk_size"] = compress_chunk_size
     try:
         _persist_meta(chain_dir, payload, _CHAIN_META)
     except OSError as exc:

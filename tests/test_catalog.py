@@ -538,6 +538,9 @@ def test_chain_meta_roundtrip_and_absent(tmp_path):
     meta = catalog.read_chain_meta(d)
     assert meta == {"engine": "virtnbd", "compress": True, "compress_level": 12}
 
+    catalog.write_chain_meta(d, True, 1, compress_chunk_size=65536)
+    assert catalog.read_chain_meta(d)["compress_chunk_size"] == 65536
+
     catalog.write_chain_meta(d, compress=False, compress_level=None)
     assert catalog.read_chain_meta(d)["compress"] is False
 

@@ -1048,6 +1048,7 @@ class JobManager(
                         job.output_dir,
                         job.compress,
                         job.compress_level,
+                        compress_chunk_size=job.compress_chunk_size,
                     )
                 # Refresh the per-VM last-known identity (any level), so a
                 # VM later removed from config still shows a name as an

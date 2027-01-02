@@ -31,7 +31,8 @@ and configuration.
 ### Requirements
 
 - `virtnbdbackup` **≥ 2.58** on whatever host runs the runner (needed for
-  `virtnbdmap -a`)
+  `virtnbdmap -a`); `compress_chunk_size` needs one with `--chunk-size`, to
+  write the backup and to restore it
 - `libvirt-clients` (`virsh`) for discovery and recovery.
 - For Ceph RBD VMs: `rbd` (`ceph-common`, Ceph 12.1 Luminous or later: restore
   passes `import-diff --sparse-size`) **on the hypervisor**, reachable as root
@@ -98,6 +99,8 @@ clusters:
 type: auto | copy                # auto
 compress: false                  # lz4; zstd for Ceph RBD disks
 compress_level: <1-16>           # with compress only; 1 when left out
+compress_chunk_size: <bytes>     # with compress only, file disks: --chunk-size, a multiple
+                                 # of 65536 up to 33554432 (32 MiB: the service's limit, and the tool's when left out)
 raw: false                       # also back up raw (non-qcow2) disks: full/copy only
 verify: true                     # post-backup verify phase
 schedule: "<5-field cron>"       # unset: manual only
@@ -117,7 +120,7 @@ repository: <name>               # unset: the default repository
   own entry. A setting a level writes, `null` included, is set there; one it
   leaves out is inherited. Saved config keeps only the settings each level
   sets. Across levels, `rotation` is dropped for a `copy` VM and
-  `compress_level` when `compress` is off.
+  `compress_level` and `compress_chunk_size` when `compress` is off.
 - **Config as written and as backed up.** The API edits the config as written
   (`/clusters…`). Jobs, schedules, the catalog and `GET /inventory` use it as
   backed up: every protected VM with its effective settings, and a zone's hosts
@@ -283,10 +286,13 @@ points; multiple chains coexist in one rotation period.
 Each chain's base (full/copy) records the engine (`virtnbd` | `rbd`) and the
 compression it was written with in a `chain.meta.json` marker in the chain
 folder (`catalog.chain_engine`). The marker drives the engine decision above;
-an unmarked chain reads as `virtnbd`. A change of `compress` or
-`compress_level` keeps the chain: every data file says by itself how it is
+an unmarked chain reads as `virtnbd`. A change of `compress`,
+`compress_level` or `compress_chunk_size` keeps the chain: every data file says by itself how it is
 stored, so a chain may hold plain and compressed files and is restored, verified and
-mounted the same.
+mounted the same. `compress_chunk_size` is how much disk data goes into one
+lz4 frame: a read of a mapped backup unpacks a whole frame, so smaller frames
+make a mount faster and the backup a little larger. It does not apply to Ceph
+RBD disks, whose backup job says so and leaves it out.
 
 ---
 
@@ -477,7 +483,8 @@ backup_server:          # the API service (runs when `serve-api` starts)
                               max_concurrent_backups, hosts },
                 protection: { mode, exclude, skip_stopped, settings,
                               rules:[{name, match, exclude, settings}] },
-                vms:[{uuid, name, disks, type, compress, compress_level, raw, verify,
+                vms:[{uuid, name, disks, type, compress, compress_level,
+                      compress_chunk_size, raw, verify,
                       schedule, rotation, retention, threshold, repository}] } ]
   virtual_infrastructure: [ { type: cloudstack, name, url, api_key, secret_key, ca_cert } ]
 

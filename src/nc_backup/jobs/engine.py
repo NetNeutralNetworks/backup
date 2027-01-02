@@ -119,6 +119,7 @@ class BackupSpec:
     threshold: int | None = None  # --threshold: min changed bytes to run an inc/diff
     # lz4 level for --compress; None → DEFAULT_COMPRESS_LEVEL
     compress_level: int | None = None
+    compress_chunk_size: int | None = None  # --chunk-size; None → the tool's
     # SSH user/key for virtnbdbackup's own (paramiko) session → --ssh-user /
     # --ssh-private-key. That session is separate from the libvirt transport and
     # reads neither the URI's userinfo nor its keyfile=, so both are passed here.
@@ -328,6 +329,8 @@ def build_backup_argv(spec: BackupSpec) -> list[str]:
     ]
     if spec.compress:
         argv.append(f"--compress={spec.compress_level or DEFAULT_COMPRESS_LEVEL}")
+        if spec.compress_chunk_size:
+            argv += ["--chunk-size", str(spec.compress_chunk_size)]
     if spec.nbd_tls:
         argv.append("--tls")
     if spec.start_domain:

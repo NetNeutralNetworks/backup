@@ -346,6 +346,12 @@ class BackupSettings(_Model):
     # disks; None = the default 1. Rejected when compress is false so a stale
     # setting can't linger silently.
     compress_level: int | None = Field(default=None, ge=1, le=16)
+    # Bytes of disk data per lz4 frame (virtnbdbackup --chunk-size), for file
+    # disks only: a multiple of 64 KiB up to 32 MiB, this service's limit. None =
+    # the tool's 32 MiB. Smaller frames map faster and compress a little less.
+    compress_chunk_size: int | None = Field(
+        default=None, ge=65536, le=33554432, multiple_of=65536
+    )
     raw: bool = False  # also back up raw disks (virtnbdbackup --raw): full/copy only
     # Run the post-backup verify phase. False still leaves on-demand verify.
     verify: bool = True
@@ -364,8 +370,9 @@ class BackupSettings(_Model):
     @model_validator(mode="after")
     def _validate_settings(self) -> Self:
         # Cross-field rules only; the cron strings themselves are CronExpr-validated.
-        if self.compress_level is not None and not self.compress:
-            raise ValueError("compress_level: only valid when compress is true")
+        for name in ("compress_level", "compress_chunk_size"):
+            if getattr(self, name) is not None and not self.compress:
+                raise ValueError(f"{name}: only valid when compress is true")
         if self.type == BackupType.COPY:
             if self.rotation is not None:
                 raise ValueError(
