@@ -234,20 +234,25 @@ def build_local_chain_argv(
 
 def build_map_argv(
     command_template: str,
-    data_files: list[Path],
+    source: Path,
     device: str,
     *,
+    disk: str | None = None,
+    until: str | None = None,
     listen_port: int | None = None,
     backup_dir: Path = Path("/"),
     uuid: str = "",
 ) -> list[str]:
     """virtnbdmap argv: map a chain to an NBD block device for read-only browsing.
 
-    `data_files` is the chain — base image first, then increments up to the
-    restore point — passed as one comma-separated `-f` value. Reads come from
-    the newest file holding each block; writes go to an nbdkit copy-on-write
-    overlay, so the backup files are never modified. Fewer increments = an
-    earlier point in time.
+    With `disk`, `source` is the chain folder and virtnbdmap finds that disk's
+    files itself (`-a`): the base, the increments, and the newest differential
+    taken since the last one. `until` ends them earlier: a checkpoint
+    (`virtnbdbackup.2`) or the name of a data file. Without `disk`, `source` is
+    one data file, mapped by itself: the base, for which nothing of a later
+    backup is read. Reads come from the newest file holding each block; writes
+    go to an nbdkit copy-on-write overlay, so the backup files are never
+    modified.
 
     `listen_port` (`-p`) MUST be distinct per mount: nbdkit defaults to the standard
     NBD port 10809, so a second mount would fail with "Address already in use".
@@ -259,10 +264,12 @@ def build_map_argv(
     prefix = command_template.format(
         backup_dir=backup_dir, ssh_dir=Path("/"), hostname="", uuid=uuid
     )
-    argv = shlex.split(prefix) + [
-        "--json",
-        "-f",
-        ",".join(str(f) for f in data_files),
+    argv = shlex.split(prefix) + ["--json", "-f", str(source)]
+    if disk is not None:
+        argv += ["-a", "--disk", disk]
+        if until is not None:
+            argv += ["--until", until]
+    argv += [
         "-d",
         device,
         # nbdkit's request size limit: virtnbdmap's default 4096 splits every

@@ -8,7 +8,8 @@
 #
 # virtnbdbackup comes from its own pinned .deb, not the Ubuntu archive, which
 # lags behind --ssh-private-key (2.47), qemu+tls (2.48), --json (2.53),
-# mapping compressed backups (2.54) and --nbd-timeout (2.56).
+# mapping compressed backups (2.54), --nbd-timeout (2.56) and virtnbdmap -a
+# (2.58).
 # Installed via apt so
 # its compiled deps resolve from the archive. It runs on the system Python;
 # nc-backup only shells out to it, so the service gets its own venv.
@@ -39,9 +40,20 @@ RUN pip install --no-cache-dir /build \
 ########################################################################
 FROM ubuntu:26.04 AS downloader
 
-# Pinned release, must be >= 2.56. Override: --build-arg VIRTNBDBACKUP_VERSION=x
-ARG VIRTNBDBACKUP_VERSION=2.57
+# Pinned release, must be >= 2.58. Override: --build-arg VIRTNBDBACKUP_VERSION=x
+ARG VIRTNBDBACKUP_VERSION=2.58
 ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb /downloads/virtnbdbackup.deb
+
+# TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/336 is
+# open: the .deb is built from this commit of our fork instead (upstream's
+# unreleased 2.59 with the pull request's --chunk-size).
+# Both set empty: the release above. Empty them once the pull request is
+# merged or declined.
+ARG VIRTNBDBACKUP_REPO=NetNeutralNetworks/virtnbdbackup
+ARG VIRTNBDBACKUP_REF=2bc4467d2aff0585fbeb3a54ac33dd7ca30cdd92
+COPY deploy/virtnbdbackup-deb.sh /usr/local/bin/
+RUN [ -z "${VIRTNBDBACKUP_REPO}${VIRTNBDBACKUP_REF}" ] \
+    || virtnbdbackup-deb.sh "$VIRTNBDBACKUP_REPO" "$VIRTNBDBACKUP_REF" /downloads/virtnbdbackup.deb
 
 ########################################################################
 # Runtime

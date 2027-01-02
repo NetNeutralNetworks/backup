@@ -2,6 +2,8 @@ import datetime
 import os
 import subprocess
 
+import pytest
+
 from nc_backup.repository import catalog
 
 UTC = datetime.UTC
@@ -189,6 +191,36 @@ def test_list_chains_single_full_is_one_point(tmp_path):
     assert chains[0]["restore_points"] == []  # no --until token to pick
     assert chains[0]["restore_point_times"] == {}
     assert chains[0]["points"] == 1
+
+
+@pytest.mark.parametrize(
+    "engine, differential, base",
+    [
+        ("virtnbd", "1798716534", "virtnbdbackup.0"),
+        ("rbd", "ncbackup.0-1798716534", "ncbackup.0"),
+    ],
+)
+def test_the_base_is_a_restore_point(tmp_path, engine, differential, base):
+    """Alone it is the chain's latest state and not listed; under a
+    differential it is listed."""
+    d = _seed(tmp_path, "u1", "r", "c", files=("vda.full.data",))
+    if engine == "rbd":
+        catalog.write_chain_meta(d, False, None, engine="rbd", disks={"vda": "p/i"})
+    os.utime(d / "vda.full.data", (1_700_000_000, 1_700_000_000))
+    other = "ncbackup.0" if engine == "virtnbd" else "virtnbdbackup.0"
+    for listed in ([], [base]):
+        chain = catalog.list_chains(tmp_path, "u1")[0]
+        assert chain["restore_points"] == listed
+        assert catalog.restore_points(tmp_path, "u1", "r", "c") == listed
+        assert list(chain["restore_point_times"].items()) == [
+            (p, catalog._iso(1_700_000_000)) for p in listed
+        ]
+        assert catalog.is_restore_point(tmp_path, "u1", "r", "c", base)
+        for point in (other, f"{base[:-1]}1", "0", ""):
+            assert not catalog.is_restore_point(tmp_path, "u1", "r", "c", point)
+        (d / f"vda.diff.{differential}.data").write_bytes(b"x")
+    assert not catalog.is_restore_point(tmp_path, "u1", "..", "c", base)
+    assert not catalog.is_restore_point(tmp_path, "u1", "r", "none", base)
 
 
 def test_list_chains_absent_vm(tmp_path):

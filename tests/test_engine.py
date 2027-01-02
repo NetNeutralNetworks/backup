@@ -15,23 +15,37 @@ from nc_backup.jobs.engine import (
 )
 
 
-def test_build_map_argv_joins_files():
-    files = [
-        Path("/b/u/r/c/vda.full.data"),
-        Path("/b/u/r/c/vda.inc.virtnbdbackup.1.data"),
-    ]
-    argv = build_map_argv("virtnbdmap", files, "/dev/nbd8")
-    # virtnbdmap takes the chain as one comma-separated -f value.
+def test_build_map_argv_lets_virtnbdmap_find_the_chain():
+    argv = build_map_argv("virtnbdmap", Path("/b/u/r/c"), "/dev/nbd8", disk="vda")
     assert argv == [
         "virtnbdmap",
         "--json",
         "-f",
-        "/b/u/r/c/vda.full.data,/b/u/r/c/vda.inc.virtnbdbackup.1.data",
+        "/b/u/r/c",
+        "-a",
+        "--disk",
+        "vda",
         "-d",
         "/dev/nbd8",
         "-b",
         "4M",
     ]
+    argv = build_map_argv(
+        "virtnbdmap",
+        Path("/b/u/r/c"),
+        "/dev/nbd8",
+        disk="vda",
+        until="virtnbdbackup.2",
+        listen_port=10908,
+    )
+    assert argv[7:9] == ["--until", "virtnbdbackup.2"]
+    assert argv[-2:] == ["-p", "10908"]
+
+
+def test_build_map_argv_maps_one_file_by_itself():
+    argv = build_map_argv("virtnbdmap", Path("/b/u/r/c/vda.full.data"), "/dev/nbd8")
+    assert argv[:4] == ["virtnbdmap", "--json", "-f", "/b/u/r/c/vda.full.data"]
+    assert not {"-a", "--disk", "--until"} & set(argv)
 
 
 def _spec(**over):

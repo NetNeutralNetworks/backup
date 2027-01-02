@@ -66,12 +66,11 @@ virtnbdrestore \
 
 ## Files from a KVM chain
 
-Map a disk to a block device and mount it. Give the full and the incrementals
-up to the point wanted, in order, comma-separated:
+Map a disk to a block device and mount it. `-a` finds the disk's files; leave
+`--until` out for the latest state:
 
 ```bash
-virtnbdmap -d /dev/nbd0 -p 10900 \
-  -f ${CHAIN}/vda.full.data,${CHAIN}/vda.inc.virtnbdbackup.1.data
+virtnbdmap -d /dev/nbd0 -p 10900 -f ${CHAIN} -a --disk vda --until virtnbdbackup.1
 ```
 
 virtnbdmap keeps running. Reads come from the backup files; writes go to a
@@ -128,7 +127,7 @@ API container. It keeps running like virtnbdmap; mount from a second shell the
 same way, and stop it with Ctrl-C:
 
 ```bash
-/opt/venv/bin/python -m nc_backup.ceph.rbdmap -f vda.full.data,vda.inc.ncbackup.1.data -d /dev/nbd0 -p 10900
+/opt/venv/bin/python -m nc_backup.ceph.rbdmap -f ${CHAIN} -a --disk vda --until ncbackup.1 -d /dev/nbd0 -p 10900
 ```
 
 Through the service, an RBD restore writes each disk to a new image

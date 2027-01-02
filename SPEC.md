@@ -30,10 +30,8 @@ and configuration.
 
 ### Requirements
 
-- `virtnbdbackup` **≥ 2.56** on whatever host runs the runner (needed for
-  `--nbd-timeout`; ≥ 2.54 for mapping compressed backups; ≥ 2.53 for `--json`
-  log output, which every run uses; ≥ 2.47 for `--ssh-private-key`, ≥ 2.30 for broken-chain
-  auto-fallback-to-full).
+- `virtnbdbackup` **≥ 2.58** on whatever host runs the runner (needed for
+  `virtnbdmap -a`)
 - `libvirt-clients` (`virsh`) for discovery and recovery.
 - For Ceph RBD VMs: `rbd` (`ceph-common`, Ceph 12.1 Luminous or later: restore
   passes `import-diff --sparse-size`) **on the hypervisor**, reachable as root
@@ -1589,7 +1587,9 @@ distinct `command` events on the stream; suppressed by
   RBD, where it is a libvirt rbd pool from `…/pools?kind=rbd` and defaults to
   each disk's own Ceph pool), `rotation`+`chain` (default latest),
   `repository` (disambiguates a chain in several), `until` (point-in-time
-  checkpoint token, e.g. `virtnbdbackup.2`), `target_cluster` (default: the VM's
+  checkpoint token, e.g. `virtnbdbackup.2`: one of the chain's
+  `restore_points` or the base of a chain that holds nothing else, any other
+  is refused), `target_cluster` (default: the VM's
   own cluster; restores onto another cluster), `target_hypervisor` (default:
   current owner via discovery, else the cluster's first), `mode`
   (`files_only` | `define`, default `define` = `-c -D`, not started; a
@@ -1715,7 +1715,10 @@ distinct `command` events on the stream; suppressed by
   detail from disk. Deleting a chain requires
   `?force=true` and an exclusive VM reservation. Both listings expose a chain's
   `restore_points` (`--until` tokens, derived from `.data` filenames: full = `0`,
-  then each increment's checkpoint name; empty for single-backup chains) and its
+  then each increment's checkpoint name; empty for a chain that holds its full
+  alone, whose base (`virtnbdbackup.0`, `ncbackup.0` for RBD) a restore or a
+  mount takes all the same; a differential is no point, but under one the full
+  is listed) and its
   `disks` (target devs), and its `engine`; the chain list also gives an RBD
   chain's `ceph_pools` (the Ceph pools of its images). Raw disks are always full-copied
   (dirty bitmaps are qcow2-only).
@@ -1726,7 +1729,12 @@ distinct `command` events on the stream; suppressed by
   point?, disk?}` maps one disk of a chain to a `/dev/nbdN` with `virtnbdmap`
   (nbdkit COW overlay — the backup files are never modified) and mounts its
   filesystems read-only, returning a `mount_id` + the mounted roots. `disk`
-  defaults to the chain's first; `point` picks a restore point (default: latest).
+  defaults to the chain's first; `point` picks a restore point as a restore's
+  `until` does (default: latest).
+  The mapper finds the disk's files itself (`-a --disk`): the latest state ends
+  with the newest differential taken since the last incremental, and `point`
+  is its `--until`. The base is mapped by its file alone, so a later backup
+  that cannot be read does not keep it from being mounted.
   Then `GET …/mounts/{id}/ls?path=` browses directories and
   `GET …/mounts/{id}/download?path=` streams a single file; `DELETE …/mounts/{id}`
   cancels pending mount commands and waits for teardown before freeing the
@@ -2173,14 +2181,21 @@ behaviour.
 
 ## 15. Deployment
 
-- Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.57
+- Ships as a Docker image (`Dockerfile`) bundling the pinned virtnbdbackup 2.58
   `.deb` + `libvirt-clients` + `qemu-utils`; entrypoint runs `both` / `api` / `gateway`.
+  TEMPORARY, only while https://github.com/abbbi/virtnbdbackup/pull/336 is
+  open: the image builds that `.deb` from a pinned commit of our fork instead
+  (upstream's unreleased 2.59 with the pull request's `--chunk-size`), with
+  `deploy/virtnbdbackup-deb.sh`. Revert once the pull request is merged or
+  declined.
 - Or install the package (`pip install .`) and run `serve-api` / `serve-gateway`.
 - `scripts/Makefile` builds a lab on a throwaway machine or CI runner, each
   part by its own target (`make -C scripts help`):
   - `hypervisor`: libvirt/qemu with guest VMs exercising the backup paths, SSH
     to `root@localhost`, and the example configs
     (`scripts/hypervisor-api-config.yaml`, `hypervisor-gateway-config.yaml`).
+    virtnbdbackup is the image's: the lab reads the `Dockerfile`'s pins and
+    installs that release, or builds that commit of the fork.
   - `ceph`: a single-node Ceph cluster (MicroCeph snap; loop-file OSDs, or the
     disks in `CEPH_OSD_DISKS`) with an RBD-backed guest, and a separate pool +
     cephx user for CloudStack primary storage.

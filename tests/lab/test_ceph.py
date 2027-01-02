@@ -934,7 +934,9 @@ def test_browse_a_backup(tmp_path, compress):
             assert rbddiff.read_index(path) == rbddiff.read(path)
             assert bool(rbddiff.read_index(path).frames) is compress
         mapper = subprocess.Popen(
-            rbdmap.argv(files, "/dev/nbd15", 10915), stdout=subprocess.PIPE, text=True
+            rbdmap.argv(chain, "/dev/nbd15", 10915, disk="vda"),
+            stdout=subprocess.PIPE,
+            text=True,
         )
         assert rbdmap.DONE in json.loads(mapper.stdout.readline())["message"]
         size = rbddiff.read(files[-1]).size

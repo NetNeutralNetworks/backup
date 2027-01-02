@@ -820,6 +820,27 @@ def test_differential_adds_to_the_anchor_and_leaves_it(tmp_path, monkeypatch, la
     )
 
 
+def test_the_base_is_restored_from_under_a_differential(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path)
+    cluster = cfg.clusters[0]
+
+    async def scenario():
+        full = await _backup(jm, cfg)
+        await _backup(jm, cfg, "diff")
+        job = await jm.submit_restore(cluster, cluster.vms[0], until="ncbackup.0")
+        await job.done.wait()
+        return full.output_dir, job
+
+    chain, job = asyncio.run(scenario())
+    assert catalog.restore_points(
+        tmp_path / "b", UUID, chain.parent.name, chain.name
+    ) == ["ncbackup.0"]
+    assert (job.status, job.error) == ("succeeded", None)
+    # Both images from the full's snapshot alone.
+    assert [i[1] for i in lab.imports()] == [f"ncbackup-{chain.name}-0"] * 2
+
+
 def test_restore_with_a_differential_uses_the_state_saved_with_it(
     tmp_path, monkeypatch, lab
 ):

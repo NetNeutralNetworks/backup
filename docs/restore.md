@@ -79,7 +79,8 @@ nbctl jobs cancel <job-id>
 - `--mode`: `define` (default) or `files_only` on a KVM cluster; `new_vm`,
   `volumes`, `replace` or `files_only` in a zone.
 - `--until` takes a point from `restore_points` (`virtnbdbackup.N`, or
-  `ncbackup.N` for RBD). Without `--rotation`/`--chain` the newest chain of
+  `ncbackup.N` for RBD). A chain with one backup lists none; its `….0` is
+  taken all the same. Without `--rotation`/`--chain` the newest chain of
   any repository is used; `--repository` picks one when a chain is in several.
 - `--pool` is required for a file chain. For an RBD chain it is a libvirt rbd
   pool (`--list rbd-pools`); without it each disk goes to its own Ceph pool.

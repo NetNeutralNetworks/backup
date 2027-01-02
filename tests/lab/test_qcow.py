@@ -232,8 +232,9 @@ def test_compression_switched_within_a_chain(tmp_path):
             if fmt == "raw":  # the chain's data disk, mapped as a mount maps it
                 argv = engine.build_map_argv(
                     cfg.config.runner.map_command,
-                    files,
+                    chain,
                     image,
+                    disk="vdb",
                     listen_port=10915,
                     backup_dir=tmp_path / "repo",
                     uuid=QCOW_TWO,

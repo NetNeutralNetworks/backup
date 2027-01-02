@@ -288,9 +288,13 @@ def saved_definition(chain_dir: pathlib.Path, until: str | None = None) -> str:
     """The domain XML saved with restore point `until`, or the newest one.
     Raises ValueError when the chain has none to read."""
     configs = {p.name: p for p in chain_dir.glob("vmconfig.*.xml")}
+    name = f"vmconfig.{until}.xml"
+    # A copy is its chain's base, saved under its level.
+    if until and until.endswith(".0") and name not in configs:
+        name = "vmconfig.copy.xml"
     try:
         config = (
-            configs[f"vmconfig.{until}.xml"]
+            configs[name]
             if until
             else max(configs.values(), key=lambda p: p.stat().st_mtime)
         )
@@ -347,67 +351,59 @@ def rbd_dump(
     return records
 
 
+def _point_name(meta: dict[str, Any]) -> str:
+    """What a chain's restore points are named after, by its engine."""
+    return rbd.POINT_NAME if meta.get("engine") == "rbd" else "virtnbdbackup"
+
+
 def _points_from_matches(
-    matches: Iterable[re.Match[str]], *, incomplete: bool = False
+    matches: Iterable[re.Match[str]], name: str, *, incomplete: bool = False
 ) -> list[str]:
     """Checkpoint tokens valid as `virtnbdrestore --until`, oldest → newest.
 
-    The base full/copy is checkpoint 0 (`<name>.0`); each inc/diff embeds its
-    own checkpoint name. Returns [] for a single-backup chain (no increments) —
-    there's no intermediate point to pick, so "the whole chain" is the only
-    option.
+    The base full/copy is checkpoint 0 (`<name>.0`); each inc embeds its own
+    checkpoint name. A differential is no point, but with one the base is no
+    longer the chain's latest state. Returns [] for a chain that holds its
+    base alone — there's no other point to pick, so "the whole chain" is the
+    only option.
     """
     has_base = False
-    base_name: str | None = None
+    more = incomplete
     incs: dict[int, str] = {}
     for m in matches:
         if m.group("level") in ("full", "copy"):
             has_base = True
         elif m.group("cpt"):
+            more = True
             cpt = m.group("cpt")
             try:
                 n = int(cpt.rsplit(".", 1)[1])
             except IndexError, ValueError:
                 continue
             incs[n] = cpt
-            base_name = base_name or cpt.rsplit(".", 1)[0]
-    if has_base and incomplete and not incs:
-        return [f"{rbd.POINT_NAME}.0"]
-    if not has_base or not incs:
+            name = cpt.rsplit(".", 1)[0]
+    if not has_base or not more:
         return []
-    return [f"{base_name}.0"] + [incs[n] for n in sorted(incs)]
+    return [f"{name}.0"] + [incs[n] for n in sorted(incs)]
 
 
 def _point_times(
-    files: Iterable[tuple[str, float]], *, incomplete: bool = False
+    files: Iterable[tuple[str, float]], points: list[str]
 ) -> dict[str, float]:
-    """Map each restore-point token to when it was written (epoch seconds).
+    """When each of `points` was written (epoch seconds).
 
     A point's data spans one `.data` file per disk, written together; use the
-    newest mtime among them. Tokens match `_points_from_matches` (base →
-    "<name>.0", increments → their checkpoint token) so the two align; returns
-    {} for a chain with no increments (no intermediate point to date).
+    newest mtime among them. The base is the first of `points`.
     """
-    has_base = False
-    base_name: str | None = None
-    base_mtime = 0.0
-    inc_mtime: dict[str, float] = {}
-    for name, mtime in files:
-        m = _DATA_FILE_RE.match(name)
+    times: dict[str, float] = {}
+    for file_name, mtime in files:
+        m = _DATA_FILE_RE.match(file_name)
         if not m:
             continue
-        if m.group("level") in ("full", "copy"):
-            has_base = True
-            base_mtime = max(base_mtime, mtime)
-        elif cpt := m.group("cpt"):
-            inc_mtime[cpt] = max(inc_mtime.get(cpt, 0.0), mtime)
-            base_name = base_name or cpt.rsplit(".", 1)[0]
-    times: dict[str, float] = {}
-    if incomplete and not base_name:
-        base_name = rbd.POINT_NAME
-    if has_base and base_name is not None:
-        times[f"{base_name}.0"] = base_mtime
-    times.update(inc_mtime)
+        base = m.group("level") in ("full", "copy")
+        token = points[0] if base and points else m.group("cpt")
+        if token in points:
+            times[token] = max(times.get(token, 0.0), mtime)
     return times
 
 
@@ -430,18 +426,39 @@ def _point_count_from_matches(matches: Iterable[re.Match[str]]) -> int:
     return 1 + len(cpts) if has_base else 0
 
 
+def _read_points(
+    backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str
+) -> tuple[list[str], str | None]:
+    """A chain's restore points and, when it has a base, the base's token."""
+    if not _components_safe(uuid, rotation, chain):
+        return [], None
+    cdir = chain_path(backup_dir, uuid, rotation, chain)
+    if not cdir.is_dir():
+        return [], None
+    meta = read_chain_meta(cdir) or {}
+    matches = _parse_data_files(f.name for f in cdir.iterdir() if f.is_file())
+    valid = _complete_points(meta, matches)
+    name = _point_name(meta)
+    points = _points_from_matches(valid, name, incomplete=len(valid) != len(matches))
+    has_base = any(m.group("level") in ("full", "copy") for m in valid)
+    return points, (points[0] if points else f"{name}.0") if has_base else None
+
+
 def restore_points(
     backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str
 ) -> list[str]:
     """Restore points of a chain on disk (empty if it doesn't exist)."""
-    if not _components_safe(uuid, rotation, chain):
-        return []
-    cdir = chain_path(backup_dir, uuid, rotation, chain)
-    if not cdir.is_dir():
-        return []
-    matches = _parse_data_files(f.name for f in cdir.iterdir() if f.is_file())
-    valid = _complete_points(read_chain_meta(cdir) or {}, matches)
-    return _points_from_matches(valid, incomplete=len(valid) != len(matches))
+    return _read_points(backup_dir, uuid, rotation, chain)[0]
+
+
+def is_restore_point(
+    backup_dir: pathlib.Path, uuid: str, rotation: str, chain: str, point: str
+) -> bool:
+    """Whether a restore or a mount takes `point`: one of the chain's
+    `restore_points`, or the base of a chain that holds nothing else (its
+    latest state, so not listed)."""
+    points, base = _read_points(backup_dir, uuid, rotation, chain)
+    return point in points or point == base
 
 
 def chain_data_files(
@@ -453,18 +470,26 @@ def chain_data_files(
     *,
     until: str | None = None,
 ) -> list[pathlib.Path]:
-    """Ordered `.data` files to hand `virtnbdmap -f` for one disk of a chain.
+    """`disk_data_files` of the chain at `rotation`/`chain`."""
+    if not _components_safe(uuid, rotation, chain):
+        return []
+    return disk_data_files(
+        chain_path(backup_dir, uuid, rotation, chain), disk, until=until
+    )
+
+
+def disk_data_files(
+    cdir: pathlib.Path, disk: str, *, until: str | None = None
+) -> list[pathlib.Path]:
+    """Ordered `.data` files of one disk of the chain in `cdir`.
 
     The base (full/copy) first, then the increments in checkpoint order. `until`
     is a restore-point token from `restore_points` (e.g. `virtnbdbackup.2`, or the
     base `…​.0`); increments past its checkpoint number are dropped. `until=None`
-    maps the whole chain (latest state): for an RBD chain that ends with the
+    is the whole chain (latest state): for an RBD chain that ends with the
     newest differential taken since the last increment. Empty if the disk has
     no base image.
     """
-    if not _components_safe(uuid, rotation, chain):
-        return []
-    cdir = chain_path(backup_dir, uuid, rotation, chain)
     if not cdir.is_dir():
         return []
     base: pathlib.Path | None = None
@@ -547,19 +572,20 @@ def list_chains(
             raw = _parse_data_files(names)
             matches = _complete_points(meta, raw)
             valid = {m.string for m in matches}
+            points = _points_from_matches(
+                matches, _point_name(meta), incomplete=len(matches) != len(raw)
+            )
             entry = {
                 "rotation": period.name,
                 "chain": chain.name,
                 "size_bytes": sum(size for _, size, _ in files),
                 "points": _point_count_from_matches(matches),
-                "restore_points": _points_from_matches(
-                    matches, incomplete=len(matches) != len(raw)
-                ),
+                "restore_points": points,
                 "restore_point_times": {
                     tok: _iso(mt)
                     for tok, mt in _point_times(
                         ((name, ftime) for name, _, ftime in files if name in valid),
-                        incomplete=len(matches) != len(raw),
+                        points,
                     ).items()
                 },
                 "disks": _disks_from_matches(matches),
@@ -641,18 +667,18 @@ def chain_detail(
     raw = _parse_data_files(str(f["name"]) for f in files)
     matches = _complete_points(meta, raw)
     valid = {m.string for m in matches}
+    points = _points_from_matches(
+        matches, _point_name(meta), incomplete=len(matches) != len(raw)
+    )
     return {
         "rotation": rotation,
         "chain": chain,
         "files": files,
-        "restore_points": _points_from_matches(
-            matches, incomplete=len(matches) != len(raw)
-        ),
+        "restore_points": points,
         "restore_point_times": {
             tok: _iso(mt)
             for tok, mt in _point_times(
-                ((name, mtime) for name, _, mtime in stats if name in valid),
-                incomplete=len(matches) != len(raw),
+                ((name, mtime) for name, _, mtime in stats if name in valid), points
             ).items()
         },
         "disks": _disks_from_matches(matches),
