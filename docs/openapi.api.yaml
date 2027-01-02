@@ -3655,7 +3655,9 @@ paths:
 
         aggregate queries — serves gateway snapshot ingest); `uuid` narrows to one
 
-        (VM page header).
+        (VM page header). A protected VM is named as configured, as its jobs are:
+
+        a CloudStack VM''s name is not its domain''s.
 
 
         Needs `metrics.read`.'

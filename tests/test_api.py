@@ -896,6 +896,57 @@ def test_cluster_domains_discovery(tmp_path, monkeypatch):
     assert client.get("/api/v1/clusters/nope/discover").status_code == 404
 
 
+def test_a_protected_vm_is_named_as_configured_but_discovered_by_its_domain(
+    tmp_path, monkeypatch
+):
+    """A CloudStack VM's domain has another name than the VM. The gateway's
+    tables read `/metrics/vms`; discovery keeps what libvirt says, also for a
+    VM another cluster protects."""
+    import nc_backup.hypervisor.discovery as discovery
+
+    web, db, bare, plain = (
+        f"a{n}a{n}a{n}a{n}-1111-1111-1111-111111111111" for n in "1234"
+    )
+    client, _ = _crud_client(tmp_path)
+    for cluster in ("c1", "c2"):
+        client.post(
+            "/api/v1/clusters",
+            json={"name": cluster, "hypervisors": [{"name": "hv1", "fqdn": "x"}]},
+        )
+    for cluster, vm in (
+        ("c1", {"uuid": web, "name": "web"}),
+        ("c2", {"uuid": db, "name": "db"}),
+        ("c1", {"uuid": bare}),
+    ):
+        assert (
+            client.post(f"/api/v1/clusters/{cluster}/vms", json=vm).status_code == 201
+        )
+    domains = {web: "i-2-3-VM", db: "i-2-4-VM", bare: "i-2-5-VM", plain: "plain"}
+    monkeypatch.setattr(
+        discovery,
+        "list_domains",
+        lambda *a, **k: (
+            [discovery.DomainInfo("hv1", u, n, "running") for u, n in domains.items()],
+            [],
+        ),
+    )
+
+    def discovered():
+        data = client.get("/api/v1/clusters/c1/discover?refresh=true").json()
+        return {d["uuid"]: d["name"] for d in data["domains"]}
+
+    def shown():
+        vms = client.get("/api/v1/metrics/vms").json()["vms"]
+        return {v["uuid"]: v["state"]["name"] for v in vms}
+
+    assert discovered() == domains
+    assert shown() == {**domains, web: "web", db: "db"}
+    # No longer protected: its domain's name again.
+    assert client.delete(f"/api/v1/clusters/c1/vms/{web}").status_code == 204
+    assert discovered() == domains
+    assert shown() == {**domains, db: "db"}
+
+
 # ---- backups & jobs (step 4) ----------------------------------------------
 
 
