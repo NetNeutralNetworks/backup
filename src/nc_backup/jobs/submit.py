@@ -445,6 +445,11 @@ class JobSubmitMixin:
         )
         chain_dir = catalog.chain_path(src_repo.dir, vm.uuid, rot, ch)
         is_rbd = catalog.chain_engine(chain_dir) == "rbd"
+        # virtnbdrestore applies the whole chain for a point it does not find.
+        if until is not None and not catalog.is_restore_point(
+            src_repo.dir, vm.uuid, rot, ch, until
+        ):
+            raise ValueError(f"unknown restore point {until!r} for this chain")
         restored = disks or catalog.chain_disks(p.name for p in chain_dir.iterdir())
         for dev in changes.pools:
             if dev not in restored:

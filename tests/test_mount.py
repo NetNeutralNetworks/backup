@@ -199,17 +199,55 @@ def test_rbd_chain_is_mapped_with_rbdmap(tmp_path, monkeypatch):
     monkeypatch.setattr(mount.pathlib.Path, "exists", lambda self: True)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     with pytest.raises(Launched) as launched:
-        asyncio.run(mgr._map_and_mount(session, tmp_path, [cdir / "vda.full.data"]))
+        asyncio.run(mgr._map_and_mount(session, tmp_path, cdir / "vda.full.data"))
     assert launched.value.args[0] == (
         sys.executable,
-        rbdmap.__file__,
+        "-m",
+        rbdmap.__name__,
         "-f",
-        str(cdir / "vda.full.data"),
+        str(cdir),
+        "-a",
+        "--disk",
+        "vda",
         "-d",
         "/dev/nbd8",
         "-p",
         str(mount._MAP_PORT_BASE + 8),
     )
+
+
+@pytest.mark.parametrize(
+    "point, until",
+    [(None, None), ("virtnbdbackup.2", "virtnbdbackup.2")],
+)
+@pytest.mark.parametrize("engine", ["virtnbd", "rbd"])
+def test_chain_is_mapped_up_to_its_point(tmp_path, monkeypatch, point, until, engine):
+    from nc_backup.repository import catalog
+
+    cdir = _chain(tmp_path, "vda")
+    if engine == "rbd":
+        catalog.write_chain_meta(cdir, False, None, engine="rbd", disks={"vda": "p/i"})
+    mgr = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
+    session = make_session(tmp_path)
+    session.point = point
+
+    class Launched(Exception):
+        pass
+
+    async def launch(*argv, **kwargs):
+        raise Launched(argv)
+
+    monkeypatch.setattr(mount.pathlib.Path, "exists", lambda self: True)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    with pytest.raises(Launched) as launched:
+        asyncio.run(mgr._map_and_mount(session, tmp_path, cdir / "vda.full.data"))
+    argv = list(launched.value.args[0])
+    at = argv.index("-f")
+    assert argv[at : at + 5] == ["-f", str(cdir), "-a", "--disk", "vda"]
+    assert (argv[0] == "virtnbdmap") == (engine == "virtnbd")
+    assert ("--until" in argv) == (until is not None)
+    if until is not None:
+        assert argv[argv.index("--until") + 1] == until
 
 
 def test_open_defaults_to_first_disk_and_records_session(tmp_path, monkeypatch):
@@ -426,6 +464,35 @@ def test_open_rejects_unknown_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(mgr, "_map_and_mount", lambda *a, **k: _noop())
     with pytest.raises(MountNotFound):
         asyncio.run(mgr.open(tmp_path, "u1", "r", "c", disk="vdc"))
+
+
+@pytest.mark.parametrize(
+    "engine, differential, base",
+    [
+        ("virtnbd", "1798716534", "virtnbdbackup.0"),
+        ("rbd", "ncbackup.0-1798716534", "ncbackup.0"),
+    ],
+)
+def test_open_takes_the_base_of_a_chain(
+    tmp_path, monkeypatch, engine, differential, base
+):
+    """With nothing after it and with a differential after it."""
+    from nc_backup.repository import catalog
+
+    cdir = _chain(tmp_path, "vda")
+    if engine == "rbd":
+        catalog.write_chain_meta(cdir, False, None, engine="rbd", disks={"vda": "p/i"})
+    mgr = make_manager(tmp_path)
+    seen = []
+
+    async def no_map(session, backup_dir, base_file):
+        seen.append((session.point, base_file.name))
+
+    monkeypatch.setattr(mgr, "_map_and_mount", no_map)
+    for _ in range(2):
+        open_and_wait(mgr, tmp_path, "u1", "r", "c", point=base)
+        (cdir / f"vda.diff.{differential}.data").touch()
+    assert seen == [(base, "vda.full.data")] * 2
 
 
 def test_open_rejects_unknown_restore_point(tmp_path, monkeypatch):
@@ -751,6 +818,102 @@ def test_slow_read_only_mount_can_retry_without_journal_replay(tmp_path, monkeyp
     monkeypatch.setattr(mount.pathlib.Path, "exists", lambda self: True)
     monkeypatch.setattr(manager, "_await_ready", lambda session: asyncio.sleep(0))
     monkeypatch.setattr(manager, "_scan_partitions_settled", partitions)
-    asyncio.run(manager._map_and_mount(session, tmp_path, [data]))
+    asyncio.run(manager._map_and_mount(session, tmp_path, data))
     assert options == ["ro", "ro,norecovery"]
     assert session.filesystems[0].device == "/dev/nbd8p1"
+
+
+@pytest.mark.parametrize("engine", ["virtnbd", "rbd"])
+def test_the_base_is_mapped_by_its_file_alone(tmp_path, monkeypatch, engine):
+    """Not through the chain's folder: a later backup that can't be read must
+    not keep the base from being mounted."""
+    from nc_backup.repository import catalog
+
+    cdir = _chain(tmp_path, "vda")
+    if engine == "rbd":
+        catalog.write_chain_meta(cdir, False, None, engine="rbd", disks={"vda": "p/i"})
+    mgr = make_manager(tmp_path, mount_nbd_first=8, mount_nbd_last=8)
+    session = make_session(tmp_path)
+    session.point = f"{'ncbackup' if engine == 'rbd' else 'virtnbdbackup'}.0"
+
+    class Launched(Exception):
+        pass
+
+    async def launch(*argv, **kwargs):
+        raise Launched(argv)
+
+    monkeypatch.setattr(mount.pathlib.Path, "exists", lambda self: True)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    with pytest.raises(Launched) as launched:
+        asyncio.run(mgr._map_and_mount(session, tmp_path, cdir / "vda.full.data"))
+    argv = list(launched.value.args[0])
+    assert argv[argv.index("-f") + 1] == str(cdir / "vda.full.data")
+    assert not {"-a", "--disk", "--until"} & set(argv)
+
+
+def _rbd_chain(tmp_path):
+    cdir = tmp_path / "c"
+    cdir.mkdir()
+    for name in (
+        "vda.full.data",
+        "vda.inc.ncbackup.1.data",
+        "vda.inc.ncbackup.2.data",
+        "vda.diff.ncbackup.1-1798000000.data",
+        "vda.diff.ncbackup.2-1798000001.data",
+        "vda.diff.ncbackup.2-1798716534.data",
+        "vdb.full.data",
+        "vdb.diff.ncbackup.0-1798000002.data",
+    ):
+        (cdir / name).touch()
+    return cdir
+
+
+@pytest.mark.parametrize(
+    "until, last",
+    [
+        (None, "vda.diff.ncbackup.2-1798716534.data"),
+        ("ncbackup.1", "vda.inc.ncbackup.1.data"),
+        ("vda.inc.ncbackup.1.data", "vda.inc.ncbackup.1.data"),
+        ("ncbackup.0", "vda.full.data"),
+        ("vda.full.data", "vda.full.data"),
+        # A differential by its file, also one a later backup replaced.
+        ("vda.diff.ncbackup.2-1798716534.data", "vda.diff.ncbackup.2-1798716534.data"),
+        ("vda.diff.ncbackup.2-1798000001.data", "vda.diff.ncbackup.2-1798000001.data"),
+        ("vda.diff.ncbackup.1-1798000000.data", "vda.diff.ncbackup.1-1798000000.data"),
+    ],
+)
+def test_rbdmap_finds_a_disks_files(tmp_path, until, last):
+    from nc_backup.ceph import rbd, rbdmap
+
+    names = [f.name for f in rbdmap._sequence(_rbd_chain(tmp_path), "vda", until)]
+    incs = ["vda.inc.ncbackup.1.data", "vda.inc.ncbackup.2.data"]
+    point = int((rbd.diff_ident(last) or "2").split("-")[0])
+    if ".diff." not in last:
+        point = incs.index(last) + 1 if last in incs else 0
+    assert names == [
+        "vda.full.data",
+        *incs[:point],
+        *([last] if ".diff." in last else []),
+    ]
+
+
+@pytest.mark.parametrize(
+    "disk, until",
+    [
+        ("vdz", None),
+        ("vda", "ncbackup.9"),
+        ("vda", "x"),
+        ("vda", "vdb.full.data"),
+        ("vda", "vdb.diff.ncbackup.0-1798000002.data"),
+        ("vda", "vda.diff.ncbackup.2-1.data"),
+        ("vda", "vda.diff.ncbackup.3-1798716534.data"),
+        ("vda", "../c/vda.diff.ncbackup.2-1798716534.data"),
+    ],
+)
+def test_rbdmap_refuses_what_the_chain_does_not_hold(tmp_path, disk, until, capsys):
+    from nc_backup.ceph import rbdmap
+
+    argv = ["-f", str(_rbd_chain(tmp_path)), "-a", "--disk", disk, "-d", "/dev/nbd9"]
+    argv += ["-p", "10909"] + (["--until", until] if until else [])
+    assert rbdmap.main(argv) == 1
+    assert '"level": "ERROR"' in capsys.readouterr().out

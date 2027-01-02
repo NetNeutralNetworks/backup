@@ -57,10 +57,6 @@ APPARMOR_MARK="# nc-backup: allow virtnbdbackup NBD sockets/scratch"
 NBD_MODULES_LOAD="${NBD_MODULES_LOAD:-/etc/modules-load.d/nbd.conf}"
 NBD_MODPROBE_CONF="${NBD_MODPROBE_CONF:-/etc/modprobe.d/nbd.conf}"
 NBD_MAX_PART="${NBD_MAX_PART:-16}"
-# virtnbdbackup comes from the project's pinned .deb, not apt: the archive lags
-# and misses --json log output (2.53) and --nbd-timeout (2.56), which nc-backup
-# needs.
-VIRTNBDBACKUP_VERSION="${VIRTNBDBACKUP_VERSION:-2.57}"
 PKGS=(libvirt-daemon-system libvirt-clients qemu-utils qemu-system-x86 nbdkit nbdkit-plugin-python swtpm swtpm-tools openssh-server curl)
 
 # Extra public key authorized for root (a separate nc-backup server).
@@ -181,21 +177,37 @@ to_bytes() {
 }
 
 # ---- packages + libvirt --------------------------------------------------------
+dockerfile_arg() { sed -n "s/^ARG $1=//p" "${SCRIPT_DIR}/../Dockerfile"; }
+
 step_packages() {
   apt_install "${PKGS[@]}"
+  # virtnbdbackup is the one the image ships, by the Dockerfile's pins: a
+  # release .deb, or one built from a commit of a fork when repo and ref are
+  # set. Read here: a copy of this script on its own runs its other steps.
   # apt installs the .deb so its compiled deps (python3-libnbd/-libvirt) resolve
   # from the archive.
-  local cur deb url tmp
-  cur="$(command -v virtnbdbackup >/dev/null && virtnbdbackup --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
-  [ "$cur" != "$VIRTNBDBACKUP_VERSION" ] || return 0
-  deb="virtnbdbackup_${VIRTNBDBACKUP_VERSION}-1_all.deb"
-  url="https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VERSION}/${deb}"
-  log "Installing virtnbdbackup ${VIRTNBDBACKUP_VERSION} from ${url}…"
+  local version repo ref cur deb url tmp
+  version="${VIRTNBDBACKUP_VERSION:-$(dockerfile_arg VIRTNBDBACKUP_VERSION)}"
+  repo="${VIRTNBDBACKUP_REPO-$(dockerfile_arg VIRTNBDBACKUP_REPO)}"
+  ref="${VIRTNBDBACKUP_REF-$(dockerfile_arg VIRTNBDBACKUP_REF)}"
+  cur="$(dpkg-query -W -f '${Version}' virtnbdbackup 2>/dev/null || true)"
   tmp="$(mktemp -d)"
-  curl -fsSL -o "${tmp}/${deb}" "$url" || die "could not download ${url}"
+  deb="${tmp}/virtnbdbackup.deb"
+  if [ -n "${repo}${ref}" ]; then
+    # The fork's build names its commit in the package version.
+    case "$cur" in *"+g${ref:0:12}") rmdir "$tmp"; return 0 ;; esac
+    log "Building virtnbdbackup from ${repo} at ${ref}…"
+    "${SCRIPT_DIR}/../deploy/virtnbdbackup-deb.sh" "$repo" "$ref" "$deb" \
+      || die "could not build virtnbdbackup"
+  else
+    [ "$cur" != "${version}-1" ] || { rmdir "$tmp"; return 0; }
+    url="https://github.com/abbbi/virtnbdbackup/releases/download/v${version}/virtnbdbackup_${version}-1_all.deb"
+    log "Installing virtnbdbackup ${version} from ${url}…"
+    curl -fsSL -o "$deb" "$url" || die "could not download ${url}"
+  fi
   apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${tmp}/${deb}" \
-    || die "failed to install ${deb}"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --allow-downgrades "$deb" \
+    || die "failed to install virtnbdbackup"
   rm -rf "$tmp"
 }
 

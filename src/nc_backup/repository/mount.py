@@ -556,18 +556,15 @@ class MountManager:
         if disk not in disks:
             raise MountNotFound(f"no disk '{disk}' in chain (have: {', '.join(disks)})")
 
-        if point is not None:
-            points = catalog.restore_points(backup_dir, uuid, rotation, chain)
-            if point not in points:
-                raise MountError(f"unknown restore point {point!r} for this chain")
+        if point is not None and not catalog.is_restore_point(
+            backup_dir, uuid, rotation, chain, point
+        ):
+            raise MountError(f"unknown restore point {point!r} for this chain")
 
-        # The ordered base+increments virtnbdmap replays to reach `point` (or the
-        # whole chain when point is None). virtnbdmap takes them as one comma list.
-        data_files = catalog.chain_data_files(
-            backup_dir, uuid, rotation, chain, disk, until=point
-        )
-        if not data_files:
+        files = catalog.chain_data_files(backup_dir, uuid, rotation, chain, disk)
+        if not files:
             raise MountNotFound(f"no base image for disk '{disk}' in chain")
+        base = files[0]
 
         async with self._lock:
             index = self._alloc_device()
@@ -601,7 +598,7 @@ class MountManager:
         # stream, the same shape as submitting a job. The terminal state is
         # published on that stream when it finishes.
         session.open_task = asyncio.create_task(
-            self._run_open(session, backup_dir, data_files),
+            self._run_open(session, backup_dir, base),
             name=f"mount-open-{mount_id}",
         )
         return session.summary()
@@ -610,10 +607,10 @@ class MountManager:
         self,
         session: MountSession,
         backup_dir: pathlib.Path,
-        data_files: list[pathlib.Path],
+        base: pathlib.Path,
     ) -> None:
         try:
-            await self._map_and_mount(session, backup_dir, data_files)
+            await self._map_and_mount(session, backup_dir, base)
             session.status = "ready"
             logger.info(
                 "mount %s: opened %s %s/%s disk=%s point=%s on %s (%d fs)",
@@ -651,7 +648,7 @@ class MountManager:
         self,
         session: MountSession,
         backup_dir: pathlib.Path,
-        data_files: list[pathlib.Path],
+        base: pathlib.Path,
     ) -> None:
         requested = pathlib.Path(f"/dev/nbd{session.device_index}")
         if not requested.exists():
@@ -660,13 +657,19 @@ class MountManager:
                 "(modprobe nbd max_part=16) and /dev/nbd* exposed to the container?"
             )
         port = _MAP_PORT_BASE + session.device_index
-        if catalog.chain_engine(data_files[0].parent) == "rbd":
-            argv = rbdmap.argv(data_files, str(requested), port)
+        # Both mappers find the disk's files themselves, up to the point. The
+        # base is mapped by its file alone: nothing of a later backup is read.
+        source, found = base.parent, {"disk": session.disk, "until": session.point}
+        if session.point is not None and session.point.endswith(".0"):
+            source, found = base, {}
+        if catalog.chain_engine(base.parent) == "rbd":
+            argv = rbdmap.argv(source, str(requested), port, **found)
         else:
             argv = engine.build_map_argv(
                 self._config().config.runner.map_command,
-                data_files,
+                source,
                 str(requested),
+                **found,
                 listen_port=port,
                 backup_dir=backup_dir,
                 uuid=session.uuid,

@@ -6,7 +6,11 @@ its copy-on-write filter takes the writes a mount makes, and `qemu-nbd` binds
 the export to `/dev/nbdN`. Runs until signalled, like `virtnbdmap`, and logs
 the same "Done mapping" record once the device is usable.
 
-    python rbdmap.py -f vda.full.data,vda.inc.ncbackup.1.data -d /dev/nbd0 -p 10900
+    python -m nc_backup.ceph.rbdmap -f <chain dir> -a --disk vda -d /dev/nbd0 -p 10900
+
+As with `virtnbdmap`, `-a` finds the disk's files in a chain folder and
+`--until` ends them at a restore point (`ncbackup.1`) or a data file; without
+`-a`, `-f` lists the files.
 """
 
 from __future__ import annotations
@@ -24,11 +28,60 @@ _HERE = pathlib.Path(__file__).parent
 DONE = "Done mapping backup image"
 
 
-def argv(files: list[pathlib.Path], device: str, port: int) -> list[str]:
-    """The command that maps `files` (one disk, the full first) to `device`."""
-    listing = ",".join(str(f) for f in files)
-    # By path: this file imports nothing from the package.
-    return [sys.executable, __file__, "-f", listing, "-d", device, "-p", str(port)]
+def argv(
+    source: pathlib.Path,
+    device: str,
+    port: int,
+    *,
+    disk: str | None = None,
+    until: str | None = None,
+) -> list[str]:
+    """The command that maps `disk` of the chain in folder `source` to
+    `device`, up to `until`; without `disk`, the one file `source`."""
+    out = [sys.executable, "-m", __name__, "-f", str(source)]
+    if disk is not None:
+        out += ["-a", "--disk", disk]
+        if until is not None:
+            out += ["--until", until]
+    return out + ["-d", device, "-p", str(port)]
+
+
+def _sequence(
+    chain_dir: pathlib.Path, disk: str, until: str | None
+) -> list[pathlib.Path]:
+    """The files of `disk` up to `until`; ValueError when there are none or
+    `until` names nothing in the chain."""
+    from ..repository import catalog  # only -a needs the package
+    from . import rbd
+
+    files = catalog.disk_data_files(chain_dir, disk)
+    if not files:
+        raise ValueError(f"no full backup of disk [{disk}] in [{chain_dir}]")
+    if until is None:
+        return files
+    if ident := rbd.diff_ident(until):
+        # A differential adds to its point, whatever was backed up since.
+        point = int(ident.split("-")[0])
+        files = catalog.disk_data_files(
+            chain_dir, disk, until=f"{rbd.POINT_NAME}.{point}"
+        )
+        if (
+            until == f"{disk}.diff.{rbd.POINT_NAME}.{ident}.data"
+            and len(files) == point + 1
+            and (chain_dir / until).is_file()
+        ):
+            return [*files, chain_dir / until]
+    elif until.endswith(".data"):
+        names = [f.name for f in files]
+        if until in names:
+            return files[: names.index(until) + 1]
+    elif until == f"{rbd.POINT_NAME}.0":
+        return files[:1]
+    else:
+        files = catalog.disk_data_files(chain_dir, disk, until=until)
+        if files[-1].name.endswith(f".inc.{until}.data"):
+            return files
+    raise ValueError(f"unable to find [{until}] in backup sequence")
 
 
 def _log(level: str, message: str) -> None:
@@ -50,11 +103,29 @@ def _wait_listening(server: subprocess.Popen[bytes], port: int) -> bool:
 def main(args: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "-f", "--file", required=True, help="diff files, comma-separated"
+        "-f",
+        "--file",
+        required=True,
+        help="diff files, comma-separated; with -a, the chain folder",
+    )
+    parser.add_argument("-a", "--auto", action="store_true", help="find the files")
+    parser.add_argument("--disk", help="with -a: the disk to map")
+    parser.add_argument(
+        "-u", "--until", help="with -a: end at this restore point or data file"
     )
     parser.add_argument("-d", "--device", required=True)
     parser.add_argument("-p", "--port", required=True, type=int)
     opts = parser.parse_args(args)
+    if opts.auto != (opts.disk is not None) or (opts.until and not opts.auto):
+        parser.error("-a takes --disk; --disk and --until take -a")
+    files = opts.file.split(",")
+    if opts.auto:
+        try:
+            found = _sequence(pathlib.Path(opts.file), opts.disk, opts.until)
+        except ValueError as exc:
+            _log("ERROR", str(exc))
+            return 1
+        files = [str(f) for f in found]
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # run the finally
     server = subprocess.Popen(
         [
@@ -70,7 +141,7 @@ def main(args: list[str] | None = None) -> int:
             "python",
             str(_HERE / "rbdmap_plugin.py"),
             f"rbddiff={_HERE / 'rbddiff.py'}",
-            *(f"file={name}" for name in opts.file.split(",")),
+            *(f"file={name}" for name in files),
             # Copy up 4 KiB at a time, not 64 KiB, for each small read.
             "cow-block-size=4096",
         ]

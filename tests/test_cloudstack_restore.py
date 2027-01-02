@@ -13,6 +13,7 @@ from nc_backup.hypervisor import discovery
 from nc_backup.jobs import cloudstack as cs_jobs
 from nc_backup.jobs.changes import Changes, NicChoice
 from nc_backup.jobs.manager import Job, JobManager
+from nc_backup.repository import catalog
 from nc_backup.virtual_infrastructure import restore
 from nc_backup.virtual_infrastructure.cloudstack import CloudStackError
 
@@ -246,6 +247,36 @@ def _zone(tmp_path, monkeypatch, api, restore_command="true"):
     monkeypatch.setattr(cs_jobs, "Api", api)
     api.pools = [{"id": POOL, "zonename": "dc1", "state": "Up"}]
     return JobManager(lambda: cfg), cfg, chain, pool
+
+
+def test_the_base_of_a_chain_without_increments_is_a_restore_point(
+    tmp_path, monkeypatch
+):
+    """Alone it is the chain's latest state and not listed; under a
+    differential it is listed."""
+    api = FakeCloudStack({**VM, "state": "Running"}, OWN)
+    jm, cfg, chain, _ = _zone(tmp_path, monkeypatch, api)
+    for listed in ([], ["virtnbdbackup.0"]):
+        assert catalog.restore_points(tmp_path / "b", UUID, "rot", "chain") == listed
+        job = _restore(jm, cfg, pool=POOL, mode="volumes", until="virtnbdbackup.0")
+        assert "-u virtnbdbackup.0" in " ".join(job.commands[0]["argv"])
+        for dev in ("vda", "vdb"):
+            (chain / f"{dev}.diff.1798716534.data").write_bytes(b"x")
+    refusal = _refusal(jm, cfg, pool=POOL, mode="volumes", until="virtnbdbackup.1")
+    assert "unknown restore point" in refusal
+
+
+def test_the_base_of_a_copy_is_restored_by_its_point(tmp_path, monkeypatch):
+    """virtnbdbackup saves a copy's definition as `vmconfig.copy.xml`."""
+    api = FakeCloudStack({**VM, "state": "Running"}, OWN)
+    jm, cfg, chain, _ = _zone(tmp_path, monkeypatch, api)
+    for dev in ("vda", "vdb"):
+        (chain / f"{dev}.full.data").rename(chain / f"{dev}.copy.data")
+    (chain / "vmconfig.virtnbdbackup.0.xml").rename(chain / "vmconfig.copy.xml")
+    job = _restore(jm, cfg, pool=POOL, mode="volumes", until="virtnbdbackup.0")
+    assert "-u virtnbdbackup.0" in " ".join(job.commands[0]["argv"])
+    refusal = _refusal(jm, cfg, pool=POOL, mode="volumes", until="virtnbdbackup.1")
+    assert "unknown restore point" in refusal
 
 
 def _restore(jm, cfg, cluster=1, **request):
@@ -520,7 +551,9 @@ def test_requests_a_zone_does_not_take(tmp_path, monkeypatch):
         ({"mode": "new_vm", "disks": ["vda"]}, "restores every disk"),
         ({"mode": "replace"}, "the VM is Running: stop it in CloudStack first"),
         ({"mode": "volumes", "disks": ["vdc"]}, "disk 'vdc' is not in this backup"),
-        ({"mode": "volumes", "until": "../x"}, "no usable VM definition"),
+        ({"mode": "volumes", "until": "../x"}, "unknown restore point"),
+        # a name virtnbdrestore would not find: it would restore the latest
+        ({"mode": "volumes", "until": "foo.1"}, "unknown restore point"),
     ):
         assert why in _refusal(jm, cfg, pool=POOL, **request)
     refusal = _refusal(jm, cfg, cluster=0, pool=POOL, mode="volumes")

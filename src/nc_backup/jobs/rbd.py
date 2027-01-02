@@ -1207,7 +1207,7 @@ class RbdJobsMixin:
         chain_dir = catalog.chain_path(backup_dir, uuid, rotation, chain)
         point: int | str | None = catalog.last_point(chain_dir)
         if until is not None:
-            if until not in catalog.restore_points(backup_dir, uuid, rotation, chain):
+            if not catalog.is_restore_point(backup_dir, uuid, rotation, chain, until):
                 raise ValueError(f"unknown restore point {until!r} for this chain")
             point = int(until.rsplit(".", 1)[1])
         if point is None:

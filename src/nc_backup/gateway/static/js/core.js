@@ -250,7 +250,7 @@ export function fmtTime(iso) {
 
 // Options for a restore-point <select>, shared by the mount and restore dialogs:
 // a "whole chain" default, then each point as `point <i> · <date> · <token>`.
-// `times` maps a token -> ISO; the last point equals the whole chain.
+// `times` maps a token -> ISO.
 export function restorePointOptions(points, times) {
   times = times || {};
   return (
@@ -258,7 +258,7 @@ export function restorePointOptions(points, times) {
     points
       .map(
         (p, i) =>
-          `<option value="${esc(p)}">point ${i}${times[p] ? ` · ${fmtTime(times[p])}` : ""} · ${esc(p)}${i === points.length - 1 ? " (= whole chain)" : ""}</option>`,
+          `<option value="${esc(p)}">point ${i}${times[p] ? ` · ${fmtTime(times[p])}` : ""} · ${esc(p)}</option>`,
       )
       .join("")
   );
