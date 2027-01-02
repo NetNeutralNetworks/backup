@@ -186,6 +186,11 @@ class RestoreRequest(RequestModel):
         description="`define` and `new_vm`. Default: every NIC as it was, with "
         "new addresses.",
     )
+    start: bool = Field(
+        False,
+        description="Start the new VM once it has its disks: `define` without "
+        "`redefine`, and `new_vm`.",
+    )
 
     def changes(self) -> Changes:
         return Changes(
@@ -200,6 +205,7 @@ class RestoreRequest(RequestModel):
                 NicChoice(n.nic, n.network, n.bridge, n.ip and str(n.ip), n.keep_mac)
                 for n in self.nics
             ),
+            start=self.start,
         )
 
     def submit(self) -> dict[str, Any]:
@@ -342,6 +348,7 @@ async def trigger_restore(
     `target_cluster` or `target_hypervisor`. The restored domain is isolated by
     default: it is defined under a unique `<name>-restored-<timestamp>` name so
     repeated restores don't clash. `redefine` overwrites the original name.
+    A domain is defined, not started, unless `start` asks for a new one to be.
 
     A Ceph RBD chain is restored into new images, `<image>-restored-<timestamp>`,
     in each disk's original Ceph pool or in that of `pool`, a libvirt rbd pool
@@ -356,8 +363,8 @@ async def trigger_restore(
     A CloudStack zone defines no domain. There `mode` is `files_only`, or the
     disks are handed to CloudStack: `volumes` imports each as a volume of the
     VM's owner, `replace` attaches those in place of the stopped VM's own
-    volumes, which stay detached, and `new_vm` deploys a VM like the original,
-    not started, on them.
+    volumes, which stay detached, and `new_vm` deploys a VM like the original
+    on them, started only with `start`.
     """
     state = request.app.state
     cluster, vm = _restore_target_vm(
@@ -376,6 +383,7 @@ async def trigger_restore(
                 detail=(
                     f"job={job.id} mode={body.mode.value} pool={body.pool} "
                     f"target={cluster.name}/{body.target_hypervisor or '-'}"
+                    f"{' start' if body.start else ''}"
                 ),
             ),
             **body.submit(),
@@ -439,7 +447,8 @@ async def batch_restore(
                 ident,
                 "job.restore.start",
                 target=r.uuid,
-                detail=f"job={job.id} mode={r.mode.value} batch target={cluster.name}",
+                detail=f"job={job.id} mode={r.mode.value} batch target={cluster.name}"
+                f"{' start' if r.start else ''}",
             )
 
     try:

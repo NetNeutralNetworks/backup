@@ -1088,6 +1088,28 @@ def test_import_progress_follows_the_shared_file_offset(tmp_path, monkeypatch):
     assert set(frames) == {"Importing vda.full.data: 25% complete..."}
 
 
+def test_a_new_vm_is_started_when_asked(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path, name="web")
+    _, job = _restore_scenario(jm, cfg, changes=Changes(start=True))
+    assert (job.status, job.error) == ("succeeded", None)
+    assert lab.calls()[-1] == "virsh start"
+    name = lab.defined().findtext("name")
+    assert job.commands[-1]["argv"][-2:] == ["start", name]
+    assert job.lines[-1].endswith(f"started {name}")
+
+
+def test_a_new_vm_that_does_not_start_stays(tmp_path, monkeypatch, lab):
+    _disks(monkeypatch, "vda", "vdb")
+    jm, cfg = _manager(tmp_path, name="web")
+    lab.fail("start")
+    _, job = _restore_scenario(jm, cfg, changes=Changes(start=True))
+    name = lab.defined().findtext("name")
+    assert job.status == "failed"
+    assert job.error == f"{name} is defined, but did not start: error: start failed"
+    assert len(lab.images()) == 2  # the restored images are kept
+
+
 def test_restore_redefine_keeps_the_name_only(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda", "vdb")
     jm, cfg = _manager(tmp_path)

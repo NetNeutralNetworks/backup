@@ -156,6 +156,8 @@ class Job:
     # newest recognised failure, and whether virtnbdbackup skipped the run.
     failure: _FailureClass | None = None
     threshold_skipped: bool = False
+    # The first error a tool logged; it may exit 0 all the same.
+    logged_error: str | None = None
     commands: list[dict[str, Any]] = field(default_factory=list)  # {phase, argv}
     # Latest progress-bar redraw frame (tqdm), kept as a single value — never
     # accumulated — so a late subscriber sees the current bar once, not a flood.

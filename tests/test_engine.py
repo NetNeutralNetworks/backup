@@ -384,6 +384,24 @@ def test_parse_log_record_reads_a_json_record():
     )
 
 
+def test_records_logged_into_a_progress_frame_are_found():
+    from conftest import json_record
+
+    from nc_backup.jobs.engine import parse_log_record, split_log_records
+
+    bar = "restoring disk [vda]:   0%|          | 0.00/1.00G [00:00<?, ?B/s]"
+    error, info = json_record("failed write", "ERROR"), json_record("next")
+    assert parse_log_record(bar + error) is None
+    frame, found = split_log_records(f"{bar}{error}{bar}{info} {{")
+    assert frame == f"{bar}{bar} {{"
+    assert [(r.level, r.message) for r in found] == [
+        ("ERROR", "failed write"),
+        ("INFO", "next"),
+    ]
+    for none in (bar, "{", '{"level": 1}', '[{"a": {}}]', ""):
+        assert split_log_records(none) == (none, [])
+
+
 def test_parse_log_record_rejects_everything_else():
     from nc_backup.jobs.engine import parse_log_record
 

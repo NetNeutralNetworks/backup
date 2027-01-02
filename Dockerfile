@@ -48,7 +48,9 @@ ADD https://github.com/abbbi/virtnbdbackup/releases/download/v${VIRTNBDBACKUP_VE
 # open: the .deb is built from this commit of our fork instead (upstream's
 # unreleased 2.59 with the pull request's --chunk-size).
 # Both set empty: the release above. Empty them once the pull request is
-# merged or declined.
+# merged or declined, and the release fails a restore that did not write a
+# disk, as the fork does: a restore's `start` boots what virtnbdrestore
+# reports as restored.
 ARG VIRTNBDBACKUP_REPO=NetNeutralNetworks/virtnbdbackup
 ARG VIRTNBDBACKUP_REF=2bc4467d2aff0585fbeb3a54ac33dd7ca30cdd92
 COPY deploy/virtnbdbackup-deb.sh /usr/local/bin/

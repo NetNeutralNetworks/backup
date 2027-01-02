@@ -36,7 +36,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
     return {
       server, uuid: t.uuid, label: t.name || t.uuid.slice(0, 8), home: home?.name || "",
       chains, clusters,
-      point: "", result: "vm", off: new Set(),
+      point: "", result: "vm", start: false, off: new Set(),
       target: home ? targetOf(home) : "", zone: "", host: "", handover: "volumes",
       name: "", domain: "", who: "", offering: "", template: "",
       pools: {}, nics: null, check: null,
@@ -156,6 +156,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
     if (owned(v) && ownerChanged(v)) body.owner = ownerOf(v);
     if (mode === "new_vm" && v.offering) body.offering = v.offering;
     if (mode === "new_vm" && v.template) body.template = v.template;
+    if (v.result === "vm" && v.start) body.start = true;
     if (v.result === "vm" && v.nics) {
       body.nics = v.nics.map((n, nic) => ({ ...n, nic })).filter((n) => n.to !== "out").map((n) => {
         const entry = { nic: n.nic, keep_mac: n.mac };
@@ -216,19 +217,22 @@ export async function restoreWizard(targets, { onDone } = {}) {
         }</optgroup>`;
       }).join("");
   };
-  const resultOptions = (v, chosen) => opt("vm", "New VM, not started", chosen)
+  const resultOptions = (v, chosen) => opt("vm", "New VM", chosen)
     + opt("disks", "Disks only", chosen)
     + (!batch && v.home ? opt("replace", "Replace the original", chosen) : "");
   const sourceHtml = () => `
     <p class="muted small">${batch
-    ? "Each VM comes back as a new VM, not started. A batch writes over no VM or disk."
-    : "A new VM is not started and leaves the original as it is."}</p>
+    ? "Each VM comes back as a new VM, started only if chosen. A batch writes over no VM or disk."
+    : "A new VM leaves the original as it is, and is started only if chosen."}</p>
     ${allBar(`For every VM, set the restore point ${allSel("point", [opt("latest", "Latest backup", null)], KEEP)}
-      and the result ${allSel("result", [resultOptions({}, null)], KEEP)}`)}
+      and the result ${allSel("result", [resultOptions({}, null)], KEEP)}
+      and a new VM ${allSel("start", [opt("1", "started", null), opt("0", "not started", null)], KEEP)}`)}
     <table><thead><tr><th>VM</th><th>Restore point</th><th>Result</th><th>Disks</th></tr></thead><tbody>
     ${vms.map((v, i) => `<tr>${vmHead(v)}
       <td>${sel(i, "point", pointOptions(v))}</td>
-      <td>${sel(i, "result", resultOptions(v, v.result))}</td>
+      <td>${sel(i, "result", resultOptions(v, v.result))}
+        <label class="check${v.result === "vm" ? "" : " muted"}"><input type="checkbox" data-i="${i}" data-start${
+    v.start ? " checked" : ""}${v.result === "vm" ? "" : " disabled"}> Start the new VM</label></td>
       <td>${everyDisk(v) ? `<span class="muted">all ${chainOf(v).disks.length}</span>`
     : chainOf(v).disks.map((d) => `<label class="check"><input type="checkbox" data-i="${i}" data-disk="${esc(d)}"${v.off.has(d) ? "" : " checked"}> <span class="mono">${esc(d)}</span></label>`).join("")}</td>
     </tr>`).join("")}
@@ -517,7 +521,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
     const point = (chain.restore_points || []).indexOf(untilOf(v));
     return `<tr>${vmHead(v)}
       <td>${point < 0 ? "latest" : `point ${point}`}<div class="muted small">${esc(chain.rotation)} / ${esc(chain.chain)} · ${restored(v).length} disk(s)</div></td>
-      <td>${esc(b.redefine ? "the original definition" : RESULT[b.mode] || "")}${b.name ? ` <b>${esc(b.name)}</b>` : ""}
+      <td>${esc(b.redefine ? "the original definition" : RESULT[b.mode] || "")}${b.name ? ` <b>${esc(b.name)}</b>` : ""}${b.start ? ", started" : ""}
         <div class="muted small">${esc(b.target_cluster || "")} · ${esc(v.check?.hypervisor || b.target_hypervisor || "host auto")}${
     owner ? ` · ${esc(owner)}` : ""}</div></td>
       <td>${esc(pools.join(", "))}</td>
@@ -611,6 +615,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
       // A template is its owner's to use.
       if (f === "domain" || f === "who") v.template = "";
       if (f === "point") v.off.clear();
+      if (f === "result" && value !== "vm") v.start = false;
     }
   };
   bodyEl.addEventListener("change", (e) => {
@@ -619,6 +624,9 @@ export async function restoreWizard(targets, { onDone } = {}) {
     if (el.dataset.disk) {
       const v = vms[Number(el.dataset.i)];
       if (el.checked) v.off.delete(el.dataset.disk); else v.off.add(el.dataset.disk);
+      return;
+    } else if (el.dataset.start !== undefined) {
+      vms[Number(el.dataset.i)].start = el.checked;
       return;
     } else if (el.dataset.f) {
       set(vms[Number(el.dataset.i)], el.dataset.f, el.value, el);
@@ -648,6 +656,7 @@ export async function restoreWizard(targets, { onDone } = {}) {
       const apply = {
         point: (v) => set(v, "point", ""),
         result: (v, to) => set(v, "result", to),
+        start: (v, to) => { if (v.result === "vm") v.start = to === "1"; },
         target: (v, to, from) => {
           if (is(from, v.target) && placesOf(v).some(([place]) => place === to)) set(v, "target", to);
         },

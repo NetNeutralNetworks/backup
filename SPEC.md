@@ -195,7 +195,7 @@ virtual_infrastructure:
   | inventory and backup | `listVirtualMachines`, `listSystemVms`, `listRouters`, `listHosts`, `listStoragePools`, `listZones` |
   | restore `volumes` | `importVolume`, `queryAsyncJobResult` |
   | restore `replace` | the above, `listVolumes`, `detachVolume`, `attachVolume` |
-  | restore `new_vm` | the above, `deployVirtualMachine`; `deleteVolume` to remove the unwritten disk the VM is deployed with, which is left detached without it |
+  | restore `new_vm` | the above, `deployVirtualMachine`; `deleteVolume` to remove the unwritten disk the VM is deployed with, which is left detached without it; `startVirtualMachine` for `start` |
   | choosing a restore's owner, offering, template or networks | `listDomains`, `listAccounts`, `listProjects`, `listNetworks`, `listServiceOfferings`, `listTemplates` |
 
   The built-in *Read-Only Admin* role covers the first row. For the rest, give
@@ -1368,7 +1368,7 @@ longer has the chain's newest snapshot.
   no progress for it: the job publishes `Importing <file>: N% complete...`
   frames from how far the file has been read. `define` rewrites the saved `vmconfig` as `virtnbdrestore -c`
   does — no uuid, no MAC addresses, only the restored disks, on the new
-  images — and defines it (not started) as
+  images — and defines it (not started unless `start`) as
   `<name>-restored-<YYYYmmdd_HHMMSS>`, or with `redefine` as `<name>`, which
   libvirt refuses while a VM of that name exists. A failed or cancelled
   restore removes the images it created, and only those (`rbd rm` is refused for a name without `-restored-`). A `pool`
@@ -1594,7 +1594,12 @@ distinct `command` events on the stream; suppressed by
   current owner via discovery, else the cluster's first), `mode`
   (`files_only` | `define`, default `define` = `-c -D`, not started; a
   CloudStack zone takes `volumes` | `replace` | `new_vm`, below), `redefine`
-  (default false → isolated `{name}-restored`), `disks` (not for `define` or
+  (default false → isolated `{name}-restored`), `start` (default false; for
+  a new VM, so `define` without `redefine` or `new_vm`: `virsh start`, or
+  CloudStack's `startVirtualMachine`, once it has its disks and NICs; one
+  that does not start fails the job and stays; a restore cancelled before
+  then starts none, nor does one whose virtnbdrestore logged an error, which
+  fails the job even when the tool exits 0), `disks` (not for `define` or
   `new_vm`: target devs to reconstruct, `[]` = all). Since virtnbdrestore's `-d` takes one dev, a disk
   subset runs it once per disk as sequential phases in the one job. Also restores
   orphans (explicit `target_cluster` or `target_hypervisor` required). A
@@ -1667,7 +1672,7 @@ distinct `command` events on the stream; suppressed by
   audited. Shutdown waits for a submission under way, then drains the jobs
   it started with the rest.
 - **In the web UI** a restore takes five steps: source (restore point,
-  result, disks), target (KVM cluster or CloudStack, zone, host, name, owner,
+  result, whether a new VM is started, disks), target (KVM cluster or CloudStack, zone, host, name, owner,
   offering, template), storage (a pool per disk), network (what each NIC connects to,
   its IP and MAC) and review, which shows the server's check of each restore
   and starts nothing while one is refused. A pool of the other storage kind
@@ -1700,7 +1705,7 @@ distinct `command` events on the stream; suppressed by
   |---|---|
   | `volumes` | each disk is imported as a volume (`importVolume`), named `<vm>-restored-<YYYYmmdd-HHMMSS>-<dev>`, owned by the VM's account or project |
   | `replace` | the volumes are attached to the VM in place of its own, by device (`vda` is device 0, `vdb` 1, …). The VM must be `Stopped`, at submit (400) and again before the swap. Its own volumes stay, detached. A swap that fails puts them back |
-  | `new_vm` | a VM named `<vm>-restored-<YYYYmmdd-HHMMSS>` is deployed like the original (zone, offering, template, networks, security groups, owner, boot type), not started, and gets the volumes in place of the unwritten disks it was deployed with. Its IP and MAC addresses are new unless `nics` keeps them |
+  | `new_vm` | a VM named `<vm>-restored-<YYYYmmdd-HHMMSS>` is deployed like the original (zone, offering, template, networks, security groups, owner, boot type), not started unless `start`, and gets the volumes in place of the unwritten disks it was deployed with. Its IP and MAC addresses are new unless `nics` keeps them |
 
   `disks` selects devs for `volumes` and `replace`; `new_vm` takes every disk.
   Checked before any disk is written: the VM in CloudStack (or, for `new_vm`,
@@ -1710,7 +1715,8 @@ distinct `command` events on the stream; suppressed by
   over), as CloudStack lists only that directory. CloudStack imports no volume
   under 1 GiB and deploys a VM only while its template exists. A hand-over
   that fails leaves the restored disks and the volumes imported so far, named
-  in the job's error; nc-backup starts, stops and deletes no VM.
+  in the job's error; nc-backup stops and deletes no VM, and starts only a
+  new one it was asked to.
 - **Catalog** derives the chain list and per-chain
   detail from disk. Deleting a chain requires
   `?force=true` and an exclusive VM reservation. Both listings expose a chain's
@@ -2019,7 +2025,7 @@ Commands: `health`, `status`, `config get/set`, `tls init`, `pki init`,
   one backup per VM (`POST /schedules/oneoff/batch`); neither takes `--follow`.
 - `restore <uuid>` takes the chain (`--rotation`, `--chain`, `--repository`,
   `--until`), the target (`--target-cluster`, `--target`, `--mode`,
-  `--redefine`) and what the restore changes: `--pool`, `--disk-pool DEV=POOL`
+  `--redefine`, `--start`) and what the restore changes: `--pool`, `--disk-pool DEV=POOL`
   and `--disk DEV` (repeatable), `--name`, `--domain` with `--account` or
   `--project`, `--offering`, `--template`, and
   `--nic N[=bridge:NAME|network:NAME][,ip=ADDR][,keep-mac]` (repeatable; N
@@ -2187,7 +2193,8 @@ behaviour.
   open: the image builds that `.deb` from a pinned commit of our fork instead
   (upstream's unreleased 2.59 with the pull request's `--chunk-size`), with
   `deploy/virtnbdbackup-deb.sh`. Revert once the pull request is merged or
-  declined.
+  declined, and the release fails a restore that did not write a disk, as
+  the fork does: `start` boots what virtnbdrestore reports as restored.
 - Or install the package (`pip install .`) and run `serve-api` / `serve-gateway`.
 - `scripts/Makefile` builds a lab on a throwaway machine or CI runner, each
   part by its own target (`make -C scripts help`):

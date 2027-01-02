@@ -1108,6 +1108,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     if what:
         return _restore_list(args, what)
     body: dict[str, Any] = {"mode": args.mode, "redefine": args.redefine}
+    if args.start:
+        body["start"] = True
     owner = {
         key: value
         for key in ("domain", "account", "project")
@@ -1969,6 +1971,12 @@ def _add_restore_commands(subparsers: Any) -> None:
     )
     restore.add_argument(
         "--redefine", action="store_true", help="overwrite the original domain"
+    )
+    restore.add_argument(
+        "--start",
+        action="store_true",
+        help="start the new VM once it has its disks (define without "
+        "--redefine, and new_vm)",
     )
     restore.add_argument(
         "--disk",
