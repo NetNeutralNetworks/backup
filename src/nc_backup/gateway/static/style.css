@@ -502,6 +502,7 @@ label.check.admin-only::after { content: " (admin only)"; color: var(--text-dim)
 .wz-body th[rowspan] { vertical-align: top; padding-top: 16px; }
 .wz-body tr:last-child td { border-bottom: 1px solid var(--border); }
 .wz-body label.check { margin-bottom: 2px; }
+.wz-body label.check:only-child { margin-bottom: 0; }
 .wz-vm { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--border); }
 .wz-name { display: flex; flex-direction: column; gap: 2px; padding-top: 20px; overflow-wrap: anywhere; }
 .wz-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 0 14px; }
