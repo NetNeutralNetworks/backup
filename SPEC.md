@@ -1830,7 +1830,9 @@ return 503 and nothing records).
   CPU/RSS/fds); per-device disk/network/filesystem detail rows at a fixed
   ≥30 s spacing to bound growth. Local `/proc`//`/sys`/`statvfs` only.
 - *vm_state:* last backup **and** last verify per VM (a backup's inline verify
-  counts; `succeeded` is only set after it passes).
+  counts; `succeeded` is only set after it passes). It holds the libvirt
+  domain's name; `GET /metrics/vms`, which the gateway mirrors, names a
+  protected VM as configured (a CloudStack VM's name is not its domain's).
 - Retention: fine series (resource/host/detail) per
   `metrics_fine_retention_days`; summaries/usage per `metrics_retention_days`;
   `vm_state`/`chain_stats` are reconciled, not time-pruned.

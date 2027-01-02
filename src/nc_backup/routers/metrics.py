@@ -32,7 +32,7 @@ from ..auth.security import require_perm
 from ..metrics.prometheus import PROM_CONTENT_TYPE, render_prometheus
 from ..repository import storage
 from .errors import errors
-from .common import Cursor, Since, Until, VmUuidFilter
+from .common import Cursor, Since, Until, VmUuidFilter, effective
 from .jobs import JobKind
 
 router = APIRouter(
@@ -679,15 +679,20 @@ async def vms_metrics(request: Request, uuid: VmUuidFilter = None) -> dict[str, 
     """VM read-model headers: state (last backup/verify) + chain rollup +
     success rate per uuid, no filesystem walk. All VMs in one payload (three
     aggregate queries — serves gateway snapshot ingest); `uuid` narrows to one
-    (VM page header)."""
+    (VM page header). A protected VM is named as configured, as its jobs are:
+    a CloudStack VM's name is not its domain's."""
     store = _store(request)
     jobs = request.app.state.jobs
+    clusters = effective(request.app.state).clusters
+    names = {vm.uuid: vm.name for c in clusters for vm in c.vms if vm.name}
     states, rollup, rates = await asyncio.gather(
         asyncio.to_thread(lambda: store.vm_state(uuid=uuid)),
         asyncio.to_thread(lambda: store.chain_rollup(uuid=uuid)),
         asyncio.to_thread(lambda: jobs.success_rates(uuid=uuid)),
     )
-    state_by = {s["uuid"]: s for s in states}
+    state_by = {
+        s["uuid"]: {**s, "name": names.get(s["uuid"], s["name"])} for s in states
+    }
     success_by = {r["uuid"]: r for r in rates}
     chains_by: dict[str, list[dict[str, Any]]] = {}
     for r in rollup:
