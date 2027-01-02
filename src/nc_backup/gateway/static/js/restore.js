@@ -227,16 +227,16 @@ export async function restoreWizard(targets, { onDone } = {}) {
     ${allBar(`For every VM, set the restore point ${allSel("point", [opt("latest", "Latest backup", null)], KEEP)}
       and the result ${allSel("result", [resultOptions({}, null)], KEEP)}
       and a new VM ${allSel("start", [opt("1", "started", null), opt("0", "not started", null)], KEEP)}`)}
-    <table><thead><tr><th>VM</th><th>Restore point</th><th>Result</th><th>Disks</th></tr></thead><tbody>
+    <table><thead><tr><th>VM</th><th>Restore point</th><th>Result</th><th>Start</th><th>Disks</th></tr></thead><tbody>
     ${vms.map((v, i) => `<tr>${vmHead(v)}
       <td>${sel(i, "point", pointOptions(v))}</td>
-      <td>${sel(i, "result", resultOptions(v, v.result))}
-        <label class="check${v.result === "vm" ? "" : " muted"}"><input type="checkbox" data-i="${i}" data-start${
-    v.start ? " checked" : ""}${v.result === "vm" ? "" : " disabled"}> Start the new VM</label></td>
+      <td>${sel(i, "result", resultOptions(v, v.result))}</td>
+      <td><label class="check${v.result === "vm" ? "" : " muted"}"><input type="checkbox" data-i="${i}" data-start${
+    v.start ? " checked" : ""}${v.result === "vm" ? "" : " disabled"}> Start VM</label></td>
       <td>${everyDisk(v) ? `<span class="muted">all ${chainOf(v).disks.length}</span>`
     : chainOf(v).disks.map((d) => `<label class="check"><input type="checkbox" data-i="${i}" data-disk="${esc(d)}"${v.off.has(d) ? "" : " checked"}> <span class="mono">${esc(d)}</span></label>`).join("")}</td>
     </tr>`).join("")}
-    ${without.map((v) => `<tr class="muted">${vmHead(v)}<td>no backups</td><td></td><td>left out</td></tr>`).join("")}
+    ${without.map((v) => `<tr class="muted">${vmHead(v)}<td>no backups</td><td></td><td></td><td>left out</td></tr>`).join("")}
     </tbody></table>`;
 
   /* Step 2: where it goes. */

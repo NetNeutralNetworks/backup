@@ -38,7 +38,7 @@ orphaned backup. The wizard has five steps:
 
 | Step | You choose |
 |---|---|
-| **Source** | The restore point: **Latest backup**, a chain's **whole chain**, or one of its points. The result, and for a new VM whether to **Start the new VM**. The disks, for disks only and a zone's replace; a new VM gets every disk |
+| **Source** | The restore point: **Latest backup**, a chain's **whole chain**, or one of its points. The result, and for a new VM whether to **Start VM**. The disks, for disks only and a zone's replace; a new VM gets every disk |
 | **Target** | **KVM cluster or CloudStack** server, the **Zone**, the **Host** (*Auto*: where the VM last ran, else a host with storage for it) and the **Name**. In a zone also **Disks become** (volumes or files only), **Domain**, **Account or project**, and for a new VM the **Compute offering** and **Template** (*As the original* by default) |
 | **Storage** | A pool per disk on the target host; each starts on the pool it was on. A new VM's file disks on a KVM cluster go to one pool. Pools of the other storage kind show as *needs conversion* and cannot be chosen |
 | **Network** | Per NIC: what it connects to (as it was, a bridge, a libvirt network, a CloudStack network, or **Leave this NIC out**) and its MAC (new, or kept). In a zone also the IP: new, kept or entered. On KVM the guest sets its own IP |
