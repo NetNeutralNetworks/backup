@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from conftest import FakeCloudStack, fake_locate, restore_refusal
+from conftest import FakeCloudStack, fake_locate, json_record, restore_refusal
 from nc_backup.config import AppConfig, Hypervisor
 from nc_backup.hypervisor import discovery
 from nc_backup.jobs import cloudstack as cs_jobs
@@ -304,6 +304,7 @@ def _writes_disks(tmp_path) -> str:
         'mkdir -p "$out"\n'
         'for d in a b; do [ -n "$disk" ] && [ "$disk" != "vd$d" ] || '
         'echo "$d" >"$out/disk-$d"; done\n'
+        'if [ -f "$0.error" ]; then cat "$0.error"; fi\n'  # logged, exit 0
     )
     stub.chmod(0o755)
     return str(stub)
@@ -370,6 +371,61 @@ def test_a_new_vm_comes_from_the_description_saved_with_the_chain(
     assert commands.count("attachVolume") == 2
     name = api.jobs[2][1]["name"]
     assert name.startswith("web-restored-") and "_" not in name and len(name) <= 63
+
+
+def test_a_new_vm_is_started_when_asked(tmp_path, monkeypatch):
+    api = FakeCloudStack({**VM, "state": "Running"}, OWN)
+    jm, cfg, _, _ = _zone(tmp_path, monkeypatch, api, _writes_disks(tmp_path))
+    job = _restore(jm, cfg, pool=POOL, mode="new_vm")
+    assert job.status == "succeeded"
+    assert "startVirtualMachine" not in [command for command, _ in api.jobs]
+    job = _restore(jm, cfg, pool=POOL, mode="new_vm", changes=Changes(start=True))
+    assert (job.status, job.error) == ("succeeded", None)
+    # Once it has its disks.
+    assert api.jobs[-2][0] == "attachVolume"
+    assert api.jobs[-1] == ("startVirtualMachine", {"id": "new"})
+    deploys = [p for command, p in api.jobs if command == "deployVirtualMachine"]
+    assert job.lines[-1].endswith(f"started {deploys[-1]['name']}")
+    # Cancelled while it got its disks: left as deployed.
+    asked, ask = len(api.jobs), api.job
+
+    async def cancelled(command, **params):
+        if command == "attachVolume":
+            for running in jm._active.values():
+                assert await jm.cancel(running)
+        return await ask(command, **params)
+
+    api.job = cancelled
+    job = _restore(jm, cfg, pool=POOL, mode="new_vm", changes=Changes(start=True))
+    api.job = ask
+    assert job.status == "cancelled"
+    assert [command for command, _ in api.jobs[asked:]][-1] == "attachVolume"
+    # Nor is one whose restore logged an error, though it exited 0.
+    bar = "restoring disk [vda]:   0%|          | 0.00/1.00G [00:00<?, ?B/s]"
+    for output, error in (
+        (json_record("Data size mismatch", "ERROR"), "Data size mismatch"),
+        (bar + json_record("failed write", "ERROR"), "failed write"),
+        (json_record("", "ERROR", exception="Traceback\nTimeoutError"), "TimeoutError"),
+    ):
+        asked = len(api.jobs)
+        (tmp_path / "restore.error").write_text(output + "\n")
+        job = _restore(jm, cfg, pool=POOL, mode="new_vm", changes=Changes(start=True))
+        assert job.status == "failed" and job.error.endswith(
+            f" (new) is deployed, not started: the restore reported an error: {error}"
+        )
+        assert [command for command, _ in api.jobs[asked:]][-1] == "attachVolume"
+    (tmp_path / "restore.error").unlink()
+    # One that does not start stays, and the job says so.
+    api.refuse.add("startVirtualMachine")
+    job = _restore(jm, cfg, pool=POOL, mode="new_vm", changes=Changes(start=True))
+    assert job.status == "failed"
+    assert job.error.startswith("CloudStack: web-restored-")
+    assert job.error.endswith(
+        " (new) is deployed, but did not start: startVirtualMachine: refused"
+    )
+    for mode in ("volumes", "replace"):
+        refusal = _refusal(jm, cfg, pool=POOL, mode=mode, changes=Changes(start=True))
+        assert "'start' is for mode define or new_vm" in refusal
 
 
 DOMAIN, PROJECT = (f"{c * 8}-0000-4000-8000-000000000000" for c in "dp")

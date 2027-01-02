@@ -37,7 +37,7 @@ The key needs these commands, and no others:
 | Inventory and backup | `listVirtualMachines`, `listSystemVms`, `listRouters`, `listHosts`, `listStoragePools`, `listZones` |
 | Restore as volumes | `importVolume`, `queryAsyncJobResult` |
 | Restore replacing the VM's disks | the above, `listVolumes`, `detachVolume`, `attachVolume` |
-| Restore as a new VM | the above, `deployVirtualMachine`, `deleteVolume` |
+| Restore as a new VM | the above, `deployVirtualMachine`, `deleteVolume`; `startVirtualMachine` to start it |
 | Choosing a restore's owner, offering, template or networks | `listDomains`, `listAccounts`, `listProjects`, `listNetworks`, `listServiceOfferings`, `listTemplates` |
 
 The built-in *Read-Only Admin* role is enough for backups; restores fail
@@ -142,7 +142,7 @@ written as for `files_only`, then handed to CloudStack:
 |---|---|
 | `volumes` | Each disk becomes a volume `<vm>-restored-<YYYYmmdd-HHMMSS>-<dev>`, owned by the VM's account or project |
 | `replace` | The volumes are attached to the VM in place of its own, by device (`vda` 0, `vdb` 1, …). The VM must be `Stopped`. Its own volumes stay, detached; a swap that fails puts them back |
-| `new_vm` | A VM `<vm>-restored-<YYYYmmdd-HHMMSS>` is deployed like the original, not started, and gets the volumes in place of the empty disks it was deployed with. Takes every disk; needs `vda` |
+| `new_vm` | A VM `<vm>-restored-<YYYYmmdd-HHMMSS>` is deployed like the original and gets the volumes in place of the empty disks it was deployed with. It is started only with `start`. Takes every disk; needs `vda` |
 
 - **`cloudstack.json`**, saved in the chain with each backup, describes the
   VM: zone, offering, template, NICs (network, IP, MAC), security groups,
@@ -166,6 +166,7 @@ written as for `files_only`, then handed to CloudStack:
 - CloudStack imports no volume under 1 GiB, and deploys a VM only while its
   template exists.
 - **A hand-over that fails** keeps the restored disks and the volumes imported
-  so far, named in the job's error. nc-backup starts, stops and deletes no VM.
+  so far, named in the job's error. nc-backup stops and deletes no VM, and starts
+  only a new one it was asked to.
 
 See [Restore](restore.md) for restores in general.

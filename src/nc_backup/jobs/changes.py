@@ -31,6 +31,7 @@ class Changes:
     template: str | None = None  # CloudStack template id
     pools: dict[str, str] = field(default_factory=dict)  # target dev → pool
     nics: tuple[NicChoice, ...] | None = None  # None: every NIC as it was
+    start: bool = False  # the new VM, once it has its disks
 
     def libvirt_nics(self) -> list[nics.Choice] | None:
         if self.nics is None:
@@ -50,8 +51,11 @@ def check(changes: Changes, mode: str, *, zone: bool, redefine: bool) -> None:
     only("'offering'", changes.offering, "new_vm")
     only("'template'", changes.template, "new_vm")
     only("'nics'", changes.nics is not None, "define", "new_vm")
+    only("'start'", changes.start, "define", "new_vm")
     if changes.name and redefine:
         raise ValueError("'redefine' keeps the original name: leave 'name' out")
+    if changes.start and redefine:
+        raise ValueError("'start' is for a new VM: leave it out with 'redefine'")
     if changes.name and zone and not HOST_NAME.match(changes.name):
         raise ValueError(
             "a CloudStack name is letters, digits and hyphens, at most 63, "

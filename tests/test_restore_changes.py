@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeCloudStack, fake_locate, restore_refusal
+from conftest import FakeCloudStack, fake_locate, json_record, restore_refusal
 from nc_backup.api import create_api_app
 from nc_backup.config import AppConfig, Hypervisor
 from nc_backup.hypervisor import console, discovery, nics
@@ -56,6 +56,8 @@ elif sub == "dumpxml":
 elif sub == "define":
     (state / "defined.xml").write_text(open(args[0]).read())
     print("Domain defined")
+elif sub == "start" and (state / "no-start").exists():
+    sys.exit("error: no bootable device")
 """
 _IP = (
     "import json, sys\n"
@@ -188,6 +190,9 @@ def test_a_host_lists_its_networks_and_bridges(host):
         (Changes(offering="o"), "volumes", True, "'offering' is for mode new_vm"),
         (Changes(template="t"), "volumes", True, "'template' is for mode new_vm"),
         (Changes(nics=()), "replace", True, "'nics' is for mode"),
+        (Changes(start=True), "files_only", False, "'start' is for mode"),
+        (Changes(start=True), "volumes", True, "'start' is for mode"),
+        (Changes(start=True), "replace", True, "'start' is for mode"),
         (Changes(name="web_1"), "new_vm", True, "a CloudStack name is letters"),
         (Changes(name="1web"), "volumes", True, "a CloudStack name is letters"),
         (Changes(nics=(NicChoice(0), NicChoice(0))), "define", False, "named twice"),
@@ -215,8 +220,12 @@ def test_changes_a_mode_takes():
         zone=True,
         redefine=False,
     )
+    check(Changes(start=True), "define", zone=False, redefine=False)
+    check(Changes(start=True), "new_vm", zone=True, redefine=False)
     with pytest.raises(ValueError, match="'redefine' keeps the original name"):
         check(Changes(name="web"), "define", zone=False, redefine=True)
+    with pytest.raises(ValueError, match="'start' is for a new VM"):
+        check(Changes(start=True), "define", zone=False, redefine=True)
 
 
 # ---- a restore of a file chain -------------------------------------------------
@@ -233,6 +242,7 @@ def _writes_disks(tmp_path) -> str:
         'mkdir -p "$out"\n'
         'for d in a b; do [ -n "$disk" ] && [ "$disk" != "vd$d" ] || '
         'echo "$d" >"$out/disk-$d"; done\n'
+        'if [ -f "$0.error" ]; then cat "$0.error"; fi\n'  # logged, exit 0
     )
     stub.chmod(0o755)
     return str(stub)
@@ -358,6 +368,72 @@ def test_a_defined_vm_gets_its_name_and_nics(tmp_path, monkeypatch, host):
     assert second.find("source").attrib == {"network": "lab"}
     assert second.find("mac").get("address") == MAC2  # libvirt's, left alone
     assert any("NICs connected as chosen" in line for line in job.lines)
+
+
+def test_a_new_vm_is_started_when_asked(tmp_path, monkeypatch, host):
+    cfg = _kvm(tmp_path, monkeypatch)
+    (host / "domain.xml").write_text(XML.replace("<name>web<", "<name>copy<"))
+
+    def calls() -> list[str]:
+        made = (host / "calls").read_text().splitlines()
+        (host / "calls").unlink()
+        return made
+
+    assert _restore(cfg, pool="a", changes=Changes(name="copy")).status == "succeeded"
+    assert "virsh start copy" not in calls()
+    job = _restore(cfg, pool="a", changes=Changes(name="copy", start=True))
+    assert (job.status, job.error) == ("succeeded", None)
+    assert calls()[-1] == "virsh start copy"
+    assert job.lines[-1].endswith("started copy")
+    # Once its NICs are connected as chosen.
+    changes = Changes(name="copy", start=True, nics=(NicChoice(0, bridge="br0"),))
+    assert _restore(cfg, pool="a", changes=changes).status == "succeeded"
+    assert [c.split()[1] for c in calls()][-3:] == ["dumpxml", "define", "start"]
+    # One that does not start stays, and the job says so.
+    (host / "no-start").touch()
+    job = _restore(cfg, pool="a", changes=Changes(name="copy", start=True))
+    assert job.status == "failed"
+    assert job.error == "copy is defined, but did not start: error: no bootable device"
+    refusal = _refusal(cfg, pool="a", redefine=True, changes=Changes(start=True))
+    assert "'start' is for a new VM" in refusal
+
+
+BAR = "restoring disk [vda]:   0%|          | 0.00/1.00G [00:00<?, ?B/s]"
+# Each logged by a virtnbdrestore that then exits 0, and the error kept.
+LOGGED = [
+    (json_record("Data size mismatch", "ERROR"), "Data size mismatch"),
+    (json_record("no space left", "CRITICAL"), "no space left"),
+    # While its progress bar is drawn, on the bar's line.
+    (BAR + json_record("failed write", "ERROR"), "failed write"),
+    # An exception without a message.
+    (json_record("", "ERROR", exception="Traceback …\nTimeoutError"), "TimeoutError"),
+    (json_record(" ", "ERROR"), "no message"),
+]
+
+
+@pytest.mark.parametrize("output, error", LOGGED)
+def test_a_restore_that_logged_an_error_starts_no_vm(
+    tmp_path, monkeypatch, host, output, error
+):
+    """virtnbdrestore before 2.59 exits 0 on a disk it did not write whole."""
+    cfg = _kvm(tmp_path, monkeypatch)
+    (tmp_path / "restore.error").write_text(output + "\n")
+    job = _restore(cfg, pool="a", changes=Changes(name="copy", start=True))
+    assert job.status == "failed" and job.error == (
+        f"copy is defined, not started: the restore reported an error: {error}"
+    )
+    assert "virsh start copy" not in (host / "calls").read_text().splitlines()
+    # The record is in the job's log, out of the progress frame.
+    assert error == "no message" or any(line.endswith(error) for line in job.lines)
+    assert job.progress in (None, BAR)
+
+
+def test_a_warning_keeps_no_vm_from_starting(tmp_path, monkeypatch, host):
+    cfg = _kvm(tmp_path, monkeypatch)
+    (tmp_path / "restore.error").write_text(json_record("slow", "WARNING") + "\n")
+    job = _restore(cfg, pool="a", changes=Changes(name="copy", start=True))
+    assert (job.status, job.error) == ("succeeded", None)
+    assert "virsh start copy" in (host / "calls").read_text().splitlines()
 
 
 VNC = "<graphics type='vnc' port='-1' listen='{0}'><listen type='address' address='{0}'/></graphics>"

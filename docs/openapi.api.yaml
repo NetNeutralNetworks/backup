@@ -5596,6 +5596,8 @@ paths:
 
         repeated restores don''t clash. `redefine` overwrites the original name.
 
+        A domain is defined, not started, unless `start` asks for a new one to be.
+
 
         A Ceph RBD chain is restored into new images, `<image>-restored-<timestamp>`,
 
@@ -5621,9 +5623,9 @@ paths:
 
         VM''s owner, `replace` attaches those in place of the stopped VM''s own
 
-        volumes, which stay detached, and `new_vm` deploys a VM like the original,
+        volumes, which stay detached, and `new_vm` deploys a VM like the original
 
-        not started, on them.
+        on them, started only with `start`.
 
 
         Needs `all.read` and `restore.run`.'
@@ -6424,6 +6426,11 @@ components:
           - type: 'null'
           title: Nics
           description: '`define` and `new_vm`. Default: every NIC as it was, with new addresses.'
+        start:
+          type: boolean
+          title: Start
+          description: 'Start the new VM once it has its disks: `define` without `redefine`, and `new_vm`.'
+          default: false
         uuid:
           type: string
           format: uuid
@@ -9606,6 +9613,11 @@ components:
           - type: 'null'
           title: Nics
           description: '`define` and `new_vm`. Default: every NIC as it was, with new addresses.'
+        start:
+          type: boolean
+          title: Start
+          description: 'Start the new VM once it has its disks: `define` without `redefine`, and `new_vm`.'
+          default: false
       additionalProperties: false
       type: object
       title: RestoreRequest

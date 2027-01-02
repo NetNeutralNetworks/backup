@@ -41,6 +41,7 @@ from .engine import (
     build_local_chain_argv,
     iter_output,
     parse_log_record,
+    split_log_records,
     with_nbd_port,
 )
 from .errors import JobError, VmReservation
@@ -539,16 +540,20 @@ class JobManager(
                 # The tools log one JSON record per line; anything else is a
                 # progress frame or plain text from outside their logging.
                 record = parse_log_record(text)
+                records: list[LogRecord | None] = [record]
                 if record is None and (term == "\r" or PROGRESS_RE.search(text)):
-                    self._publish(job, "progress", prefix + text)
-                    continue
-                self._note_output(job, record.message if record else text, record)
-                for line in (record.text if record else text).splitlines():
-                    line = prefix + line
-                    if log_file is not None:
-                        # Block-buffered: a memcpy; disk writes per ~8 KiB.
-                        log_file.write(line + "\n")
-                    self._publish(job, "line", line)
+                    # A record logged into the frame is one all the same.
+                    frame, records = split_log_records(text)
+                    if frame.strip():
+                        self._publish(job, "progress", prefix + frame)
+                for record in records:
+                    self._note_output(job, record.message if record else text, record)
+                    for line in (record.text if record else text).splitlines():
+                        line = prefix + line
+                        if log_file is not None:
+                            # Block-buffered: a memcpy; disk writes per ~8 KiB.
+                            log_file.write(line + "\n")
+                        self._publish(job, "line", line)
             return await proc.wait()
 
         consume_task = asyncio.create_task(consume())
@@ -611,7 +616,8 @@ class JobManager(
         A known failure signature sets `job.failure` (the newest wins, so a
         retry's failure replaces the first attempt's; plain-text output counts
         too, e.g. a traceback). virtnbdbackup's "below --threshold" record sets
-        `job.threshold_skipped` — it exits 0 either way.
+        `job.threshold_skipped` — it exits 0 either way. The first error
+        record is kept in `job.logged_error`.
         """
         text = (
             f"{message}\n{record.exception}" if record and record.exception else message
@@ -622,6 +628,11 @@ class JobManager(
                 break
         if record is not None and _SKIPPED_RE.search(record.message):
             job.threshold_skipped = True
+        if record is not None and record.level in ("ERROR", "CRITICAL"):
+            # Never empty: an exception without a message logs none.
+            last = (record.exception or "").strip().rpartition("\n")[2]
+            if job.logged_error is None:
+                job.logged_error = record.message.strip() or last or "no message"
 
     @staticmethod
     def _failure_reason(job: Job, rc: int) -> str:

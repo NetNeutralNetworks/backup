@@ -380,15 +380,21 @@ class LogRecord:
         return f"{line}\n{self.exception}" if self.exception else line
 
 
+_JSON = json.JSONDecoder()
+
+
 def parse_log_record(line: str) -> LogRecord | None:
     """The `--json` record in `line`, or None when it is not one (plain text)."""
     line = line.strip()
     if not line.startswith("{"):
         return None
     try:
-        data = json.loads(line)
+        return _log_record(json.loads(line))
     except ValueError:
         return None
+
+
+def _log_record(data: object) -> LogRecord | None:
     if not isinstance(data, dict):
         return None
     level, message = data.get("level"), data.get("message")
@@ -404,6 +410,28 @@ def parse_log_record(line: str) -> LogRecord | None:
         thread=str(data.get("thread", "")),
         exception=exception if isinstance(exception, str) else None,
     )
+
+
+def split_log_records(text: str) -> tuple[str, list[LogRecord]]:
+    """`text` without the `--json` records within it, and those records: one
+    logged while a progress bar was drawn shares the bar's line."""
+    records: list[LogRecord] = []
+    rest: list[str] = []
+    start = 0
+    at = text.find("{")
+    while at >= 0:
+        try:
+            data, end = _JSON.raw_decode(text, at)
+        except ValueError:
+            end = at + 1
+        else:
+            if (record := _log_record(data)) is not None:
+                records.append(record)
+                rest.append(text[start:at])
+                start = end
+        at = text.find("{", end)
+    rest.append(text[start:])
+    return "".join(rest), records
 
 
 def parse_log_records(output: str) -> list[LogRecord]:

@@ -608,6 +608,7 @@ class JobSubmitMixin:
         staged: dict[pathlib.Path, pathlib.Path] = {}
         rbd_plan: RbdRestore | None = None
         finish: Any = None
+        defined: str | None = None  # the domain a `define` makes
         chosen = changes.libvirt_nics() if define else None
         try:
             hv = await self._restore_target(cluster, vm, target_hypervisor, cfg, probes)
@@ -649,6 +650,7 @@ class JobSubmitMixin:
                     disks=disks,
                     nics=chosen,
                 )
+                defined = rbd_plan.name
                 if rbd_plan.domain_xml and not redefine:
                     rbd_plan.domain_xml = (
                         console.on_host_default(rbd_plan.domain_xml)
@@ -697,6 +699,7 @@ class JobSubmitMixin:
                     finish = self._after_define(
                         job, hv, name, chain_dir, until, chosen, redefine
                     )
+                    defined = name
                 uri = discovery.resolve_uri(hv, qemu_ssh_dir(), qemu_tls_dir())
                 restore_ssh_user, restore_ssh_key = self._ssh_credentials(uri)
                 job.nbd_port = None if dry_run else self._alloc_port()
@@ -732,6 +735,10 @@ class JobSubmitMixin:
                     ]
                 else:
                     argvs = [build_restore_argv(rspec)]
+            if changes.start and defined:
+                finish = functools.partial(
+                    self._start_defined, job, hv, defined, finish
+                )
             if cloud:
                 handover = await self._cloudstack_restore_plan(
                     cluster, vm, hv, mode, chain_dir, cfg, volumes, changes, until
@@ -833,6 +840,38 @@ class JobSubmitMixin:
             self._say(
                 job, log_file, "[nc-backup] console on the host's default address"
             )
+
+    async def _start_defined(
+        self,
+        job: Job,
+        hv: Hypervisor,
+        name: str,
+        first: Any,
+        log_file: TextIO | None,
+    ) -> None:
+        """Start the new VM `name`, after `first`: what was left to do once
+        it was defined. Not one whose restore logged an error: virtnbdrestore
+        before 2.59 exits 0 on a disk it did not write whole."""
+        if first is not None:
+            await first(log_file)
+        if job.logged_error is not None:
+            raise JobError(
+                f"{name} is defined, not started: the restore reported an "
+                f"error: {job.logged_error}"
+            )
+
+        def start(record: Any) -> None:
+            result = self._rbd_virsh(hv, record, "start", name)
+            if result.returncode != 0:
+                raise JobError(
+                    f"{name} is defined, but did not start: {result.stderr.strip()}"
+                )
+
+        try:
+            await self._rbd_thread(job, start, phase="restore")
+        except _Cancelled:
+            return
+        self._say(job, log_file, f"[nc-backup] started {name}")
 
     async def submit_verify(
         self,

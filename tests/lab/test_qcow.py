@@ -98,8 +98,9 @@ def _write_data_disk(pattern: str, at: str) -> None:
 
 def test_full_inc_and_restore(tmp_path, hypervisor):
     """Full, a write to the data disk, incremental. A restore job defines a
-    copy of the VM in the restore pool, shut off, whose data disk equals the
-    source (nothing in the guest writes to it)."""
+    copy of the VM in the restore pool and starts it as asked; its data disk
+    equals the source (nothing in the guest writes to it). A copy not asked
+    to start is shut off."""
     cfg = _config(tmp_path, hypervisor, {"uuid": QCOW_TWO, "name": "qcow-twodisk"})
     jm = JobManager(lambda: cfg)
     domains_before = set(virsh("list", "--all", "--name").stdout.split())
@@ -112,7 +113,10 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
         verify = await jm.submit_verify(cfg.clusters[0], cfg.clusters[0].vms[0])
         await verify.done.wait()
         restore = await jm.submit_restore(
-            cfg.clusters[0], cfg.clusters[0].vms[0], pool=RESTORE_POOL
+            cfg.clusters[0],
+            cfg.clusters[0].vms[0],
+            pool=RESTORE_POOL,
+            changes=Changes(start=True),
         )
         await restore.done.wait()
         return full, inc, verify, restore
@@ -144,7 +148,8 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
 
         (copy,) = set(virsh("list", "--all", "--name").stdout.split()) - domains_before
         assert copy.startswith("qcow-twodisk-restored-")
-        assert virsh("domstate", copy).stdout.strip() == "shut off"
+        assert virsh("domstate", copy).stdout.strip() == "running"
+        virsh("destroy", copy)
         disks = dict(
             line.split()[:2]
             for line in virsh("domblklist", copy).stdout.splitlines()[2:]
@@ -169,10 +174,13 @@ def test_full_inc_and_restore(tmp_path, hypervisor):
         assert nic[1:3] == ["bridge", "virbr0"] and nic[4] == mac, nic
         assert virsh("domstate", NAMED).stdout.strip() == "shut off"
     finally:
+        # Only this test's own copies, not a domain made meanwhile.
         for domain in (
             set(virsh("list", "--all", "--name").stdout.split()) - domains_before
         ):
-            virsh("undefine", domain)
+            if domain == NAMED or domain.startswith("qcow-twodisk-restored-"):
+                virsh("destroy", domain)
+                virsh("undefine", domain)
         shutil.rmtree(target, ignore_errors=True)
         _drop_checkpoints(QCOW_TWO)
     assert virsh("domstate", QCOW_TWO).stdout.strip() == "running"

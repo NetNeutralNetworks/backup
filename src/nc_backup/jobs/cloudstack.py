@@ -47,6 +47,7 @@ class CloudStackRestore:
     # restored file → the name its pool lists it under
     staged: dict[pathlib.Path, pathlib.Path] = field(default_factory=dict)
     changes: restore.Changes | None = None  # where a new VM differs from `spec`
+    start: bool = False  # the new VM, once it has its disks
 
 
 def server_of(cluster: Cluster, cfg: AppConfig) -> CloudStackServer:
@@ -335,6 +336,7 @@ class CloudStackJobsMixin:
             spec=spec,
             disks=disks,
             changes=deploy,
+            start=changes.start,
         )
 
     @staticmethod
@@ -387,12 +389,31 @@ class CloudStackJobsMixin:
                 if plan.mode == "replace":
                     await restore.replace_disks(api, plan.uuid, volumes, say)
                 elif plan.mode == "new_vm" and plan.spec is not None:
-                    await restore.new_vm(
+                    deployed = await restore.new_vm(
                         api, plan.spec, plan.name, volumes, say, plan.changes
                     )
+                    # A restore cancelled meanwhile leaves its VM as deployed.
+                    if plan.start and job.status == "running":
+                        await self._cloudstack_start(api, job, plan.name, deployed)
+                        say(f"started {plan.name}")
         except CloudStackError as exc:
             kept = f"; imported volumes are kept: {', '.join(volumes.values())}"
             raise JobError(f"CloudStack: {exc}{kept if volumes else ''}") from None
+
+    @staticmethod
+    async def _cloudstack_start(api: Api, job: Job, name: str, vm: str) -> None:
+        """As `_start_defined`, for a VM CloudStack deployed."""
+        if job.logged_error is not None:
+            raise JobError(
+                f"CloudStack: {name} ({vm}) is deployed, not started: the "
+                f"restore reported an error: {job.logged_error}"
+            )
+        try:
+            await api.job("startVirtualMachine", id=vm)
+        except CloudStackError as exc:
+            raise JobError(
+                f"CloudStack: {name} ({vm}) is deployed, but did not start: {exc}"
+            ) from None
 
     async def _cloudstack_save_spec(self, job: Job, log_file: TextIO | None) -> None:
         """Save a zone VM's description with its chain, for a new VM when

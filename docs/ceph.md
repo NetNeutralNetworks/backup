@@ -98,8 +98,8 @@ Ceph, remove its `ncbackup-*` snapshot.
   in its own pool, data pool. The chain's files are then applied in order
   with `rbd import-diff`, up to 4 disks side by side, and the imported
   `ncbackup-*` snapshots removed.
-- **`define`** defines the VM, not started, as `<name>-restored-<YYYYmmdd_HHMMSS>`,
-  or under the `name` given; `redefine` keeps the original name, which libvirt
+- **`define`** defines the VM, not started unless `start` asks for it, as
+  `<name>-restored-<YYYYmmdd_HHMMSS>`, or under the `name` given; `redefine` keeps the original name, which libvirt
   refuses while that VM exists. `files_only` creates the images only. In a
   CloudStack zone the images become volumes; see [CloudStack](cloudstack.md#restoring-into-a-zone).
 - An RBD chain restores only into Ceph RBD pools, of any cluster.

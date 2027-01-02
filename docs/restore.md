@@ -9,7 +9,7 @@ backup server to download single files. To restore without the service, see
 
 | Result (web UI) | KVM cluster | CloudStack zone |
 |---|---|---|
-| **New VM, not started** | `define`: a libvirt domain `<name>-restored-<YYYYMMDD_HHMMSS>` (UTC) | `new_vm`: a CloudStack VM like the original, not started |
+| **New VM** | `define`: a libvirt domain `<name>-restored-<YYYYMMDD_HHMMSS>` (UTC) | `new_vm`: a CloudStack VM like the original |
 | **Disks only** | `files_only`: the disk images, no VM | `volumes`: CloudStack volumes `<name>-<dev>`, not attached; or `files_only` |
 | **Replace the original** | `define` with `redefine`: the VM defined again under its own name, on the restored disks | `replace`: the restored volumes attached in place of the VM's own, which stay detached |
 
@@ -38,7 +38,7 @@ orphaned backup. The wizard has five steps:
 
 | Step | You choose |
 |---|---|
-| **Source** | The restore point: **Latest backup**, a chain's **whole chain**, or one of its points. The result. The disks, for disks only and a zone's replace; a new VM gets every disk |
+| **Source** | The restore point: **Latest backup**, a chain's **whole chain**, or one of its points. The result, and for a new VM whether to **Start the new VM**. The disks, for disks only and a zone's replace; a new VM gets every disk |
 | **Target** | **KVM cluster or CloudStack** server, the **Zone**, the **Host** (*Auto*: where the VM last ran, else a host with storage for it) and the **Name**. In a zone also **Disks become** (volumes or files only), **Domain**, **Account or project**, and for a new VM the **Compute offering** and **Template** (*As the original* by default) |
 | **Storage** | A pool per disk on the target host; each starts on the pool it was on. A new VM's file disks on a KVM cluster go to one pool. Pools of the other storage kind show as *needs conversion* and cannot be chosen |
 | **Network** | Per NIC: what it connects to (as it was, a bridge, a libvirt network, a CloudStack network, or **Leave this NIC out**) and its MAC (new, or kept). In a zone also the IP: new, kept or entered. On KVM the guest sets its own IP |
@@ -69,6 +69,7 @@ nbctl restore <uuid> --pool default                # new VM from the latest back
 nbctl restore <uuid> --rotation R --chain C --until virtnbdbackup.2 --pool default
 nbctl restore <uuid> --mode files_only --disk vdb --pool default
 nbctl restore <uuid> --redefine --pool default     # replace the original (KVM)
+nbctl restore <uuid> --pool default --start        # a new VM, started
 nbctl restore <uuid> --pool default --name web-01-test --nic 1=bridge:br0,keep-mac
 nbctl restore <uuid> --target-cluster cluster-b --target hv3 --pool default
 nbctl restore <uuid1> <uuid2> --pool default       # one job each; no --redefine
@@ -78,6 +79,10 @@ nbctl jobs cancel <job-id>
 
 - `--mode`: `define` (default) or `files_only` on a KVM cluster; `new_vm`,
   `volumes`, `replace` or `files_only` in a zone.
+- `--start` starts a new VM (`define` without `--redefine`, or `new_vm`)
+  once it has its disks and NICs. Without it no VM is started. One that does
+  not start fails the job and stays as it is. A restore whose virtnbdrestore
+  logged an error starts no VM and fails, whatever the tool's exit code.
 - `--until` takes a point from `restore_points` (`virtnbdbackup.N`, or
   `ncbackup.N` for RBD). A chain with one backup lists none; its `….0` is
   taken all the same. Without `--rotation`/`--chain` the newest chain of

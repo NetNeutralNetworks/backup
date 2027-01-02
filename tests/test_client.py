@@ -366,6 +366,7 @@ def _restore_args(**kw):
         until=None,
         mode="define",
         redefine=False,
+        start=False,
         disks=None,
     )
     base.update(kw)
@@ -453,6 +454,16 @@ def test_restore_check_starts_nothing_and_fails_when_refused(monkeypatch, capsys
     ]
     rc, _ = _restore_cli(monkeypatch, "u-1", "--check", answer={"ok": True})
     assert rc == 0
+
+
+def test_restore_asks_for_the_new_vm_to_be_started(monkeypatch):
+    rc, calls = _restore_cli(monkeypatch, "u-1", "--pool", "a", "--start")
+    assert rc == 0 and calls[0][2] == {
+        "mode": "define",
+        "redefine": False,
+        "start": True,
+        "pool": "a",
+    }
 
 
 def test_restore_of_several_vms_is_one_batch(monkeypatch, capsys):
