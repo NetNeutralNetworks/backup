@@ -64,7 +64,8 @@ details and BitLocker recovery keys are saved beside them. Recovery keys are
 plain text: protect the repository. Libvirt secrets are not saved.
 
 **Compression.** With `compress`, the backup server compresses each file
-with zstd at `compress_level` (default 1). The file keeps its name;
+with zstd at `compress_level` (default 1); `compress_chunk_size` does not
+apply. The file keeps its name;
 `zstd -dc` gives the stream back. A chain may hold plain and compressed files.
 
 **Verify.** Each new file is read back, unpacked, parsed as an RBD diff and

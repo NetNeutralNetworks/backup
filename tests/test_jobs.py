@@ -1030,6 +1030,7 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
                         "type": "copy",
                         "compress": True,
                         "compress_level": 5,
+                        "compress_chunk_size": 4194304,
                     }
                 ],
             }
@@ -1050,6 +1051,9 @@ def test_successful_full_writes_compression_marker(tmp_path, monkeypatch):
     assert job.summary()["engine"] == "virtnbd"
     assert catalog.read_chain_meta(job.output_dir)["compress"] is True
     assert catalog.read_chain_meta(job.output_dir)["compress_level"] == 5
+    assert catalog.read_chain_meta(job.output_dir)["compress_chunk_size"] == 4194304
+    argv = job.commands[0]["argv"]
+    assert argv[argv.index("--chunk-size") + 1] == "4194304"
 
 
 def test_vm_verify_disabled_skips_post_backup_verify(tmp_path, monkeypatch):

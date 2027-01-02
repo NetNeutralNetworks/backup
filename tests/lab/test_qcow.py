@@ -82,6 +82,46 @@ def test_copy_of_a_shut_off_guest(tmp_path, hypervisor):
     assert virsh("domstate", QCOW_OFF).stdout.strip() == "shut off"
 
 
+def test_copy_compressed_in_small_chunks_restores_equal(tmp_path, hypervisor):
+    """A copy compressed in 64 KiB frames, so an extent takes many: it
+    verifies, and restores to a disk equal to the shut off guest's."""
+    settings = {"compress": True, "compress_chunk_size": 65536}
+    cfg = _config(tmp_path, hypervisor, {"uuid": QCOW_OFF, **settings})
+    jm = JobManager(lambda: cfg)
+    cluster = cfg.clusters[0]
+    target = pathlib.Path("/var/lib/libvirt/images", RESTORE_POOL, QCOW_OFF)
+    assert not target.exists(), f"{target} is not this test's to remove"
+
+    async def scenario():
+        (copy,) = await _backups(jm, cfg, "copy")
+        verify = await jm.submit_verify(cluster, cluster.vms[0])
+        await verify.done.wait()
+        restore = await jm.submit_restore(
+            cluster, cluster.vms[0], pool=RESTORE_POOL, mode="files_only"
+        )
+        await restore.done.wait()
+        return copy, verify, restore
+
+    try:
+        copy, verify, restore = asyncio.run(scenario())
+        _succeeded(copy, verify, restore)
+        argv = next(c["argv"] for c in copy.commands if "--chunk-size" in c["argv"])
+        assert argv[argv.index("--chunk-size") + 1] == "65536"
+        assert catalog.read_chain_meta(copy.output_dir)["compress_chunk_size"] == 65536
+        header = (copy.output_dir / "vda.copy.data").read_bytes()[:4096]
+        assert re.search(rb'"compressed": (\w+)', header).group(1) != b"false"
+        source = virsh("domblklist", QCOW_OFF).stdout.splitlines()[2].split()[1]
+        restored = target / pathlib.Path(source).name
+        compare = subprocess.run(
+            ["qemu-img", "compare", source, str(restored)],
+            capture_output=True,
+            text=True,
+        )
+        assert compare.returncode == 0, compare.stdout + compare.stderr
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def _write_data_disk(pattern: str, at: str) -> None:
     """64 KiB of `pattern` at `at` on the two-disk guest's data disk. Through
     qemu, so the write lands in the dirty bitmap."""

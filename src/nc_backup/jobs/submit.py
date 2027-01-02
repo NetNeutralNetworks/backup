@@ -159,6 +159,7 @@ class JobSubmitMixin:
             repository_dir=repo.dir if repo else None,
             compress=vm.compress,
             compress_level=vm.compress_level,
+            compress_chunk_size=vm.compress_chunk_size,
             raw=vm.raw,
             verify=vm.verify,
         )
@@ -1200,6 +1201,7 @@ class JobSubmitMixin:
             ),
             compress=vm.compress,
             compress_level=vm.compress_level,
+            compress_chunk_size=vm.compress_chunk_size,
             start_domain=cfg.config.runner.start_domain,
             scratch_dir=cfg.config.runner.scratch_dir,
             backup_dir=backup_dir,

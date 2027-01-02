@@ -1451,7 +1451,9 @@ def test_restore_writes_no_file_outside_the_state_root(tmp_path, monkeypatch, la
 
 def test_compressed_backup_verifies_and_restores_the_stream(tmp_path, monkeypatch, lab):
     _disks(monkeypatch, "vda")
-    jm, cfg = _manager(tmp_path, compress=True, compress_level=5)
+    jm, cfg = _manager(
+        tmp_path, compress=True, compress_level=5, compress_chunk_size=4194304
+    )
     cluster = cfg.clusters[0]
 
     async def scenario():
@@ -1469,6 +1471,12 @@ def test_compressed_backup_verifies_and_restores_the_stream(tmp_path, monkeypatc
     assert (inc.level, inc.output_dir) == ("inc", chain)
     assert catalog.read_chain_meta(chain)["compress"] is True
     assert catalog.read_chain_meta(chain)["compress_level"] == 5
+    # The chunk size is for file disks: said, and not the chain's.
+    assert "compress_chunk_size" not in catalog.read_chain_meta(chain)
+    assert any(
+        "`compress_chunk_size` setting does not apply to Ceph RBD" in line
+        for line in full.lines
+    )
     streams = []
     for name in ("vda.full.data", "vda.inc.ncbackup.1.data"):
         path = chain / name

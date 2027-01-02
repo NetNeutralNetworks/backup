@@ -121,6 +121,7 @@ backup_server:
           type: auto                             # auto (full+incremental) | copy
           compress: true                         # may change mid-chain; each file records its own
           compress_level: 2                      # optional, default 1: lz4 1-16, zstd for RBD; needs compress: true
+          compress_chunk_size: 4194304           # optional, default 32 MiB: bytes per lz4 frame, a multiple of 65536; file disks only; needs compress: true
           raw: false
           verify: true                           # verify each backup after it completes; false skips the post-backup verify phase
           disks: []                              # empty = all

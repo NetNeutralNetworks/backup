@@ -706,10 +706,11 @@ class RbdJobsMixin:
             except JobError as exc:  # best-effort, like the virtnbd estimate
                 logger.warning("size estimate for %s failed: %s", vm.uuid, exc)
                 reserved = self._rbd_provisioned(hv, disks, record)
-        if vm.raw:
-            run.notes = (
-                "[nc-backup] the VM's `raw` setting does not apply to Ceph RBD disks",
-            )
+        run.notes = tuple(
+            f"[nc-backup] the VM's `{name}` setting does not apply to Ceph RBD disks"
+            for name in ("raw", "compress_chunk_size")
+            if getattr(vm, name)
+        )
         return chain, eff_level, run, reserved
 
     def _rbd_provisioned(

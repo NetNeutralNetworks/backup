@@ -220,6 +220,7 @@ def test_settings_come_from_default_then_rule_then_vm():
                     "schedule": "0 2 * * *",
                     "compress": True,
                     "compress_level": 9,
+                    "compress_chunk_size": 4194304,
                     "retention": {"count": 3, "unit": "rotations"},
                 },
                 "rules": [
@@ -236,6 +237,7 @@ def test_settings_come_from_default_then_rule_then_vm():
     got = _by_uuid(cluster, SEEN)
     vm = got[VM2].vm  # by rule
     assert (vm.schedule, vm.compress, vm.compress_level) == ("0 * * * *", False, None)
+    assert vm.compress_chunk_size is None  # goes with compress, as the level
     assert vm.retention.count == 3 and vm.rotation == "0 0 1 * *" and vm.name == "db-2"
     assert got[VM2].sources == {
         "schedule": "rule",
@@ -252,6 +254,7 @@ def test_settings_come_from_default_then_rule_then_vm():
     assert got[VM1].sources["schedule"] == "vm" and got[VM1].sources["type"] == "vm"
     vm = got[VM3].vm  # the default alone
     assert (vm.schedule, vm.compress_level) == ("0 2 * * *", 9)
+    assert vm.compress_chunk_size == 4194304
     # Every setting is there when the result is dumped.
     assert set(Vm.model_fields) == set(vm.model_dump(mode="json"))
 

@@ -125,6 +125,14 @@ def test_argv_optional_flags():
     assert "--compress=1" in argv and "--tls" in argv and "--start-domain" in argv
 
 
+def test_argv_compress_chunk_size():
+    argv = build_backup_argv(_spec(compress=True, compress_chunk_size=4194304))
+    assert argv[argv.index("--chunk-size") + 1] == "4194304"
+    # The tool's own without one, and nothing with compress off.
+    assert "--chunk-size" not in build_backup_argv(_spec(compress=True))
+    assert "--chunk-size" not in build_backup_argv(_spec(compress_chunk_size=65536))
+
+
 def test_argv_compress_level():
     # An explicit per-VM level overrides the default...
     argv = build_backup_argv(_spec(compress=True, compress_level=3))

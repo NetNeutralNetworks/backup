@@ -11,8 +11,13 @@ import { configSchema, schemaDef } from "./config.js";
 /* What applies when no level sets a setting (config.BackupSettings). */
 const BUILTIN = {
   type: "auto", repository: null, schedule: null, rotation: "0 0 1 * *", threshold: null,
-  retention: null, compress: false, compress_level: null, raw: false, verify: true,
+  retention: null, compress: false, compress_level: null, compress_chunk_size: null,
+  raw: false, verify: true,
 };
+/* virtnbdbackup --chunk-size: a multiple of 64 KiB, up to the service's limit. */
+const CHUNK = { KiB: 1024, MiB: 1048576, step: 65536, max: 33554432 };
+const compressText = (s) => `level ${s.compress_level || 1}${
+  s.compress_chunk_size ? `, ${fmtBytes(s.compress_chunk_size)} chunks` : ""}`;
 export const BUILTIN_SOURCE = "built-in default";
 
 function fmtRetention(policy) {
@@ -54,7 +59,7 @@ export function settingsSummary(s) {
   if ("retention" in s && s.retention) parts.push(fmtRetention(s.retention));
   if ("repository" in s) parts.push(`→ ${s.repository || "default repository"}`);
   if ("threshold" in s && s.threshold != null) parts.push(`threshold ${s.threshold}`);
-  if ("compress" in s) parts.push(s.compress ? `compress ${s.compress_level || 1}` : "no compress");
+  if ("compress" in s) parts.push(s.compress ? `compress ${compressText(s)}` : "no compress");
   if ("raw" in s) parts.push(s.raw ? "raw disks" : "no raw disks");
   if ("verify" in s) parts.push(s.verify ? "verify" : "no verify");
   return parts.join(" · ");
@@ -71,7 +76,7 @@ export function settingRows(s, backupCfg) {
     ["threshold", "Incremental threshold", s.threshold != null ? fmtBytes(s.threshold) : "none"],
     ["retention", "Retention", s.retention ? fmtRetention(s.retention)
       : `server default${backupCfg ? ` (${fmtRetention(backupCfg.retention)})` : ""}`],
-    ["compress", "Compress", s.compress ? `on, level ${s.compress_level || 1}` : "off"],
+    ["compress", "Compress", s.compress ? `on, ${compressText(s)}` : "off"],
     ["raw", "Raw disks", onOff(s.raw)],
     ["verify", "Verify after backup", onOff(s.verify)],
   ];
@@ -117,7 +122,13 @@ export function settingsFormHtml(p, ctx, { own }) {
       <div class="muted small" id="${p}-ret-note"></div></div>`)}
     ${inh("compress", has("compress"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-compress"> compress</label>
       <label class="field" id="${p}-clevel-row"><span>Compression level (lz4, zstd for Ceph RBD; higher = smaller but slower)</span>
-        <select id="${p}-clevel">${levels}</select></label>`)}
+        <select id="${p}-clevel">${levels}</select></label>
+      <div class="field" id="${p}-chunk-row"><span class="field-label">Compression chunk size (file disks; smaller maps faster, compresses a little less)</span>
+        <div style="display:flex; gap:10px">
+          <input type="number" id="${p}-chunk" style="flex:1">
+          <select id="${p}-chunk-unit"><option>KiB</option><option selected>MiB</option></select>
+        </div>
+        <div class="muted small" id="${p}-chunk-note">A multiple of 64 KiB, from 64 KiB to 32 MiB. Empty: 32 MiB.</div></div>`)}
     ${inh("raw", has("raw"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-raw"> include raw (non-qcow2) disks (full/copy backups only)</label>`)}
     ${inh("verify", has("verify"), `<label class="check"><input type="checkbox" class="toggle" id="${p}-verify"> verify each backup after it completes</label>`)}
   </div>`;
@@ -138,9 +149,17 @@ export function wireSettingsForm(root, p, ctx, { own, inherited, from, level }) 
       q("ret-count").value = policy?.count ?? "";
       q("ret-unit").value = policy?.unit || "months";
     },
-    compress: (v) => {
+    compress: (v, mine) => {
       q("compress").checked = !!v.compress;
       q("clevel").value = String(v.compress_level || 1);
+      const size = v.compress_chunk_size ?? null;
+      const unit = size && size % CHUNK.MiB ? "KiB" : "MiB";
+      q("chunk-unit").value = unit;
+      q("chunk").value = size ? size / CHUNK[unit] : "";
+      // A size this level does not set stays inherited until it is changed.
+      if ("compress_chunk_size" in mine) delete q("chunk").dataset.inherited;
+      else q("chunk").dataset.inherited = String(size);
+      fire(q("chunk-unit"), "change");
       fire(q("compress"), "change");
     },
     raw: (v) => { q("raw").checked = !!v.raw; },
@@ -153,7 +172,21 @@ export function wireSettingsForm(root, p, ctx, { own, inherited, from, level }) 
   q("type").addEventListener("change", () => { q("rotation-row").hidden = q("type").value === "copy"; });
   q("compress").addEventListener("change", () => {
     q("clevel-row").style.display = q("compress").checked ? "" : "none";  // label.field's display beats [hidden]
+    q("chunk-row").style.display = q("compress").checked ? "" : "none";
   });
+  // The number's bounds follow its unit.
+  q("chunk-unit").addEventListener("change", () => {
+    const unit = CHUNK[q("chunk-unit").value];
+    const [step, max] = [CHUNK.step / unit, CHUNK.max / unit];
+    Object.assign(q("chunk"), { min: step, step, max, placeholder: `${max} (default)` });
+  });
+  /* A Ceph RBD VM is compressed with zstd: the chunk size is not its to set. */
+  const noChunk = (off) => {
+    q("chunk").disabled = off;
+    q("chunk-unit").disabled = off;
+    q("chunk-note").textContent = off ? "Does not apply to Ceph RBD disks."
+      : "A multiple of 64 KiB, from 64 KiB to 32 MiB. Empty: 32 MiB.";
+  };
 
   const show = (el) => {
     const field = el.dataset.inh;
@@ -161,7 +194,7 @@ export function wireSettingsForm(root, p, ctx, { own, inherited, from, level }) 
     $("fieldset", el).disabled = !mine;
     $(".inh-src", el).textContent = mine ? `set on ${level}` : `from ${from[field]}`;
     $("[data-inh-toggle]", el).textContent = mine ? "Revert" : "Override";
-    if (!mine) fill[field](inherited);
+    if (!mine) fill[field](inherited, {});
     if (field === "retention") {
       q("ret-note").textContent = mine || inherited.retention ? ""
         : `Not set: the server default applies (${fmtRetention(ctx.backupCfg?.retention)}).`;
@@ -170,7 +203,7 @@ export function wireSettingsForm(root, p, ctx, { own, inherited, from, level }) 
   const boxes = [...root.querySelectorAll(`#${p}-settings .inh`)];
   for (const el of boxes) {
     const field = el.dataset.inh;
-    fill[field]({ ...inherited, ...own });
+    fill[field]({ ...inherited, ...own }, own);
     show(el);
     $("[data-inh-toggle]", el).addEventListener("click", () => {
       el.dataset.own = el.dataset.own === "1" ? "0" : "1";
@@ -181,6 +214,7 @@ export function wireSettingsForm(root, p, ctx, { own, inherited, from, level }) 
     /* Back to inheriting everything. */
     revertAll() { for (const el of boxes) { el.dataset.own = "0"; show(el); } },
     hide(field, hidden) { $(`#${p}-settings [data-inh="${field}"]`, root).hidden = hidden; },
+    noChunk,
   };
 }
 
@@ -209,6 +243,16 @@ export function collectSettings(root, p) {
   if (mine("compress")) {
     out.compress = q("compress").checked;
     if (out.compress) out.compress_level = Number(q("clevel").value);
+    if (out.compress && !q("chunk").disabled) {
+      const chunk = q("chunk");
+      // Empty is the default; a number the browser could not read is empty too.
+      const size = chunk.value === "" ? null : Number(chunk.value) * CHUNK[q("chunk-unit").value];
+      if (chunk.validity.badInput
+        || (size !== null && !(size >= CHUNK.step && size <= CHUNK.max && size % CHUNK.step === 0))) {
+        throw new Error("compression chunk size: a multiple of 64 KiB, from 64 KiB to 32 MiB");
+      }
+      if (chunk.dataset.inherited !== String(size)) out.compress_chunk_size = size;
+    }
   }
   if (mine("raw")) out.raw = q("raw").checked;
   if (mine("verify")) out.verify = q("verify").checked;

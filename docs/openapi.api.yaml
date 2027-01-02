@@ -6143,6 +6143,14 @@ components:
             minimum: 1.0
           - type: 'null'
           title: Compress Level
+        compress_chunk_size:
+          anyOf:
+          - type: integer
+            multipleOf: 65536.0
+            maximum: 33554432.0
+            minimum: 65536.0
+          - type: 'null'
+          title: Compress Chunk Size
         raw:
           type: boolean
           title: Raw
@@ -10528,6 +10536,14 @@ components:
             minimum: 1.0
           - type: 'null'
           title: Compress Level
+        compress_chunk_size:
+          anyOf:
+          - type: integer
+            multipleOf: 65536.0
+            maximum: 33554432.0
+            minimum: 65536.0
+          - type: 'null'
+          title: Compress Chunk Size
         raw:
           type: boolean
           title: Raw
@@ -10597,6 +10613,14 @@ components:
             minimum: 1.0
           - type: 'null'
           title: Compress Level
+        compress_chunk_size:
+          anyOf:
+          - type: integer
+            multipleOf: 65536.0
+            maximum: 33554432.0
+            minimum: 65536.0
+          - type: 'null'
+          title: Compress Chunk Size
         raw:
           type: boolean
           title: Raw
@@ -10816,6 +10840,14 @@ components:
             minimum: 1.0
           - type: 'null'
           title: Compress Level
+        compress_chunk_size:
+          anyOf:
+          - type: integer
+            multipleOf: 65536.0
+            maximum: 33554432.0
+            minimum: 65536.0
+          - type: 'null'
+          title: Compress Chunk Size
         raw:
           type: boolean
           title: Raw

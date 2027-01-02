@@ -87,7 +87,7 @@ backup_server:
 | `rotation` | `0 0 1 * *` | cron, UTC; `auto` only |
 | `retention` | `backup.retention` | see [Retention](#retention) |
 | `threshold` | unset | bytes; skip an incremental when less changed |
-| `compress`, `compress_level` | off, level 1 | see [Compression](#compression-raw-disks-and-verify) |
+| `compress`, `compress_level`, `compress_chunk_size` | off, level 1, 32 MiB | see [Compression](#compression-raw-disks-and-verify) |
 | `raw` | `false` | also back up raw disks |
 | `verify` | `true` | verify each backup after it is written |
 | `repository` | the default repository | where new backups go |
@@ -209,6 +209,15 @@ Retention deletes whole chains, never single backups.
   Changing it keeps the chain: each data file records how it is stored. The
   VM page shows the newest chain's ratio (logical → stored), each backup job
   its own.
+- **Compression chunk size.** `compress_chunk_size` is the disk data per lz4
+  frame, in bytes: a multiple of 64 KiB from 64 KiB to 32 MiB. 32 MiB is the
+  default and the most nc-backup accepts. Browsing a backup's files unpacks a
+  whole frame per read, so smaller chunks make that faster and the backup a
+  little larger. The web UI takes a number in KiB or MiB. Not for Ceph RBD VMs.
+
+  > **Warning:** backups written with smaller compression chunks may fail to
+  > restore with `virtnbdrestore` 2.58 or earlier. Use the version bundled
+  > with nc-backup, or one that supports variable-sized compression frames.
 - **Raw disks.** `raw: true` also backs up raw disks, which have no dirty
   bitmap. A VM with any then gets fulls only, each a new chain; `inc` or
   `diff` requests are refused. Not available for Ceph RBD VMs.
